@@ -14,6 +14,7 @@ const BYTES_PER_WRITE_UNIT: usize = 4096;
 const WRITE_ROUNDS_KEPT_FREE: usize = 4;
 const WRITER_READERS: usize = 1;
 const MAX_WRITE_QUEUE_BYTES: usize = 1024 * 1024 * 1024;
+const MAX_COMMIT_INTERVAL_MS: u64 = 1000;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -47,6 +48,7 @@ pub struct Storage {
     pub query_threads: usize,
     pub max_readers: u32,
     pub write_budget: usize,
+    pub commit_interval_ms: u64,
     pub expiration_sweep_secs: u64,
     pub query_budget: usize,
     pub query_slice_bytes: usize,
@@ -146,6 +148,7 @@ impl Default for Storage {
             query_threads: 2,
             max_readers: 126,
             write_budget: 4096,
+            commit_interval_ms: 5,
             expiration_sweep_secs: 60,
             query_budget: 512,
             query_slice_bytes: 64 * 1024,
@@ -287,6 +290,11 @@ impl Config {
         if s.write_budget == 0 || s.write_budget > max_write_budget {
             return Err(ConfigError::Invalid(format!(
                 "storage.write_budget は 1 以上 {max_write_budget} 以下にする（上限は、片付けのために空けておく大きさで決まる）"
+            )));
+        }
+        if s.commit_interval_ms > MAX_COMMIT_INTERVAL_MS {
+            return Err(ConfigError::Invalid(format!(
+                "storage.commit_interval_ms は {MAX_COMMIT_INTERVAL_MS} 以下にする"
             )));
         }
         if s.expiration_sweep_secs == 0 {
@@ -467,7 +475,7 @@ mod tests {
         let table: toml::Table = EXAMPLE.parse().expect("見本のファイルを読める");
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 5);
-        assert_eq!(count("storage"), 13);
+        assert_eq!(count("storage"), 14);
         assert_eq!(count("limits"), 27);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
@@ -517,6 +525,7 @@ mod tests {
             "[storage]\nquery_slice_bytes = 0\n",
             "[storage]\nwrite_budget = 0\n",
             "[storage]\nwrite_budget = 8193\n",
+            "[storage]\ncommit_interval_ms = 1001\n",
             "[storage]\nmap_size_mib = 64\n",
             "[storage]\nreserved_size_mib = 32\n",
             "[storage]\nreserved_size_mib = 513\n",
@@ -546,6 +555,8 @@ mod tests {
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\", \"::1\"]\n",
             "[server]\nclient_ip_header = \"cf-connecting-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
             "[storage]\ndurability = \"no-meta-sync\"\n",
+            "[storage]\ncommit_interval_ms = 0\n",
+            "[storage]\ncommit_interval_ms = 1000\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n",
             "[log]\nlevel = \"debug\"\n",
         ];

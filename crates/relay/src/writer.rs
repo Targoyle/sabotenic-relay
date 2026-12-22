@@ -13,6 +13,7 @@ const MAX_WAITING_EVENTS: usize = 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct WriterOptions {
     pub budget: usize,
+    pub commit_interval: Duration,
     pub clean_up_interval: Duration,
     pub commits_may_be_unsynced: bool,
 }
@@ -23,6 +24,7 @@ pub struct Writer {
     incoming: Receiver<IncomingEvent>,
     inboxes: Vec<mpsc::Sender<Inbox>>,
     waiting: VecDeque<IncomingEvent>,
+    pace: CommitPace,
     is_refusing: bool,
 }
 
@@ -30,6 +32,50 @@ pub struct Writer {
 enum Backlog {
     Remains,
     Cleared,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Write,
+    CleanUp,
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CommitPace {
+    interval: Duration,
+    counting_from: Option<Instant>,
+}
+
+impl CommitPace {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            counting_from: None,
+        }
+    }
+
+    fn note_write(&mut self, started_at: Instant, left_over: usize) {
+        self.counting_from = (left_over == 0).then_some(started_at);
+    }
+
+    fn time_left(&self, now: Instant, waiting: usize) -> Option<Duration> {
+        match self.counting_from {
+            _ if waiting == 0 => None,
+            Some(started_at) if waiting < MAX_WAITING_EVENTS => {
+                let elapsed = now.saturating_duration_since(started_at);
+                Some(self.interval.saturating_sub(elapsed))
+            }
+            _ => Some(Duration::ZERO),
+        }
+    }
+}
+
+fn next_step(until_write: Option<Duration>, until_clean_up: Duration) -> (Step, Duration) {
+    match until_write {
+        Some(until_write) if until_write <= until_clean_up => (Step::Write, until_write),
+        _ => (Step::CleanUp, until_clean_up),
+    }
 }
 
 impl Writer {
@@ -45,6 +91,7 @@ impl Writer {
             incoming,
             inboxes,
             waiting: VecDeque::new(),
+            pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
         }
     }
@@ -52,15 +99,11 @@ impl Writer {
     pub fn run(mut self) {
         let mut next_clean_up = Instant::now();
         loop {
-            if self.waiting.is_empty() {
-                let wait = next_clean_up.saturating_duration_since(Instant::now());
-                match self.incoming.recv_timeout(wait) {
-                    Ok(first) => self.waiting.push_back(first),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => break,
-                }
-            }
-            let after_writing = self.write_waiting(unix_now());
+            let after_writing = match self.receive_until_next_step(next_clean_up) {
+                Step::Write => self.write_waiting(unix_now()),
+                Step::CleanUp => Backlog::Cleared,
+                Step::Stop => break,
+            };
             if after_writing == Backlog::Remains || Instant::now() >= next_clean_up {
                 next_clean_up = match self.clean_up(unix_now()) {
                     Backlog::Remains => Instant::now(),
@@ -74,12 +117,30 @@ impl Writer {
         self.sync_deferred_commits();
     }
 
+    fn receive_until_next_step(&mut self, next_clean_up: Instant) -> Step {
+        loop {
+            let now = Instant::now();
+            let until_clean_up = next_clean_up.saturating_duration_since(now);
+            let until_write = self.pace.time_left(now, self.waiting.len());
+            let (step, wait) = next_step(until_write, until_clean_up);
+            if step == Step::Write && wait.is_zero() {
+                return step;
+            }
+            match self.incoming.recv_timeout(wait) {
+                Ok(incoming) => self.waiting.push_back(incoming),
+                Err(RecvTimeoutError::Timeout) => return step,
+                Err(RecvTimeoutError::Disconnected) if self.waiting.is_empty() => {
+                    return Step::Stop;
+                }
+                Err(RecvTimeoutError::Disconnected) => return Step::Write,
+            }
+        }
+    }
+
     fn write_waiting(&mut self, now: u64) -> Backlog {
+        let started_at = Instant::now();
         let room = MAX_WAITING_EVENTS.saturating_sub(self.waiting.len());
         self.waiting.extend(self.incoming.try_iter().take(room));
-        if self.waiting.is_empty() {
-            return Backlog::Cleared;
-        }
         let items = self
             .waiting
             .iter()
@@ -100,6 +161,7 @@ impl Writer {
             }
         };
         self.announce(results);
+        self.pace.note_write(started_at, self.waiting.len());
         backlog
     }
 
@@ -190,13 +252,22 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
+    use std::thread::JoinHandle;
+
     use sabotenic_proto::Event;
     use sabotenic_proto::signing::SigningKey;
+    use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
     use crate::flow::{EventBody, EventBudget};
     use crate::memory::MemoryTotal;
     use crate::test_support::{TemporaryDir, temporary_store};
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+    const PATIENCE: Duration = Duration::from_secs(10);
+    const QUIET: Duration = Duration::from_millis(100);
+    const STORED: WriteResult = WriteResult::Decided(WriteOutcome::Stored);
+    const DUPLICATE: WriteResult = WriteResult::Decided(WriteOutcome::Duplicate);
 
     struct Bench {
         store: Store,
@@ -207,15 +278,33 @@ mod tests {
         incoming: std::sync::mpsc::Sender<IncomingEvent>,
     }
 
+    struct Running {
+        store: Store,
+        _dir: TemporaryDir,
+        budget: EventBudget,
+        inbox: mpsc::Receiver<Inbox>,
+        incoming: std::sync::mpsc::Sender<IncomingEvent>,
+        writer: JoinHandle<()>,
+        other_worker: JoinHandle<()>,
+    }
+
+    fn options(budget: usize) -> WriterOptions {
+        WriterOptions {
+            budget,
+            commit_interval: HOUR,
+            clean_up_interval: Duration::from_secs(60),
+            commits_may_be_unsynced: false,
+        }
+    }
+
     fn bench(map_size: usize, budget: usize) -> Bench {
+        bench_with(map_size, options(budget))
+    }
+
+    fn bench_with(map_size: usize, options: WriterOptions) -> Bench {
         let (store, dir) = temporary_store(map_size);
         let (incoming, receiver) = std::sync::mpsc::channel();
         let (senders, inboxes) = (0..2).map(|_| mpsc::channel(16)).unzip();
-        let options = WriterOptions {
-            budget,
-            clean_up_interval: Duration::from_secs(60),
-            commits_may_be_unsynced: false,
-        };
         Bench {
             writer: Writer::new(store.clone(), options, receiver, senders),
             store,
@@ -226,49 +315,278 @@ mod tests {
         }
     }
 
+    fn incoming_event(
+        budget: &EventBudget,
+        worker: usize,
+        conn: u64,
+        event: Event,
+    ) -> IncomingEvent {
+        let mut json = Vec::new();
+        event.write_json(&mut json);
+        let live = LiveEvent {
+            event,
+            body: EventBody::from_json(json, &MemoryTotal::default()),
+        };
+        IncomingEvent {
+            worker,
+            conn,
+            budget: budget.try_reserve(&live).unwrap(),
+            live,
+        }
+    }
+
     impl Bench {
         fn send(&self, worker: usize, conn: u64, event: Event) {
-            let mut json = Vec::new();
-            event.write_json(&mut json);
-            let live = LiveEvent {
-                event,
-                body: EventBody::from_json(json, &MemoryTotal::default()),
-            };
-            let incoming = IncomingEvent {
-                worker,
-                conn,
-                budget: self.budget.try_reserve(&live).unwrap(),
-                live,
-            };
+            let incoming = incoming_event(&self.budget, worker, conn, event);
             self.incoming.send(incoming).unwrap();
         }
 
-        fn run_to_end(self) -> (Vec<WriteResult>, TemporaryDir) {
+        fn start(self) -> Running {
             let Self {
+                store,
+                _dir,
+                budget,
+                mut inboxes,
                 writer,
                 incoming,
-                mut inboxes,
+            } = self;
+            let mut others = inboxes.pop().unwrap();
+            Running {
+                store,
+                _dir,
+                budget,
+                inbox: inboxes.pop().unwrap(),
+                incoming,
+                writer: std::thread::spawn(move || writer.run()),
+                other_worker: std::thread::spawn(move || while others.blocking_recv().is_some() {}),
+            }
+        }
+
+        fn run_to_end(self) -> (Vec<WriteResult>, TemporaryDir) {
+            let (messages, dir) = self.start().close();
+            (messages.concat(), dir)
+        }
+    }
+
+    impl Running {
+        fn send(&self, event: &Event) {
+            let incoming = incoming_event(&self.budget, 0, 1, event.clone());
+            self.incoming.send(incoming).unwrap();
+        }
+
+        fn next_message_within(&mut self, limit: Duration) -> Option<Vec<WriteResult>> {
+            next_message_within(&mut self.inbox, limit)
+        }
+
+        fn close(self) -> (Vec<Vec<WriteResult>>, TemporaryDir) {
+            let Self {
+                mut inbox,
+                incoming,
+                writer,
+                other_worker,
                 _dir,
                 ..
             } = self;
             drop(incoming);
-            let writer = std::thread::spawn(move || writer.run());
-            let mut others = inboxes.pop().unwrap();
-            let other = std::thread::spawn(move || while others.blocking_recv().is_some() {});
-            let mut results = Vec::new();
-            while let Some(message) = inboxes[0].blocking_recv() {
-                if let Inbox::Written { receipts, .. } = message {
-                    results.extend(receipts.iter().map(|receipt| receipt.result));
-                }
-            }
+            let next_message = || next_message_within(&mut inbox, PATIENCE);
+            let messages = std::iter::from_fn(next_message).collect();
+            assert!(
+                matches!(inbox.try_recv(), Err(TryRecvError::Disconnected)),
+                "閉じたら止まるはず"
+            );
             writer.join().unwrap();
-            other.join().unwrap();
-            (results, _dir)
+            other_worker.join().unwrap();
+            (messages, _dir)
+        }
+    }
+
+    fn next_message_within(
+        inbox: &mut mpsc::Receiver<Inbox>,
+        limit: Duration,
+    ) -> Option<Vec<WriteResult>> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match inbox.try_recv() {
+                Ok(Inbox::Written { receipts, .. }) => {
+                    return Some(receipts.iter().map(|receipt| receipt.result).collect());
+                }
+                Ok(other) => panic!("書き込みの結果が届くはず: {other:?}"),
+                Err(TryRecvError::Empty) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return None,
+            }
         }
     }
 
     fn note(created_at: u64, content: String) -> Event {
         SigningKey::from_seed(7).sign_event(created_at, 1, vec![], content)
+    }
+
+    fn expired_note() -> Event {
+        let tags = vec![vec!["expiration".to_owned(), "1000".to_owned()]];
+        SigningKey::from_seed(7).sign_event(1, 1, tags, "")
+    }
+
+    fn store_before_it_expires(store: &Store, event: &Event) {
+        let mut json = Vec::new();
+        event.write_json(&mut json);
+        let written = store.write_batch([(event, &json[..])], 999, 64);
+        assert_eq!(written.unwrap().outcomes, [WriteOutcome::Stored]);
+    }
+
+    fn is_removed_in_time(store: &Store, event: &Event) -> bool {
+        let deadline = Instant::now() + PATIENCE;
+        while store.contains(&event.id).unwrap() || store.stats().unwrap().removing > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
+    #[test]
+    fn 書き込みまで待つ時間は_前の書き込みの始まりから数え_まばらなら待たない() {
+        let interval = Duration::from_millis(100);
+        let start = Instant::now();
+        let after = |ms| start + Duration::from_millis(ms);
+        let mut pace = CommitPace::new(interval);
+        assert_eq!(pace.time_left(start, 0), None);
+        assert_eq!(pace.time_left(start, 1), Some(Duration::ZERO));
+
+        pace.note_write(after(50), 0);
+        assert_eq!(pace.time_left(after(80), 0), None);
+        for (now, left) in [(0, 100), (50, 100), (80, 70), (150, 0), (5000, 0)] {
+            assert_eq!(
+                pace.time_left(after(now), 1),
+                Some(Duration::from_millis(left)),
+                "{now}"
+            );
+        }
+    }
+
+    #[test]
+    fn 上限まで集まったか_前の書き込みの残りがあれば待たない() {
+        let start = Instant::now();
+        let mut pace = CommitPace::new(HOUR);
+        pace.note_write(start, 0);
+        assert_eq!(pace.time_left(start, MAX_WAITING_EVENTS - 1), Some(HOUR));
+        assert_eq!(
+            pace.time_left(start, MAX_WAITING_EVENTS),
+            Some(Duration::ZERO)
+        );
+        pace.note_write(start, 3);
+        assert_eq!(pace.time_left(start, 3), Some(Duration::ZERO));
+        pace.note_write(start, 0);
+        assert_eq!(pace.time_left(start, 3), Some(HOUR));
+    }
+
+    #[test]
+    fn 間隔が_0_なら待たない() {
+        let start = Instant::now();
+        let mut pace = CommitPace::new(Duration::ZERO);
+        pace.note_write(start, 0);
+        assert_eq!(pace.time_left(start, 1), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn 書き込みと片付けの両方の時刻が来ていれば書き込みを先にし_待機中に片付けの時刻が来れば片付ける()
+     {
+        let ms = Duration::from_millis;
+        for (until_write, until_clean_up, expected) in [
+            (None, ms(7), (Step::CleanUp, ms(7))),
+            (None, ms(0), (Step::CleanUp, ms(0))),
+            (Some(ms(0)), ms(0), (Step::Write, ms(0))),
+            (Some(ms(0)), ms(7), (Step::Write, ms(0))),
+            (Some(ms(3)), ms(7), (Step::Write, ms(3))),
+            (Some(ms(3)), ms(0), (Step::CleanUp, ms(0))),
+        ] {
+            assert_eq!(next_step(until_write, until_clean_up), expected);
+        }
+    }
+
+    #[test]
+    fn 最初の一件はすぐに書き_間隔の中で届いた分は_閉じたら待たずに_1_通にまとめる() {
+        let mut running = bench(8 * 1024 * 1024, 4096).start();
+        let (second, third) = (note(2, "b".to_owned()), note(3, "c".to_owned()));
+        running.send(&note(1, "a".to_owned()));
+        assert_eq!(running.next_message_within(PATIENCE), Some(vec![STORED]));
+        running.send(&second);
+        assert_eq!(running.next_message_within(QUIET), None);
+        running.send(&third);
+        running.send(&second);
+        assert_eq!(running.next_message_within(QUIET), None);
+        let store = running.store.clone();
+        assert!(!store.contains(&second.id).unwrap());
+        let (messages, _dir) = running.close();
+        assert_eq!(messages, [[STORED, STORED, DUPLICATE]]);
+        assert!(store.contains(&second.id).unwrap() && store.contains(&third.id).unwrap());
+    }
+
+    #[test]
+    fn 間隔が過ぎたら_次の依頼が来なくても_待っていた分を書く() {
+        let interval = Duration::from_millis(300);
+        let options = WriterOptions {
+            commit_interval: interval,
+            ..options(64)
+        };
+        let mut running = bench_with(8 * 1024 * 1024, options).start();
+        let started_at = Instant::now();
+        for created_at in [1, 2] {
+            running.send(&note(created_at, "a".to_owned()));
+            assert_eq!(running.next_message_within(PATIENCE), Some(vec![STORED]));
+        }
+        assert!(started_at.elapsed() >= interval);
+        assert!(running.close().0.is_empty());
+    }
+
+    #[test]
+    fn 一回に入れる上限まで集まったら_間隔を待たずに書く() {
+        let mut running = bench(8 * 1024 * 1024, 4096).start();
+        let event = note(1, "a".to_owned());
+        running.send(&event);
+        assert_eq!(running.next_message_within(PATIENCE), Some(vec![STORED]));
+        for _ in 1..MAX_WAITING_EVENTS {
+            running.send(&event);
+        }
+        assert_eq!(running.next_message_within(QUIET), None);
+        running.send(&event);
+        assert_eq!(
+            running.next_message_within(PATIENCE),
+            Some(vec![DUPLICATE; MAX_WAITING_EVENTS])
+        );
+        assert!(running.close().0.is_empty());
+    }
+
+    #[test]
+    fn 手間の上限で切り上げた残りは_間隔を待たずに続けて書く() {
+        let bench = bench(8 * 1024 * 1024, 1);
+        for created_at in 0..5 {
+            bench.send(0, 1, note(created_at, "a".to_owned()));
+        }
+        let mut running = bench.start();
+        for _ in 0..5 {
+            assert_eq!(running.next_message_within(PATIENCE), Some(vec![STORED]));
+        }
+        assert!(running.close().0.is_empty());
+    }
+
+    #[test]
+    fn 依頼が間隔を待っている間も_片付けは進む() {
+        let options = WriterOptions {
+            clean_up_interval: Duration::from_millis(50),
+            ..options(1)
+        };
+        let mut running = bench_with(8 * 1024 * 1024, options).start();
+        running.send(&note(1, "a".to_owned()));
+        assert_eq!(running.next_message_within(PATIENCE), Some(vec![STORED]));
+        running.send(&note(2, "b".to_owned()));
+        let expired = expired_note();
+        store_before_it_expires(&running.store, &expired);
+        assert!(is_removed_in_time(&running.store, &expired));
+        assert_eq!(running.next_message_within(Duration::ZERO), None);
+        assert_eq!(running.close().0, [[STORED]]);
     }
 
     #[test]
@@ -387,27 +705,11 @@ mod tests {
     #[test]
     fn 期限切れのイベントを_起動した直後に消す() {
         let bench = bench(8 * 1024 * 1024, 64);
-        let tags = vec![vec!["expiration".to_owned(), "1000".to_owned()]];
-        let event = SigningKey::from_seed(7).sign_event(1, 1, tags, "");
-        let mut json = Vec::new();
-        event.write_json(&mut json);
-        let written = bench.store.write_batch([(&event, &json[..])], 999, 64);
-        assert_eq!(written.unwrap().outcomes, [WriteOutcome::Stored]);
-        assert!(bench.store.contains(&event.id).unwrap());
-        let Bench {
-            store,
-            writer,
-            incoming,
-            _dir,
-            ..
-        } = bench;
-        let writer = std::thread::spawn(move || writer.run());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while store.contains(&event.id).unwrap() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(!store.contains(&event.id).unwrap());
-        drop(incoming);
-        writer.join().unwrap();
+        let expired = expired_note();
+        store_before_it_expires(&bench.store, &expired);
+        assert!(bench.store.contains(&expired.id).unwrap());
+        let running = bench.start();
+        assert!(is_removed_in_time(&running.store, &expired));
+        assert!(running.close().0.is_empty());
     }
 }
