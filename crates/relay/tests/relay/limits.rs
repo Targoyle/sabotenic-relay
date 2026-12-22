@@ -9,7 +9,8 @@ use tungstenite::protocol::frame::coding::{Data, OpCode};
 use tungstenite::protocol::frame::{Frame, FrameHeader};
 
 use crate::common::{
-    Client, PATIENCE, TestRelay, event_message, hex_id, is_read_timeout, note, now, wait_until,
+    Client, PATIENCE, TestRelay, author, event_message, hex_id, is_read_timeout, note, now,
+    wait_until,
 };
 
 const POLICY_VIOLATION: u16 = 1008;
@@ -79,11 +80,95 @@ fn 購読の数とフィルターの値の総数に上限がある() {
     client.query("d", values(5));
 }
 
+fn author_kind_pairs(authors: usize, kinds: u16) -> Value {
+    let authors: Vec<String> = (0..authors).map(|i| format!("{i:064x}")).collect();
+    json!({"authors": authors, "kinds": (0..kinds).collect::<Vec<_>>()})
+}
+
+#[test]
+fn 値が少なくても_著者と_kind_の組が多すぎる要求は断る() {
+    let relay = TestRelay::start(|config| {
+        config.limits.max_filter_values_per_request = 4000;
+    });
+    let mut client = relay.connect();
+    for kind in ["REQ", "COUNT"] {
+        client.send(json!([kind, "s", author_kind_pairs(64, 64)]));
+        let closed = client.recv();
+        assert_eq!(closed[0], "CLOSED");
+        let reason = closed[2].as_str().unwrap();
+        assert!(
+            reason.starts_with("error: ") && reason.contains("4000"),
+            "{reason}"
+        );
+    }
+    assert!(client.query("s", author_kind_pairs(60, 60)).is_empty());
+}
+
+#[test]
+fn 著者が多く_kind_が少ないフィルターを_10_個並べた購読は_既定の上限で開ける() {
+    let relay = TestRelay::start(|_| {});
+    let mut client = relay.connect();
+    let mut request = vec![json!("REQ"), json!("s")];
+    request.extend((0..10).map(|_| author_kind_pairs(150, 5)));
+    for id in ["a", "b", "c", "d"] {
+        request[1] = json!(id);
+        client.send(Value::from(request.clone()));
+        assert_eq!(client.recv(), json!(["EOSE", id]));
+    }
+}
+
+#[test]
+fn ほとんど一致しない問い合わせは_手間の上限で終わらせ_ふつうの問い合わせは最後まで答える() {
+    const EVENTS: u64 = 600;
+    let relay = TestRelay::start(|config| {
+        config.storage.query_budget = 100;
+        config.storage.max_query_effort = 1000;
+        config.limits.default_limit = 50;
+    });
+    let mut publisher = relay.connect();
+    let base = now() - EVENTS;
+    let events: Vec<_> = (0..EVENTS).map(|i| note(1, base + i, "x")).collect();
+    for event in &events {
+        publisher.send_text(event_message(event));
+    }
+    for _ in &events {
+        assert_eq!(publisher.recv()[2], true);
+    }
+
+    let mut client = relay.connect();
+    let everyone = json!({"authors": [author(&events[0])]});
+    let hopeless = json!({"authors": [author(&events[0])], "#t": ["none"]});
+    assert_eq!(client.query("fine", everyone.clone()).len(), 50);
+    client.send(json!(["COUNT", "fine", {"ids": [hex_id(&events[0])]}]));
+    assert_eq!(client.recv(), json!(["COUNT", "fine", {"count": 1}]));
+
+    client.send(json!(["COUNT", "heavy", hopeless]));
+    assert_ended_for_effort(&client.recv(), "heavy");
+    client.send(json!(["REQ", "heavy", everyone, hopeless]));
+    for _ in 0..50 {
+        assert_eq!(client.recv()[0], "EVENT");
+    }
+    assert_ended_for_effort(&client.recv(), "heavy");
+    client.send(json!(["CLOSE", "fine"]));
+    client.query("other", json!({"ids": [hex_id(&events[0])]}));
+    publisher.publish_accepted(&note(1, now(), "もう届かない"));
+    client.expect_silence();
+}
+
+fn assert_ended_for_effort(closed: &Value, id: &str) {
+    assert_eq!((&closed[0], &closed[1]), (&json!("CLOSED"), &json!(id)));
+    let reason = closed[2].as_str().unwrap();
+    assert!(
+        reason.starts_with("error: ") && reason.contains("too much work"),
+        "{reason}"
+    );
+}
+
 #[test]
 fn 購読の索引のメモリに上限があり_購読を終えれば空く() {
     let relay = TestRelay::start(|config| {
         config.server.workers = 1;
-        config.limits.max_subscription_index_mib = 1;
+        config.limits.max_subscription_memory_mib = 1;
         config.limits.max_filter_values_per_connection = 100_000;
     });
     let mut client = relay.connect();
@@ -104,10 +189,12 @@ fn 購読の索引のメモリに上限があり_購読を終えれば空く() {
         .count();
     assert!((1..20).contains(&opened), "{opened}");
     client.send(json!(["COUNT", "c", {"kinds": [1]}]));
-    assert_eq!(client.recv()[0], "COUNT");
+    assert_eq!(client.recv()[0], "CLOSED");
     for sub in 0..opened {
         client.send(json!(["CLOSE", sub.to_string()]));
     }
+    client.send(json!(["COUNT", "c", {"kinds": [1]}]));
+    assert_eq!(client.recv()[0], "COUNT");
     client.query("again", authors(0));
 }
 

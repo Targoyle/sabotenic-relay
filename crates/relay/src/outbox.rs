@@ -6,7 +6,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use sabotenic_proto::RelayMessage;
 use sabotenic_ws::{OpCode, encode_header};
 
-use crate::flow::{MemoryShare, SendMemory};
+use crate::memory::{MemoryShare, MemoryTotal};
 
 const TAIL_BLOCK_BYTES: usize = 1024;
 const MAX_IDLE_SEGMENTS: usize = 16;
@@ -63,7 +63,7 @@ pub struct Outbox {
 }
 
 impl Outbox {
-    pub fn new(send_memory: &SendMemory) -> Self {
+    pub fn new(send_memory: &MemoryTotal) -> Self {
         Self {
             segments: VecDeque::new(),
             tail: BytesMut::new(),
@@ -250,7 +250,7 @@ mod tests {
     }
 
     fn empty() -> Outbox {
-        Outbox::new(&SendMemory::default())
+        Outbox::new(&MemoryTotal::default())
     }
 
     fn contents(outbox: &Outbox) -> Vec<u8> {
@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn 書き残したメモリを全体に数え_共有の本文は含めない() {
-        let send_memory = SendMemory::default();
+        let send_memory = MemoryTotal::default();
         let mut outbox = Outbox::new(&send_memory);
         outbox.push_shared_text(b"[", &Bytes::from(vec![b'x'; 1_000_000]));
         outbox.finish_write_attempt();

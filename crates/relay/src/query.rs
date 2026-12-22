@@ -8,6 +8,13 @@ use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
 
 use crate::flow::{ConnId, Inbox, WorkerIndex};
+use crate::memory::{MemoryShare, MemoryTotal};
+use crate::policy::Weight;
+
+const QUERY_BYTES: usize = 2048;
+const FILTER_BYTES: usize = 1024;
+const SOURCE_BYTES: usize = 40;
+const TAG_VALUE_BYTES: usize = size_of::<Vec<u8>>() + 32;
 
 #[derive(Debug)]
 pub struct QueryJob {
@@ -27,6 +34,7 @@ pub struct StoredQuery {
     pub subscription_serial: u64,
     event_prefix: Box<[u8]>,
     query: Query,
+    _memory: MemoryShare,
 }
 
 impl StoredQuery {
@@ -34,11 +42,14 @@ impl StoredQuery {
         subscription_serial: u64,
         event_prefix: Box<[u8]>,
         filters: Vec<Filter>,
+        weight: Weight,
         now: u64,
+        memory: &MemoryTotal,
     ) -> Self {
         Self {
             subscription_serial,
             event_prefix,
+            _memory: memory.share_of(memory_estimate(&filters, weight)),
             query: Query::new(filters, now),
         }
     }
@@ -51,15 +62,23 @@ impl StoredQuery {
 #[derive(Debug)]
 pub struct CountQuery {
     pub id: SubscriptionId,
-    pub filter_values: usize,
+    pub weight: Weight,
     count: Count,
+    _memory: MemoryShare,
 }
 
 impl CountQuery {
-    pub fn new(id: SubscriptionId, filter_values: usize, filters: Vec<Filter>, now: u64) -> Self {
+    pub fn new(
+        id: SubscriptionId,
+        filters: Vec<Filter>,
+        weight: Weight,
+        now: u64,
+        memory: &MemoryTotal,
+    ) -> Self {
         Self {
             id,
-            filter_values,
+            weight,
+            _memory: memory.share_of(memory_estimate(&filters, weight)),
             count: Count::new(filters, now),
         }
     }
@@ -69,10 +88,33 @@ impl CountQuery {
     }
 }
 
+fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
+    let values: usize = filters.iter().map(value_bytes).sum();
+    QUERY_BYTES + filters.len() * FILTER_BYTES + values + weight.sources * SOURCE_BYTES
+}
+
+fn value_bytes(filter: &Filter) -> usize {
+    fn allocated<T>(values: &Vec<T>) -> usize {
+        values.capacity() * size_of::<T>()
+    }
+    let tags: usize = filter
+        .tags
+        .iter()
+        .flat_map(|tag| &tag.values)
+        .map(|value| TAG_VALUE_BYTES + value.capacity())
+        .sum();
+    allocated(&filter.tags)
+        + filter.ids.as_ref().map_or(0, allocated)
+        + filter.authors.as_ref().map_or(0, allocated)
+        + filter.kinds.as_ref().map_or(0, allocated)
+        + tags
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceEnd {
     More,
     Done,
+    TooMuchWork,
     Failed,
 }
 
@@ -87,6 +129,7 @@ pub struct Slice {
 pub struct SliceLimits {
     pub budget: usize,
     pub bytes: usize,
+    pub max_effort: u64,
 }
 
 pub fn run_query_thread(
@@ -126,12 +169,21 @@ fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
         }
         Work::Count(count) => store.count_step(&mut count.count, limits.budget),
     };
+    let effort = match &job.work {
+        Work::Stored(stored) => stored.query.effort(),
+        Work::Count(count) => count.count.effort(),
+    };
+    let unfinished = if effort > limits.max_effort {
+        SliceEnd::TooMuchWork
+    } else {
+        SliceEnd::More
+    };
     let end = match progress {
-        Ok(Progress::More) => SliceEnd::More,
+        Ok(Progress::More) => unfinished,
         Ok(Progress::Done) => SliceEnd::Done,
         Err(StoreError::Corrupt(reason)) => {
             tracing::error!(reason, "壊れた記録を飛ばして問い合わせを続ける");
-            SliceEnd::More
+            unfinished
         }
         Err(error) => {
             tracing::error!(%error, "問い合わせに失敗した");
@@ -158,6 +210,7 @@ fn write_event_frame(prefix: &[u8], json: &[u8], out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    use sabotenic_proto::TagFilter;
     use sabotenic_proto::signing::SigningKey;
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role};
 
@@ -186,11 +239,31 @@ mod tests {
     fn stored_job() -> QueryJob {
         let mut prefix = Vec::new();
         RelayMessage::write_event_prefix("s", &mut prefix);
-        let stored = StoredQuery::new(1, prefix.into(), vec![Filter::default()], 2000);
+        let filters = vec![Filter::default()];
+        let weight = Weight::of_req(&filters);
+        let memory = MemoryTotal::default();
+        let stored = StoredQuery::new(1, prefix.into(), filters, weight, 2000, &memory);
         QueryJob {
             worker: 0,
             conn: 0,
             work: Work::Stored(stored),
+        }
+    }
+
+    fn count_job() -> QueryJob {
+        let id = SubscriptionId::new("c").unwrap();
+        let filters = vec![Filter::default()];
+        let weight = Weight::of_count(&filters);
+        QueryJob {
+            worker: 0,
+            conn: 0,
+            work: Work::Count(CountQuery::new(
+                id,
+                filters,
+                weight,
+                2000,
+                &MemoryTotal::default(),
+            )),
         }
     }
 
@@ -236,10 +309,12 @@ mod tests {
             SliceLimits {
                 budget: 4,
                 bytes: usize::MAX,
+                max_effort: u64::MAX,
             },
             SliceLimits {
                 budget: usize::MAX,
                 bytes: 1000,
+                max_effort: u64::MAX,
             },
         ] {
             let (slices, count) = run_to_end(&store, limits, stored_job());
@@ -258,13 +333,9 @@ mod tests {
         let limits = SliceLimits {
             budget: 7,
             bytes: 1,
+            max_effort: u64::MAX,
         };
-        let id = SubscriptionId::new("c").unwrap();
-        let mut job = QueryJob {
-            worker: 0,
-            conn: 0,
-            work: Work::Count(CountQuery::new(id, 0, vec![Filter::default()], 2000)),
-        };
+        let mut job = count_job();
         let mut slices = 0;
         loop {
             let slice = run_slice(&store, limits, job);
@@ -277,5 +348,63 @@ mod tests {
         }
         assert!(slices > 3);
         assert!(matches!(&job.work, Work::Count(count) if count.total() == EVENTS));
+    }
+
+    #[test]
+    fn 手間の累計が上限を超えたら_続きがあっても終わらせる() {
+        let (store, _dir) = filled_store();
+        let limits = |max_effort| SliceLimits {
+            budget: 10,
+            bytes: usize::MAX,
+            max_effort,
+        };
+        for new_job in [stored_job, count_job] {
+            let ends = |max_effort| {
+                let mut job = new_job();
+                let mut ends = Vec::new();
+                while !matches!(ends.last(), Some(SliceEnd::Done | SliceEnd::TooMuchWork)) {
+                    let slice = run_slice(&store, limits(max_effort), job);
+                    ends.push(slice.end);
+                    job = slice.job;
+                }
+                ends
+            };
+            let whole = ends(u64::MAX);
+            assert_eq!(whole.last(), Some(&SliceEnd::Done));
+            let cut = ends(25);
+            assert_eq!(cut.last(), Some(&SliceEnd::TooMuchWork));
+            assert!((2..whole.len()).contains(&cut.len()), "{cut:?} {whole:?}");
+        }
+    }
+
+    #[test]
+    fn 使うメモリの見積もりは_フィルターと範囲の数と値の長さで増え_捨てれば戻る() {
+        let memory = MemoryTotal::default();
+        let used_by = |filters: Vec<Filter>| {
+            let weight = Weight::of_req(&filters);
+            let stored = StoredQuery::new(1, Box::default(), filters, weight, 2000, &memory);
+            let used = memory.used();
+            drop(stored);
+            assert_eq!(memory.used(), 0);
+            used
+        };
+        let small = used_by(vec![Filter::default()]);
+        assert!((1000..10_000).contains(&small), "{small}");
+        let many = used_by(vec![Filter::default(); 10]);
+        assert!(many - small >= 9 * 500, "{small} {many}");
+        let pairs = Filter {
+            authors: Some((0..64).map(|i| [i; 32]).collect()),
+            kinds: Some((0..64).collect()),
+            ..Filter::default()
+        };
+        assert!(used_by(vec![pairs]) >= 4096 * SOURCE_BYTES);
+        let long_value = Filter {
+            tags: vec![TagFilter {
+                name: b't',
+                values: vec![vec![b'x'; 100_000]],
+            }],
+            ..Filter::default()
+        };
+        assert!(used_by(vec![long_value]) >= 100_000);
     }
 }

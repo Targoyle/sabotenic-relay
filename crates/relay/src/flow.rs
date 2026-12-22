@@ -1,11 +1,11 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use sabotenic_proto::{Event, Id, RelayMessage};
 use sabotenic_store::WriteOutcome;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
 
 const EVENT_OVERHEAD_BYTES: usize = 512;
@@ -13,46 +13,6 @@ const TAG_ELEMENT_OVERHEAD_BYTES: usize = 64;
 
 pub type WorkerIndex = usize;
 pub type ConnId = u64;
-
-#[derive(Debug, Clone, Default)]
-pub struct SendMemory(Arc<AtomicUsize>);
-
-impl SendMemory {
-    pub fn used(&self) -> usize {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    pub fn share(&self) -> MemoryShare {
-        MemoryShare {
-            total: self.clone(),
-            bytes: 0,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct MemoryShare {
-    total: SendMemory,
-    bytes: usize,
-}
-
-impl MemoryShare {
-    pub fn set(&mut self, bytes: usize) {
-        let SendMemory(total) = &self.total;
-        if bytes > self.bytes {
-            total.fetch_add(bytes - self.bytes, Ordering::Relaxed);
-        } else if bytes < self.bytes {
-            total.fetch_sub(self.bytes - bytes, Ordering::Relaxed);
-        }
-        self.bytes = bytes;
-    }
-}
-
-impl Drop for MemoryShare {
-    fn drop(&mut self) {
-        self.set(0);
-    }
-}
 
 #[derive(Debug)]
 struct CountedJson {
@@ -70,14 +30,12 @@ impl AsRef<[u8]> for CountedJson {
 pub struct EventBody(Bytes);
 
 impl EventBody {
-    pub fn from_json(mut json: Vec<u8>, send_memory: &SendMemory) -> Self {
+    pub fn from_json(mut json: Vec<u8>, send_memory: &MemoryTotal) -> Self {
         json.extend_from_slice(RelayMessage::EVENT_SUFFIX);
         json.shrink_to_fit();
-        let mut share = send_memory.share();
-        share.set(json.capacity());
         Self(Bytes::from_owner(CountedJson {
+            _counted_until_the_last_holder_is_done: send_memory.share_of(json.capacity()),
             json,
-            _counted_until_the_last_holder_is_done: share,
         }))
     }
 
@@ -112,7 +70,6 @@ impl LiveEvent {
 pub struct EventBudget {
     semaphore: Arc<Semaphore>,
     capacity: u32,
-    send_memory: SendMemory,
 }
 
 impl EventBudget {
@@ -121,12 +78,7 @@ impl EventBudget {
         Self {
             semaphore: Arc::new(Semaphore::new(capacity as usize)),
             capacity,
-            send_memory: SendMemory::default(),
         }
-    }
-
-    pub fn send_memory(&self) -> &SendMemory {
-        &self.send_memory
     }
 
     pub fn try_reserve(&self, event: &LiveEvent) -> Option<OwnedSemaphorePermit> {
@@ -209,20 +161,20 @@ mod tests {
         event.write_json(&mut json);
         LiveEvent {
             event,
-            body: EventBody::from_json(json, &SendMemory::default()),
+            body: EventBody::from_json(json, &MemoryTotal::default()),
         }
     }
 
     #[test]
     fn 本文から保存する_json_と送る末尾を取り出す() {
-        let body = EventBody::from_json(b"{}".to_vec(), &SendMemory::default());
+        let body = EventBody::from_json(b"{}".to_vec(), &MemoryTotal::default());
         assert_eq!(body.json(), b"{}");
         assert_eq!(body.end_of_message().as_ref(), b"{}]");
     }
 
     #[test]
     fn 本文のメモリは_何人で共有しても_1_回だけ数え_最後の共有が消えたら戻る() {
-        let send_memory = SendMemory::default();
+        let send_memory = MemoryTotal::default();
         let body = EventBody::from_json(vec![b' '; 1000], &send_memory);
         let used = send_memory.used();
         assert!((1001..1100).contains(&used), "{used}");

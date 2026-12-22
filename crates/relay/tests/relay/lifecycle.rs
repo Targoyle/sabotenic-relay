@@ -133,7 +133,7 @@ fn 一バイトずつ届くハンドシェイクと_続けて届いたフレー�
 fn 一本の接続で開いた購読は_切れたあとに索引に残らない() {
     let relay = TestRelay::start(|config| {
         config.server.workers = 1;
-        config.limits.max_subscription_index_mib = 1;
+        config.limits.max_subscription_memory_mib = 1;
         config.limits.max_filter_values_per_connection = 100_000;
     });
     let mut leaving = relay.connect();

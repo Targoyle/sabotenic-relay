@@ -2,8 +2,45 @@ use sabotenic_proto::{
     ClientMessageError, ErrorReply, Event, EventLimits, Filter, FilterLimits, MessageLimits,
     RequestKind, SubscriptionId,
 };
+use sabotenic_store::{Count, Query};
+use sabotenic_subs::count_values;
 
 use crate::config::Limits;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Weight {
+    pub values: usize,
+    pub sources: usize,
+}
+
+impl Weight {
+    pub fn of_req(filters: &[Filter]) -> Self {
+        Self::new(filters, Query::sources_needed)
+    }
+
+    pub fn of_count(filters: &[Filter]) -> Self {
+        Self::new(filters, Count::sources_needed)
+    }
+
+    fn new(filters: &[Filter], sources_needed: impl Fn(&[Filter]) -> usize) -> Self {
+        Self {
+            values: count_values(filters),
+            sources: filters
+                .chunks(1)
+                .map(sources_needed)
+                .max()
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn while_running(self) -> usize {
+        self.values.max(self.sources)
+    }
+
+    pub fn after_running(self) -> usize {
+        self.values
+    }
+}
 
 pub fn message_limits(limits: &Limits) -> MessageLimits {
     MessageLimits {
@@ -40,6 +77,15 @@ pub fn refuse_subscription_id(limits: &Limits, id: &SubscriptionId) -> Option<St
     let max = limits.max_subid_length;
     (id.as_str().chars().count() > max)
         .then(|| format!("invalid: subscription id is longer than {max} characters"))
+}
+
+pub fn refuse_heavy_request(limits: &Limits, weight: Weight) -> Option<String> {
+    let max = limits.max_filter_values_per_request;
+    (weight.while_running() > max).then(|| {
+        format!(
+            "error: the request has too many filter values or author and kind pairs (at most {max})"
+        )
+    })
 }
 
 pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
@@ -142,5 +188,31 @@ mod tests {
         assert_eq!(ended(r#"["REQ","s",{"search":"x"}]"#).as_deref(), Some("s"));
         assert_eq!(ended(r#"["COUNT","s",{"limit":-1}]"#), None);
         assert_eq!(ended(r#"["CLOSE","s","x"]"#), None);
+    }
+
+    #[test]
+    fn 要求の数え方は_値の総数と_フィルター_1_つがたどる範囲の数の_大きいほう() {
+        let weight = |authors: u8, kinds: u16, filters: usize| {
+            let filter = Filter {
+                authors: Some((0..authors).map(|i| [i; 32]).collect()),
+                kinds: Some((0..kinds).collect()),
+                ..Filter::default()
+            };
+            Weight::of_req(&vec![filter; filters])
+        };
+        let of_pairs = weight(64, 64, 1);
+        assert_eq!(of_pairs.while_running(), 4096);
+        assert_eq!(of_pairs.after_running(), 128);
+        assert_eq!(weight(64, 64, 10).while_running(), 4096);
+        assert_eq!(weight(200, 5, 10).while_running(), 2050);
+        assert_eq!(weight(65, 64, 1).while_running(), 129);
+        assert_eq!(Weight::of_req(&[]).while_running(), 0);
+    }
+
+    #[test]
+    fn 何も返さない_limit_0_の_req_は_範囲を数えない() {
+        let filters = request(r#"["REQ","a",{"kinds":[1,2,3],"limit":0}]"#).filters;
+        assert_eq!(Weight::of_req(&filters).sources, 0);
+        assert_eq!(Weight::of_count(&filters).sources, 3);
     }
 }

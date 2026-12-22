@@ -14,6 +14,7 @@ use crate::config::{Config, ConfigError, Durability};
 use crate::flow::{EventBudget, Inbox};
 use crate::handshake::HandshakeRules;
 use crate::listen::bind_for_workers;
+use crate::memory::MemoryTotal;
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
 use crate::worker::{Seat, Shared, run_worker};
@@ -90,7 +91,8 @@ impl Relay {
                 config.limits.max_connections_per_ip,
             ),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
-            index_bytes_per_worker: config.index_bytes_per_worker(),
+            send_memory: MemoryTotal::default(),
+            subscription_memory: MemoryTotal::default(),
             inboxes: inboxes.clone(),
             config,
         });
@@ -108,6 +110,10 @@ impl Relay {
         let slice_limits = SliceLimits {
             budget: config.storage.query_budget,
             bytes: config.storage.query_slice_bytes,
+            max_effort: match config.storage.max_query_effort {
+                0 => u64::MAX,
+                max => max,
+            },
         };
         for index in 0..config.storage.query_threads {
             let (store, jobs, inboxes) = (store.clone(), Arc::clone(&jobs), inboxes.clone());

@@ -14,11 +14,10 @@ use tokio::time::{Instant, sleep};
 
 use crate::admission::Admission;
 use crate::config::{Config, Limits};
-use crate::flow::{
-    ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, SendMemory, WorkerIndex,
-};
+use crate::flow::{ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex};
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
+use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::QueryJob;
 use crate::session::{Session, Submission};
 
@@ -38,7 +37,8 @@ pub struct Shared {
     pub store: Store,
     pub admission: Arc<Admission>,
     pub event_budget: EventBudget,
-    pub index_bytes_per_worker: usize,
+    pub send_memory: MemoryTotal,
+    pub subscription_memory: MemoryTotal,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
 
@@ -91,6 +91,7 @@ pub struct Worker {
     read_buffer: RefCell<Box<[u8]>>,
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
     subs: RefCell<SubIndex<SubKey>>,
+    subs_memory: RefCell<MemoryShare>,
     next_conn: Cell<ConnId>,
     is_stopping: Cell<bool>,
     last_conn_left: Notify,
@@ -149,6 +150,7 @@ impl Worker {
     ) -> Self {
         Self {
             index,
+            subs_memory: RefCell::new(shared.subscription_memory.share()),
             shared,
             writer,
             queries,
@@ -175,8 +177,12 @@ impl Worker {
         &self.shared.store
     }
 
-    pub fn send_memory(&self) -> &SendMemory {
-        self.shared.event_budget.send_memory()
+    pub fn send_memory(&self) -> &MemoryTotal {
+        &self.shared.send_memory
+    }
+
+    pub fn subscription_memory(&self) -> &MemoryTotal {
+        &self.shared.subscription_memory
     }
 
     pub fn message_limits(&self) -> &MessageLimits {
@@ -191,16 +197,20 @@ impl Worker {
         &self.read_buffer
     }
 
-    pub fn subscribe(&self, key: SubKey, filters: &[Filter]) -> usize {
-        self.subs.borrow_mut().insert(key, filters).values
+    pub fn subscribe(&self, key: SubKey, filters: &[Filter]) {
+        let mut subs = self.subs.borrow_mut();
+        subs.insert(key, filters);
+        self.subs_memory.borrow_mut().set(subs.memory_usage());
+    }
+
+    pub fn unsubscribe(&self, key: SubKey) {
+        let mut subs = self.subs.borrow_mut();
+        subs.remove(&key);
+        self.subs_memory.borrow_mut().set(subs.memory_usage());
     }
 
     pub fn has_room_for_subscriptions(&self) -> bool {
-        self.subs.borrow().memory_usage() < self.shared.index_bytes_per_worker
-    }
-
-    pub fn unsubscribe(&self, key: SubKey) -> usize {
-        self.subs.borrow_mut().remove(&key).unwrap_or(0)
+        self.subscription_memory().used() < self.shared.config.max_subscription_memory()
     }
 
     pub fn register(self: &Rc<Self>) -> Registration {
@@ -478,6 +488,7 @@ mod tests {
     use std::pin::pin;
     use std::task::Poll;
 
+    use bytes::Bytes;
     use sabotenic_proto::signing::SigningKey;
     use sabotenic_proto::{Event, hex};
     use sabotenic_store::StoreOptions;
@@ -493,6 +504,7 @@ mod tests {
     use crate::connection::serve;
     use crate::flow::EventBody;
     use crate::policy;
+    use crate::query::{Slice, SliceEnd};
     use crate::test_support::{TemporaryDir, temporary_dir};
 
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -529,7 +541,8 @@ mod tests {
             store,
             admission: Admission::new(config.limits.max_connections, 0),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
-            index_bytes_per_worker: config.index_bytes_per_worker(),
+            send_memory: MemoryTotal::default(),
+            subscription_memory: MemoryTotal::default(),
             inboxes: vec![inbox_sender],
             config,
         });
@@ -574,6 +587,18 @@ mod tests {
                 .unwrap();
         }
 
+        async fn finish_next_query(&mut self) {
+            let job = timeout(PATIENCE, self.queries.recv()).await.unwrap();
+            let slice = Slice {
+                job: job.unwrap(),
+                frames: Bytes::new(),
+                end: SliceEnd::Done,
+            };
+            self.worker.shared.inboxes[0]
+                .try_send(Inbox::Slice(Box::new(slice)))
+                .unwrap();
+        }
+
         fn conn(&self, id: ConnId) -> Option<Rc<Conn>> {
             self.worker.find(id)
         }
@@ -604,6 +629,11 @@ mod tests {
         }
     }
 
+    fn pairs(authors: usize, kinds: u16) -> Value {
+        let authors: Vec<String> = (0..authors).map(|i| format!("{i:064x}")).collect();
+        json!({"authors": authors, "kinds": (0..kinds).collect::<Vec<_>>()})
+    }
+
     fn event(kind: u16, created_at: u64, content_len: usize) -> Event {
         let content = "x".repeat(content_len);
         SigningKey::from_seed(1).sign_event(created_at, kind, vec![], content)
@@ -625,6 +655,10 @@ mod tests {
 
     impl Peer {
         async fn join(stage: &Stage) -> Self {
+            Self::join_worker(&stage.worker).await
+        }
+
+        async fn join_worker(worker: &Rc<Worker>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
@@ -633,9 +667,9 @@ mod tests {
                 socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES).unwrap();
                 socket.set_send_buffer_size(SOCKET_BUFFER_BYTES).unwrap();
             }
-            let id = stage.worker.next_conn.get();
-            let permit = stage.worker.shared.admission.enter().unwrap();
-            spawn_local(serve(Rc::clone(&stage.worker), accepted, from.ip(), permit));
+            let id = worker.next_conn.get();
+            let permit = worker.shared.admission.enter().unwrap();
+            spawn_local(serve(Rc::clone(worker), accepted, from.ip(), permit));
             let request = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
             stream.write_all(request).await.unwrap();
             let mut head = Vec::new();
@@ -883,7 +917,7 @@ mod tests {
             let mut peer = Peer::subscribed_to(&stage, 1).await;
             let big = event(1, 1, 1000);
             let taken = {
-                let body = EventBody::from_json(Vec::new(), &SendMemory::default());
+                let body = EventBody::from_json(Vec::new(), &MemoryTotal::default());
                 let live = LiveEvent {
                     event: big.clone(),
                     body,
@@ -959,7 +993,7 @@ mod tests {
             ephemeral.write_json(&mut json);
             let live = LiveEvent {
                 event: ephemeral.clone(),
-                body: EventBody::from_json(json.clone(), &SendMemory::default()),
+                body: EventBody::from_json(json.clone(), &MemoryTotal::default()),
             };
             let taken = stage.worker.shared.event_budget.try_reserve(&live).unwrap();
             let json: Value = serde_json::from_slice(&json).unwrap();
@@ -977,6 +1011,122 @@ mod tests {
                     stage.conn(sender_id).is_none()
                 })
                 .await;
+        });
+    }
+
+    #[test]
+    fn 実行中の_req_は_たどる範囲の数で接続の枠を使い_終われば値の数だけになる() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.limits.max_filter_values_per_connection = 10_000;
+            });
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::join(&stage).await;
+            for id in ["a", "b", "c"] {
+                peer.send(&json!(["REQ", id, pairs(64, 64)])).await;
+            }
+            let closed = peer.next_text().await;
+            assert_eq!((&closed[0], &closed[1]), (&json!("CLOSED"), &json!("c")));
+            let reason = closed[2].as_str().unwrap();
+            assert!(reason.starts_with("error: ") && reason.contains("pairs"));
+
+            stage.finish_next_query().await;
+            assert_eq!(peer.next_text().await, json!(["EOSE", "a"]));
+            peer.send(&json!(["REQ", "c", pairs(64, 64)])).await;
+            for id in ["b", "c"] {
+                stage.finish_next_query().await;
+                assert_eq!(peer.next_text().await, json!(["EOSE", id]));
+            }
+        });
+    }
+
+    #[test]
+    fn 購読のメモリの上限は_一つのワーカーに偏っても使え_超えたら別のワーカーでも断る() {
+        run(async {
+            let stage = stage(|config| {
+                config.server.workers = 2;
+                config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_filter_values_per_connection = 100_000;
+                config.limits.max_subscriptions = 1000;
+                config.limits.req_rate_per_sec = 0;
+                config.limits.req_burst = 0;
+            });
+            let (writer, queries) = (stage.worker.writer.clone(), stage.worker.queries.clone());
+            let shared = Arc::clone(&stage.worker.shared);
+            let other_worker = Rc::new(Worker::new(1, shared, writer, queries));
+            let mut busy = Peer::join(&stage).await;
+            let mut other = Peer::join_worker(&other_worker).await;
+            let subscription = |id: usize| {
+                let authors: Vec<String> = (0..500)
+                    .map(|i| format!("{:064x}", id * 1000 + i))
+                    .collect();
+                json!(["REQ", id.to_string(), {"authors": authors, "limit": 0}])
+            };
+
+            let mut opened = 0;
+            loop {
+                busy.send(&subscription(opened)).await;
+                let reply = busy.next_text().await;
+                if reply[0] == "CLOSED" {
+                    break;
+                }
+                assert_eq!(reply[0], "EOSE");
+                opened += 1;
+            }
+            let used_by_one = stage.worker.subs.borrow().memory_usage();
+            assert!(used_by_one > 900_000, "{used_by_one}");
+            other.send(&subscription(0)).await;
+            assert_eq!(other.next_text().await[0], "CLOSED");
+            other.send(&json!(["COUNT", "n", {"kinds": [1]}])).await;
+            let refused = other.next_text().await;
+            assert_eq!(refused[0], "CLOSED");
+            assert!(refused[2].as_str().unwrap().starts_with("error: "));
+
+            for id in 0..opened {
+                busy.send(&json!(["CLOSE", id.to_string()])).await;
+            }
+            stage
+                .until("メモリが空く", |stage| {
+                    stage.worker.subs.borrow().is_empty()
+                })
+                .await;
+            other.send(&subscription(0)).await;
+            assert_eq!(other.next_text().await[0], "EOSE");
+        });
+    }
+
+    #[test]
+    fn 待っている_count_も購読のメモリに数え_上限を超えたら断り_終われば戻る() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_filter_values_per_connection = 1_000_000;
+            });
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::join(&stage).await;
+            let before = stage.worker.subscription_memory().used();
+            for id in 0..10 {
+                peer.send(&json!(["COUNT", id.to_string(), pairs(64, 64)]))
+                    .await;
+            }
+            let first_refused = peer.next_text().await;
+            assert_eq!(first_refused[0], "CLOSED");
+            let accepted: usize = first_refused[1].as_str().unwrap().parse().unwrap();
+            assert!((4..8).contains(&accepted), "{accepted}");
+            for _ in accepted + 1..10 {
+                assert_eq!(peer.next_text().await[0], "CLOSED");
+            }
+            for id in 0..accepted {
+                stage.finish_next_query().await;
+                assert_eq!(
+                    peer.next_text().await,
+                    json!(["COUNT", id.to_string(), {"count": 0}])
+                );
+            }
+            assert_eq!(stage.worker.subscription_memory().used(), before);
+            peer.send(&json!(["COUNT", "again", pairs(64, 64)])).await;
+            stage.finish_next_query().await;
+            assert_eq!(peer.next_text().await[0], "COUNT");
         });
     }
 }
