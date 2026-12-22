@@ -1,3 +1,5 @@
+use crate::memory::{allocated, reserve_half_more};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Posting {
     pub(crate) kinds: u32,
@@ -104,9 +106,9 @@ impl Postings {
         match self {
             Self::Empty | Self::One(_) => 0,
             Self::Many(many) => {
-                size_of::<Many>()
-                    + many.kinds.capacity() * size_of::<u32>()
-                    + many.owners.capacity() * size_of::<Owner>()
+                allocated(size_of::<Many>())
+                    + allocated(many.kinds.capacity() * size_of::<u32>())
+                    + allocated(many.owners.capacity() * size_of::<Owner>())
             }
         }
     }
@@ -135,11 +137,8 @@ impl Postings {
 
 impl Many {
     fn push(&mut self, posting: Posting) {
-        if self.owners.len() == self.owners.capacity() {
-            let extra = (self.owners.len() / 2).max(MIN_CAPACITY);
-            self.kinds.reserve_exact(extra);
-            self.owners.reserve_exact(extra);
-        }
+        reserve_half_more(&mut self.kinds, MIN_CAPACITY);
+        reserve_half_more(&mut self.owners, MIN_CAPACITY);
         self.kinds.push(posting.kinds);
         self.owners.push(posting.owner);
     }

@@ -1,3 +1,7 @@
+use crate::memory::{allocated, reserve_half_more};
+
+const MIN_GROWTH: usize = 4;
+
 pub(crate) const NIL: u32 = u32::MAX;
 
 #[derive(Debug)]
@@ -39,7 +43,10 @@ impl<T> Slab<T> {
     pub(crate) fn insert(&mut self, value: T) -> u32 {
         let id = self.next_id();
         match self.slots.get_mut(id as usize) {
-            None => self.slots.push(Slot::Used(value)),
+            None => {
+                reserve_half_more(&mut self.slots, MIN_GROWTH);
+                self.slots.push(Slot::Used(value));
+            }
             Some(slot) => {
                 let Slot::Free(next) = *slot else {
                     unreachable!("空き場所の列が、使用中の場所を指している");
@@ -66,7 +73,7 @@ impl<T> Slab<T> {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.slots.capacity() * size_of::<Slot<T>>()
+        allocated(self.slots.capacity() * size_of::<Slot<T>>())
     }
 
     #[cfg(test)]

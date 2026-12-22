@@ -1,7 +1,10 @@
 use sabotenic_proto::Filter;
 
 use crate::{
+    cost::count_step,
     kinds::Kinds,
+    marks::Marks,
+    memory::allocated,
     postings::{Owner, Posting},
     slab::NIL,
     terms::{Key, Terms},
@@ -43,7 +46,6 @@ struct Rest {
 
 #[derive(Debug)]
 pub(crate) struct Compiled {
-    pub(crate) seen_generation: u64,
     since: u64,
     until: u64,
     kinds_to_check: Kinds,
@@ -58,7 +60,26 @@ pub(crate) struct Probe<'a> {
     pub(crate) kind: u16,
     pub(crate) author: Option<u32>,
     pub(crate) tags: &'a [u32],
-    pub(crate) generation: u64,
+    pub(crate) marks: &'a Marks,
+}
+
+pub fn count_values(filters: &[Filter]) -> usize {
+    filters.iter().map(values_in).sum()
+}
+
+fn values_in(filter: &Filter) -> usize {
+    if filter.is_empty_set() {
+        return 0;
+    }
+    let listed = filter.ids.as_ref().map_or(0, Vec::len)
+        + filter.authors.as_ref().map_or(0, Vec::len)
+        + filter.kinds.as_ref().map_or(0, Vec::len)
+        + filter
+            .tags
+            .iter()
+            .map(|tag| tag.values.len())
+            .sum::<usize>();
+    listed.max(1)
 }
 
 impl Compiled {
@@ -114,7 +135,6 @@ impl Compiled {
             (authors.is_some() || !tags.is_empty()).then(|| Box::new(Rest { authors, tags }));
 
         Self {
-            seen_generation: 0,
             since: filter.since.unwrap_or(0),
             until: filter.until.unwrap_or(u64::MAX),
             kinds_to_check: kinds,
@@ -148,46 +168,61 @@ impl Compiled {
     }
 
     #[inline]
-    pub(crate) fn matches_rest(&self, probe: &Probe, terms: &Terms) -> bool {
-        self.rest
-            .as_ref()
-            .is_none_or(|rest| rest.matches(probe, terms))
+    pub(crate) fn matches_rest(&self, probe: &Probe) -> bool {
+        self.rest.as_ref().is_none_or(|rest| rest.matches(probe))
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
         let places = match &self.places {
             Places::One(_) => 0,
-            Places::Many(places) => size_of_val(&**places),
+            Places::Many(places) => allocated(size_of_val(&**places)),
         };
-        let rest = self.rest.as_ref().map_or(0, |rest| {
-            size_of::<Rest>()
-                + rest.authors.as_ref().map_or(0, |ids| size_of_val(&**ids))
-                + size_of_val(&*rest.tags)
-                + rest
-                    .tags
-                    .iter()
-                    .map(|ids| size_of_val(&**ids))
-                    .sum::<usize>()
-        });
+        let rest = self.rest.as_ref().map_or(0, |rest| rest.heap_bytes());
         self.kinds_to_check.heap_bytes() + places + rest
     }
 }
 
 impl Rest {
-    fn matches(&self, probe: &Probe, terms: &Terms) -> bool {
+    fn matches(&self, probe: &Probe) -> bool {
         let author = self.authors.as_ref().is_none_or(|authors| {
             probe
                 .author
-                .is_some_and(|author| authors.binary_search(&author).is_ok())
+                .is_some_and(|author| sorted_contains(authors, author))
         });
         author
-            && self.tags.iter().all(|values| {
-                if probe.tags.len() <= values.len() {
-                    (probe.tags.iter()).any(|tag| values.binary_search(tag).is_ok())
-                } else {
-                    (values.iter()).any(|&value| terms.is_marked(value, probe.generation))
-                }
-            })
+            && self
+                .tags
+                .iter()
+                .all(|values| shares_a_value(values, probe.tags, probe.marks))
+    }
+
+    fn heap_bytes(&self) -> usize {
+        let ids = |ids: &[u32]| allocated(size_of_val(ids));
+        allocated(size_of::<Self>())
+            + self.authors.as_deref().map_or(0, ids)
+            + allocated(size_of_val(&*self.tags))
+            + self.tags.iter().map(|values| ids(values)).sum::<usize>()
+    }
+}
+
+fn sorted_contains(sorted: &[u32], wanted: u32) -> bool {
+    sorted
+        .binary_search_by(|id| {
+            count_step();
+            id.cmp(&wanted)
+        })
+        .is_ok()
+}
+
+fn shares_a_value(sorted: &[u32], event_tags: &[u32], event_marks: &Marks) -> bool {
+    let steps_per_search = (usize::BITS - sorted.len().leading_zeros()) as usize + 1;
+    if event_tags.len().saturating_mul(steps_per_search) < sorted.len() {
+        event_tags.iter().any(|&tag| sorted_contains(sorted, tag))
+    } else {
+        sorted.iter().any(|&value| {
+            count_step();
+            event_marks.contains(value)
+        })
     }
 }
 
@@ -196,7 +231,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn フィルターの大きさは_88_バイト以下() {
-        assert!(size_of::<Compiled>() <= 88, "{}", size_of::<Compiled>());
+    fn フィルターの大きさは_80_バイト以下() {
+        assert!(size_of::<Compiled>() <= 80, "{}", size_of::<Compiled>());
     }
 }
