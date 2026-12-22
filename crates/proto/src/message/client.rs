@@ -124,15 +124,13 @@ impl ClientMessage {
     pub fn parse_str(message: &str, limits: &MessageLimits) -> Result<Self, ClientMessageError> {
         check_size(message.len(), limits)?;
         let (label, rest) = split_label(message)?;
-        let expects = |expects| RequestExpects { expects, limits };
+        let request = |after_id| parse_request(message, after_id, limits);
         match label {
             "EVENT" => parse_event(rest, limits).map(Self::Event),
-            "REQ" => expects(Expects::Filters).parse(message).map(Self::Req),
-            "CLOSE" => expects(Expects::Nothing)
-                .parse(message)
-                .map(|request| Self::Close(request.id)),
-            "COUNT" => expects(Expects::Filters).parse(message).map(Self::Count),
             "AUTH" => parse_event(rest, limits).map(Self::Auth),
+            "REQ" => request(AfterId::Filters).map(Self::Req),
+            "COUNT" => request(AfterId::Filters).map(Self::Count),
+            "CLOSE" => request(AfterId::Nothing).map(|request| Self::Close(request.id)),
             _ => Err(MessageErrorKind::UnknownType.into()),
         }
     }
@@ -181,44 +179,40 @@ fn parse_event(rest: &str, limits: &MessageLimits) -> Result<Event, ClientMessag
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Expects {
+enum AfterId {
     Filters,
     Nothing,
 }
 
-#[derive(Clone, Copy)]
-struct RequestExpects<'a> {
-    expects: Expects,
-    limits: &'a MessageLimits,
-}
-
-impl RequestExpects<'_> {
-    fn parse(self, message: &str) -> Result<Request, ClientMessageError> {
-        let state = State::default();
-        let mut deserializer = serde_json::Deserializer::from_str(message);
-        let result = deserializer
-            .deserialize_seq(RequestVisitor {
-                expects: self.expects,
-                limits: self.limits,
-                state: &state,
-            })
-            .and_then(|parsed| deserializer.end().map(|()| parsed));
-        let id = state.id.take();
-        match (result, id) {
-            (Ok((filters, has_search)), Some(id)) => Ok(Request {
-                id,
-                filters,
-                has_search,
-            }),
-            (Ok(_), None) => Err(MessageErrorKind::MissingElement.into()),
-            (Err(error), id) => Err(ClientMessageError {
-                kind: state.classify(&error, id.is_some()),
-                reply: match (self.expects, id) {
-                    (Expects::Filters, Some(id)) => ErrorReply::Closed(id),
-                    _ => ErrorReply::Notice,
-                },
-            }),
-        }
+fn parse_request(
+    message: &str,
+    after_id: AfterId,
+    limits: &MessageLimits,
+) -> Result<Request, ClientMessageError> {
+    let state = State::default();
+    let mut deserializer = serde_json::Deserializer::from_str(message);
+    let result = deserializer
+        .deserialize_seq(RequestVisitor {
+            after_id,
+            limits,
+            state: &state,
+        })
+        .and_then(|parsed| deserializer.end().map(|()| parsed));
+    let id = state.id.take();
+    match (result, id) {
+        (Ok((filters, has_search)), Some(id)) => Ok(Request {
+            id,
+            filters,
+            has_search,
+        }),
+        (Ok(_), None) => Err(MessageErrorKind::MissingElement.into()),
+        (Err(error), id) => Err(ClientMessageError {
+            kind: state.classify(&error, id.is_some()),
+            reply: match (after_id, id) {
+                (AfterId::Filters, Some(id)) => ErrorReply::Closed(id),
+                _ => ErrorReply::Notice,
+            },
+        }),
     }
 }
 
@@ -243,7 +237,7 @@ impl State {
 }
 
 struct RequestVisitor<'a> {
-    expects: Expects,
+    after_id: AfterId,
     limits: &'a MessageLimits,
     state: &'a State,
 }
@@ -265,7 +259,7 @@ impl<'de> Visitor<'de> for RequestVisitor<'_> {
 
         let mut filters = Vec::new();
         let mut has_search = false;
-        if self.expects == Expects::Nothing {
+        if self.after_id == AfterId::Nothing {
             if seq.next_element::<IgnoredAny>()?.is_some() {
                 return Err(fail(MessageErrorKind::ExtraElement));
             }
