@@ -368,16 +368,19 @@ proptest! {
                 prop_assert_eq!(got, model.select(filter, now), "{:?}", filter);
             }
             let expected = model.query(&filters, now);
+            let mut efforts = HashSet::new();
             for budget in [1, budget, usize::MAX] {
                 let got = query_ids(&t.store, filters.clone(), now, budget);
                 prop_assert_eq!(&got, &expected, "区切り {}、{:?}", budget, &filters);
 
                 let mut count = Count::new(filters.clone(), now);
                 while t.store.count_step(&mut count, budget).unwrap() == Progress::More {}
+                efforts.insert(count.effort());
                 if count_is_exact(&filters) {
                     prop_assert_eq!(count.total(), model.count(&filters, now));
                 }
             }
+            prop_assert_eq!(efforts.len(), 1, "区切り方で手間が変わった");
         }
 
         clean_all(&t.store, 2_000, 3);

@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use criterion::{
-    BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
+    BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
 use sabotenic_proto::{Event, Filter, TagFilter};
 use sabotenic_store::{Durability, Progress, Query, Store, StoreOptions};
@@ -21,6 +21,9 @@ const HEAVY_TAGS: u64 = 1_999;
 const HEAVY_JSON_LEN: usize = 25_000;
 const WRITE_BUDGET: usize = 4_096;
 const QUERY_BUDGET: usize = 512;
+const WIDE_AUTHORS: u64 = 64;
+const WIDE_KINDS: u16 = 64;
+const WIDE_FILTERS: usize = 10;
 
 fn split_mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -31,9 +34,10 @@ fn split_mix(seed: u64) -> u64 {
 
 fn bytes32(domain: u64, n: u64) -> [u8; 32] {
     let mut out = [0; 32];
-    for (i, chunk) in out.chunks_exact_mut(8).enumerate() {
+    let (words, _) = out.as_chunks_mut::<8>();
+    for (i, bytes) in words.iter_mut().enumerate() {
         let word = split_mix(split_mix(domain * 4 + i as u64) ^ n);
-        chunk.copy_from_slice(&word.to_be_bytes());
+        *bytes = word.to_be_bytes();
     }
     out
 }
@@ -238,6 +242,48 @@ fn reads(c: &mut Criterion) {
             b.iter(|| store.count_all(vec![filter.clone()], NOW).unwrap());
         });
     }
+    group.finish();
+
+    wide_filters(c, &store);
+}
+
+fn wide_filters(c: &mut Criterion, store: &Store) {
+    let filters = vec![
+        Filter {
+            authors: Some((0..WIDE_AUTHORS).map(pubkey).collect()),
+            kinds: Some((0..WIDE_KINDS).collect()),
+            ..Default::default()
+        };
+        WIDE_FILTERS
+    ];
+    let step = |query: &mut Query, budget| {
+        let step = store.query_step(query, budget, |rec| {
+            black_box(rec.json());
+            ControlFlow::Continue(())
+        });
+        step.unwrap()
+    };
+    let mut group = c.benchmark_group("wide");
+    group.bench_function("new", |b| {
+        let copy = || filters.clone();
+        b.iter_batched(copy, |f| Query::new(f, NOW), BatchSize::LargeInput);
+    });
+    group.bench_function("first_step", |b| {
+        let new = || Query::new(filters.clone(), NOW);
+        let first = |mut query| {
+            step(&mut query, QUERY_BUDGET);
+            query
+        };
+        b.iter_batched(new, first, BatchSize::LargeInput);
+    });
+    group.bench_function("all_steps", |b| {
+        let new = || Query::new(filters.clone(), NOW);
+        let all = |mut query| {
+            while step(&mut query, QUERY_BUDGET) == Progress::More {}
+            query
+        };
+        b.iter_batched(new, all, BatchSize::LargeInput);
+    });
     group.finish();
 }
 

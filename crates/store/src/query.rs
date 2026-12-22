@@ -2,18 +2,20 @@ use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ops::{Bound, ControlFlow};
+use std::vec;
 
 use heed::types::Bytes;
 use heed::{RoRange, RoTxn};
-use sabotenic_proto::{EventView, Filter, Id, TagFilter};
+use sabotenic_proto::{EventView, Filter, Id};
 
-use crate::keys::{Index, Prefix, Slot, Tail, short};
+use crate::keys::{Index, Prefix, Short, Slot, Tail, short, tag_key};
 use crate::record::Record;
 use crate::store::{BYTES_PER_UNIT, Dbs, Store, parse_slot};
 use crate::{Result, StoreError};
 
 const MAX_AUTHOR_KIND_SOURCES: usize = 4096;
 const COMPARISONS_PER_UNIT: usize = 16;
+const MIN_ADDED_HEADS: usize = 4;
 const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("索引の項目の形が合わない");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,8 +32,17 @@ impl Query {
         Self(Engine::new(filters, now))
     }
 
+    pub fn sources_needed(filters: &[Filter]) -> usize {
+        let can_return = |filter: &&Filter| !returns_nothing(filter);
+        filters.iter().filter(can_return).map(count_sources).sum()
+    }
+
     pub fn is_done(&self) -> bool {
         self.0.is_done()
+    }
+
+    pub fn effort(&self) -> u64 {
+        self.0.effort
     }
 }
 
@@ -52,12 +63,21 @@ impl Count {
         }
     }
 
+    pub fn sources_needed(filters: &[Filter]) -> usize {
+        let can_match = |filter: &&Filter| !filter.is_empty_set();
+        filters.iter().filter(can_match).map(count_sources).sum()
+    }
+
     pub fn total(&self) -> u64 {
         self.total
     }
 
     pub fn is_done(&self) -> bool {
         self.engine.is_done()
+    }
+
+    pub fn effort(&self) -> u64 {
+        self.engine.effort
     }
 }
 
@@ -100,26 +120,49 @@ impl Store {
 }
 
 #[derive(Debug)]
+struct Meter {
+    left: usize,
+    spent: u64,
+}
+
+impl Meter {
+    fn new(budget: usize) -> Self {
+        Self {
+            left: budget.max(1),
+            spent: 0,
+        }
+    }
+
+    fn spend(&mut self, cost: usize) {
+        self.left = self.left.saturating_sub(cost);
+        self.spent = self.spent.saturating_add(cost as u64);
+    }
+}
+
+#[derive(Debug)]
 struct Engine {
+    waiting: vec::IntoIter<Filter>,
     scans: Vec<Scan>,
-    current: usize,
     now: u64,
+    effort: u64,
 }
 
 impl Engine {
     fn new(filters: Vec<Filter>, now: u64) -> Self {
         Self {
-            scans: filters.into_iter().map(Scan::new).collect(),
-            current: 0,
+            waiting: filters.into_iter(),
+            scans: Vec::new(),
             now,
+            effort: 0,
         }
     }
 
     fn is_done(&self) -> bool {
-        self.scans
-            .iter()
-            .skip(self.current)
-            .all(|scan| scan.end.is_some())
+        !self.is_scanning() && self.waiting.as_slice().iter().all(returns_nothing)
+    }
+
+    fn is_scanning(&self) -> bool {
+        self.scans.last().is_some_and(|scan| scan.end.is_none())
     }
 
     fn step(
@@ -129,15 +172,36 @@ impl Engine {
         index_only: bool,
         mut sink: impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<Progress> {
+        let mut meter = Meter::new(budget);
+        let result = self.advance(store, &mut meter, index_only, &mut sink);
+        self.effort = self.effort.saturating_add(meter.spent);
+        result?;
+        Ok(if self.is_done() {
+            Progress::Done
+        } else {
+            Progress::More
+        })
+    }
+
+    fn advance(
+        &mut self,
+        store: &Store,
+        meter: &mut Meter,
+        index_only: bool,
+        sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
+    ) -> Result<()> {
         let txn = store.env.read_txn()?;
         let has_removing = !store.dbs.removing.is_empty(&txn)?;
-        let mut budget = budget.max(1);
-        while budget > 0
-            && let Some((scan, earlier)) = self
-                .scans
-                .get_mut(..=self.current)
-                .and_then(<[Scan]>::split_last_mut)
-        {
+        while meter.left > 0 {
+            if !self.is_scanning() {
+                let Some(filter) = self.waiting.find(|filter| !returns_nothing(filter)) else {
+                    break;
+                };
+                self.scans.push(Scan::new(filter));
+            }
+            let Some((scan, earlier)) = self.scans.split_last_mut() else {
+                break;
+            };
             let ctx = Context {
                 dbs: &store.dbs,
                 txn: &txn,
@@ -146,16 +210,11 @@ impl Engine {
                 index_only,
                 earlier,
             };
-            if scan.run(&ctx, &mut budget, &mut sink)?.is_break() || scan.end.is_none() {
+            if scan.run(&ctx, meter, sink)?.is_break() {
                 break;
             }
-            self.current += 1;
         }
-        Ok(if self.is_done() {
-            Progress::Done
-        } else {
-            Progress::More
-        })
+        Ok(())
     }
 }
 
@@ -185,27 +244,15 @@ impl<'t> Context<'_, 't, '_> {
 #[derive(Debug)]
 struct Scan {
     filter: Filter,
+    plan: Plan,
     comparisons_per_tag: usize,
-    source: Source,
-    settled_by_index: bool,
     remaining: Option<u64>,
 
     opened: usize,
+    tag_keys: Vec<Short>,
     heads: BinaryHeap<Reverse<Head>>,
     pending: VecDeque<Slot>,
     end: Option<End>,
-}
-
-#[derive(Debug)]
-enum Source {
-    Ids(Vec<Id>),
-    Ranges {
-        index: Index,
-        prefixes: Vec<Prefix>,
-        kinds: Option<Vec<u16>>,
-        newest: Tail,
-        oldest: Tail,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -217,17 +264,19 @@ struct Head {
 
 #[derive(Debug, Clone, Copy)]
 enum End {
-    Nothing,
     All,
     At { created_at: u64, id: Id },
 }
 
-type Cursor<'t> = RoRange<'t, Bytes, Bytes>;
+struct Cursor<'t> {
+    entries: RoRange<'t, Bytes, Bytes>,
+    prefix_len: usize,
+}
 
 impl Scan {
-    fn new(filter: Filter) -> Self {
-        let nothing = filter.is_empty_set() || filter.limit == Some(0);
-        let (source, settled_by_index) = plan(&filter);
+    fn new(mut filter: Filter) -> Self {
+        sort_values(&mut filter);
+        let plan = Plan::new(&filter);
         let comparisons = |values: usize| 1 + values.checked_ilog2().unwrap_or(0) as usize;
         Self {
             comparisons_per_tag: filter
@@ -235,32 +284,35 @@ impl Scan {
                 .iter()
                 .map(|tag| comparisons(tag.values.len()))
                 .sum(),
-            source,
-            settled_by_index,
+            tag_keys: match plan.sources {
+                Sources::TagValues { .. } => Vec::with_capacity(plan.source_count),
+                _ => Vec::new(),
+            },
+            plan,
             remaining: filter.limit,
             filter,
             opened: 0,
             heads: BinaryHeap::new(),
             pending: VecDeque::new(),
-            end: nothing.then_some(End::Nothing),
+            end: None,
         }
     }
 
     fn run(
         &mut self,
         ctx: &Context<'_, '_, '_>,
-        budget: &mut usize,
+        meter: &mut Meter,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>> {
         let mut cursors = Vec::new();
-        while self.end.is_none() && *budget > 0 {
+        while self.end.is_none() && meter.left > 0 {
             if let Some(slot) = self.pending.pop_front() {
-                if self.examine(ctx, slot, budget, sink)?.is_break() {
+                if self.examine(ctx, slot, meter, sink)?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
-            } else if self.opened < self.source.len() {
-                self.open_next_source(ctx, &mut cursors, budget)?;
-            } else if !self.take_next_group(ctx, &mut cursors, budget)? {
+            } else if self.opened < self.plan.source_count {
+                self.open_next_source(ctx, &mut cursors, meter)?;
+            } else if !self.take_next_group(ctx, &mut cursors, meter)? {
                 self.finish(End::All);
             }
         }
@@ -269,6 +321,7 @@ impl Scan {
 
     fn finish(&mut self, end: End) {
         self.end = Some(end);
+        self.tag_keys = Vec::new();
         self.heads = BinaryHeap::new();
         self.pending = VecDeque::new();
     }
@@ -277,33 +330,71 @@ impl Scan {
         &mut self,
         ctx: &Context<'_, 't, '_>,
         cursors: &mut Vec<Option<Cursor<'t>>>,
-        budget: &mut usize,
+        meter: &mut Meter,
     ) -> Result<()> {
-        spend(budget, 1);
+        meter.spend(1);
         let source = self.opened;
         self.opened += 1;
         let mut damaged = false;
-        let head = match &self.source {
-            Source::Ids(ids) => match ids.get(source) {
-                Some(id) => self.look_up_id(ctx, id, source, budget)?,
-                None => None,
-            },
-            Source::Ranges { .. } => self.read_head(ctx, cursors, source, None, &mut damaged)?,
+        let head = if self.plan.sources == Sources::Ids {
+            self.look_up_id(ctx, source, meter)?
+        } else {
+            self.tag_keys.extend(self.hash_tag_value(source));
+            self.read_head(ctx, cursors, source, None, &mut damaged)?
         };
-        self.heads.extend(head.map(Reverse));
+        if let Some(head) = head {
+            self.add_head(head);
+        }
         if damaged {
             return Err(DAMAGED_ENTRY);
         }
         Ok(())
     }
 
+    fn add_head(&mut self, head: Head) {
+        let len = self.heads.len();
+        if len == self.heads.capacity() {
+            let not_yet_added = self.plan.source_count.saturating_sub(head.source);
+            let additional = len.max(MIN_ADDED_HEADS).min(not_yet_added);
+            self.heads.reserve_exact(additional);
+        }
+        self.heads.push(Reverse(head));
+    }
+
+    fn hash_tag_value(&self, source: usize) -> Option<Short> {
+        let Sources::TagValues { condition } = self.plan.sources else {
+            return None;
+        };
+        let tag = self.filter.tags.get(condition)?;
+        Some(tag_key(tag.name, tag.values.get(source)?))
+    }
+
+    fn prefix(&self, source: usize) -> Option<Prefix> {
+        let authors = self.filter.authors.as_deref().unwrap_or_default();
+        let kinds = self.filter.kinds.as_deref().unwrap_or_default();
+        match self.plan.sources {
+            Sources::Ids => None,
+            Sources::AuthorKinds => {
+                let author = authors.get(source.checked_div(kinds.len())?)?;
+                let kind = kinds.get(source.checked_rem(kinds.len())?)?;
+                Some(Prefix::author_kind(author, *kind))
+            }
+            Sources::Authors => authors.get(source).map(Prefix::author),
+            Sources::TagValues { .. } => self.tag_keys.get(source).map(Prefix::tag),
+            Sources::Kinds => kinds.get(source).copied().map(Prefix::kind),
+            Sources::Everything => Some(Prefix::time()),
+        }
+    }
+
     fn look_up_id(
         &self,
         ctx: &Context<'_, '_, '_>,
-        id: &Id,
         source: usize,
-        budget: &mut usize,
+        meter: &mut Meter,
     ) -> Result<Option<Head>> {
+        let Some(id) = self.filter.ids.as_ref().and_then(|ids| ids.get(source)) else {
+            return Ok(None);
+        };
         let Some(bytes) = ctx.dbs.index(Index::Id).get(ctx.txn, &short(id))? else {
             return Ok(None);
         };
@@ -314,7 +405,7 @@ impl Scan {
         let Some(rec) = ctx.read_record(slot)? else {
             return Ok(None);
         };
-        spend(budget, self.comparisons(&rec) / COMPARISONS_PER_UNIT);
+        meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
         Ok(rec.matches(&self.filter)?.then(|| Head {
             tail: Tail::new(rec.created_at(), rec.id(), slot),
             source,
@@ -330,18 +421,9 @@ impl Scan {
         after: Option<Tail>,
         damaged: &mut bool,
     ) -> Result<Option<Head>> {
-        let Source::Ranges {
-            index,
-            prefixes,
-            kinds,
-            newest,
-            oldest,
-        } = &self.source
-        else {
-            return Ok(None);
-        };
-        let Some(prefix) = prefixes.get(source) else {
-            return Ok(None);
+        let kinds = match self.plan.sources {
+            Sources::TagValues { .. } => self.filter.kinds.as_deref(),
+            _ => None,
         };
 
         if cursors.len() <= source {
@@ -350,8 +432,11 @@ impl Scan {
         let cursor = match &mut cursors[source] {
             Some(cursor) => cursor,
             closed => {
-                let start = prefix.key(after.unwrap_or(*newest));
-                let end = prefix.key(*oldest);
+                let Some(prefix) = self.prefix(source) else {
+                    return Ok(None);
+                };
+                let start = prefix.key(after.unwrap_or(Tail::newest(self.filter.until)));
+                let end = prefix.key(Tail::oldest(self.filter.since));
                 let range = (
                     match after {
                         Some(_) => Bound::Excluded(start.as_slice()),
@@ -359,11 +444,15 @@ impl Scan {
                     },
                     Bound::Included(end.as_slice()),
                 );
-                closed.insert(ctx.dbs.index(*index).range(ctx.txn, &range)?)
+                let index = ctx.dbs.index(self.plan.sources.index());
+                closed.insert(Cursor {
+                    entries: index.range(ctx.txn, &range)?,
+                    prefix_len: prefix.len(),
+                })
             }
         };
 
-        for entry in cursor.by_ref() {
+        for entry in cursor.entries.by_ref() {
             let (key, value) = entry?;
             let skip = match kinds {
                 Some(kinds) => value
@@ -373,7 +462,7 @@ impl Scan {
                     .map(|kind| kinds.binary_search(&kind).is_err()),
                 None => Some(false),
             };
-            match (Tail::parse(key, prefix.len()), skip) {
+            match (Tail::parse(key, cursor.prefix_len), skip) {
                 (Some(tail), Some(skip)) => return Ok(Some(Head { tail, source, skip })),
                 _ => *damaged = true,
             }
@@ -386,7 +475,7 @@ impl Scan {
         &mut self,
         ctx: &Context<'_, 't, '_>,
         cursors: &mut Vec<Option<Cursor<'t>>>,
-        budget: &mut usize,
+        meter: &mut Meter,
     ) -> Result<bool> {
         let Some(&Reverse(first)) = self.heads.peek() else {
             return Ok(false);
@@ -397,7 +486,7 @@ impl Scan {
         while let Some(&Reverse(head)) = self.heads.peek()
             && head.tail.order() == first.tail.order()
         {
-            spend(budget, 1);
+            meter.spend(1);
             let next =
                 match self.read_head(ctx, cursors, head.source, Some(head.tail), &mut damaged) {
                     Ok(next) => next,
@@ -422,7 +511,7 @@ impl Scan {
         if slots.len() > 1 {
             let mut with_id: Vec<(Id, Slot)> = Vec::with_capacity(slots.len());
             for slot in slots {
-                spend(budget, 1);
+                meter.spend(1);
                 match ctx.read_record(slot) {
                     Ok(Some(rec)) => with_id.push((*rec.id(), slot)),
                     Ok(None) => {}
@@ -446,14 +535,14 @@ impl Scan {
         &mut self,
         ctx: &Context<'_, '_, '_>,
         slot: Slot,
-        budget: &mut usize,
+        meter: &mut Meter,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>> {
-        spend(budget, 1);
+        meter.spend(1);
         if ctx.is_removed(slot)? {
             return Ok(ControlFlow::Continue(()));
         }
-        let settled_by_index = self.settled_by_index && !slot.expires();
+        let settled_by_index = self.plan.settled_by_index && !slot.expires();
         if ctx.index_only && settled_by_index && ctx.earlier.is_empty() {
             return Ok(sink(None));
         }
@@ -461,7 +550,7 @@ impl Scan {
         let Some(rec) = ctx.read_record(slot)? else {
             return Ok(ControlFlow::Continue(()));
         };
-        spend(budget, self.comparisons(&rec) / COMPARISONS_PER_UNIT);
+        meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
         if rec.is_expired(ctx.now) || !rec.matches(&self.filter)? {
             return Ok(ControlFlow::Continue(()));
         }
@@ -476,12 +565,12 @@ impl Scan {
             }
         }
         let comparisons: usize = ctx.earlier.iter().map(|scan| scan.comparisons(&rec)).sum();
-        spend(budget, comparisons / COMPARISONS_PER_UNIT);
+        meter.spend(comparisons / COMPARISONS_PER_UNIT);
         if ctx.earlier.iter().any(|scan| scan.has_returned(&rec)) {
             return Ok(ControlFlow::Continue(()));
         }
         if !ctx.index_only {
-            spend(budget, rec.json().len() / BYTES_PER_UNIT);
+            meter.spend(rec.json().len() / BYTES_PER_UNIT);
         }
         Ok(sink(Some(&rec)))
     }
@@ -494,7 +583,7 @@ impl Scan {
 
     fn has_returned(&self, rec: &Record<'_>) -> bool {
         let within = match &self.end {
-            None | Some(End::Nothing) => false,
+            None => false,
             Some(End::All) => true,
             Some(End::At { created_at, id }) => {
                 (Reverse(rec.created_at()), rec.id()) <= (Reverse(*created_at), id)
@@ -504,85 +593,109 @@ impl Scan {
     }
 }
 
-impl Source {
-    fn len(&self) -> usize {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sources {
+    Ids,
+    AuthorKinds,
+    Authors,
+    TagValues { condition: usize },
+    Kinds,
+    Everything,
+}
+
+impl Sources {
+    fn index(self) -> Index {
         match self {
-            Self::Ids(ids) => ids.len(),
-            Self::Ranges { prefixes, .. } => prefixes.len(),
+            Self::Ids => Index::Id,
+            Self::AuthorKinds => Index::AuthorKind,
+            Self::Authors => Index::Author,
+            Self::TagValues { .. } => Index::Tag,
+            Self::Kinds => Index::Kind,
+            Self::Everything => Index::Time,
         }
     }
 }
 
-fn spend(budget: &mut usize, cost: usize) {
-    *budget = budget.saturating_sub(cost);
+#[derive(Debug, Clone, Copy)]
+struct Plan {
+    sources: Sources,
+    source_count: usize,
+    settled_by_index: bool,
 }
 
-fn plan(filter: &Filter) -> (Source, bool) {
-    if let Some(ids) = &filter.ids {
-        return (Source::Ids(sorted(ids.clone())), false);
-    }
-
-    let kinds = filter.kinds.clone().map(sorted);
-    let has_no_tags = filter.tags.is_empty();
-    let (index, prefixes, kinds_of_tag, settled_by_index) = if let Some(authors) = &filter.authors {
-        let authors = sorted(authors.clone());
+impl Plan {
+    fn new(filter: &Filter) -> Self {
+        let plan = |sources, source_count, settled_by_index| Self {
+            sources,
+            source_count,
+            settled_by_index,
+        };
+        if let Some(ids) = &filter.ids {
+            return plan(Sources::Ids, count_distinct(ids), false);
+        }
+        let has_no_tags = filter.tags.is_empty();
+        let kinds = filter.kinds.as_deref().map(count_distinct);
+        if let Some(authors) = filter.authors.as_deref().map(count_distinct) {
+            return match kinds.map(|kinds| authors.saturating_mul(kinds)) {
+                Some(pairs) if pairs <= MAX_AUTHOR_KIND_SOURCES => {
+                    plan(Sources::AuthorKinds, pairs, has_no_tags)
+                }
+                _ => plan(Sources::Authors, authors, has_no_tags && kinds.is_none()),
+            };
+        }
+        if let Some((condition, values)) = most_selective_tag(filter) {
+            let is_only_tag = filter.tags.len() == 1;
+            return plan(Sources::TagValues { condition }, values, is_only_tag);
+        }
         match kinds {
-            Some(kinds) if authors.len().saturating_mul(kinds.len()) <= MAX_AUTHOR_KIND_SOURCES => {
-                let prefixes = authors
-                    .iter()
-                    .flat_map(|author| kinds.iter().map(|&kind| Prefix::author_kind(author, kind)))
-                    .collect();
-                (Index::AuthorKind, prefixes, None, has_no_tags)
-            }
-            _ => {
-                let prefixes = authors.iter().map(Prefix::author).collect();
-                (
-                    Index::Author,
-                    prefixes,
-                    None,
-                    has_no_tags && kinds.is_none(),
-                )
-            }
+            Some(kinds) => plan(Sources::Kinds, kinds, true),
+            None => plan(Sources::Everything, 1, true),
         }
-    } else if let Some(tag) = most_selective_tag(filter) {
-        let prefixes = tag
-            .values
-            .iter()
-            .map(|value| Prefix::tag(tag.name, value))
-            .collect();
-        (Index::Tag, prefixes, kinds, filter.tags.len() == 1)
-    } else if let Some(kinds) = kinds {
-        let prefixes = kinds.into_iter().map(Prefix::kind).collect();
-        (Index::Kind, prefixes, None, true)
-    } else {
-        (Index::Time, vec![Prefix::time()], None, true)
-    };
-
-    let source = Source::Ranges {
-        index,
-        prefixes: sorted(prefixes),
-        kinds: kinds_of_tag,
-        newest: Tail::newest(filter.until),
-        oldest: Tail::oldest(filter.since),
-    };
-    (source, settled_by_index)
+    }
 }
 
-fn most_selective_tag(filter: &Filter) -> Option<&TagFilter> {
-    filter
-        .tags
-        .iter()
-        .min_by_key(|tag| (tag.values.len(), !matches!(tag.name, b'e' | b'a' | b'd')))
+fn returns_nothing(filter: &Filter) -> bool {
+    filter.is_empty_set() || filter.limit == Some(0)
 }
 
-fn sorted<T: Ord>(mut values: Vec<T>) -> Vec<T> {
-    values.sort_unstable();
-    values.dedup();
-    values
+fn count_sources(filter: &Filter) -> usize {
+    Plan::new(filter).source_count
+}
+
+fn most_selective_tag(filter: &Filter) -> Option<(usize, usize)> {
+    let counts = filter.tags.iter().map(|tag| count_distinct(&tag.values));
+    counts
+        .enumerate()
+        .zip(&filter.tags)
+        .min_by_key(|((_, values), tag)| (*values, !matches!(tag.name, b'e' | b'a' | b'd')))
+        .map(|(chosen, _)| chosen)
+}
+
+fn sort_values(filter: &mut Filter) {
+    fn sort<T: Ord>(values: &mut Vec<T>) {
+        values.sort_unstable();
+        values.dedup();
+    }
+    filter.ids.iter_mut().for_each(sort);
+    filter.authors.iter_mut().for_each(sort);
+    filter.kinds.iter_mut().for_each(sort);
+    filter.tags.iter_mut().for_each(|tag| sort(&mut tag.values));
+}
+
+fn count_distinct<T: Ord>(values: &[T]) -> usize {
+    if values.is_sorted_by(|a, b| a < b) {
+        return values.len();
+    }
+    let mut sorted: Vec<&T> = values.iter().collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.len()
 }
 
 #[cfg(test)]
 mod tests {
+    use sabotenic_proto::TagFilter;
+
     use super::*;
 
     fn tag(name: u8, values: &[&str]) -> TagFilter {
@@ -593,12 +706,15 @@ mod tests {
     }
 
     fn chosen(filter: &Filter) -> (Option<Index>, usize, bool) {
-        let (source, settled_by_index) = plan(filter);
-        let index = match &source {
-            Source::Ids(_) => None,
-            Source::Ranges { index, .. } => Some(*index),
-        };
-        (index, source.len(), settled_by_index)
+        let scan = Scan::new(filter.clone());
+        let Plan {
+            sources,
+            source_count,
+            settled_by_index,
+        } = scan.plan;
+        assert_eq!(count_sources(filter), source_count);
+        let index = (sources != Sources::Ids).then(|| sources.index());
+        (index, source_count, settled_by_index)
     }
 
     #[test]
@@ -652,7 +768,7 @@ mod tests {
                 tags,
                 ..Default::default()
             };
-            most_selective_tag(&filter).map(|tag| tag.name)
+            most_selective_tag(&filter).map(|(condition, _)| filter.tags[condition].name)
         };
         assert_eq!(pick(vec![]), None);
         assert_eq!(

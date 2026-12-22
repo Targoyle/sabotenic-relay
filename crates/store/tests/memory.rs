@@ -1,0 +1,173 @@
+mod common;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::hint::black_box;
+use std::ops::ControlFlow;
+
+use common::*;
+use sabotenic_proto::{Event, Filter};
+use sabotenic_store::{Count, Progress, Query};
+
+const BYTES_PER_SOURCE: usize = 40;
+const BYTES_PER_TAG_VALUE: usize = 16;
+const BYTES_PER_QUERY: usize = 2_048;
+const AUTHORS: u8 = 64;
+const FIRST_KIND: u16 = 1_000;
+
+struct Counting;
+
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    requested: usize,
+    returned: usize,
+}
+
+thread_local! {
+    static USAGE: Cell<Usage> = const { Cell::new(Usage { requested: 0, returned: 0 }) };
+}
+
+fn record(requested: usize, returned: usize) {
+    let _ = USAGE.try_with(|usage| {
+        let before = usage.get();
+        usage.set(Usage {
+            requested: before.requested + requested,
+            returned: before.returned + returned,
+        });
+    });
+}
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        record(layout.size(), 0);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        record(0, layout.size());
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn requested_by<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = USAGE.get();
+    let value = black_box(work());
+    (value, USAGE.get().requested - before.requested)
+}
+
+fn still_held_after<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    let before = USAGE.get();
+    let value = black_box(work());
+    let after = USAGE.get();
+    let requested = after.requested - before.requested;
+    (value, requested - (after.returned - before.returned))
+}
+
+fn authors_and_kinds(kinds: u16) -> Filter {
+    Filter {
+        authors: Some((0..AUTHORS).map(|author| [author; 32]).collect()),
+        kinds: Some((FIRST_KIND..FIRST_KIND + kinds).collect()),
+        ..Default::default()
+    }
+}
+
+fn many_tag_values() -> Filter {
+    let values = (0..2_000).map(|n| format!("{n:04}").into_bytes());
+    Filter {
+        tags: vec![tag_condition(b't', values)],
+        ..Default::default()
+    }
+}
+
+fn one_event_per_source(kinds: u16) -> TestStore {
+    let t = TestStore::new();
+    let events: Vec<Event> = (0..kinds)
+        .flat_map(|kind| (0..AUTHORS).map(move |author| (kind, author)))
+        .map(|(kind, author)| {
+            let mut ev = event(author, author, FIRST_KIND + kind, u64::from(kind), &[]);
+            ev.id[..2].copy_from_slice(&kind.to_be_bytes());
+            ev
+        })
+        .collect();
+    t.write_many(&events);
+    t
+}
+
+#[test]
+fn 作るときと範囲を数えるときは_何も確保しない() {
+    let filters = vec![authors_and_kinds(64), many_tag_values(), Filter::default()];
+    let (needed, requested) = requested_by(|| Query::sources_needed(&filters));
+    assert_eq!((needed, requested), (4_096 + 2_000 + 1, 0));
+    let (needed, requested) = requested_by(|| Count::sources_needed(&filters));
+    assert_eq!((needed, requested), (4_096 + 2_000 + 1, 0));
+
+    let for_count = filters.clone();
+    let (query, requested) = requested_by(|| Query::new(filters, NOW));
+    assert_eq!(requested, 0);
+    assert!(!query.is_done());
+    let (count, requested) = requested_by(|| Count::new(for_count, NOW));
+    assert_eq!(requested, 0);
+    assert!(!count.is_done());
+}
+
+#[test]
+fn 区切りの間に持つメモリは_いま調べているフィルターの範囲の数で決まる() {
+    for kinds in [64, 33] {
+        let t = one_event_per_source(kinds);
+        let one_result = Filter {
+            limit: Some(1),
+            ..authors_and_kinds(kinds)
+        };
+        let sources = Query::sources_needed(std::slice::from_ref(&one_result));
+        assert_eq!(sources, usize::from(AUTHORS) * usize::from(kinds));
+
+        let filters = vec![one_result; 3];
+        let (mut query, held) = still_held_after(|| {
+            let mut query = Query::new(filters, NOW);
+            let progress = t.store.query_step(&mut query, sources, |_| unreachable!());
+            assert_eq!(progress.unwrap(), Progress::More);
+            query
+        });
+        let most = sources * BYTES_PER_SOURCE;
+        assert!(held >= most, "{held} バイト");
+        assert!(held <= most + BYTES_PER_QUERY, "{held} バイト");
+
+        let before = USAGE.get();
+        let mut found = 0;
+        while !query.is_done() {
+            let step = t.store.query_step(&mut query, sources, |_| {
+                found += 1;
+                ControlFlow::Continue(())
+            });
+            step.unwrap();
+        }
+        let after = USAGE.get();
+        assert_eq!(found, 1);
+        let requested = after.requested - before.requested;
+        let returned = after.returned - before.returned;
+        assert!(
+            held + requested - returned <= BYTES_PER_QUERY,
+            "調べ終えたフィルターの範囲が残っている"
+        );
+    }
+}
+
+#[test]
+fn タグの値の範囲は_キーの分だけ多く持つ() {
+    let t = TestStore::new();
+    let filter = many_tag_values();
+    let sources = Query::sources_needed(std::slice::from_ref(&filter));
+    let filters = vec![filter];
+    let (query, held) = still_held_after(|| {
+        let mut query = Query::new(filters, NOW);
+        let progress = t.store.query_step(&mut query, sources, |_| unreachable!());
+        assert_eq!(progress.unwrap(), Progress::More);
+        query
+    });
+    assert!(!query.is_done());
+    let keys = sources * BYTES_PER_TAG_VALUE;
+    assert!((keys..=keys + BYTES_PER_QUERY).contains(&held), "{held}");
+}
