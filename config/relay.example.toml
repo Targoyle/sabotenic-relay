@@ -14,7 +14,8 @@ pin_workers = false
 # 接続元のアドレスを、前段のプロキシやトンネルが付けたヘッダーから読むときの、ヘッダーの名前（小文字）。
 # 例："x-forwarded-for"、"x-real-ip"、"cf-connecting-ip"。空なら読まず、直接の接続元を使う。
 # 読むのは、直接の接続元が `trusted_proxies` にあるときだけ。
-# 値がカンマ区切りなら、いちばん右（直前のプロキシが足したもの）を使う。
+# "x-forwarded-for" は、いちばん右の値（直前のプロキシが足したもの）を使う。ほかのヘッダーは、値が 1 つだけのときに使う。
+# 値が 1 つに決まらない要求は断る。
 client_ip_header = ""
 trusted_proxies = []
 
@@ -28,7 +29,7 @@ map_size_mib = 1024
 durability = "full"
 # 問い合わせスレッドの数。
 query_threads = 2
-# 同時に開ける読み取りトランザクションの数。
+# 同時に開ける読み取りトランザクションの数。ワーカーの数と query_threads の合計より大きくする。
 max_readers = 126
 # 1 回のトランザクションにまとめるイベントの数の上限。
 write_batch_max = 256
@@ -36,6 +37,11 @@ write_batch_max = 256
 expiration_sweep_secs = 60
 # 問い合わせを区切る単位。これだけの記録を調べたら、ほかの問い合わせに順番を譲る。
 query_slice_records = 512
+# 1 回の区切りで返すイベントの大きさの目安（バイト）。これを超えたところで区切る。
+# 接続の送信待ちがこれより少なくなるまで、次の区切りを始めない。
+query_slice_bytes = 65536
+# 書き込みと配信を待っているイベントが使うメモリの上限（バイト）。いっぱいになったら、送ってきた接続を待たせる。
+write_queue_bytes = 16777216
 
 [limits]
 # 接続の数の上限。全体と、接続元のアドレス 1 つあたり（0 は無制限）。
@@ -47,6 +53,8 @@ handshake_timeout_secs = 10
 # 前段のプロキシやトンネルが無通信の接続を切るなら、ping の間隔をそれより短くする。
 ping_interval_secs = 60
 idle_timeout_secs = 180
+# WebSocket のメッセージが届き始めてから、全体がそろうまでの猶予（秒）。
+message_timeout_secs = 60
 # HTTP のリクエストの先頭の大きさの上限（バイト）。
 max_http_head_bytes = 8192
 # WebSocket のメッセージ 1 つの大きさの上限（バイト）。イベントの大きさの上限も兼ねる。
@@ -61,6 +69,8 @@ max_subid_length = 64
 max_filters = 10
 # フィルターの配列（ids、authors、kinds、タグの値）1 つの要素の数の上限。
 max_filter_values = 2000
+# 接続 1 本が同時に使えるフィルターの値の総数。開いている購読と、数えている途中の COUNT の合計で数える。
+max_filter_values_per_connection = 20000
 # フィルターの limit の上限と、limit が無いときの値。
 max_limit = 500
 default_limit = 500
