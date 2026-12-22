@@ -3,7 +3,8 @@ use std::hint::black_box;
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{
-    ClientMessage, Event, EventLimits, Filter, FilterLimits, MessageLimits, RelayMessage, hex,
+    ClientMessage, Event, EventLimits, Filter, FilterLimits, MessageLimits, RelayMessage,
+    TagFilter, hex,
 };
 
 fn hex_id(seed: u64) -> String {
@@ -81,10 +82,10 @@ fn bench_event(c: &mut Criterion) {
         group.bench_function("compute_id", |b| {
             b.iter(|| black_box(&event).compute_id(&mut buffer));
         });
-        group.bench_function("write_json_and_compute_id", |b| {
+        group.bench_function("verify_id_and_write_json", |b| {
             b.iter(|| {
                 buffer.clear();
-                black_box(&event).write_json_and_compute_id(&mut buffer)
+                black_box(&event).verify_id_and_write_json(&mut buffer)
             });
         });
         group.finish();
@@ -92,7 +93,7 @@ fn bench_event(c: &mut Criterion) {
 
     let (_, event) = events().remove(0);
     c.bench_function("verify_signature", |b| {
-        b.iter(|| black_box(&event).verify_signature().unwrap());
+        b.iter(|| black_box(&event).verify_signature_of_claimed_id().unwrap());
     });
 }
 
@@ -108,7 +109,7 @@ fn authors_filter(count: u64) -> String {
 
 fn bench_filter(c: &mut Criterion) {
     let limits = FilterLimits::default();
-    let parse = |json: &str| Filter::from_json_str(json, &limits).unwrap().filter;
+    let parse = |json: &str| Filter::from_json_str(json, &limits).unwrap();
     let by_tag = format!(
         r##"{{"#e":["{}","{}"],"kinds":[1,7]}}"##,
         hex_id(10),
@@ -159,6 +160,74 @@ fn bench_filter(c: &mut Criterion) {
     group.finish();
 }
 
+fn tag_filter(name: u8, values: impl Iterator<Item = String>) -> TagFilter {
+    TagFilter {
+        name,
+        values: values.map(String::into_bytes).collect(),
+    }
+}
+
+fn event_with_tags(tags: impl Iterator<Item = (char, String)>) -> Event {
+    let tags = tags
+        .map(|(name, value)| vec![name.to_string(), value])
+        .collect();
+    SigningKey::from_seed(1).sign_event(1_700_000_000, 1, tags, "")
+}
+
+fn bench_heavy_matches(c: &mut Criterion) {
+    let letters = || ('A'..='Z').chain('a'..='z');
+    let topics = |prefix: &'static str| (0..2_000).map(move |i| format!("{prefix}{i:04}"));
+    let with_tags = |tags| Filter {
+        tags,
+        ..Filter::default()
+    };
+
+    let note = &events()[0].1;
+    let many_topics = event_with_tags(topics("x").map(|topic| ('t', topic)));
+    let all_letters_but_last = event_with_tags(
+        (0..1_949)
+            .map(|_| ('A', "filler".to_owned()))
+            .chain(letters().take(51).map(|name| (name, "wanted".to_owned()))),
+    );
+    let mut group = c.benchmark_group("filter/matches_heavy");
+    for (name, filter, event) in [
+        (
+            "values_500_note",
+            with_tags(vec![tag_filter(b'p', {
+                let mut values: Vec<String> = (100..600).map(hex_id).collect();
+                values.sort_unstable();
+                values.into_iter()
+            })]),
+            note,
+        ),
+        (
+            "values_2000_tags_2000_sorted",
+            with_tags(vec![tag_filter(b't', topics("y"))]),
+            &many_topics,
+        ),
+        (
+            "values_2000_tags_2000_unsorted",
+            with_tags(vec![tag_filter(b't', topics("y").rev())]),
+            &many_topics,
+        ),
+        (
+            "conditions_52_tags_2000",
+            with_tags(
+                letters()
+                    .map(|name| tag_filter(name as u8, std::iter::once("wanted".to_owned())))
+                    .collect(),
+            ),
+            &all_letters_but_last,
+        ),
+    ] {
+        assert!(!filter.matches(event), "{name}");
+        group.bench_function(name, |b| {
+            b.iter(|| black_box(&filter).matches(black_box(event)));
+        });
+    }
+    group.finish();
+}
+
 fn bench_message(c: &mut Criterion) {
     let limits = MessageLimits::default();
     let events = events();
@@ -201,6 +270,7 @@ fn bench_message(c: &mut Criterion) {
                 event_id: &id,
                 accepted: true,
                 message: "",
+                params: None,
             },
         ),
         (
@@ -246,5 +316,11 @@ fn bench_message(c: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, bench_event, bench_filter, bench_message);
+criterion_group!(
+    benches,
+    bench_event,
+    bench_filter,
+    bench_heavy_matches,
+    bench_message
+);
 criterion_main!(benches);

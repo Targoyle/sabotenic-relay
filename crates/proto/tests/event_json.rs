@@ -281,6 +281,10 @@ fn 項目の型と範囲() {
             "1E0",
             "18446744073709551616",
             "99999999999999999999999999999999",
+            "1e400",
+            "-1e400",
+            "1e-400",
+            &"9".repeat(400),
             "\"1\"",
             "null",
             "true",
@@ -372,6 +376,20 @@ fn 大きさの上限() {
         }),
         Err(EventError::TooManyTagElements { max: 2 })
     );
+
+    let max = 3;
+    let limits = EventLimits {
+        max_bytes: max,
+        ..EventLimits::default()
+    };
+    assert_eq!(
+        Event::from_json(b"\xff\xff\xff\xff", &limits),
+        Err(EventError::TooLarge { max })
+    );
+    assert_eq!(
+        Event::from_json(b"\xff\xff\xff", &limits),
+        Err(EventError::InvalidUtf8)
+    );
 }
 
 #[test]
@@ -398,6 +416,10 @@ fn 深い入れ子で_スタックを使い切らない() {
         parse(&with(EventField::Tags, Some(&deep))),
         Err(EventError::InvalidField(EventField::Tags))
     );
+    assert_eq!(
+        parse(&with(EventField::Kind, Some(&deep))),
+        Err(EventError::InvalidField(EventField::Kind))
+    );
     assert_eq!(parse(&deep), Err(EventError::NotAnObject));
 }
 
@@ -407,7 +429,7 @@ fn 検証は_id_と署名を別々に見る() {
     let good = key.sign_event(1, 1, vec![vec!["t".into(), "x".into()]], "hello");
     let mut scratch = b"dirty".to_vec();
     assert_eq!(good.verify_id(&mut scratch), Ok(()));
-    assert_eq!(good.verify_signature(), Ok(()));
+    assert_eq!(good.verify_signature_of_claimed_id(), Ok(()));
     assert_eq!(good.verify(&mut scratch), Ok(()));
 
     let mut changed = good.clone();
@@ -416,7 +438,7 @@ fn 検証は_id_と署名を別々に見る() {
         changed.verify_id(&mut scratch),
         Err(VerifyError::IdMismatch)
     );
-    assert_eq!(changed.verify_signature(), Ok(()));
+    assert_eq!(changed.verify_signature_of_claimed_id(), Ok(()));
     assert_eq!(changed.verify(&mut scratch), Err(VerifyError::IdMismatch));
 
     changed.id = changed.compute_id(&mut scratch);
@@ -435,28 +457,155 @@ fn 検証は_id_と署名を別々に見る() {
     );
 
     other.pubkey = [0xff; 32];
-    assert_eq!(other.verify_signature(), Err(VerifyError::InvalidPubkey));
+    assert_eq!(
+        other.verify_signature_of_claimed_id(),
+        Err(VerifyError::InvalidPubkey)
+    );
 }
 
 #[test]
 fn 検証に通ったときだけ_json_を書き足す() {
     let good = SigningKey::from_seed(1).sign_event(1, 1, vec![], "a\u{1}b");
-    let mut out = b"x".to_vec();
-    assert_eq!(good.verify_and_write_json(&mut out), Ok(()));
-    assert_eq!(out, format!("x{}", write(&good)).into_bytes());
+    for verify in [
+        Event::verify_and_write_json,
+        Event::verify_id_and_write_json,
+    ] {
+        let mut out = b"x".to_vec();
+        assert_eq!(verify(&good, &mut out), Ok(()));
+        assert_eq!(out, format!("x{}", write(&good)).into_bytes());
+    }
 
     let mut wrong_id = good.clone();
     wrong_id.created_at += 1;
     let mut wrong_sig = good.clone();
     wrong_sig.sig[63] ^= 1;
-    for (event, error) in [
-        (wrong_id, VerifyError::IdMismatch),
-        (wrong_sig, VerifyError::InvalidSignature),
+    for (event, id_only, both) in [
+        (
+            wrong_id,
+            Err(VerifyError::IdMismatch),
+            Err(VerifyError::IdMismatch),
+        ),
+        (wrong_sig, Ok(()), Err(VerifyError::InvalidSignature)),
     ] {
         let mut out = b"x".to_vec();
-        assert_eq!(event.verify_and_write_json(&mut out), Err(error));
+        assert_eq!(event.verify_and_write_json(&mut out), both);
         assert_eq!(out, b"x");
+        assert_eq!(event.verify_id_and_write_json(&mut out), id_only);
+        assert_eq!(out.len() > 1, id_only.is_ok());
     }
+}
+
+struct IdVector {
+    tags: &'static [&'static [&'static str]],
+    content: &'static str,
+    accepted: &'static [&'static str],
+    rejected: &'static [&'static str],
+}
+
+const ID_VECTOR_PUBKEY: &str = "f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9";
+
+const PYTHON_ID_VECTORS: [IdVector; 4] = [
+    IdVector {
+        tags: &[&["t", "a\"b"]],
+        content: "line1\nline2\t\"q\" \\ / \u{7f} \u{2028} あ🌵",
+        accepted: &["72e2e0e62d5e48ef423cb44c1d885e335c07b7b2b6c38927fa0fc11ff39c5c2d"],
+        rejected: &[
+            "322550748b30bb5c1c47eb929146b1b7c46da1330d780791817e4f4b266a5470",
+            "3bdd38ef70e4ddb74f7d7d42a1e01f2733a20b9de9c274cc73c810c1ac7f041f",
+        ],
+    },
+    IdVector {
+        tags: &[&["t", "x"]],
+        content: "nul\0 esc\u{1b} us\u{1f}",
+        accepted: &[
+            "5f1efc71d7125eb53adaeb75ee721a5cfed3a80bc9ccbd5015ed1b72588413cd",
+            "14384d546918d67d40ae375167255265ad72452a2de52389a212796228da55ef",
+        ],
+        rejected: &["ad20ddda58f0a247ecb6a779c6463320bfe69b686708450c09a7b3322caa05d4"],
+    },
+    IdVector {
+        tags: &[&["t", "v\u{b}t"], &["e", "\u{1}"]],
+        content: "hello",
+        accepted: &[
+            "8cf37ce4485b5f40ce191935549c003d195242771ae622ecf9f88447bf362f15",
+            "f08a046622cc0188aaeb37d013a47132df331ced1fb45d6dd22e368f78ee8885",
+        ],
+        rejected: &["e4f728a2bcfffc9b95a82e243a8869e290ece36a363441d5c4adfae7519266d7"],
+    },
+    IdVector {
+        tags: &[&["alt", "\u{1b}[0m"]],
+        content: "\u{8}\u{c}\r\u{2}\u{7f}\u{1e}",
+        accepted: &[
+            "719e4fff9d5f25e1a80313c2016fcdb5c17b399944fd41a527b8f9686b12a5e9",
+            "71edf807f0a97901c42dbf448f071d2adec23603470008b06acfd6168ea657a3",
+        ],
+        rejected: &[
+            "b9d2107881fee94f56c016b977cbe47431e379f8a3aac5d277a79d32283f789f",
+            "e7f378f56dcb1434d0cf0ad991b11c9597b95932b311bfdfc421ebd63fc5a873",
+            "0850079d3b670c1d807f192072b6db939822b8724009efa6a946a5c23b13ccad",
+            "e24503e13faa8d856e469ee4fd9dcbf90687f0751ad1001a9fe22092dc470dd2",
+        ],
+    },
+];
+
+fn id_checks(event: &Event) -> [Result<(), VerifyError>; 4] {
+    [
+        event.verify_id(&mut Vec::new()),
+        event.verify_id_and_write_json(&mut Vec::new()),
+        event.verify(&mut Vec::new()),
+        event.verify_and_write_json(&mut Vec::new()),
+    ]
+}
+
+#[test]
+fn id_は本文どおりの形と標準の_json_の形のどちらでも通る() {
+    let mut secret = [0; 32];
+    secret[31] = 3;
+    let key = SigningKey::from_bytes(secret).unwrap();
+    assert_eq!(hex::encode(&key.pubkey()), ID_VECTOR_PUBKEY);
+
+    for vector in PYTHON_ID_VECTORS {
+        let tags = vector.tags.iter().map(|tag| {
+            let elements = tag.iter().map(|element| element.to_string());
+            elements.collect()
+        });
+        let mut event = key.sign_event(1_700_000_000, 1, tags.collect(), vector.content);
+        assert_eq!(hex::encode(&event.id), vector.accepted[0]);
+        for (ids, expected) in [
+            (vector.accepted, Ok(())),
+            (vector.rejected, Err(VerifyError::IdMismatch)),
+        ] {
+            for id in ids {
+                event.id = hex::decode(id.as_bytes()).unwrap();
+                event.sig = key.sign_id(&event.id);
+                assert_eq!(id_checks(&event), [expected; 4], "{id}");
+                assert_eq!(id_checks(&parse(&write(&event)).unwrap()), [expected; 4]);
+            }
+        }
+    }
+}
+
+#[test]
+fn 正規でない書き方で届いても検証に通る() {
+    let key = SigningKey::from_seed(1);
+    let event = key.sign_event(
+        1_700_000_000,
+        1,
+        vec![vec!["t".into(), "A/🌵".into()]],
+        "A/B\u{2028}🌵\n\u{7f}é",
+    );
+    let received = format!(
+        "{{ \"sig\" : \"{}\", \"content\":\"\\u0041\\/B\\u2028\\ud83c\\uDF35\\u000a\\u007F\\u00e9\",\n\
+         \"tags\":[ [\"\\u0074\" , \"\\u0041\\/\\uD83C\\udf35\"] ],\"k\\u0069nd\":1,\"extra\":[1],\
+         \"created_at\":1700000000,\"pubkey\":\"{}\",\"id\":\"{}\"}}",
+        hex::encode(&event.sig),
+        hex::encode(&event.pubkey),
+        hex::encode(&event.id),
+    );
+    let parsed = parse(&received).unwrap();
+    assert_eq!(parsed, event);
+    assert_eq!(id_checks(&parsed), [Ok(()); 4]);
+    assert_eq!(write(&parsed), write(&event));
 }
 
 #[test]
