@@ -144,22 +144,38 @@ impl Session {
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
             Ok(ClientMessage::Close(id)) => self.end_subscription(worker, id.as_str()),
             Ok(ClientMessage::Auth(event)) => {
-                self.reply_ok(&event, false, "error: authentication is not supported");
+                if self.passes_request_rate() {
+                    self.reply_ok(&event, false, "error: authentication is not supported");
+                }
             }
             Err(error) => {
-                if let Some(id) = policy::subscription_ended_by(&error) {
-                    self.end_subscription(worker, id);
+                if self.passes_request_rate() {
+                    if let Some(id) = policy::subscription_ended_by(&error) {
+                        self.end_subscription(worker, id);
+                    }
+                    self.outbox.push_text(|out| error.write_reply(out));
                 }
-                self.outbox.push_text(|out| error.write_reply(out));
             }
         }
         None
     }
 
     pub fn on_unsupported_data(&mut self) {
-        self.outbox.push_message(RelayMessage::Notice {
-            message: "invalid: only text messages are supported",
-        });
+        if self.passes_request_rate() {
+            self.reply_notice("invalid: only text messages are supported");
+        }
+    }
+
+    fn passes_request_rate(&mut self) -> bool {
+        let is_within_rate = self.req_rate.take(Instant::now()).is_ok();
+        if !is_within_rate {
+            self.reply_notice("rate-limited: too many requests");
+        }
+        is_within_rate
+    }
+
+    fn reply_notice(&mut self, message: &str) {
+        self.outbox.push_message(RelayMessage::Notice { message });
     }
 
     pub fn on_ping(&mut self, payload: &[u8]) {

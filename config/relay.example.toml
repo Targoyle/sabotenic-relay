@@ -103,6 +103,7 @@ send_buffer_grace_secs = 5
 # send_buffer_bytes の 4 倍と storage.write_queue_bytes の合計以上にする。
 max_send_memory_mib = 256
 # 接続 1 本あたりの、EVENT と REQ の頻度の上限（1 秒あたりの件数と、まとめて許す件数）。0 は無制限。
+# COUNT、AUTH、解析できないメッセージは、REQ の件数に入れる。CLOSE は数えない。
 event_rate_per_sec = 10
 event_burst = 50
 req_rate_per_sec = 20

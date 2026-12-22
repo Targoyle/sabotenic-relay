@@ -64,7 +64,8 @@ Ctrl-C と、Unix の SIGTERM、Windows の Ctrl-Break で終わる。
 | より新しいイベントが保存済み                 | `OK` の false、`duplicate:`                       |
 | 削除済み                                     | `OK` の false、`blocked:`                         |
 | 期限切れ、時刻の範囲の外、ID か署名の誤り    | `OK` の false、`invalid:`                         |
-| 頻度の上限                                   | `OK` の false か `CLOSED`、`rate-limited:` と待つ時間（ミリ秒） |
+| 頻度の上限（`EVENT`、`REQ`、`COUNT`）        | `OK` の false か `CLOSED`、`rate-limited:` と待つ時間（ミリ秒） |
+| 頻度の上限（`AUTH`、読めないメッセージ）     | `NOTICE`、`rate-limited:`                         |
 | 保存できない、残りの容量が足りない           | `OK` の false、`error:`                           |
 | 購読の数、値の総数、索引のメモリの上限       | `CLOSED`、`error:`                                |
 | `AUTH`                                       | `OK` の false、`error:`                           |
@@ -74,6 +75,11 @@ Ctrl-C と、Unix の SIGTERM、Windows の Ctrl-Break で終わる。
 - `REQ` を `CLOSED` で断ったら、理由によらず、同じ ID の前の購読も終わらせる。
   `COUNT` を断っても、同じ ID の購読には触らない。
 - 数えている途中の `COUNT` も、購読の数と値の総数に入れる。
+- `AUTH`、解析に失敗したメッセージ、バイナリのメッセージは、`REQ` と `COUNT` と同じ頻度の枠で数える。
+  どれも答えを返すので、数えないと、上限の無い仕事になる。
+  枠を超えたときは中身に応じた答えを作らず、`NOTICE` だけを返す。
+  `CLOSED` を返さないので、読めない `REQ` と同じ ID の購読があっても、そのまま残す。
+- `CLOSE` は数えない。資源を返す操作であり、断ると購読が残り続けるためである。
 - 保存しない kind は、重複を除かない。
   同じイベントが再送されると、そのたびに配る。
   保存しないので索引では判定できず、除くには最近の ID を別に覚えておくメモリが要る。
