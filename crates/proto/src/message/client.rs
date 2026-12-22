@@ -3,7 +3,7 @@ use std::fmt;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, SeqAccess, Visitor};
 
 use super::{InvalidSubscriptionId, RelayMessage, SubscriptionId};
-use crate::de::Slot;
+use crate::de::{Slot, UintSeed};
 use crate::event::{Event, EventError, EventLimits, Id, salvage_id};
 use crate::filter::{Filter, FilterError, FilterLimits, FilterSeed, FilterState};
 
@@ -218,12 +218,29 @@ fn parse_request(
     after_id: AfterId,
     limits: &MessageLimits,
 ) -> Result<Request, ClientMessageError> {
+    UintSeed::read_with_fallback(
+        |uint| parse_request_with(uint, message, after_id, limits),
+        |error| match error.kind {
+            MessageErrorKind::InvalidJson => true,
+            MessageErrorKind::Filter(error) => error.may_come_from_integer(),
+            _ => false,
+        },
+    )
+}
+
+fn parse_request_with(
+    uint: UintSeed,
+    message: &str,
+    after_id: AfterId,
+    limits: &MessageLimits,
+) -> Result<Request, ClientMessageError> {
     let state = State::default();
     let mut deserializer = serde_json::Deserializer::from_str(message);
     let result = deserializer
         .deserialize_seq(RequestVisitor {
             after_id,
             limits,
+            uint,
             state: &state,
         })
         .and_then(|parsed| deserializer.end().map(|()| parsed));
@@ -280,6 +297,7 @@ impl State {
 struct RequestVisitor<'a> {
     after_id: AfterId,
     limits: &'a MessageLimits,
+    uint: UintSeed,
     state: &'a State,
 }
 
@@ -312,6 +330,7 @@ impl<'de> Visitor<'de> for RequestVisitor<'_> {
         while let Some(filter) = seq.next_element_seed(FilterSeed {
             limits: &self.limits.filter,
             max_total_values: self.limits.max_total_values,
+            uint: self.uint,
             state: &self.state.filter,
         })? {
             if filters.len() >= max {

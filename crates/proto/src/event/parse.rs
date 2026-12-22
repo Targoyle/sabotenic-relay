@@ -89,16 +89,25 @@ impl Event {
 
     pub fn from_json_str(json: &str, limits: &EventLimits) -> Result<Self, EventError> {
         check_size(json.len(), limits)?;
-
-        let state = State::default();
-        let mut deserializer = serde_json::Deserializer::from_str(json);
-        deserializer
-            .deserialize_map(EventVisitor {
-                limits,
-                state: &state,
-            })
-            .and_then(|event| deserializer.end().map(|()| event))
-            .map_err(|error| state.classify(&error))
+        UintSeed::read_with_fallback(
+            |uint| {
+                let state = State::default();
+                let mut deserializer = serde_json::Deserializer::from_str(json);
+                deserializer
+                    .deserialize_map(EventVisitor {
+                        limits,
+                        uint,
+                        state: &state,
+                    })
+                    .and_then(|event| deserializer.end().map(|()| event))
+                    .map_err(|error| state.classify(&error))
+            },
+            |error| {
+                use EventError::{InvalidField, InvalidJson};
+                use EventField::{CreatedAt, Kind};
+                matches!(error, InvalidJson | InvalidField(CreatedAt | Kind))
+            },
+        )
     }
 }
 
@@ -194,6 +203,7 @@ impl Visitor<'_> for KeySeed {
 
 struct EventVisitor<'a> {
     limits: &'a EventLimits,
+    uint: UintSeed,
     state: &'a State,
 }
 
@@ -236,8 +246,8 @@ impl<'de> Visitor<'de> for EventVisitor<'_> {
             match field {
                 EventField::Id => id = Some(map.next_value_seed(HexSeed)?),
                 EventField::Pubkey => pubkey = Some(map.next_value_seed(HexSeed)?),
-                EventField::CreatedAt => created_at = Some(map.next_value_seed(UintSeed)?),
-                EventField::Kind => kind = Some(map.next_value_seed(KindSeed)?),
+                EventField::CreatedAt => created_at = Some(map.next_value_seed(self.uint)?),
+                EventField::Kind => kind = Some(map.next_value_seed(KindSeed(self.uint))?),
                 EventField::Tags => {
                     tags = Some(map.next_value_seed(TagsSeed {
                         limits: self.limits,

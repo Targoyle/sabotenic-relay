@@ -1,30 +1,15 @@
-const DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-const INVALID: u8 = 0xff;
-
-const VALUES: [u8; 256] = {
-    let mut table = [INVALID; 256];
-    let mut i = 0;
-    while i < 16 {
-        table[DIGITS[i] as usize] = i as u8;
-        i += 1;
-    }
-    table
-};
-
 pub fn decode<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
     let (pairs, rest) = text.as_chunks::<2>();
-    if pairs.len() != N || !rest.is_empty() {
+    let pairs: &[[u8; 2]; N] = pairs.try_into().ok()?;
+    if !rest.is_empty() {
         return None;
     }
+    let all_digits = text.iter().fold(true, |all, byte| all & is_digit(*byte));
     let mut out = [0; N];
-    let mut seen = 0;
-    for (byte, [high, low]) in out.iter_mut().zip(pairs) {
-        let (high, low) = (VALUES[usize::from(*high)], VALUES[usize::from(*low)]);
-        seen |= high | low;
-        *byte = (high << 4) | (low & 0x0f);
+    for (byte, pair) in out.iter_mut().zip(pairs) {
+        *byte = value_of_digits(*pair);
     }
-    (seen != INVALID).then_some(out)
+    all_digits.then_some(out)
 }
 
 pub fn write(bytes: &[u8], out: &mut Vec<u8>) {
@@ -33,19 +18,31 @@ pub fn write(bytes: &[u8], out: &mut Vec<u8>) {
     let (_, digits) = out.split_at_mut(start);
     let (pairs, _) = digits.as_chunks_mut::<2>();
     for (pair, byte) in pairs.iter_mut().zip(bytes) {
-        *pair = [
-            DIGITS[usize::from(byte >> 4)],
-            DIGITS[usize::from(byte & 0x0f)],
-        ];
+        *pair = digits_of(*byte);
     }
 }
 
 pub fn encode(bytes: &[u8]) -> String {
     bytes
         .iter()
-        .flat_map(|byte| [byte >> 4, byte & 0x0f])
-        .map(|digit| char::from(DIGITS[usize::from(digit)]))
+        .flat_map(|byte| digits_of(*byte))
+        .map(char::from)
         .collect()
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte.is_ascii_digit() | (b'a'..=b'f').contains(&byte)
+}
+
+fn value_of_digits(pair: [u8; 2]) -> u8 {
+    let pair = u16::from_be_bytes(pair);
+    let is_letter = (pair >> 6) & 0x0101;
+    let [high, low] = ((pair & 0x0f0f) + 9 * is_letter).to_be_bytes();
+    high << 4 | low
+}
+
+fn digits_of(byte: u8) -> [u8; 2] {
+    [byte >> 4, byte & 0x0f].map(|value| value + if value < 10 { b'0' } else { b'a' - 10 })
 }
 
 #[cfg(test)]
@@ -78,6 +75,11 @@ mod tests {
             let ok = matches!(byte, b'0'..=b'9' | b'a'..=b'f');
             assert_eq!(decode::<1>(&[byte, b'0']).is_some(), ok, "{byte:#x}");
             assert_eq!(decode::<1>(&[b'0', byte]).is_some(), ok, "{byte:#x}");
+            for at in 0..64 {
+                let mut text = [b'0'; 64];
+                text[at] = byte;
+                assert_eq!(decode::<32>(&text).is_some(), ok, "{byte:#x} {at}");
+            }
         }
     }
 }

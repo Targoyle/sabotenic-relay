@@ -62,6 +62,24 @@ fn json(event: &Event) -> Vec<u8> {
     out
 }
 
+fn bench_hex(c: &mut Criterion) {
+    let text = hex_id(1);
+    let bytes = SigningKey::from_seed(1).pubkey();
+    let mut buffer = Vec::new();
+    let mut group = c.benchmark_group("hex");
+    group.bench_function("decode_32", |b| {
+        b.iter(|| hex::decode::<32>(black_box(text.as_bytes())).unwrap());
+    });
+    group.bench_function("write_32", |b| {
+        b.iter(|| {
+            buffer.clear();
+            hex::write(black_box(&bytes), &mut buffer);
+            black_box(buffer.len())
+        });
+    });
+    group.finish();
+}
+
 fn bench_event(c: &mut Criterion) {
     let limits = EventLimits::default();
     for (name, event) in events() {
@@ -354,6 +372,7 @@ fn bench_message(c: &mut Criterion) {
 
 criterion_group!(
     benches,
+    bench_hex,
     bench_event,
     bench_filter,
     bench_heavy_matches,
