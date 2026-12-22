@@ -15,6 +15,7 @@ from ..loadgen import __main__ as command_line
 from ..loadgen import run as run_module
 from ..loadgen.events import Prepared, Spec, prepare
 from ..loadgen.processes import with_own_messages
+from ..loadgen.queries import DEFAULT_WEIGHTS
 from ..loadgen.run import build_report, run
 from ..loadgen.stats import percentile, summarize_ms
 from ..loadgen.worker import (
@@ -333,10 +334,9 @@ async def _copy(reader, writer):
     writer.close()
 
 
-@NEEDS_UNIX_SOCKETS
-@pytest.mark.parametrize("processes", [1, 3])
-async def test_small_run_over_a_unix_socket(relay, processes):
-    port = int(relay.rsplit(":", 1)[1])
+@contextlib.asynccontextmanager
+async def _unix_socket_in_front_of(url):
+    port = int(url.rsplit(":", 1)[1])
 
     async def forward(reader, writer):
         relay_reader, relay_writer = await asyncio.open_connection("127.0.0.1", port)
@@ -345,7 +345,60 @@ async def test_small_run_over_a_unix_socket(relay, processes):
     with tempfile.TemporaryDirectory() as directory:
         path = str(Path(directory) / "relay.sock")
         async with await asyncio.start_unix_server(forward, path):
-            config = _small("ws://localhost/", unix_socket=path, processes=processes)
-            report = await run(config)
+            yield path
+
+
+def _fill_config(url, dataset, **overrides):
+    values = {"fill": True, "events": 200, "authors": 4, "tags": 4, "sign_processes": 1}
+    return Config(url=url, dataset=str(dataset), **{**values, **overrides})
+
+
+def _query_config(url, dataset, **overrides):
+    values = {
+        "queries": DEFAULT_WEIGHTS,
+        "query_connections": 3,
+        "query_rate": 0,
+        "query_count": 30,
+    }
+    return Config(url=url, dataset=str(dataset), **{**values, **overrides})
+
+
+@NEEDS_UNIX_SOCKETS
+@pytest.mark.parametrize("processes", [1, 3])
+async def test_small_run_over_a_unix_socket(relay, processes):
+    async with _unix_socket_in_front_of(relay) as path:
+        config = _small("ws://localhost/", unix_socket=path, processes=processes)
+        report = await run(config)
     assert report["errors"]["total"] == 0, report["errors"]
     assert report["deliveries"]["received"] == report["deliveries"]["expected"] > 0
+
+
+@NEEDS_UNIX_SOCKETS
+@pytest.mark.parametrize("processes", [1, 3])
+async def test_fill_and_queries_over_a_unix_socket(relay, processes, tmp_path):
+    dataset = tmp_path / "dataset.json"
+    async with _unix_socket_in_front_of(relay) as path:
+        options = {"unix_socket": path, "processes": processes}
+        filled = await run(_fill_config("ws://localhost/", dataset, publishers=3, **options))
+        report = await run(_query_config("ws://localhost/", dataset, **options))
+    assert filled["errors"]["total"] == 0, filled["errors"]
+    assert report["errors"]["total"] == 0, report["errors"]
+    assert report["queries"]["eose"] == 30
+
+
+async def test_fill_and_queries_use_the_unix_socket_path(relay, monkeypatch, tmp_path):
+    loop = asyncio.get_running_loop()
+    port = int(relay.rsplit(":", 1)[1])
+    paths = []
+
+    async def connect_over_tcp(factory, path=None):
+        paths.append(path)
+        return await loop.create_connection(factory, "127.0.0.1", port)
+
+    monkeypatch.setattr(asyncio, "open_unix_connection", connect_over_tcp, raising=False)
+    monkeypatch.setattr(loop, "create_unix_connection", connect_over_tcp, raising=False)
+    dataset = tmp_path / "dataset.json"
+    await run(_fill_config("ws://relay.invalid/", dataset, unix_socket="fill.sock"))
+    report = await run(_query_config("ws://relay.invalid/", dataset, unix_socket="query.sock"))
+    assert report["errors"]["total"] == 0, report["errors"]
+    assert paths == ["fill.sock"] * 2 + ["query.sock"] * 3
