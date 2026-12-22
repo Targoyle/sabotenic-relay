@@ -225,6 +225,7 @@ fn store_options(config: &Config) -> StoreOptions {
 fn writer_options(config: &Config) -> WriterOptions {
     WriterOptions {
         budget: config.storage.write_budget,
+        commit_interval: Duration::from_millis(config.storage.commit_interval_ms),
         clean_up_interval: Duration::from_secs(config.storage.expiration_sweep_secs),
         commits_may_be_unsynced: config.storage.durability != Durability::Full,
     }
