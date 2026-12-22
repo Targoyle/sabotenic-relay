@@ -1,14 +1,20 @@
 import pytest
 
+from ..nostr.client import is_for
 from ..nostr.event import make_event
 from .helpers import (
     ids,
     open_relay,
     publish_accepted,
+    publish_in_batches,
     query_once,
     recent_past_timestamp,
     unique_text,
 )
+
+STORED_BEFORE_QUERY = 1000
+QUERY_LIMIT = 500
+BULK_CONTENT = "x" * 4000
 
 
 def _note(key, offset=0, kind=1, tags=(), content=""):
@@ -263,3 +269,33 @@ async def test_limit_zero_returns_no_stored_events(relay_url, key):
         new = _note(key, 1)
         await publish_accepted(client, new)
         assert await client.next_event("live") == new
+
+
+async def _next_of_query(client, subscription_id):
+    return await client.recv(lambda m: is_for(m, subscription_id, "EVENT", "EOSE", "CLOSED"))
+
+
+@pytest.mark.nip("01", level="SHOULD")
+async def test_events_arriving_during_query_follow_eose(relay_url, key):
+    base = recent_past_timestamp()
+    stored = [
+        make_event(key, created_at=base + 1 + number, content=f"{number} {BULK_CONTENT}")
+        for number in range(STORED_BEFORE_QUERY)
+    ]
+    late = [_note(key, offset=number - 10) for number in range(5)]
+    async with await open_relay(relay_url) as publisher, await open_relay(relay_url) as reader:
+        await publish_in_batches(publisher, stored)
+        await reader.send(["REQ", "s", {"authors": [key.pubkey], "limit": QUERY_LIMIT}])
+        message = await _next_of_query(reader, "s")
+        await publish_in_batches(publisher, late)
+        before_eose = []
+        while message[0] == "EVENT":
+            before_eose.append(message[2]["id"])
+            message = await _next_of_query(reader, "s")
+        assert message[0] == "EOSE", message
+        mixed = set(before_eose) & set(ids(late))
+        assert not mixed, f"問い合わせの最中に届いたイベントが EOSE の前に混ざった: {len(mixed)} 件"
+        assert len(before_eose) <= QUERY_LIMIT
+        waiting = set(ids(late))
+        while waiting:
+            waiting.discard((await reader.next_event("s"))["id"])

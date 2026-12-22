@@ -74,6 +74,12 @@ async def _yield_to_writer_tasks() -> None:
     await asyncio.sleep(0)
 
 
+def _id_matches(event: dict[str, Any]) -> bool:
+    return any(
+        compute_id(event, escape_other_controls=escaped) == event["id"] for escaped in (False, True)
+    )
+
+
 def _without_extra_fields(event: dict[str, Any]) -> dict[str, Any]:
     return {name: event[name] for name in FIELDS}
 
@@ -157,7 +163,7 @@ class RefRelay:
                 connection.send("NOTICE", f"invalid: {error}")
             return
         event = _without_extra_fields(raw)
-        if compute_id(event) != event["id"]:
+        if not _id_matches(event):
             connection.send("OK", event["id"], False, "invalid: id does not match the event")
             return
         if not verify_signature_over_id(event):

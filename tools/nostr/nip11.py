@@ -7,6 +7,7 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 MIME = "application/nostr+json"
+ORIGIN_OF_BROWSER_CLIENT = "https://client.example"
 
 
 @dataclass
@@ -34,7 +35,8 @@ def http_get(url: str, headers: dict[str, str], timeout: float = 5.0) -> HttpRes
 
 
 def request_relay_info(relay_url: str, timeout: float = 5.0) -> HttpResponse:
-    return http_get(http_url(relay_url), {"Accept": MIME}, timeout)
+    headers = {"Accept": MIME, "Origin": ORIGIN_OF_BROWSER_CLIENT}
+    return http_get(http_url(relay_url), headers, timeout)
 
 
 def fetch_relay_info(relay_url: str, timeout: float = 5.0) -> dict[str, Any]:

@@ -6,6 +6,12 @@ from ..nostr.event import HEX64
 from ..nostr.nip11 import MIME, fetch_relay_info, request_relay_info
 from .helpers import assert_connection_usable, open_relay
 
+CORS_HEADERS = (
+    "Access-Control-Allow-Origin",
+    "Access-Control-Allow-Headers",
+    "Access-Control-Allow-Methods",
+)
+
 
 @pytest.mark.nip("11", level="SHOULD")
 def test_information_document(relay_url):
@@ -15,11 +21,15 @@ def test_information_document(relay_url):
 
 
 @pytest.mark.nip("11", level="MUST")
-def test_cors_headers(relay_url):
+def test_cors_headers_are_present(relay_url):
     headers = request_relay_info(relay_url).headers
-    assert headers["Access-Control-Allow-Origin"] == "*"
-    assert headers["Access-Control-Allow-Headers"]
-    assert headers["Access-Control-Allow-Methods"]
+    assert [name for name in CORS_HEADERS if name not in headers] == []
+
+
+@pytest.mark.nip("11")
+@pytest.mark.unspecified
+def test_cors_allows_any_origin(relay_url):
+    assert request_relay_info(relay_url).headers["Access-Control-Allow-Origin"] == "*"
 
 
 @pytest.mark.nip("11")

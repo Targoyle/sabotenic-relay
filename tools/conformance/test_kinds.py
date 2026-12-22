@@ -21,7 +21,7 @@ def _tags(kind):
     return [["d", "slot"]] if kind in ADDRESSABLE else []
 
 
-def _version(key, kind, offset, **extra):
+def _version(key, kind, offset):
     return make_event(
         key,
         kind=kind,
@@ -42,25 +42,38 @@ async def test_regular_events_are_all_stored(relay_url, key, kind):
     assert set(ids(got)) == {first["id"], second["id"]}
 
 
-@pytest.mark.nip("01", level="MUST")
-@pytest.mark.parametrize("kind", REPLACEABLE + ADDRESSABLE)
-async def test_newer_version_replaces_older(relay_url, key, kind):
+async def _versions_after_publishing(client, key, kind, newer_first):
     old = _version(key, kind, 0)
     new = _version(key, kind, 10)
+    first, second = (new, old) if newer_first else (old, new)
+    await publish_accepted(client, first)
+    await client.publish(second)
+    return new, await query_once(client, {"authors": [key.pubkey], "kinds": [kind]})
+
+
+@pytest.mark.nip("01", level="MUST")
+@pytest.mark.parametrize("kind", REPLACEABLE + ADDRESSABLE)
+async def test_newer_version_is_stored(relay_url, key, kind):
     async with await open_relay(relay_url) as client:
-        await publish_accepted(client, old, new)
-        assert await query_once(client, {"authors": [key.pubkey], "kinds": [kind]}) == [new]
+        new, got = await _versions_after_publishing(client, key, kind, newer_first=False)
+    assert new in got
 
 
 @pytest.mark.nip("01", level="MUST")
 @pytest.mark.parametrize("kind", [0, 10000, 30000])
-async def test_older_version_does_not_replace_newer(relay_url, key, kind):
-    old = _version(key, kind, 0)
-    new = _version(key, kind, 10)
+async def test_older_version_does_not_displace_newer(relay_url, key, kind):
     async with await open_relay(relay_url) as client:
-        await publish_accepted(client, new)
-        await client.publish(old)
-        assert await query_once(client, {"authors": [key.pubkey], "kinds": [kind]}) == [new]
+        new, got = await _versions_after_publishing(client, key, kind, newer_first=True)
+    assert new in got
+
+
+@pytest.mark.nip("01", level="SHOULD")
+@pytest.mark.parametrize("newer_first", [False, True], ids=["newer-last", "newer-first"])
+@pytest.mark.parametrize("kind", REPLACEABLE + ADDRESSABLE)
+async def test_only_newest_version_is_returned(relay_url, key, kind, newer_first):
+    async with await open_relay(relay_url) as client:
+        new, got = await _versions_after_publishing(client, key, kind, newer_first)
+    assert got == [new]
 
 
 @pytest.mark.nip("01", level="SHOULD")
@@ -112,7 +125,7 @@ async def test_addressable_is_per_d_value(relay_url, key):
     async with await open_relay(relay_url) as client:
         await publish_accepted(client, first_a, second_a, b, upper_a, other_kind)
         got = await query_once(client, {"authors": [key.pubkey]})
-    assert set(ids(got)) == set(ids([second_a, b, upper_a, other_kind]))
+    assert set(ids(got)) >= set(ids([second_a, b, upper_a, other_kind]))
 
 
 @pytest.mark.nip("01")

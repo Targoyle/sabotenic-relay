@@ -31,6 +31,8 @@ uv run ruff format --check tools
 
 イベント（`event.py`）は、JSON をそのまま読み書きできる `dict` で扱う。
 直列化でエスケープするのは、NIP-01 が挙げる 7 文字だけで、ほかの制御文字はそのまま入れる。
+`serialize` と `compute_id` に `escape_other_controls=True` を渡すと、残りの制御文字（U+0000 から U+001F）を `\u00xx` と書く形になる。
+`sign_with_id` は指定の ID に署名するので、別の形で計算した ID を持つイベントを作れる。
 `sign_fields_unchecked` は中身を検査しないので、わざと壊したイベントも作れる。
 `verify_signature_over_id` は `id` への署名だけを調べ、`id` が中身と合うかは調べない。
 `Key.from_label` は、文字列のハッシュから、何度でも同じになるテスト用の鍵を作る。
@@ -41,6 +43,7 @@ uv run ruff format --check tools
 環境変数のプロキシは使わない。
 
 `nip11.py` の `http_get` は、4xx と 5xx も例外にせず応答として返す。
+NIP-11 の要求には、ブラウザーと同じように `Origin` ヘッダーを付ける。
 `net.py` の `is_loopback_url` は、名前解決をせず、URL の文字列だけで判断する。
 
 ## 参照用のリレー
@@ -65,16 +68,25 @@ uv run python -m tools.refrelay --port 0
 - 読まない接続に送るものが 100,000 件たまったら、その接続を切る。
 - `Store` には、形と ID と署名を確認したイベントだけを渡す。
 
-本文から決まらない点は、次のようにしている。
+接続の入り口を 1 つにすることは、本文の MUST である。
+本文から決まらないのは、入り口をどのパスにするか、断り方、`?` 以降の扱いである。
+参照用のリレーは `/` だけで受け、ほかのパスは 404 で断り、`?` 以降は無視する。
 
-- 古いバージョンが届いたら、`OK` の true と `duplicate:` を返して捨てる。
+本文から決まらない点は、次のようにしている。
+本体のリレーが合わせる必要があるのは、検査が調べるものだけである。
+
+- ID は、本文どおりの形か、残りの制御文字を `\u00xx` と書いた形の、どちらかで計算した値が一致すれば受け付ける（`docs/architecture.md` の「ID の計算の形」）。U+007F はどちらの形でもそのまま入れるので、`\u007f` と書いて計算した ID は断る。
+- 確認の順序は、形、ID、署名、期限、削除、保存しない kind、重複、置き換えである。設計は署名の検証より先に重複を調べるので、署名だけが壊れた再送への答えは、本体と違ってよい。
+- 空のタグ `[]` は受け付ける。本文の「タグは 1 つ以上の文字列の配列」という定義には合わない。
+- 本文が範囲を決めていない kind（45 から 999、40000 以上）は、通常の kind として保存する。
+- 古いバージョンが届いたら、`OK` の true と `duplicate:` を返して捨てる。本文の true は受け付けたことを表すので、本体はこれに合わせなくてよい。検査はこの `OK` の値を見ない。
 - 消したイベントの再送は、`OK` の false と `blocked:` で断る。
 - NIP-01 に無い項目は残さない。
-- 型の違うフィルター、知らない項目、64 文字を超える購読 ID は、`CLOSED` で断る。
+- 型の違うフィルター、知らない条件、64 文字の小文字の 16 進数でない `ids`、`authors`、`#e`、`#p` の値は、`CLOSED` で断る。
+- 空か 64 文字を超える購読 ID は、`CLOSED` で断る。
 - 断った `REQ` と同じ ID の前の購読は終わらせる。
 - 読めないメッセージ（JSON でないもの、`NaN` を含むもの、バイナリなど）には `NOTICE` を返し、接続は閉じない。
 - 1 MiB を超えるメッセージを受けたら、接続を閉じる。
-- パスが `/` でない接続は断る。
 - 数として読めない `expiration` は、無いものとする。
 
 ## 適合性の検査
@@ -115,6 +127,9 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 - `created_at` が現在から 1000 秒ほど前のイベントを受け付ける。
 - kind を制限しない。
 - 2,000 文字のタグの値を受け付ける。
+- 件数を概算しない（`COUNT` の応答に `approximate` を付けない）。
+- 4,000 文字の `content` を持つイベントを、1,000 件続けて受け付ける。
+- 500 件の問い合わせの結果を、読むのが遅れた接続にも送り切る。
 
 ### 根拠と強さ
 
@@ -138,14 +153,18 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | --- | --- | --- | --- |
 | `test_valid_event_gets_ok` | 01 | MUST | `EVENT` には `OK` を返す。受け付けたら 3 番目は true。4 番目は必ず付ける。 |
 | `test_stored_event_is_returned_unchanged` | 01 | SHOULD | `REQ` には一致するイベントを返す。7 項目は投稿した値のまま。 |
-| `test_id_with_escaped_and_verbatim_characters` | 01 | MUST | ID の直列化の規則。決められた 7 文字はエスケープし、ほかはそのまま入れる。 |
+| `test_id_with_escaped_and_verbatim_characters` | 01 | MUST | ID の直列化の規則。決められた 7 文字はエスケープし、ほかはそのまま入れる。本文の規則は `content` を名指ししているので、タグへの適用は解釈。 |
 | `test_id_with_control_characters_is_verbatim` | 01 | MUST | 7 文字のほかは、制御文字もそのまま直列化に入れる。一般の JSON ライブラリは `\u0001` と書くので、直列化を自前で持たないと ID が合わない。 |
-| `test_kind_range_is_accepted` | 01 | 定義 | kind は 0 から 65535。 |
+| `test_id_with_control_characters_escaped_is_accepted` | 01 | 決まらない | 残りの制御文字を `\u00xx` と書いて計算した ID も受け付ける。本文の形ではないが、ほかの実装と相互運用するためのこのリレーの判断（`docs/interop.md`）。 |
+| `test_id_with_delete_character_escaped_is_rejected` | 01 | 決まらない | U+007F を `\u007f` と書いて計算した ID は、どちらの形にも合わないので断る。 |
+| `test_kind_range_is_accepted` | 01 | 定義 | kind は 0 から 65535。40000 と 65535 を受け付ける義務までは書かれていないので、この 2 つは「決まらない」。 |
 | `test_forged_event_is_rejected` | 01 | 定義 | ID は直列化の SHA-256、`sig` は `pubkey` の BIP-340 署名。合わないものは受け付けず保存しない。断るときの理由文の形は MUST。 |
 | `test_forged_event_reason_is_invalid` | 01 | 決まらない | 接頭辞の一覧と例にある `invalid:` を使う。どの接頭辞かは決まっていない。 |
 | `test_duplicate_event` | 01 | 決まらない | 保存済みのイベントに true と `duplicate:` を返すのは、本文の例にあるだけである。 |
-| `test_uppercase_hex_is_rejected` | 01 | 決まらない | ID、公開鍵、署名は小文字の 16 進数と定義される。大文字を断ることまでは書かれていない。 |
-| `test_malformed_event_is_refused` | 01 | 決まらない | 項目や型が違うイベントは受け付けない。`OK` の false と `NOTICE` のどちらで答えるかは決まっていない。 |
+| `test_stored_id_with_other_content_gets_ok_false` | 01 | 決まらない | 保存済みの ID を名乗る別の内容を、重複として受け付けない（`docs/architecture.md` の「イベントを受け取る流れ」）。本文は判定の順序を決めていない。 |
+| `test_uppercase_hex_is_rejected` | 01 | 決まらない | ID、公開鍵、署名は小文字の 16 進数と定義されるが、大文字を断ることまでは書かれていない。`pubkey` と `sig` の場合は `id` が読めるので `OK` の false。`id` が大文字の場合は `NOTICE` でもよい。 |
+| `test_broken_event_with_readable_id_gets_ok_false` | 01 | MUST | `EVENT` には `OK` を返す。`id` が 64 文字の小文字の 16 進数として読めれば、項目の欠けや型の誤りがあっても `OK` の false で断る。`NOTICE` は通さない。 |
+| `test_broken_event_without_readable_id_is_refused` | 01 | 決まらない | `id` が無いか読めないイベントは、`OK` の false か `NOTICE` で断る。 |
 | `test_extra_fields_are_dropped` | 01 | 決まらない | NIP-01 に無い項目は、受け付けたうえで残さない（`docs/architecture.md` の「保存」）。 |
 | `test_empty_tag_array_gets_a_reply` | 01 | MUST | `EVENT` には `OK` を返す。空のタグを受け付けるかは問わない。 |
 | `test_rejected_event_is_not_delivered` | 01 | 定義 | 受け付けなかったイベントは、保存も配信もしない。 |
@@ -155,11 +174,12 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
 | `test_regular_events_are_all_stored` | 01 | 定義 | 通常の kind は、すべて保存されると期待される。 |
-| `test_newer_version_replaces_older` | 01 | MUST | 置き換えできる kind とアドレスで指す kind は、最新の 1 件を保存する（MUST）。問い合わせには最新だけを返す（SHOULD）。 |
-| `test_older_version_does_not_replace_newer` | 01 | MUST | あとから届いた古いバージョンは、最新を置き換えない。 |
+| `test_newer_version_is_stored` | 01 | MUST | 置き換えできる kind とアドレスで指す kind は、最新の 1 件を保存する。問い合わせの結果に最新が含まれることを調べる。 |
+| `test_older_version_does_not_displace_newer` | 01 | MUST | あとから古いバージョンが届いても、最新を保存し続ける。 |
+| `test_only_newest_version_is_returned` | 01 | SHOULD | 問い合わせには最新の 1 件だけを返す。届く順序の両方を調べる。 |
 | `test_same_timestamp_keeps_lowest_id` | 01 | SHOULD | `created_at` が同じなら ID の小さいほうを残す。本文は置き換えできる kind について書くので、アドレスで指す kind の分は「決まらない」。 |
 | `test_replaceable_is_per_pubkey_and_kind` | 01 | MUST | 置き換えできる kind の組は、公開鍵と kind。 |
-| `test_addressable_is_per_d_value` | 01 | MUST | アドレスで指す kind の組は、kind、公開鍵、`d` タグの値。 |
+| `test_addressable_is_per_d_value` | 01 | MUST | アドレスで指す kind の組は、kind、公開鍵、`d` タグの値。組ごとの最新が含まれることを調べ、古いバージョンが返らないことは調べない。 |
 | `test_missing_d_tag_is_empty_value` | 01 | 決まらない | `d` タグが無いもの、値が無いものは、値が空のものと同じ組にする。 |
 | `test_only_first_d_tag_counts` | 01 | 決まらない | `d` タグが複数あるときは、最初の値を使う。 |
 | `test_old_version_is_not_returned_by_id` | 01 | 決まらない | 本文は古いバージョンを残してもよい（MAY）とする。捨てるのは `docs/architecture.md` の「保存」の規則。 |
@@ -191,6 +211,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_limit_applies_to_each_filter` | 01 | 定義 | `limit` はフィルターの属性なので、フィルターごとに数える。 |
 | `test_order_without_limit` | 01 | 決まらない | 本文が順序を決めているのは `limit` があるとき。無いときも新しい順にする。 |
 | `test_limit_zero_returns_no_stored_events` | 01 | MUST | `limit: 0` は保存済みを返さず（MUST NOT）、`EOSE` を送り、購読を続ける（MUST）。 |
+| `test_events_arriving_during_query_follow_eose` | 01 | SHOULD | `EOSE` は保存済みの終わりと新しく届いたものの始まり（定義）。読むのを止めて問い合わせを長引かせ、その間に保存済みより古い `created_at` のイベントを投稿する。`limit` 付きの結果（新しい順、SHOULD）に混ざらず、`EOSE` のあとに届くこと（SHOULD）を調べる。問い合わせが先に終わる実装では、混ざりは見つからない。 |
 
 ### `tools/conformance/test_live.py`
 
@@ -214,16 +235,17 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | --- | --- | --- | --- |
 | `test_connection_survives_garbage` | 01 | 決まらない | 読めない入力のあとも、同じ接続で問い合わせと投稿ができる。 |
 | `test_garbage_gets_notice` | 01 | 決まらない | 読めない入力に `NOTICE` で答える。本文は `NOTICE` の使い方を決めていない。 |
-| `test_lone_surrogate_content_is_not_accepted` | 01 | 決まらない | 対になっていないサロゲートは UTF-8 にできないので、受け付けない。 |
+| `test_lone_surrogate_content_is_not_accepted` | 01 | 決まらない | 対になっていないサロゲートは UTF-8 にできないので、受け付けない。`id` は読めるので、`OK` の false で答える。 |
 | `test_valid_subscription_ids` | 01 | 定義 | 購読 ID は、空でない 64 文字までの任意の文字列。 |
-| `test_invalid_subscription_id_is_refused` | 01 | 決まらない | 空や長すぎる購読 ID を断ることと、断り方は決まっていない。NIP-11 の `max_subid_length` があれば、それを超える長さで調べる。 |
+| `test_invalid_subscription_id_gets_eose_or_closed` | 01、45 | MUST | `REQ` や `COUNT` を断るときは `CLOSED` を返す。空や長すぎる購読 ID を断るかは問わないが、`NOTICE` は通さない。 |
+| `test_invalid_subscription_id_is_refused` | 01 | 決まらない | 空や長すぎる購読 ID の `REQ` は `CLOSED` で断る。断るかどうかは本文から決まらない。NIP-11 の `max_subid_length` があれば、それを超える長さで調べる。 |
 | `test_bad_filter_gets_eose_or_closed` | 01、45 | MUST | `REQ` や `COUNT` を断るときは `CLOSED` を返す。型の違うフィルターを断るかは問わない。 |
-| `test_bad_filter_is_refused` | 01 | 決まらない | 型や範囲の違うフィルターは `CLOSED` で断り、購読を作らない。 |
+| `test_bad_filter_is_refused` | 01 | 決まらない | 型や範囲の違うフィルターと、64 文字の小文字の 16 進数でない `ids`、`authors`、`#e`、`#p` の値は、`CLOSED` で断り、購読を作らない。 |
 | `test_refused_req_ends_previous_subscription` | 01 | 決まらない | 断った `REQ` と同じ ID の前の購読は終わる。`CLOSED` を受けた側は閉じたと扱うため。 |
-| `test_unknown_filter_element` | 01 | 決まらない | 知らない項目があるフィルターには `CLOSED` か `EOSE` で答える。本文の例は `CLOSED`。 |
-| `test_uppercase_hex_in_filter_does_not_match` | 01 | 決まらない | フィルターの値は小文字と定められる。大文字の値を、小文字と同じには扱わない。 |
+| `test_unknown_filter_element_is_refused` | 01 | 決まらない | 知らない条件（未知の項目、`search`、2 文字以上のタグ名）を含むフィルターは `CLOSED` で断る（`docs/architecture.md` の「問い合わせの流れ」）。 |
+| `test_uppercase_hex_in_filter_is_refused` | 01 | 決まらない | フィルターの値は小文字の 16 進数と定められる。大文字の値は `CLOSED` で断る（`docs/architecture.md` の「問い合わせの流れ」）。 |
 | `test_oversized_message_does_not_stop_relay` | 01 | 決まらない | 大きすぎるメッセージは、断るか接続を閉じる。そのあとも新しい接続は使える。 |
-| `test_other_path_is_not_accepted` | 01 | MUST | パスで動きが変わらないリレーは、1 つの入り口だけで接続を受ける。 |
+| `test_other_path_is_not_accepted` | 01 | MUST | パスで動きが変わらないリレーは、1 つの入り口だけで接続を受ける。どのパスを入り口にするかと、断り方は問わない。 |
 
 ### `tools/conformance/test_nip09.py`
 
@@ -232,9 +254,9 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_deletion_by_author_removes_events` | 09 | SHOULD | 依頼と同じ公開鍵の、指されたイベントを消すか、公開をやめる。 |
 | `test_deletion_by_other_author_is_ignored` | 09 | SHOULD | 消すのは、依頼と同じ公開鍵のイベントだけ。 |
 | `test_deletion_request_is_stored_and_delivered` | 09 | SHOULD | 削除の依頼そのものは公開し続ける。 |
-| `test_deleted_event_is_not_published_again` | 09 | SHOULD | 消したイベントがもう一度届いても公開しない。 |
+| `test_deleted_event_is_not_published_again` | 09 | SHOULD | 消したイベントがもう一度届いても公開しない。再送についての明文は無く、「公開をやめる」から導いた読み。 |
 | `test_deleted_event_gets_ok_false` | 09 | 決まらない | 消したイベントの再送を `OK` の false で断る（`docs/architecture.md` の「保存」）。 |
-| `test_event_referenced_before_arrival_is_not_published` | 09 | SHOULD | 依頼より後に届いた、指されたイベントも公開しない。 |
+| `test_event_referenced_before_arrival_is_not_published` | 09 | SHOULD | 依頼より後に届いた、指されたイベントも公開しない。依頼が先に届く場合の明文は無く、導いた読み。 |
 | `test_deletion_by_other_before_arrival_does_not_block` | 09 | SHOULD | ほかの公開鍵の依頼は、あとから届くイベントに効かない。 |
 | `test_deletion_of_deletion_has_no_effect` | 09 | 定義 | 削除の依頼を削除の依頼で指しても、効果は無い。 |
 | `test_a_tag_removes_addressable` | 09 | SHOULD | `a` タグは、依頼の `created_at` までのすべてのバージョンを指す。 |
@@ -250,7 +272,8 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
 | `test_information_document` | 11 | SHOULD | `Accept: application/nostr+json` の GET に、JSON の文書を返す。 |
-| `test_cors_headers` | 11 | MUST | `Access-Control-Allow-Origin`、`-Headers`、`-Methods` を送る。 |
+| `test_cors_headers_are_present` | 11 | MUST | `Access-Control-Allow-Origin`、`-Headers`、`-Methods` を送る。値は問わない。 |
+| `test_cors_allows_any_origin` | 11 | 決まらない | `Access-Control-Allow-Origin` を `*` にする。本文は値を決めていない。 |
 | `test_content_type` | 11 | 決まらない | 応答の `Content-Type` を `application/nostr+json` にする。 |
 | `test_field_types` | 11 | 定義 | どの項目も省ける。あるものは決められた型にする。`self` は 32 バイトの 16 進数（MUST）、`software` は URL（MUST）。 |
 | `test_supported_nips` | 11 | 決まらない | 段階 2 の NIP を公表する（`docs/architecture.md` の「対応する NIP」）。 |
@@ -263,6 +286,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_already_expired_event_is_dropped` | 40 | SHOULD | 投稿された時点で期限を過ぎているイベントは捨てる。 |
 | `test_future_expiration_is_accepted` | 40 | 定義 | 期限の前のイベントは、ふつうに保存して配る。 |
 | `test_expired_event_is_not_sent` | 40 | SHOULD | 保存したあとに期限を過ぎたイベントは返さない（SHOULD NOT）。 |
+| `test_expired_event_resent_gets_ok_false` | 40 | SHOULD | 期限を過ぎてから再送されたイベントは、期限切れの投稿なので捨てる。保存が残っていても、重複として true を返さない。 |
 | `test_expired_event_is_not_counted` | 40、45 | 決まらない | 期限を過ぎたイベントは `COUNT` に数えない。本文は送らないことだけを定める。 |
 | `test_expired_ephemeral_is_dropped` | 40 | SHOULD | 保存しない kind でも、期限切れの投稿は捨てる。 |
 | `test_ephemeral_with_future_expiration_is_not_stored` | 40 | 定義 | 期限は、保存しない kind の扱いを変えない。 |
@@ -277,7 +301,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_count_with_multiple_filters` | 45 | 定義 | 複数のフィルターは OR で、1 つの件数にまとめる。重なりは 1 回。 |
 | `test_count_with_tag_filter` | 45 | 定義 | フィルターは NIP-01 と同じ。 |
 | `test_count_ignores_limit` | 45 | 決まらない | `limit` は件数に効かせない。 |
-| `test_count_excludes_replaced_and_deleted` | 09、45 | SHOULD | 置き換えや削除で公開をやめたイベントは数えない。 |
+| `test_count_excludes_replaced_and_deleted` | 09、45 | 決まらない | 置き換えや削除で公開をやめたイベントは数えない。NIP-45 は置き換えと削除に触れていない。 |
 | `test_count_does_not_subscribe` | 45 | 決まらない | `COUNT` は購読を作らない。 |
 | `test_bad_count_is_closed` | 45 | 決まらない | 型の違うフィルターの `COUNT` を断る。断るときに `CLOSED` を使うのは MUST。 |
 
@@ -349,6 +373,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --connections 100 --rat
 
 - `test_schnorr.py` の値は、bitcoin/bips の `bip-0340/test-vectors.csv` で、番号も同じ。署名の向きは、秘密鍵が 3 の 0 番だけを調べる。
 - `test_event.py` の ID は、`printf '%s' '<直列化>' | sha256sum` で確認できる。
+- `test_client.py` は、`OK` と `CLOSED` に追加の要素を付けて返す作り物のリレーで、クライアントが読めることを調べる。
 - `test_store.py` は、ID と署名を持たない作り物のイベントで、参照用のリレーの規則だけを調べる。
 - `test_loadgen.py` は、参照用のリレーを起動して、小さい負荷を実際に流す。
 

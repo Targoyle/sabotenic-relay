@@ -1,15 +1,18 @@
 import pytest
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 
+from ..nostr.client import is_for
 from ..nostr.event import make_event, to_json
 from ..nostr.nip11 import fetch_relay_info
 from .helpers import (
     REASON_WITH_PREFIX,
     assert_connection_usable,
+    is_refusal,
     open_relay,
     publish_accepted,
     query_once,
     recent_past_timestamp,
+    reply_to_broken_event,
     unique_text,
 )
 
@@ -68,8 +71,8 @@ async def test_lone_surrogate_content_is_not_accepted(relay_url, key):
     raw = to_json(["EVENT", event]).replace('"SURROGATE"', '"\\ud800"')
     async with await open_relay(relay_url) as client:
         await client.send_raw(raw)
-        reply = await client.recv(lambda m: m[0] in ("OK", "NOTICE"))
-        assert reply[0] == "NOTICE" or reply[2] is False, reply
+        reply = await reply_to_broken_event(client, event["id"])
+        assert is_refusal(reply, event["id"]), reply
         await assert_connection_usable(client)
         assert await query_once(client, {"authors": [key.pubkey]}) == []
 
@@ -95,15 +98,31 @@ def _too_long(relay_url):
     return "x" * (max(64, advertised) + 1)
 
 
+def _invalid_subscription_id(relay_url, length):
+    return "" if length == "empty" else _too_long(relay_url)
+
+
+@pytest.mark.nip("01", "45", level="MUST")
+@pytest.mark.parametrize("verb", ["REQ", "COUNT"])
+@pytest.mark.parametrize("length", ["empty", "too-long"])
+async def test_invalid_subscription_id_gets_eose_or_closed(relay_url, key, verb, length):
+    subscription_id = _invalid_subscription_id(relay_url, length)
+    final = "EOSE" if verb == "REQ" else "COUNT"
+    async with await open_relay(relay_url) as client:
+        await client.send([verb, subscription_id, {"authors": [key.pubkey]}])
+        await client.recv(lambda m: is_for(m, subscription_id, final, "CLOSED"))
+        await assert_connection_usable(client)
+
+
 @pytest.mark.nip("01")
 @pytest.mark.unspecified
 @pytest.mark.parametrize("length", ["empty", "too-long"])
 async def test_invalid_subscription_id_is_refused(relay_url, key, length):
-    subscription_id = "" if length == "empty" else _too_long(relay_url)
+    subscription_id = _invalid_subscription_id(relay_url, length)
     async with await open_relay(relay_url) as client:
         await client.send(["REQ", subscription_id, {"authors": [key.pubkey]}])
-        reply = await client.recv()
-        assert reply[0] in ("CLOSED", "NOTICE"), reply
+        reply = await client.recv(lambda m: is_for(m, subscription_id, "EOSE", "CLOSED"))
+        assert reply[0] == "CLOSED", reply
         await assert_connection_usable(client)
 
 
@@ -127,6 +146,7 @@ BAD_FILTERS = {
     "tag-not-array": {"#t": "x"},
     "tag-number": {"#t": [1]},
     "e-tag-short": {"#e": ["abc"]},
+    "p-tag-short": {"#p": ["abc"]},
 }
 
 
@@ -177,24 +197,33 @@ async def test_refused_req_ends_previous_subscription(relay_url, key):
         await client.expect_no_event("s")
 
 
+UNKNOWN_ELEMENTS = {
+    "unknown-key": {"sabotenic_unknown": True},
+    "search": {"search": "x"},
+    "long-tag-name": {"#title": ["x"]},
+}
+
+
 @pytest.mark.nip("01")
 @pytest.mark.unspecified
-async def test_unknown_filter_element(relay_url, key):
+@pytest.mark.parametrize("element", UNKNOWN_ELEMENTS.values(), ids=UNKNOWN_ELEMENTS.keys())
+async def test_unknown_filter_element_is_refused(relay_url, key, element):
     async with await open_relay(relay_url) as client:
-        await client.send(["REQ", "u", {"authors": [key.pubkey], "sabotenic_unknown": True}])
-        await client.recv(lambda m: m[0] in ("CLOSED", "EOSE") and m[1] == "u")
+        await client.send(["REQ", "u", {"authors": [key.pubkey], **element}])
+        reply = await client.recv(lambda m: is_for(m, "u", "EOSE", "CLOSED"))
+        assert reply[0] == "CLOSED", reply
         await assert_connection_usable(client)
 
 
 @pytest.mark.nip("01")
 @pytest.mark.unspecified
-async def test_uppercase_hex_in_filter_does_not_match(relay_url, key):
+async def test_uppercase_hex_in_filter_is_refused(relay_url, key):
     async with await open_relay(relay_url) as client:
         event = make_event(key, content=unique_text())
         await publish_accepted(client, event)
         await client.send(["REQ", "u", {"ids": [event["id"].upper()]}])
-        reply = await client.recv(lambda m: m[0] in ("EVENT", "EOSE", "CLOSED") and m[1] == "u")
-        assert reply[0] != "EVENT", reply
+        reply = await client.recv(lambda m: is_for(m, "u", "EVENT", "EOSE", "CLOSED"))
+        assert reply[0] == "CLOSED", reply
 
 
 @pytest.mark.nip("01")
