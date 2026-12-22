@@ -1,14 +1,23 @@
-//! Nostr のプロトコルの型と処理。
-//!
-//! 入出力もランタイムも持たない。ここにあるものは、バイト列と値の変換、検証、照合だけをする。
-//! 設計は `docs/architecture.md`。
-
 #![forbid(unsafe_code)]
+
+mod de;
+mod json;
 
 pub mod event;
 pub mod filter;
+pub mod hex;
 pub mod kind;
+pub mod message;
+#[cfg(feature = "signing")]
+pub mod signing;
 
-pub use event::{Event, EventView, Id, Pubkey, Sig};
-pub use filter::{Filter, TagFilter};
+pub use event::{
+    Event, EventError, EventField, EventLimits, EventView, Id, Pubkey, Sig, VerifyError,
+    verify_schnorr,
+};
+pub use filter::{Filter, FilterError, FilterField, FilterLimits, ParsedFilter, TagFilter};
 pub use kind::{KIND_DELETION, KindClass, classify};
+pub use message::{
+    ClientMessage, ClientMessageError, ErrorReply, InvalidSubscriptionId, MessageErrorKind,
+    MessageLimits, RelayMessage, Request, SubscriptionId,
+};

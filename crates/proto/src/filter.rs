@@ -1,35 +1,29 @@
-//! フィルター（NIP-01 の `REQ` と `COUNT` の条件）。
+mod parse;
+
+pub use parse::{FilterError, FilterField, FilterLimits, ParsedFilter};
+
+pub(crate) use parse::{FilterSeed, FilterState};
 
 use crate::event::{EventView, Id, Pubkey};
 
-/// 1 つのフィルター。
-///
-/// 項目どうしは AND、項目の中の値どうしは OR。
-/// `Some(空の配列)` は「どれにも一致しない」を表す。`None` は「条件なし」。
-/// 保存と購読の索引がフィールドを直接読むので、フィールドの名前と型は変えない。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     pub ids: Option<Vec<Id>>,
     pub authors: Option<Vec<Pubkey>>,
     pub kinds: Option<Vec<u16>>,
-    /// `#e` や `#p` などの条件。同じ名前は 1 つにまとめる。
     pub tags: Vec<TagFilter>,
     pub since: Option<u64>,
     pub until: Option<u64>,
-    /// 保存済みのイベントを返す件数の上限。購読中の配信には効かない。
     pub limit: Option<u64>,
 }
 
-/// タグの条件 1 つ。`{"#e": ["..."]}` の `e` と値の配列にあたる。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagFilter {
-    /// タグの名前（英字 1 文字）。
     pub name: u8,
     pub values: Vec<Vec<u8>>,
 }
 
 impl Filter {
-    /// イベントがこのフィルターに一致するか。`limit` は見ない。
     pub fn matches<E: EventView + ?Sized>(&self, ev: &E) -> bool {
         if let Some(ids) = &self.ids
             && !ids.contains(ev.id())
@@ -59,7 +53,6 @@ impl Filter {
         })
     }
 
-    /// 決して一致しないフィルターか（どれかの項目が空の配列、または `since` が `until` より後）。
     pub fn is_empty_set(&self) -> bool {
         self.ids.as_ref().is_some_and(Vec::is_empty)
             || self.authors.as_ref().is_some_and(Vec::is_empty)
@@ -164,7 +157,6 @@ mod tests {
         assert!(f(vec![tag(b'p', &["bb"]), tag(b'e', &["aa"])]));
         assert!(!f(vec![tag(b'p', &["bb"]), tag(b'e', &["zz"])]));
         assert!(!f(vec![tag(b't', &["aa"])]));
-        // 名前の大文字と小文字は区別する。
         assert!(!f(vec![tag(b'P', &["bb"])]));
     }
 

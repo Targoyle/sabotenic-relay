@@ -1,0 +1,111 @@
+use crate::event::Id;
+use crate::json::{Controls, write_hex, write_string, write_uint};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayMessage<'a> {
+    Event {
+        subscription_id: &'a str,
+        event_json: &'a [u8],
+    },
+    Ok {
+        event_id: &'a Id,
+        accepted: bool,
+        message: &'a str,
+    },
+    Eose {
+        subscription_id: &'a str,
+    },
+    Closed {
+        subscription_id: &'a str,
+        message: &'a str,
+    },
+    Notice {
+        message: &'a str,
+    },
+    Count {
+        subscription_id: &'a str,
+        count: u64,
+        approximate: bool,
+    },
+    Auth {
+        challenge: &'a str,
+    },
+}
+
+impl RelayMessage<'_> {
+    pub fn write_to(&self, out: &mut Vec<u8>) {
+        match *self {
+            Self::Event {
+                subscription_id,
+                event_json,
+            } => {
+                out.reserve(event_json.len() + subscription_id.len() + 16);
+                Self::write_event_prefix(subscription_id, out);
+                out.extend_from_slice(event_json);
+                out.extend_from_slice(Self::EVENT_SUFFIX);
+            }
+            Self::Ok {
+                event_id,
+                accepted,
+                message,
+            } => {
+                out.extend_from_slice(b"[\"OK\",");
+                write_hex(event_id, out);
+                out.extend_from_slice(if accepted { b",true," } else { b",false," });
+                write_text(message, out);
+                out.push(b']');
+            }
+            Self::Eose { subscription_id } => {
+                out.extend_from_slice(b"[\"EOSE\",");
+                write_text(subscription_id, out);
+                out.push(b']');
+            }
+            Self::Closed {
+                subscription_id,
+                message,
+            } => {
+                out.extend_from_slice(b"[\"CLOSED\",");
+                write_text(subscription_id, out);
+                out.push(b',');
+                write_text(message, out);
+                out.push(b']');
+            }
+            Self::Notice { message } => {
+                out.extend_from_slice(b"[\"NOTICE\",");
+                write_text(message, out);
+                out.push(b']');
+            }
+            Self::Count {
+                subscription_id,
+                count,
+                approximate,
+            } => {
+                out.extend_from_slice(b"[\"COUNT\",");
+                write_text(subscription_id, out);
+                out.extend_from_slice(b",{\"count\":");
+                write_uint(count, out);
+                if approximate {
+                    out.extend_from_slice(b",\"approximate\":true");
+                }
+                out.extend_from_slice(b"}]");
+            }
+            Self::Auth { challenge } => {
+                out.extend_from_slice(b"[\"AUTH\",");
+                write_text(challenge, out);
+                out.push(b']');
+            }
+        }
+    }
+
+    pub fn write_event_prefix(subscription_id: &str, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"[\"EVENT\",");
+        write_text(subscription_id, out);
+        out.push(b',');
+    }
+
+    pub const EVENT_SUFFIX: &'static [u8] = b"]";
+}
+
+fn write_text(text: &str, out: &mut Vec<u8>) {
+    write_string(text, Controls::Escaped, out);
+}
