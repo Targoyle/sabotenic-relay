@@ -1,0 +1,356 @@
+mod common;
+
+use common::*;
+use sabotenic_proto::Filter;
+use sabotenic_store::WriteOutcome::*;
+
+#[test]
+fn 保存したイベントは_id_で見つかる() {
+    let t = TestStore::new();
+    let ev = event(1, 1, 1, 100, &[]);
+    assert!(!t.store.contains(&ev.id).unwrap());
+    assert_eq!(t.write(&ev), Stored);
+    assert!(t.store.contains(&ev.id).unwrap());
+    assert!(!t.store.contains(&id(2)).unwrap());
+    assert_eq!(t.all(), [id(1)]);
+}
+
+#[test]
+fn 同じ_id_は_2_回保存しない() {
+    let t = TestStore::new();
+    let ev = event(1, 1, 1, 100, &[]);
+    assert_eq!(t.write_many(&[ev.clone(), ev.clone()]), [Stored, Duplicate]);
+    assert_eq!(t.write(&ev), Duplicate);
+    assert_eq!(t.all(), [id(1)]);
+    t.verify();
+}
+
+#[test]
+fn 保存しない_kind_は書かない() {
+    let t = TestStore::new();
+    for (n, kind) in [(1, 20000), (2, 29999)] {
+        let outcome = t.write(&event(n, 1, kind, 100, &[]));
+        assert_eq!(outcome, Ephemeral);
+        assert!(outcome.should_broadcast() && !outcome.is_stored());
+    }
+    assert!(t.all().is_empty());
+    assert_eq!(t.write(&event(3, 1, 19999, 100, &[])), Stored);
+    assert_eq!(t.write(&event(4, 1, 30000, 100, &[])), Stored);
+}
+
+#[test]
+fn 置き換えできる_kind_は新しいほうを残す() {
+    for kind in [0, 3, 10000, 19999] {
+        let t = TestStore::new();
+        assert_eq!(t.write(&event(1, 1, kind, 100, &[])), Stored);
+        assert_eq!(t.write(&event(2, 1, kind, 99, &[])), Superseded);
+        assert_eq!(t.write(&event(3, 1, kind, 101, &[])), Replaced);
+        assert_eq!(t.all(), [id(3)], "kind {kind}");
+        assert_eq!(t.write(&event(1, 1, kind, 100, &[])), Superseded);
+        assert!(!t.store.contains(&id(1)).unwrap());
+        t.verify();
+    }
+}
+
+#[test]
+fn 時刻が同じなら_id_が小さいほうを残す() {
+    for (kind, tags) in [(10002, &[][..]), (30023, &[&["d", "x"][..]][..])] {
+        let t = TestStore::new();
+        assert_eq!(t.write(&event(5, 1, kind, 100, tags)), Stored);
+        assert_eq!(t.write(&event(6, 1, kind, 100, tags)), Superseded);
+        assert_eq!(t.write(&event(4, 1, kind, 100, tags)), Replaced);
+        assert_eq!(t.all(), [id(4)]);
+        t.verify();
+    }
+}
+
+#[test]
+fn 置き換えは公開鍵と_kind_の組ごと() {
+    let t = TestStore::new();
+    let outcomes = t.write_many(&[
+        event(1, 1, 10002, 100, &[]),
+        event(2, 2, 10002, 200, &[]),
+        event(3, 1, 10003, 300, &[]),
+        event(4, 1, 10002, 400, &[&["d", "x"]]),
+    ]);
+    assert_eq!(outcomes, [Stored, Stored, Stored, Replaced]);
+    assert_eq!(t.all(), [id(4), id(3), id(2)]);
+    t.verify();
+}
+
+#[test]
+fn アドレスで指す_kind_は_d_の値ごとに残す() {
+    let t = TestStore::new();
+    let long = "d".repeat(2_000);
+    let longer = format!("{long}d");
+    let outcomes = t.write_many(&[
+        event(1, 1, 30023, 100, &[&["d", "a"]]),
+        event(2, 1, 30023, 101, &[&["d", "ab"]]),
+        event(3, 1, 30023, 102, &[&["d", &long]]),
+        event(4, 1, 30023, 103, &[&["d", &longer]]),
+        event(5, 1, 30024, 104, &[&["d", "a"]]),
+        event(6, 2, 30023, 105, &[&["d", "a"]]),
+        event(7, 1, 30023, 106, &[&["d", &long]]),
+    ]);
+    assert_eq!(
+        outcomes,
+        [Stored, Stored, Stored, Stored, Stored, Stored, Replaced]
+    );
+    assert_eq!(t.all(), [id(7), id(6), id(5), id(4), id(2), id(1)]);
+    t.verify();
+}
+
+#[test]
+fn 空の_d_と_d_が無いものは同じ組() {
+    let t = TestStore::new();
+    let outcomes = t.write_many(&[
+        event(1, 1, 30023, 100, &[]),
+        event(2, 1, 30023, 101, &[&["d", ""]]),
+        event(3, 1, 30023, 102, &[&["d"], &["d", "x"]]),
+    ]);
+    assert_eq!(outcomes, [Stored, Replaced, Replaced]);
+    assert_eq!(t.all(), [id(3)]);
+    assert_eq!(
+        t.write(&event(4, 1, 30023, 99, &[&["d", "x"]])),
+        Stored,
+        "`d` が x の組は別"
+    );
+    t.verify();
+}
+
+#[test]
+fn 削除の依頼は本人のイベントだけを消す() {
+    let t = TestStore::new();
+    t.write_many(&[event(1, 1, 1, 100, &[]), event(2, 2, 1, 101, &[])]);
+    let request = event(
+        3,
+        1,
+        5,
+        50,
+        &[&["e", &hex(&id(1))], &["e", &hex(&id(2)), "wss://x"]],
+    );
+    assert_eq!(t.write(&request), Stored);
+    assert_eq!(t.all(), [id(2), id(3)]);
+    assert!(!t.store.contains(&id(1)).unwrap());
+    t.verify();
+}
+
+#[test]
+fn 削除の依頼のあとで届いたイベントを断る() {
+    let t = TestStore::new();
+    let request = event(9, 1, 5, 50, &[&["e", &hex(&id(1))], &["e", &hex(&id(2))]]);
+    let outcomes = t.write_many(&[request, event(1, 1, 1, 100, &[]), event(2, 2, 1, 100, &[])]);
+    assert_eq!(outcomes, [Stored, Deleted, Stored]);
+    assert_eq!(t.all(), [id(2), id(9)]);
+}
+
+#[test]
+fn 削除の依頼は削除の依頼で消えない() {
+    let t = TestStore::new();
+    let outcomes = t.write_many(&[
+        event(1, 1, 5, 100, &[&["e", &hex(&id(7))]]),
+        event(2, 1, 5, 101, &[&["e", &hex(&id(1))], &["e", &hex(&id(3))]]),
+        event(3, 1, 5, 102, &[]),
+        event(7, 1, 1, 100, &[]),
+    ]);
+    assert_eq!(outcomes, [Stored, Stored, Stored, Deleted]);
+    assert_eq!(t.all(), [id(3), id(2), id(1)]);
+}
+
+#[test]
+fn アドレスで指した削除は依頼の時刻までに効く() {
+    let t = TestStore::new();
+    let addr = |d: &str| format!("30023:{}:{d}", hex(&[1; 32]));
+    t.write_many(&[
+        event(1, 1, 30023, 100, &[&["d", "old"]]),
+        event(2, 1, 30023, 101, &[&["d", "same"]]),
+        event(3, 1, 30023, 102, &[&["d", "new"]]),
+        event(4, 2, 30023, 90, &[&["d", "old"]]),
+        event(5, 1, 30024, 90, &[&["d", "old"]]),
+    ]);
+    let request = event(
+        9,
+        1,
+        5,
+        101,
+        &[
+            &["a", &addr("old")],
+            &["a", &addr("same")],
+            &["a", &addr("new")],
+            &["a", &addr("later")],
+        ],
+    );
+    assert_eq!(t.write(&request), Stored);
+    assert_eq!(t.all(), [id(3), id(9), id(4), id(5)]);
+
+    let outcomes = t.write_many(&[
+        event(11, 1, 30023, 100, &[&["d", "later"]]),
+        event(12, 1, 30023, 101, &[&["d", "later"]]),
+        event(13, 1, 30023, 102, &[&["d", "later"]]),
+        event(14, 1, 30023, 101, &[&["d", "late"]]),
+    ]);
+    assert_eq!(outcomes, [Deleted, Deleted, Stored, Stored]);
+
+    t.write(&event(10, 1, 5, 50, &[&["a", &addr("old")]]));
+    assert_eq!(
+        t.write(&event(15, 1, 30023, 101, &[&["d", "old"]])),
+        Deleted
+    );
+    t.verify();
+}
+
+#[test]
+fn 置き換えできる_kind_もアドレスで消せる() {
+    let t = TestStore::new();
+    let pk = hex(&[1; 32]);
+    t.write_many(&[
+        event(1, 1, 10002, 100, &[]),
+        event(2, 1, 0, 100, &[]),
+        event(3, 1, 1, 100, &[]),
+    ]);
+    t.write(&event(
+        9,
+        1,
+        5,
+        100,
+        &[
+            &["a", &format!("10002:{pk}:")],
+            &["a", &format!("0:{pk}")],
+            &["a", &format!("0:{pk}:x")],
+            &["a", &format!("1:{pk}:")],
+            &["a", "::"],
+            &["a"],
+            &["e", "xyz"],
+            &["e"],
+            &[],
+        ],
+    ));
+    assert_eq!(t.all(), [id(2), id(3), id(9)]);
+    assert_eq!(t.write(&event(4, 1, 10002, 100, &[])), Deleted);
+    assert_eq!(t.write(&event(5, 1, 10002, 101, &[])), Stored);
+    t.verify();
+}
+
+#[test]
+fn 他人のアドレスを指した削除は効かない() {
+    let t = TestStore::new();
+    t.write(&event(1, 1, 30023, 100, &[&["d", "x"]]));
+    let addr = format!("30023:{}:x", hex(&[1; 32]));
+    t.write(&event(2, 2, 5, 200, &[&["a", &addr]]));
+    assert_eq!(t.all(), [id(2), id(1)]);
+    assert_eq!(t.write(&event(3, 1, 30023, 150, &[&["d", "x"]])), Replaced);
+}
+
+#[test]
+fn 消した新しいものの代わりに古いものを受け付ける() {
+    let t = TestStore::new();
+    let outcomes = t.write_many(&[
+        event(1, 1, 10002, 100, &[]),
+        event(2, 1, 10002, 200, &[]),
+        event(9, 1, 5, 300, &[&["e", &hex(&id(2))]]),
+        event(1, 1, 10002, 100, &[]),
+    ]);
+    assert_eq!(outcomes, [Stored, Replaced, Stored, Stored]);
+    assert_eq!(t.all(), [id(9), id(1)]);
+    t.verify();
+}
+
+#[test]
+fn 期限を過ぎたイベントを断る() {
+    let t = TestStore::new();
+    let at = |n, expiration: u64| event(n, 1, 1, 100, &[&["expiration", &expiration.to_string()]]);
+    assert_eq!(t.write_at(&at(1, 499), 500), Expired);
+    assert_eq!(
+        t.write_at(&at(2, 500), 500),
+        Expired,
+        "ちょうどは過ぎたもの"
+    );
+    assert_eq!(t.write_at(&at(3, 501), 500), Stored);
+    let ephemeral = event(4, 1, 20001, 100, &[&["expiration", "499"]]);
+    assert_eq!(t.write_at(&ephemeral, 500), Expired);
+    let bad = event(5, 1, 1, 100, &[&["expiration", "soon"]]);
+    assert_eq!(t.write_at(&bad, 500), Stored);
+}
+
+#[test]
+fn 期限を過ぎたイベントは返さず_掃除で消える() {
+    let t = TestStore::new();
+    let mut events: Vec<_> = (1..=5u8)
+        .map(|n| {
+            let expiration = (500 + u64::from(n)).to_string();
+            event(
+                n,
+                1,
+                1,
+                u64::from(n),
+                &[&["expiration", &expiration], &["t", "x"]],
+            )
+        })
+        .collect();
+    events.push(event(6, 1, 1, 6, &[]));
+    write_all(&t.store, &events, 500);
+
+    let visible = |now| query_ids(&t.store, vec![Filter::default()], now, usize::MAX);
+    assert_eq!(visible(500).len(), 6);
+    assert_eq!(visible(503), [id(6), id(5), id(4)]);
+    assert_eq!(t.store.count_all(vec![Filter::default()], 503).unwrap(), 3);
+    let limited = Filter {
+        limit: Some(4),
+        ..Default::default()
+    };
+    assert_eq!(query_ids(&t.store, vec![limited], 502, usize::MAX).len(), 4);
+
+    assert_eq!(t.store.sweep_expired(500, 10).unwrap(), 0);
+    assert_eq!(t.store.sweep_expired(503, 2).unwrap(), 2);
+    assert_eq!(t.store.stats().unwrap().events, 4);
+    assert_eq!(t.store.sweep_expired(503, 2).unwrap(), 1);
+    assert_eq!(t.store.sweep_expired(503, 2).unwrap(), 0);
+    assert_eq!(visible(503), [id(6), id(5), id(4)]);
+    assert!(!t.store.contains(&id(1)).unwrap());
+    t.verify();
+}
+
+#[test]
+fn 期限を過ぎた古いものは_置き換えを妨げない() {
+    for sweep in [false, true] {
+        let t = TestStore::new();
+        let newer = event(1, 1, 10002, 200, &[&["expiration", "500"]]);
+        let older = event(2, 1, 10002, 100, &[]);
+        assert_eq!(t.write_at(&newer, 400), Stored);
+        assert_eq!(t.write_at(&older, 400), Superseded);
+        if sweep {
+            assert_eq!(t.store.sweep_expired(500, 10).unwrap(), 1);
+        }
+        assert_eq!(t.write_at(&older, 500), Stored);
+        assert_eq!(t.all(), [id(2)]);
+        t.verify();
+    }
+}
+
+#[test]
+fn 依頼が期限で消えても_削除の効果は残る() {
+    let t = TestStore::new();
+    let request = event(
+        9,
+        1,
+        5,
+        100,
+        &[&["e", &hex(&id(1))], &["expiration", "600"]],
+    );
+    assert_eq!(t.write_at(&request, 500), Stored);
+    assert_eq!(t.store.sweep_expired(600, 10).unwrap(), 1);
+    assert!(t.all().is_empty());
+    assert_eq!(t.write_at(&event(1, 1, 1, 50, &[]), 600), Deleted);
+}
+
+#[test]
+fn 同じタグが重なっていても消せる() {
+    let t = TestStore::new();
+    let ev = event(1, 1, 1, 100, &[&["t", "x"], &["t", "x"], &["T", "x"]]);
+    t.write(&ev);
+    t.verify();
+    assert_eq!(t.query(tag_filter(b't', &["x"])), [id(1)]);
+    t.write(&event(2, 1, 5, 100, &[&["e", &hex(&id(1))]]));
+    assert!(t.query(tag_filter(b't', &["x"])).is_empty());
+    t.verify();
+}

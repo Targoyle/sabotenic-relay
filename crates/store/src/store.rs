@@ -1,0 +1,299 @@
+use std::convert::Infallible;
+use std::path::Path;
+
+use heed::types::Bytes;
+use heed::{
+    CommitOrAbort, DatabaseOpener, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn, WithoutTls,
+};
+use sabotenic_proto::Id;
+
+use crate::keys::{Index, short};
+use crate::{Result, StoreError};
+
+pub(crate) const SCHEMA_VERSION: u32 = 1;
+
+pub(crate) const META_SCHEMA: &[u8] = b"schema";
+pub(crate) const META_NEXT_SERIAL: &[u8] = b"next_serial";
+
+const MAP_SIZE_UNIT: usize = 64 * 1024;
+
+const MAX_DATABASES: u32 = 16;
+
+pub(crate) type Db = heed::Database<'static, Bytes, Bytes>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Durability {
+    #[default]
+    Full,
+    DeferMeta,
+    None,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoreOptions {
+    pub map_size: usize,
+    pub max_readers: u32,
+    pub durability: Durability,
+    pub read_ahead: bool,
+}
+
+impl StoreOptions {
+    pub fn new(map_size: usize) -> Self {
+        Self {
+            map_size,
+            max_readers: 126,
+            durability: Durability::default(),
+            read_ahead: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    pub(crate) env: Env<WithoutTls>,
+    pub(crate) dbs: Dbs,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Dbs {
+    pub(crate) meta: Db,
+    pub(crate) events: Db,
+    pub(crate) deleted: Db,
+    by_id: Db,
+    by_time: Db,
+    by_author: Db,
+    by_author_kind: Db,
+    by_kind: Db,
+    by_tag: Db,
+    by_replaceable: Db,
+    by_expiration: Db,
+}
+
+impl Dbs {
+    pub(crate) fn index(&self, index: Index) -> Db {
+        match index {
+            Index::Id => self.by_id,
+            Index::Time => self.by_time,
+            Index::Author => self.by_author,
+            Index::AuthorKind => self.by_author_kind,
+            Index::Kind => self.by_kind,
+            Index::Tag => self.by_tag,
+            Index::Replaceable => self.by_replaceable,
+            Index::Expiration => self.by_expiration,
+        }
+    }
+
+    fn named(&self) -> [(&'static str, Db); 11] {
+        [
+            ("meta", self.meta),
+            ("events", self.events),
+            ("deleted", self.deleted),
+            ("by_id", self.by_id),
+            ("by_time", self.by_time),
+            ("by_author", self.by_author),
+            ("by_author_kind", self.by_author_kind),
+            ("by_kind", self.by_kind),
+            ("by_tag", self.by_tag),
+            ("by_replaceable", self.by_replaceable),
+            ("by_expiration", self.by_expiration),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stats {
+    pub events: u64,
+    pub map_size: u64,
+    pub file_bytes: u64,
+    pub used_bytes: u64,
+    pub readers: u32,
+    pub max_readers: u32,
+    pub databases: Vec<DatabaseStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseStats {
+    pub name: &'static str,
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>, options: &StoreOptions) -> Result<Self> {
+        std::fs::create_dir_all(&path)?;
+        let env = open_env(path.as_ref(), options)?;
+        env.clear_stale_readers()?;
+
+        let opened = env.create_databases_and_commit(
+            env.write_txn()?,
+            |opener, txn| -> Result<CommitOrAbort<_, Infallible>> {
+                let meta = open_db(opener, txn, "meta")?;
+                let events = open_db(opener, txn, "events")?;
+                check_schema(txn, meta, events)?;
+                Ok(CommitOrAbort::Commit((
+                    meta,
+                    events,
+                    open_db(opener, txn, "deleted")?,
+                    open_db(opener, txn, "by_id")?,
+                    open_db(opener, txn, "by_time")?,
+                    open_db(opener, txn, "by_author")?,
+                    open_db(opener, txn, "by_author_kind")?,
+                    open_db(opener, txn, "by_kind")?,
+                    open_db(opener, txn, "by_tag")?,
+                    open_db(opener, txn, "by_replaceable")?,
+                    open_db(opener, txn, "by_expiration")?,
+                )))
+            },
+        )?;
+        let CommitOrAbort::Commit((
+            meta,
+            events,
+            deleted,
+            by_id,
+            by_time,
+            by_author,
+            by_author_kind,
+            by_kind,
+            by_tag,
+            by_replaceable,
+            by_expiration,
+        )) = opened;
+        let dbs = Dbs {
+            meta,
+            events,
+            deleted,
+            by_id,
+            by_time,
+            by_author,
+            by_author_kind,
+            by_kind,
+            by_tag,
+            by_replaceable,
+            by_expiration,
+        };
+        Ok(Self { env, dbs })
+    }
+
+    pub fn contains(&self, id: &Id) -> Result<bool> {
+        let txn = self.env.read_txn()?;
+        let found = self.dbs.index(Index::Id).get(&txn, &short(id))?;
+        Ok(found.is_some())
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let txn = self.env.read_txn()?;
+        let info = self.env.info();
+        let mut databases = Vec::new();
+        for (name, db) in self.dbs.named() {
+            let stat = db.stat(&txn)?;
+            let pages = stat.branch_pages + stat.leaf_pages + stat.overflow_pages;
+            databases.push(DatabaseStats {
+                name,
+                entries: stat.entries as u64,
+                bytes: pages as u64 * u64::from(stat.page_size),
+            });
+        }
+        let page_size = u64::from(self.dbs.events.stat(&txn)?.page_size);
+        Ok(Stats {
+            events: self.dbs.events.len(&txn)?,
+            map_size: info.map_size as u64,
+            file_bytes: (info.last_page_number as u64 + 1) * page_size,
+            used_bytes: databases.iter().map(|db| db.bytes).sum(),
+            readers: info.number_of_readers,
+            max_readers: info.maximum_number_of_readers,
+            databases,
+        })
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        Ok(self.env.force_sync()?)
+    }
+}
+
+#[allow(unsafe_code)]
+fn open_env(path: &Path, options: &StoreOptions) -> Result<Env<WithoutTls>> {
+    let mut flags = EnvFlags::empty();
+    match options.durability {
+        Durability::Full => {}
+        Durability::DeferMeta => flags |= EnvFlags::NO_META_SYNC,
+        Durability::None => flags |= EnvFlags::NO_SYNC,
+    }
+    if !options.read_ahead {
+        flags |= EnvFlags::NO_READ_AHEAD;
+    }
+    let map_size = options
+        .map_size
+        .max(1)
+        .checked_next_multiple_of(MAP_SIZE_UNIT)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "マップの大きさが大きすぎる",
+            )
+        })?;
+
+    let mut builder = EnvOpenOptions::new().read_txn_without_tls();
+    builder
+        .map_size(map_size)
+        .max_readers(options.max_readers)
+        .max_dbs(MAX_DATABASES);
+    unsafe { builder.flags(flags) };
+    let env = unsafe { builder.open(path)? };
+    Ok(env)
+}
+
+fn open_db<'e>(
+    opener: &DatabaseOpener<'e, WithoutTls>,
+    txn: &mut RwTxn<'e>,
+    name: &str,
+) -> Result<heed::Database<'e, Bytes, Bytes>> {
+    Ok(opener.create_database(txn, Some(name))?)
+}
+
+fn check_schema(
+    txn: &mut RwTxn<'_>,
+    meta: heed::Database<'_, Bytes, Bytes>,
+    events: heed::Database<'_, Bytes, Bytes>,
+) -> Result<()> {
+    match meta.get(txn, META_SCHEMA)? {
+        Some(bytes) => {
+            let found = bytes
+                .try_into()
+                .map(u32::from_be_bytes)
+                .map_err(|_| StoreError::Corrupt("スキーマのバージョンが読めない"))?;
+            if found != SCHEMA_VERSION {
+                return Err(StoreError::SchemaVersion {
+                    found,
+                    expected: SCHEMA_VERSION,
+                });
+            }
+        }
+        None if events.is_empty(txn)? => {
+            meta.put(txn, META_SCHEMA, &SCHEMA_VERSION.to_be_bytes())?;
+        }
+        None => return Err(StoreError::Corrupt("スキーマのバージョンが無い")),
+    }
+    Ok(())
+}
+
+pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {
+    let stored = match dbs.meta.get(txn, META_NEXT_SERIAL)? {
+        Some(bytes) => bytes
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| StoreError::Corrupt("次の通し番号が読めない"))?,
+        None => 1,
+    };
+    if let Some((last, _)) = dbs.events.last(txn)? {
+        let last = last
+            .try_into()
+            .map(u64::from_be_bytes)
+            .map_err(|_| StoreError::Corrupt("本体のキーの長さが合わない"))?;
+        if last >= stored {
+            return Err(StoreError::Corrupt(
+                "次の通し番号が、保存済みのものより小さい",
+            ));
+        }
+    }
+    Ok(stored)
+}
