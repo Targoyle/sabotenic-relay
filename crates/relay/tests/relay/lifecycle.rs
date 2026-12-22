@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -6,10 +7,12 @@ use sabotenic_relay::{Relay, StartError};
 use serde_json::{Value, json};
 use tungstenite::Message;
 
-use crate::common::{TestRelay, event_message, hex_id, note, now, small_config, temporary_dir};
+use crate::common::{
+    Client, TestRelay, event_message, note, now, small_config, temporary_dir, wait_until,
+};
 
 #[test]
-fn 終了の合図のあと_受け取った分を書き終えて_ok_を返してから閉じる() {
+fn 終了の合図のあと_受け取った分を書き終えて_ok_を返してから閉じ_保存した分と一致する() {
     let mut relay = TestRelay::start(|_| {});
     let mut clients: Vec<_> = (0..4).map(|_| relay.connect()).collect();
     let events: Vec<Vec<_>> = (0..4)
@@ -20,19 +23,20 @@ fn 終了の合図のあと_受け取った分を書き終えて_ok_を返して
             client.send_text(event_message(event));
         }
     }
+    let mut acknowledged = BTreeSet::new();
+    for client in &mut clients {
+        acknowledged.insert(accepted_id(&client.recv()));
+    }
     let stopping = std::thread::spawn(move || {
         let started = Instant::now();
         relay.stop();
         (relay, started.elapsed())
     });
-    let mut acknowledged = Vec::new();
     for client in &mut clients {
         let code = loop {
             match client.socket.read() {
                 Ok(Message::Text(text)) => {
-                    let ok: Value = serde_json::from_str(&text).unwrap();
-                    assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(true)));
-                    acknowledged.push(ok[1].as_str().unwrap().to_owned());
+                    acknowledged.insert(accepted_id(&serde_json::from_str(&text).unwrap()));
                 }
                 Ok(Message::Close(frame)) => break frame.map(|frame| u16::from(frame.code)),
                 Ok(_) => {}
@@ -45,12 +49,19 @@ fn 終了の合図のあと_受け取った分を書き終えて_ok_を返して
     let (mut relay, elapsed) = stopping.join().unwrap();
     assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     relay.restart();
-    let mut client = relay.connect();
-    client.send(json!(["COUNT", "c", {"ids": acknowledged}]));
-    assert_eq!(
-        client.recv(),
-        json!(["COUNT", "c", {"count": acknowledged.len()}])
-    );
+    let stored: BTreeSet<String> = relay
+        .connect()
+        .query("s", json!({"kinds": [1]}))
+        .iter()
+        .map(|event| event["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(acknowledged.len() >= 4, "{}", acknowledged.len());
+    assert_eq!(stored, acknowledged);
+}
+
+fn accepted_id(ok: &Value) -> String {
+    assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(true)), "{ok}");
+    ok[1].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -119,18 +130,36 @@ fn 一バイトずつ届くハンドシェイクと_続けて届いたフレー�
 }
 
 #[test]
-fn 一本の接続で開いた購読は_切れたあとに残らない() {
-    let relay = TestRelay::start(|_| {});
-    for _ in 0..50 {
-        let mut client = relay.connect();
-        client.query("s", json!({"kinds": [1]}));
+fn 一本の接続で開いた購読は_切れたあとに索引に残らない() {
+    let relay = TestRelay::start(|config| {
+        config.server.workers = 1;
+        config.limits.max_subscription_index_mib = 1;
+        config.limits.max_filter_values_per_connection = 100_000;
+    });
+    let mut leaving = relay.connect();
+    let fit = (0..20)
+        .take_while(|sub| opens_large_subscription(&mut leaving, *sub))
+        .count();
+    assert!((1..20).contains(&fit), "{fit}");
+
+    let mut staying = relay.connect();
+    assert!(!opens_large_subscription(&mut staying, 0));
+    drop(leaving);
+    wait_until("切れた接続の購読が索引から消える", || {
+        opens_large_subscription(&mut staying, 0)
+    });
+    for sub in 1..fit {
+        assert!(opens_large_subscription(&mut staying, sub), "{sub}/{fit}");
     }
-    let event = note(1, now(), "x");
-    let mut client = relay.connect();
-    client.query("s", json!({"kinds": [1]}));
-    client.send_text(event_message(&event));
-    let kinds = [client.recv(), client.recv()].map(|message| message[0].clone());
-    assert!(kinds.contains(&json!("OK")) && kinds.contains(&json!("EVENT")));
-    let stored = client.query("t", json!({"ids": [hex_id(&event)]}));
-    assert_eq!(stored.len(), 1);
+}
+
+fn opens_large_subscription(client: &mut Client, sub: usize) -> bool {
+    let authors: Vec<String> = (0..1500)
+        .map(|i| format!("{:064x}", sub * 10_000 + i))
+        .collect();
+    client.send(json!(["REQ", sub.to_string(), {"authors": authors, "limit": 0}]));
+    let reply = client.recv();
+    let is_open = reply[0] == "EOSE";
+    assert!(is_open || reply[0] == "CLOSED", "{reply}");
+    is_open
 }
