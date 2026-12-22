@@ -11,4 +11,16 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+heed.workspace = true
 sabotenic-proto.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "store"
+harness = false
