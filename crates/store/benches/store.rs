@@ -34,9 +34,10 @@ fn split_mix(seed: u64) -> u64 {
 
 fn bytes32(domain: u64, n: u64) -> [u8; 32] {
     let mut out = [0; 32];
-    for (i, chunk) in out.chunks_exact_mut(8).enumerate() {
+    let (words, _) = out.as_chunks_mut::<8>();
+    for (i, bytes) in words.iter_mut().enumerate() {
         let word = split_mix(split_mix(domain * 4 + i as u64) ^ n);
-        chunk.copy_from_slice(&word.to_be_bytes());
+        *bytes = word.to_be_bytes();
     }
     out
 }
