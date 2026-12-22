@@ -27,10 +27,13 @@ fn sigterm_で正常に終わり_既定のログには接続のことを出さ�
         .spawn()
         .unwrap();
     let mut log = BufReader::new(relay.stderr.take().unwrap()).lines();
-    let started = log.next().unwrap().unwrap();
-    let address = started
-        .split_whitespace()
-        .find_map(|word| word.strip_prefix("address="))
+    let address = log
+        .by_ref()
+        .find_map(|line| {
+            let line = line.unwrap();
+            line.split_whitespace()
+                .find_map(|word| word.strip_prefix("address=").map(str::to_owned))
+        })
         .unwrap();
 
     let (mut socket, _) = tungstenite::connect(format!("ws://{address}/")).unwrap();
