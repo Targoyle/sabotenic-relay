@@ -3,11 +3,18 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
+use heed::types::Bytes;
+use heed::{CommitOrAbort, Database, Env, EnvOpenOptions};
 use sabotenic_proto::{Event, EventView, Filter, Id, TagFilter};
-use sabotenic_store::{Durability, Progress, Query, Store, StoreOptions, WriteOutcome};
+use sabotenic_store::{
+    Cleaned, Durability, Progress, Query, Store, StoreError, StoreOptions, WriteOutcome,
+};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 pub const NOW: u64 = 1_000;
+pub const BUDGET: usize = 4_096;
+pub const MAP_SIZE: usize = 16 * 1024 * 1024;
 
 pub struct TestStore {
     pub store: Store,
@@ -17,7 +24,7 @@ pub struct TestStore {
 pub fn options() -> StoreOptions {
     StoreOptions {
         durability: Durability::None,
-        ..StoreOptions::new(16 * 1024 * 1024)
+        ..StoreOptions::new(MAP_SIZE)
     }
 }
 
@@ -31,11 +38,44 @@ pub fn open(path: &Path) -> Store {
 
 impl TestStore {
     pub fn new() -> Self {
+        Self::with(&options())
+    }
+
+    pub fn with(options: &StoreOptions) -> Self {
         let dir = temp_dir();
+        Self {
+            store: Store::open(dir.path(), options).unwrap(),
+            dir,
+        }
+    }
+
+    pub fn reopen(self) -> Self {
+        let Self { store, dir } = self;
+        drop(store);
         Self {
             store: open(dir.path()),
             dir,
         }
+    }
+
+    pub fn edit(self, edit: impl FnOnce(&Path)) -> Self {
+        let Self { store, dir } = self;
+        drop(store);
+        edit(dir.path());
+        Self {
+            store: open(dir.path()),
+            dir,
+        }
+    }
+
+    pub fn clean_all(&self, now: u64) -> Cleaned {
+        clean_all(&self.store, now, BUDGET)
+    }
+
+    pub fn entries(&self, database: &str) -> u64 {
+        let stats = self.store.stats().unwrap();
+        let found = stats.databases.iter().find(|db| db.name == database);
+        found.unwrap().entries
     }
 
     pub fn write(&self, ev: &Event) -> WriteOutcome {
@@ -68,9 +108,45 @@ pub fn json(ev: &Event) -> Vec<u8> {
 }
 
 pub fn write_all(store: &Store, events: &[Event], now: u64) -> Vec<WriteOutcome> {
+    write_in_steps(store, events, now, BUDGET)
+}
+
+pub fn write_in_steps(
+    store: &Store,
+    events: &[Event],
+    now: u64,
+    budget: usize,
+) -> Vec<WriteOutcome> {
     let jsons: Vec<Vec<u8>> = events.iter().map(json).collect();
-    let items = events.iter().zip(jsons.iter().map(Vec::as_slice));
-    store.write_batch(items, now).unwrap()
+    let mut outcomes = Vec::new();
+    while outcomes.len() < events.len() {
+        let items = events.iter().zip(jsons.iter().map(Vec::as_slice));
+        let written = store
+            .write_batch(items.skip(outcomes.len()), now, budget)
+            .unwrap();
+        assert!(!written.outcomes.is_empty(), "1 件も進まない");
+        outcomes.extend(written.outcomes);
+    }
+    assert_eq!(outcomes.len(), events.len());
+    outcomes
+}
+
+pub fn write_one(store: &Store, ev: &Event, json: &[u8]) -> Result<WriteOutcome, StoreError> {
+    let written = store.write_batch([(ev, json)], NOW, BUDGET)?;
+    assert_eq!(written.outcomes.len(), 1);
+    Ok(written.outcomes[0])
+}
+
+pub fn clean_all(store: &Store, now: u64, budget: usize) -> Cleaned {
+    let mut total = Cleaned::default();
+    loop {
+        let cleaned = store.clean_up(now, budget).unwrap();
+        total.removed += cleaned.removed;
+        total.damaged += cleaned.damaged;
+        if !cleaned.has_backlog {
+            return total;
+        }
+    }
 }
 
 pub fn query_ids(store: &Store, filters: Vec<Filter>, now: u64, budget: usize) -> Vec<Id> {
@@ -113,12 +189,69 @@ pub fn event(n: u8, author: u8, kind: u16, created_at: u64, tags: &[&[&str]]) ->
     }
 }
 
+pub fn tag_condition(name: u8, values: impl IntoIterator<Item = Vec<u8>>) -> TagFilter {
+    TagFilter {
+        name,
+        values: values.into_iter().collect(),
+    }
+}
+
 pub fn tag_filter(name: u8, values: &[&str]) -> Filter {
+    let values = values.iter().map(|v| v.as_bytes().to_vec());
     Filter {
-        tags: vec![TagFilter {
-            name,
-            values: values.iter().map(|v| v.as_bytes().to_vec()).collect(),
-        }],
+        tags: vec![tag_condition(name, values)],
         ..Default::default()
     }
+}
+
+pub fn with_many_tags(mut ev: Event, count: usize) -> Event {
+    let salt = ev.id[0];
+    ev.tags
+        .extend((0..count).map(|n| vec!["t".to_string(), format!("{salt}-{n}")]));
+    ev
+}
+
+pub fn request_for(n: u8, author: u8, targets: &[Event]) -> Event {
+    let mut request = event(n, author, 5, 900, &[]);
+    request.tags = targets
+        .iter()
+        .map(|ev| vec!["e".to_string(), hex(&ev.id)])
+        .collect();
+    request
+}
+
+fn open_raw(dir: &Path, name: &str) -> (Env, Database<'static, Bytes, Bytes>) {
+    let mut builder = EnvOpenOptions::new();
+    builder.map_size(MAP_SIZE).max_dbs(16);
+    let env = unsafe { builder.open(dir) }.unwrap();
+    let db = env
+        .create_databases_and_commit(env.write_txn().unwrap(), |opener, txn| {
+            opener
+                .create_database::<Bytes, Bytes>(txn, Some(name))
+                .map(CommitOrAbort::<_, ()>::Commit)
+        })
+        .unwrap()
+        .unwrap_commit();
+    (env, db)
+}
+
+pub fn put_raw(dir: &Path, name: &str, key: &[u8], value: &[u8]) {
+    let (env, db) = open_raw(dir, name);
+    let mut txn = env.write_txn().unwrap();
+    db.put(&mut txn, key, value).unwrap();
+    txn.commit().unwrap();
+}
+
+pub fn read_raw(dir: &Path, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
+    let (env, db) = open_raw(dir, name);
+    let txn = env.read_txn().unwrap();
+    db.iter(&txn)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .map(|(key, value)| (key.to_vec(), value.to_vec()))
+        .collect()
+}
+
+pub fn hash_key(parts: &[&[u8]]) -> Vec<u8> {
+    Sha256::digest(parts.concat())[..16].to_vec()
 }

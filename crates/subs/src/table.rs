@@ -1,5 +1,7 @@
 use hashbrown::HashTable;
 
+use crate::memory::allocated;
+
 #[derive(Debug, Clone, Copy)]
 struct Bucket {
     hash: u32,
@@ -42,7 +44,7 @@ impl IdTable {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.buckets.allocation_size()
+        allocated(self.buckets.allocation_size())
     }
 
     #[cfg(test)]

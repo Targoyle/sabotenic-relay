@@ -1,8 +1,11 @@
-use std::hash::{BuildHasher, Hasher, RandomState};
+use std::hash::Hasher;
 
 use sabotenic_proto::{Id, Pubkey};
 
 use crate::{
+    hash::SecretSeeded,
+    marks::Marks,
+    memory::allocated,
     postings::{Owner, Posting, Postings},
     slab::Slab,
     table::IdTable,
@@ -22,9 +25,32 @@ enum OwnedKey {
     Id(Id),
     Author(Pubkey),
     HexTag(u8, [u8; 32]),
+    ShortTag(ShortTag),
     Tag(u8, Box<[u8]>),
     Kind(u16),
     Any,
+}
+
+const SHORT: usize = 37;
+
+#[derive(Debug)]
+struct ShortTag {
+    name: u8,
+    len: u8,
+    bytes: [u8; SHORT],
+}
+
+impl ShortTag {
+    fn new(name: u8, value: &[u8]) -> Option<Self> {
+        let len = u8::try_from(value.len()).ok()?;
+        let mut bytes = [0; SHORT];
+        bytes.get_mut(..value.len())?.copy_from_slice(value);
+        Some(Self { name, len, bytes })
+    }
+
+    fn value(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
 }
 
 const ID_DOMAIN: u32 = 0;
@@ -66,10 +92,15 @@ impl OwnedKey {
         match key {
             Key::Id(id) => Self::Id(*id),
             Key::Author(pubkey) => Self::Author(*pubkey),
-            Key::Tag(name, value) => match decode_hex(value) {
-                Some(bytes) => Self::HexTag(name, bytes),
-                None => Self::Tag(name, value.into()),
-            },
+            Key::Tag(name, value) => {
+                if let Some(bytes) = decode_hex(value) {
+                    Self::HexTag(name, bytes)
+                } else if let Some(short) = ShortTag::new(name, value) {
+                    Self::ShortTag(short)
+                } else {
+                    Self::Tag(name, value.into())
+                }
+            }
             Key::Kind(kind) => Self::Kind(kind),
             Key::Any => Self::Any,
         }
@@ -80,6 +111,9 @@ impl OwnedKey {
         match (self, key) {
             (Self::Id(a), Key::Id(b)) | (Self::Author(a), Key::Author(b)) => a == b,
             (Self::HexTag(a, bytes), Key::Tag(b, value)) => *a == b && hex_eq(bytes, value),
+            (Self::ShortTag(short), Key::Tag(name, value)) => {
+                short.name == name && short.value() == value
+            }
             (Self::Tag(a, x), Key::Tag(b, y)) => *a == b && **x == *y,
             (Self::Kind(a), Key::Kind(b)) => *a == b,
             (Self::Any, Key::Any) => true,
@@ -89,7 +123,7 @@ impl OwnedKey {
 
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Tag(_, value) => value.len(),
+            Self::Tag(_, value) => allocated(value.len()),
             _ => 0,
         }
     }
@@ -101,14 +135,14 @@ struct Term {
     postings: Postings,
     hash: u32,
     held_for_check: u32,
-    seen_generation: u64,
 }
 
 #[derive(Debug)]
 pub(crate) struct Terms {
     terms: Slab<Term>,
     table: IdTable,
-    secret_seeded_hasher: RandomState,
+    pub(crate) hashing: SecretSeeded,
+    marks: Marks,
     heap_outside_slab: usize,
 }
 
@@ -117,14 +151,15 @@ impl Terms {
         Self {
             terms: Slab::new(),
             table: IdTable::default(),
-            secret_seeded_hasher: RandomState::new(),
+            hashing: SecretSeeded::new(),
+            marks: Marks::default(),
             heap_outside_slab: 0,
         }
     }
 
     #[inline]
     fn hash(&self, key: Key) -> u32 {
-        let mut hasher = self.secret_seeded_hasher.build_hasher();
+        let mut hasher = self.hashing.hasher();
         let domain = match key {
             Key::Id(id) => {
                 hasher.write(id);
@@ -142,7 +177,7 @@ impl Terms {
             Key::Any => ANY_DOMAIN,
         };
         hasher.write_u32(domain);
-        (hasher.finish() >> 32) as u32
+        self.hashing.shorten(hasher.finish())
     }
 
     #[inline]
@@ -167,9 +202,9 @@ impl Terms {
             postings: Postings::default(),
             hash,
             held_for_check: 0,
-            seen_generation: 0,
         });
         self.table.insert(hash, id);
+        self.marks.make_room_for(id);
         id
     }
 
@@ -212,6 +247,9 @@ impl Terms {
             self.table.remove(term.hash, id);
             let term = self.terms.remove(id);
             self.heap_outside_slab -= term.key.heap_bytes();
+            if self.terms.len() == 0 {
+                self.marks = Marks::default();
+            }
         }
     }
 
@@ -221,17 +259,24 @@ impl Terms {
     }
 
     #[inline]
-    pub(crate) fn mark(&mut self, id: u32, generation: u64) -> bool {
-        std::mem::replace(&mut self.terms[id].seen_generation, generation) != generation
+    pub(crate) fn mark(&mut self, id: u32) -> bool {
+        self.marks.set(id)
+    }
+
+    pub(crate) fn unmark(&mut self, ids: &[u32]) {
+        ids.iter().for_each(|&id| self.marks.clear(id));
     }
 
     #[inline]
-    pub(crate) fn is_marked(&self, id: u32, generation: u64) -> bool {
-        self.terms[id].seen_generation == generation
+    pub(crate) fn marks(&self) -> &Marks {
+        &self.marks
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.heap_outside_slab + self.terms.heap_bytes() + self.table.heap_bytes()
+        self.heap_outside_slab
+            + self.terms.heap_bytes()
+            + self.table.heap_bytes()
+            + self.marks.heap_bytes()
     }
 }
 
@@ -253,6 +298,7 @@ impl Terms {
         }
         assert_eq!(self.table.len(), self.terms.len());
         assert_eq!(self.heap_outside_slab, heap);
+        assert!(self.marks.is_clear());
     }
 }
 
@@ -282,9 +328,25 @@ mod tests {
             String::new(),
         ] {
             let key = OwnedKey::new(Key::Tag(b'e', value.as_bytes()));
-            assert!(matches!(key, OwnedKey::Tag(..)), "{value}");
+            assert!(!matches!(key, OwnedKey::HexTag(..)), "{value}");
             assert!(key.is(Key::Tag(b'e', value.as_bytes())));
             assert!(!key.is(Key::Tag(b'e', hex.as_bytes())));
+        }
+    }
+
+    #[test]
+    fn 値は長さによらず元の値とだけ等しく_短ければ確保をしない() {
+        for len in [0, 1, 36, 37, 38, 255, 256, 5000] {
+            let value = vec![b'x'; len];
+            let key = OwnedKey::new(Key::Tag(b't', &value));
+            assert_eq!(key.heap_bytes() == 0, len <= SHORT, "{len}");
+            assert!(key.is(Key::Tag(b't', &value)));
+            assert!(!key.is(Key::Tag(b'd', &value)));
+            assert!(!key.is(Key::Tag(b't', &vec![b'x'; len + 1])));
+            assert!(!key.is(Key::Tag(b't', &[&value[..], b"\0"].concat())));
+            if let Some(shorter) = value.get(1..) {
+                assert!(!key.is(Key::Tag(b't', shorter)));
+            }
         }
     }
 
@@ -315,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn 語の大きさは_72_バイト() {
-        assert_eq!(size_of::<Term>(), 72);
+    fn 語の大きさは_64_バイト() {
+        assert_eq!(size_of::<Term>(), 64);
     }
 }

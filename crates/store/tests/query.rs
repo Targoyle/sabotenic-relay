@@ -4,10 +4,8 @@ use std::ops::ControlFlow;
 use std::thread;
 
 use common::*;
-use heed::types::Bytes;
-use heed::{CommitOrAbort, Env, EnvOpenOptions};
-use sabotenic_proto::{Event, EventView, Filter, TagFilter};
-use sabotenic_store::{Count, Progress, Query, Store, StoreError, StoreOptions, WriteOutcome};
+use sabotenic_proto::{Event, EventView, Filter};
+use sabotenic_store::{Count, Progress, Query, Store, WriteOutcome};
 
 fn limit(filter: Filter, limit: u64) -> Filter {
     Filter {
@@ -180,7 +178,7 @@ fn 渡した_json_がそのまま返る() {
             ..ev.clone()
         };
         let json = vec![n; len];
-        t.store.write_batch([(&ev, json.as_slice())], NOW).unwrap();
+        write_one(&t.store, &ev, &json).unwrap();
         let filter = Filter {
             ids: Some(vec![ev.id]),
             ..Default::default()
@@ -325,45 +323,14 @@ fn 統計() {
     }
     let stats = t.store.stats().unwrap();
     assert_eq!(stats.events, 50);
-    assert_eq!(stats.map_size, 16 * 1024 * 1024);
+    assert_eq!(stats.map_size, MAP_SIZE as u64);
+    assert_eq!(stats.save_limit_bytes, MAP_SIZE as u64 / 8 * 7);
+    assert_eq!((stats.removing, stats.deletion_marks), (0, 0));
     assert!(stats.used_bytes > empty.used_bytes);
     assert!(stats.used_bytes <= stats.file_bytes && stats.file_bytes <= stats.map_size);
     assert_eq!(stats.max_readers, 126);
     let by_tag = stats.databases.iter().find(|db| db.name == "by_tag");
     assert_eq!(by_tag.unwrap().entries, 100);
-}
-
-#[test]
-fn 満杯になったらエラーを返し_それまでの内容は残る() {
-    let dir = temp_dir();
-    let store = Store::open(dir.path(), &StoreOptions::new(1024 * 1024)).unwrap();
-    let json = vec![b'x'; 50_000];
-    let mut stored = 0u8;
-    let error = loop {
-        let ev = event(stored + 1, 1, 1, u64::from(stored), &[]);
-        match store.write_batch([(&ev, json.as_slice())], NOW) {
-            Ok(_) => stored += 1,
-            Err(error) => break error,
-        }
-    };
-    assert!(matches!(error, StoreError::MapFull), "{error}");
-    assert!(stored > 5);
-    store.verify().unwrap();
-    assert_eq!(store.stats().unwrap().events, u64::from(stored));
-}
-
-#[test]
-fn 途中で失敗した書き込みは_1_件も残らない() {
-    let dir = temp_dir();
-    let store = Store::open(dir.path(), &StoreOptions::new(1024 * 1024)).unwrap();
-    let small = event(1, 1, 1, 1, &[]);
-    let large = event(2, 1, 1, 2, &[]);
-    let json = vec![b'x'; 2_000_000];
-    let result = store.write_batch([(&small, &b"{}"[..]), (&large, &json)], NOW);
-    assert!(matches!(result, Err(StoreError::MapFull)));
-    assert!(!store.contains(&small.id).unwrap());
-    assert_eq!(write_all(&store, &[small], NOW), [WriteOutcome::Stored]);
-    store.verify().unwrap();
 }
 
 #[test]
@@ -412,87 +379,32 @@ fn id_の先頭_16_バイトが同じなら重複とみなす() {
     assert!(t.query(by_id(other.id)).is_empty());
 }
 
-fn open_raw(dir: &std::path::Path) -> Env {
-    let mut builder = EnvOpenOptions::new();
-    builder.map_size(16 * 1024 * 1024).max_dbs(16);
-    unsafe { builder.open(dir) }.unwrap()
-}
-
-fn put_raw(dir: &std::path::Path, name: &str, key: &[u8], value: &[u8]) {
-    let env = open_raw(dir);
-    let db = env
-        .create_databases_and_commit(env.write_txn().unwrap(), |opener, txn| {
-            opener
-                .create_database::<Bytes, Bytes>(txn, Some(name))
-                .map(CommitOrAbort::<_, ()>::Commit)
-        })
-        .unwrap()
-        .unwrap_commit();
-    let mut txn = env.write_txn().unwrap();
-    db.put(&mut txn, key, value).unwrap();
-    txn.commit().unwrap();
-}
-
 #[test]
-fn スキーマのバージョンが違えば開かない() {
-    let dir = temp_dir();
-    drop(open(dir.path()));
-    put_raw(dir.path(), "meta", b"schema", &999u32.to_be_bytes());
-    let error = Store::open(dir.path(), &options()).unwrap_err();
-    assert!(
-        matches!(error, StoreError::SchemaVersion { found: 999, .. }),
-        "{error}"
+fn 公開鍵の先頭_16_バイトが同じでも別の著者として扱う() {
+    let t = TestStore::new();
+    let mut twin = event(2, 1, 1, 101, &[]);
+    twin.pubkey[16] = 9;
+    let events = [event(1, 1, 1, 100, &[]), twin.clone()];
+    t.write_many(&events);
+    let author = |pubkey, kinds| Filter {
+        authors: Some(vec![pubkey]),
+        kinds,
+        ..Default::default()
+    };
+    for kinds in [None, Some(vec![1])] {
+        assert_eq!(t.query(author([1; 32], kinds.clone())), [id(1)]);
+        assert_eq!(t.query(author(twin.pubkey, kinds.clone())), [id(2)]);
+        let both = vec![author([1; 32], kinds.clone()), author(twin.pubkey, kinds)];
+        assert_eq!(query_ids(&t.store, both, NOW, 1), [id(1), id(2)]);
+    }
+
+    let mut unknown = [1; 32];
+    unknown[31] = 7;
+    assert!(t.query(author(unknown, None)).is_empty());
+    let counted = t.store.count_all(vec![author(unknown, None)], NOW);
+    assert_eq!(
+        counted.unwrap(),
+        2,
+        "索引だけで数える件数は、公開鍵の先頭 16 バイトで決まる"
     );
-    put_raw(dir.path(), "meta", b"schema", b"?");
-    let error = Store::open(dir.path(), &options()).unwrap_err();
-    assert!(matches!(error, StoreError::Corrupt(_)), "{error}");
-}
-
-#[test]
-fn 壊れた記録はエラーになり_次の呼び出しで飛ばせる() {
-    let dir = temp_dir();
-    {
-        let store = open(dir.path());
-        let events: Vec<_> = (1..=3u8)
-            .map(|n| event(n, 1, 1, u64::from(n), &[&["t", "x"]]))
-            .collect();
-        write_all(&store, &events, NOW);
-    }
-    put_raw(dir.path(), "events", &2u64.to_be_bytes(), b"broken");
-
-    let store = open(dir.path());
-    assert!(matches!(store.verify(), Err(StoreError::Corrupt(_))));
-    let filters = [
-        Filter::default(),
-        tag_filter(b't', &["x"]),
-        Filter {
-            ids: Some(vec![id(1), id(2), id(3)]),
-            ..Default::default()
-        },
-        Filter {
-            tags: vec![TagFilter {
-                name: b't',
-                values: vec![b"x".to_vec()],
-            }],
-            authors: Some(vec![[1; 32]]),
-            ..Default::default()
-        },
-    ];
-    for filter in filters {
-        let mut query = Query::new(vec![filter], NOW);
-        let (mut got, mut errors) = (Vec::new(), 0);
-        while !query.is_done() {
-            let result = store.query_step(&mut query, usize::MAX, |rec| {
-                got.push(*rec.id());
-                ControlFlow::Continue(())
-            });
-            match result {
-                Ok(_) => {}
-                Err(StoreError::Corrupt(_)) => errors += 1,
-                Err(error) => panic!("{error}"),
-            }
-        }
-        assert_eq!(got, [id(3), id(1)]);
-        assert_eq!(errors, 1);
-    }
 }

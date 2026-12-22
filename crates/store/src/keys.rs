@@ -2,8 +2,6 @@ use heed::byteorder::{BigEndian, ByteOrder};
 use sabotenic_proto::{EventView, Id, KindClass, Pubkey, classify};
 use sha2::{Digest, Sha256};
 
-use crate::Result;
-
 pub(crate) const SHORT_LEN: usize = 16;
 pub(crate) type Short = [u8; SHORT_LEN];
 
@@ -38,8 +36,65 @@ pub(crate) fn address_key(kind: u16, pubkey: &Pubkey, d: &str) -> Option<Short> 
     Some(hash(&[b"a", &kind.to_be_bytes(), pubkey, d.as_bytes()]))
 }
 
-pub(crate) fn deleted_id_key(id: &Id, requester: &Pubkey) -> Short {
-    hash(&[b"e", id, requester])
+pub(crate) const MARK_KEY_LEN: usize = 1 + SHORT_LEN;
+pub(crate) type MarkKey = [u8; MARK_KEY_LEN];
+
+const MARK_OF_ID: u8 = b'e';
+const MARK_OF_ADDRESS: u8 = b'a';
+
+fn mark_key(target: u8, short: &Short) -> MarkKey {
+    let mut out = [0; MARK_KEY_LEN];
+    out[0] = target;
+    out[1..].copy_from_slice(short);
+    out
+}
+
+pub(crate) fn id_mark_key(id: &Id, requester: &Pubkey) -> MarkKey {
+    mark_key(MARK_OF_ID, &hash(&[b"e", id, requester]))
+}
+
+pub(crate) fn address_mark_key(address: &Short) -> MarkKey {
+    mark_key(MARK_OF_ADDRESS, address)
+}
+
+pub(crate) const MARK_LEN: usize = 1 + 8 + SHORT_LEN;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mark {
+    pub(crate) has_removed: bool,
+    pub(crate) requested_at: u64,
+    pub(crate) requester: Short,
+}
+
+impl Mark {
+    pub(crate) fn to_bytes(self) -> [u8; MARK_LEN] {
+        let mut out = [0; MARK_LEN];
+        out[0] = u8::from(self.has_removed);
+        out[1..9].copy_from_slice(&self.requested_at.to_be_bytes());
+        out[9..].copy_from_slice(&self.requester);
+        out
+    }
+
+    pub(crate) fn parse(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; MARK_LEN] = bytes.try_into().ok()?;
+        Some(Self {
+            has_removed: match bytes[0] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            requested_at: BigEndian::read_u64(&bytes[1..9]),
+            requester: bytes[9..].try_into().ok()?,
+        })
+    }
+
+    pub(crate) fn merge(self, newer: Self) -> Self {
+        Self {
+            has_removed: self.has_removed || newer.has_removed,
+            requested_at: self.requested_at.max(newer.requested_at),
+            requester: self.requester,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -187,18 +242,30 @@ pub(crate) struct IndexKey {
 }
 
 impl IndexKey {
+    fn from_short(short: &Short) -> Self {
+        let mut bytes = [0; MAX_KEY_LEN];
+        bytes[..SHORT_LEN].copy_from_slice(short);
+        Self {
+            bytes,
+            len: SHORT_LEN,
+        }
+    }
+
     pub(crate) fn as_slice(&self) -> &[u8] {
         &self.bytes[..self.len]
     }
 }
 
-pub(crate) const EXPIRATION_KEY_LEN: usize = 16;
+const EXPIRATION_KEY_LEN: usize = 16;
 
-pub(crate) fn expiration_key(expiration: u64, slot: Slot) -> [u8; EXPIRATION_KEY_LEN] {
-    let mut out = [0; EXPIRATION_KEY_LEN];
-    out[..8].copy_from_slice(&expiration.to_be_bytes());
-    out[8..].copy_from_slice(&slot.to_bytes());
-    out
+fn expiration_key(expiration: u64, slot: Slot) -> IndexKey {
+    let mut bytes = [0; MAX_KEY_LEN];
+    bytes[..8].copy_from_slice(&expiration.to_be_bytes());
+    bytes[8..EXPIRATION_KEY_LEN].copy_from_slice(&slot.to_bytes());
+    IndexKey {
+        bytes,
+        len: EXPIRATION_KEY_LEN,
+    }
 }
 
 pub(crate) fn parse_expiration_key(key: &[u8]) -> Option<(u64, Slot)> {
@@ -231,43 +298,69 @@ impl Index {
     ];
 }
 
-pub(crate) fn for_each_index_entry<E: EventView>(
+#[derive(Debug, Clone, Copy)]
+enum IndexValue {
+    Empty,
+    Kind([u8; 2]),
+    Slot([u8; 8]),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IndexEntry {
+    pub(crate) index: Index,
+    pub(crate) key: IndexKey,
+    value: IndexValue,
+}
+
+impl IndexEntry {
+    pub(crate) fn value(&self) -> &[u8] {
+        match &self.value {
+            IndexValue::Empty => &[],
+            IndexValue::Kind(bytes) => bytes,
+            IndexValue::Slot(bytes) => bytes,
+        }
+    }
+
+    pub(crate) fn may_belong_to_another_event(&self) -> bool {
+        matches!(self.index, Index::Id | Index::Replaceable)
+    }
+}
+
+pub(crate) fn index_entries<E: EventView>(
     ev: &E,
     address: Option<&Short>,
     expiration: Option<u64>,
     slot: Slot,
-    mut f: impl FnMut(Index, &[u8], &[u8]) -> Result<()>,
-) -> Result<()> {
+) -> impl Iterator<Item = IndexEntry> {
     let (pubkey, kind) = (ev.pubkey(), ev.kind());
     let tail = Tail::new(ev.created_at(), ev.id(), slot);
+    let to_slot = IndexValue::Slot(slot.to_bytes());
+    let entry = |index, key, value| IndexEntry { index, key, value };
+    let ordered = |index, prefix: Prefix| entry(index, prefix.key(tail), IndexValue::Empty);
 
-    f(Index::Id, &short(ev.id()), &slot.to_bytes())?;
-    f(Index::Time, Prefix::time().key(tail).as_slice(), &[])?;
-    f(
-        Index::Author,
-        Prefix::author(pubkey).key(tail).as_slice(),
-        &[],
-    )?;
-    f(
-        Index::AuthorKind,
-        Prefix::author_kind(pubkey, kind).key(tail).as_slice(),
-        &[],
-    )?;
-    f(Index::Kind, Prefix::kind(kind).key(tail).as_slice(), &[])?;
-    for (name, value) in ev.indexed_tags() {
-        f(
+    [
+        entry(Index::Id, IndexKey::from_short(&short(ev.id())), to_slot),
+        ordered(Index::Time, Prefix::time()),
+        ordered(Index::Author, Prefix::author(pubkey)),
+        ordered(Index::AuthorKind, Prefix::author_kind(pubkey, kind)),
+        ordered(Index::Kind, Prefix::kind(kind)),
+    ]
+    .into_iter()
+    .chain(address.map(|a| entry(Index::Replaceable, IndexKey::from_short(a), to_slot)))
+    .chain(expiration.map(|at| {
+        entry(
+            Index::Expiration,
+            expiration_key(at, slot),
+            IndexValue::Empty,
+        )
+    }))
+    .chain(ev.indexed_tags().map(move |(name, value)| {
+        entry(
             Index::Tag,
-            Prefix::tag(name, value).key(tail).as_slice(),
-            &kind.to_be_bytes(),
-        )?;
-    }
-    if let Some(address) = address {
-        f(Index::Replaceable, address, &slot.to_bytes())?;
-    }
-    if let Some(expiration) = expiration {
-        f(Index::Expiration, &expiration_key(expiration, slot), &[])?;
-    }
-    Ok(())
+            Prefix::tag(name, value).key(tail),
+            IndexValue::Kind(kind.to_be_bytes()),
+        )
+    }))
 }
 
 #[cfg(test)]
@@ -323,6 +416,32 @@ mod tests {
             address_key(30023, &pk, "x"),
             address_key(30023, &[2; 32], "x")
         );
+    }
+
+    #[test]
+    fn 削除の印は読み戻せて_種類ごとにキーが分かれる() {
+        let mark = Mark {
+            has_removed: true,
+            requested_at: 1_700_000_000,
+            requester: [7; SHORT_LEN],
+        };
+        assert_eq!(Mark::parse(&mark.to_bytes()), Some(mark));
+        assert_eq!(Mark::parse(&[]), None);
+        assert_eq!(Mark::parse(&[0; 8]), None);
+        assert_eq!(Mark::parse(&[2; MARK_LEN]), None);
+        let same = [9; SHORT_LEN];
+        assert_ne!(
+            mark_key(MARK_OF_ID, &same),
+            mark_key(MARK_OF_ADDRESS, &same)
+        );
+
+        let older = Mark {
+            has_removed: false,
+            requested_at: 1,
+            ..mark
+        };
+        assert_eq!(older.merge(mark), mark);
+        assert_eq!(mark.merge(older), mark);
     }
 
     #[test]

@@ -1,13 +1,23 @@
-use heed::{PutFlags, RoTxn, RwTxn};
-use sabotenic_proto::{Event, EventView, Id, KIND_DELETION, KindClass, Pubkey, classify};
+use std::hash::{BuildHasher, RandomState};
+use std::ops::Bound;
 
+use heed::{PutFlags, RoTxn, RwTxn};
+use sabotenic_proto::{Event, EventView, KIND_DELETION, KindClass, Pubkey, classify};
+
+use crate::cleanup::Cleaned;
 use crate::keys::{
-    Index, Short, Slot, address_key, deleted_id_key, for_each_index_entry, parse_expiration_key,
-    short,
+    Index, Mark, MarkKey, SHORT_LEN, Short, Slot, address_key, address_mark_key, id_mark_key,
+    index_entries, short,
 };
 use crate::record::{Record, encode};
-use crate::store::{Dbs, META_NEXT_SERIAL, Store, read_next_serial};
+use crate::store::{
+    BYTES_PER_UNIT, Dbs, Limits, META_NEXT_SERIAL, Store, parse_slot, read_next_serial,
+};
 use crate::{Result, StoreError};
+
+const FIXED_ENTRIES: usize = 8;
+const COST_PER_DELETION_TARGET: usize = 3;
+const EVICTION_PROBES: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WriteOutcome {
@@ -18,6 +28,7 @@ pub enum WriteOutcome {
     Deleted,
     Expired,
     Ephemeral,
+    Full,
 }
 
 impl WriteOutcome {
@@ -30,68 +41,120 @@ impl WriteOutcome {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "渡した件数より少ないことがある。残りは、もう一度渡す"]
+pub struct Written {
+    pub outcomes: Vec<WriteOutcome>,
+    pub cleaned: Cleaned,
+}
+
 impl Store {
-    pub fn write_batch<'a>(
-        &self,
-        items: impl IntoIterator<Item = (&'a Event, &'a [u8])>,
-        now: u64,
-    ) -> Result<Vec<WriteOutcome>> {
-        let mut writer = Writer::begin(self)?;
-        let outcomes = items
-            .into_iter()
-            .map(|(ev, json)| writer.write(ev, json, now))
-            .collect::<Result<Vec<_>>>()?;
-        writer.commit()?;
-        Ok(outcomes)
+    pub fn write_batch<'a, I>(&self, items: I, now: u64, budget: usize) -> Result<Written>
+    where
+        I: IntoIterator<Item = (&'a Event, &'a [u8])>,
+        I::IntoIter: Clone,
+    {
+        let items = items.into_iter();
+        let mut max_items = usize::MAX;
+        let mut clean_too = true;
+        loop {
+            let mut started = 0;
+            let batch = items.clone().take(max_items);
+            match self.try_write_batch(batch, now, budget, clean_too, &mut started) {
+                Ok(written) => return Ok(written),
+                Err(_) if clean_too || started > 1 => {
+                    max_items = (started / 2).max(1);
+                    clean_too = false;
+                }
+                Err(StoreError::MapFull) if started == 1 => {
+                    return Ok(Written {
+                        outcomes: vec![WriteOutcome::Full],
+                        cleaned: Cleaned {
+                            has_backlog: true,
+                            ..Cleaned::default()
+                        },
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 
-    pub fn sweep_expired(&self, now: u64, max: usize) -> Result<usize> {
+    fn try_write_batch<'a>(
+        &self,
+        items: impl Iterator<Item = (&'a Event, &'a [u8])>,
+        now: u64,
+        budget: usize,
+        clean_too: bool,
+        started: &mut usize,
+    ) -> Result<Written> {
         let mut writer = Writer::begin(self)?;
-        let mut due = Vec::new();
-        for entry in self
-            .dbs
-            .index(Index::Expiration)
-            .iter(&writer.txn)?
-            .take(max)
-        {
-            let (key, _) = entry?;
-            let (expiration, slot) = parse_expiration_key(key)
-                .ok_or(StoreError::Corrupt("期限の索引のキーの長さが合わない"))?;
-            if expiration > now {
+        let mut outcomes = Vec::new();
+        let mut spent = 0usize;
+        for (ev, json) in items {
+            let cost = writing_cost(ev, json);
+            if spent > 0 && spent.saturating_add(cost) > budget {
                 break;
             }
-            due.push(slot);
+            *started += 1;
+            let outcome = writer.write(ev, json, cost, now)?;
+            spent = spent.saturating_add(if outcome.is_stored() { cost } else { 1 });
+            outcomes.push(outcome);
         }
-        for &slot in &due {
-            writer.remove(slot)?;
-        }
+        let left = if clean_too {
+            budget.saturating_sub(spent)
+        } else {
+            0
+        };
+        let cleaned = writer.clean(now, left)?;
         writer.commit()?;
-        Ok(due.len())
+        Ok(Written { outcomes, cleaned })
     }
 }
 
-struct Writer<'s> {
-    dbs: Dbs,
-    txn: RwTxn<'s>,
+fn writing_cost(ev: &Event, json: &[u8]) -> usize {
+    let mut entries = FIXED_ENTRIES;
+    let mut bytes = json.len();
+    for (_, value) in ev.indexed_tags() {
+        entries += 1;
+        bytes = bytes.saturating_add(value.len());
+    }
+    if ev.kind == KIND_DELETION {
+        let targets = ev
+            .tags
+            .iter()
+            .filter(|tag| matches!(tag.first().map(String::as_str), Some("e" | "a")));
+        entries += targets.count() * COST_PER_DELETION_TARGET;
+    }
+    entries + bytes / BYTES_PER_UNIT
+}
+
+pub(crate) struct Writer<'s> {
+    pub(crate) dbs: Dbs,
+    pub(crate) txn: RwTxn<'s>,
+    pub(crate) changed: bool,
+    limits: Limits,
+    used_pages: Option<u64>,
     next_serial: u64,
-    changed: bool,
     record: Vec<u8>,
 }
 
 impl<'s> Writer<'s> {
-    fn begin(store: &'s Store) -> Result<Self> {
+    pub(crate) fn begin(store: &'s Store) -> Result<Self> {
         let txn = store.env.write_txn()?;
         let next_serial = read_next_serial(&store.dbs, &txn)?;
         Ok(Self {
             dbs: store.dbs,
             txn,
-            next_serial,
             changed: false,
+            limits: store.limits,
+            used_pages: None,
+            next_serial,
             record: Vec::new(),
         })
     }
 
-    fn commit(mut self) -> Result<()> {
+    pub(crate) fn commit(mut self) -> Result<()> {
         if !self.changed {
             self.txn.abort();
             return Ok(());
@@ -104,15 +167,14 @@ impl<'s> Writer<'s> {
         Ok(self.txn.commit()?)
     }
 
-    fn write(&mut self, ev: &Event, json: &[u8], now: u64) -> Result<WriteOutcome> {
+    fn write(&mut self, ev: &Event, json: &[u8], cost: usize, now: u64) -> Result<WriteOutcome> {
         if ev.expiration().is_some_and(|at| at <= now) {
             return Ok(WriteOutcome::Expired);
         }
         if classify(ev.kind) == KindClass::Ephemeral {
             return Ok(WriteOutcome::Ephemeral);
         }
-        let by_id = self.dbs.index(Index::Id);
-        if by_id.get(&self.txn, &short(&ev.id))?.is_some() {
+        if self.find(Index::Id, &short(&ev.id))?.is_some() {
             return Ok(WriteOutcome::Duplicate);
         }
 
@@ -121,26 +183,50 @@ impl<'s> Writer<'s> {
             return Ok(WriteOutcome::Deleted);
         }
 
+        let old = match &address {
+            Some(address) => self.find(Index::Replaceable, address)?,
+            None => None,
+        };
         let mut outcome = WriteOutcome::Stored;
-        if let Some(address) = &address
-            && let Some(slot) = self.find(Index::Replaceable, address)?
-        {
+        if let Some(slot) = old {
             let old = read_record(&self.dbs, &self.txn, slot)?;
+            let is_same_address = old.pubkey() == &ev.pubkey && old.kind() == ev.kind;
+            let old_wins = (ev.created_at, old.id()) < (old.created_at(), &ev.id);
+            if !is_same_address || !old.is_expired(now) && old_wins {
+                return Ok(WriteOutcome::Superseded);
+            }
             if !old.is_expired(now) {
-                let old_wins = (ev.created_at, old.id()) < (old.created_at(), &ev.id);
-                if old_wins {
-                    return Ok(WriteOutcome::Superseded);
-                }
                 outcome = WriteOutcome::Replaced;
             }
-            self.remove(slot)?;
         }
 
+        if !self.has_room(ev.kind, cost)? {
+            return Ok(WriteOutcome::Full);
+        }
+        if let Some(slot) = old {
+            self.discard(slot)?;
+        }
         self.insert(ev, address.as_ref(), json)?;
         if ev.kind == KIND_DELETION {
             self.apply_deletion_request(ev)?;
         }
         Ok(outcome)
+    }
+
+    fn has_room(&mut self, kind: u16, cost: usize) -> Result<bool> {
+        let limit = if kind == KIND_DELETION {
+            self.limits.deletion_request_pages
+        } else {
+            self.limits.save_pages
+        };
+        let after = |used: u64| used.saturating_add(cost as u64);
+        let known = self.used_pages.map(after).filter(|used| *used <= limit);
+        let used = match known {
+            Some(used) => used,
+            None => after(self.dbs.used_pages(&self.txn)?),
+        };
+        self.used_pages = Some(used);
+        Ok(used <= limit)
     }
 
     fn insert(&mut self, ev: &Event, address: Option<&Short>, json: &[u8]) -> Result<()> {
@@ -156,67 +242,41 @@ impl<'s> Writer<'s> {
         self.next_serial += 1;
         self.changed = true;
 
-        let (dbs, txn) = (&self.dbs, &mut self.txn);
-        for_each_index_entry(ev, address, expiration, slot, |index, key, value| {
-            Ok(dbs.index(index).put(txn, key, value)?)
-        })
-    }
-
-    fn remove(&mut self, slot: Slot) -> Result<()> {
-        let rec = read_record(&self.dbs, &self.txn, slot)?;
-        rec.check_tags()?;
-        let mut keys: Vec<(Index, Vec<u8>)> = Vec::new();
-        for_each_index_entry(
-            &rec,
-            rec.address(),
-            rec.expiration(),
-            slot,
-            |index, key, _| {
-                keys.push((index, key.to_vec()));
-                Ok(())
-            },
-        )?;
-        self.changed = true;
-        for (index, key) in &keys {
-            self.dbs.index(*index).delete(&mut self.txn, key)?;
+        for entry in index_entries(ev, address, expiration, slot) {
+            self.dbs
+                .index(entry.index)
+                .put(&mut self.txn, entry.key.as_slice(), entry.value())?;
         }
-        self.dbs.events.delete(&mut self.txn, &slot.serial_key())?;
         Ok(())
     }
 
     fn find(&self, index: Index, key: &Short) -> Result<Option<Slot>> {
-        self.dbs
-            .index(index)
-            .get(&self.txn, key)?
-            .map(|bytes| {
-                Slot::from_bytes(bytes).ok_or(StoreError::Corrupt("索引の値の長さが合わない"))
-            })
-            .transpose()
+        let Some(bytes) = self.dbs.index(index).get(&self.txn, key)? else {
+            return Ok(None);
+        };
+        let slot = parse_slot(bytes)?;
+        let is_removed = self.dbs.is_removed(&self.txn, slot)?;
+        Ok((!is_removed).then_some(slot))
     }
 
     fn has_deletion_request(&self, ev: &Event, address: Option<&Short>) -> Result<bool> {
-        let mark = deleted_id_key(&ev.id, &ev.pubkey);
-        if self.dbs.deleted.get(&self.txn, &mark)?.is_some() {
+        let by_id = id_mark_key(&ev.id, &ev.pubkey);
+        if self.deletion_mark(&by_id, &ev.pubkey)?.is_some() {
             return Ok(true);
         }
         let Some(address) = address else {
             return Ok(false);
         };
-        let until = self.deleted_until(address)?;
-        Ok(until.is_some_and(|until| ev.created_at <= until))
+        let mark = self.deletion_mark(&address_mark_key(address), &ev.pubkey)?;
+        Ok(mark.is_some_and(|mark| ev.created_at <= mark.requested_at))
     }
 
-    fn deleted_until(&self, address: &Short) -> Result<Option<u64>> {
-        self.dbs
-            .deleted
-            .get(&self.txn, address)?
-            .map(|bytes| {
-                bytes
-                    .try_into()
-                    .map(u64::from_be_bytes)
-                    .map_err(|_| StoreError::Corrupt("削除の印の値の長さが合わない"))
-            })
-            .transpose()
+    fn deletion_mark(&self, key: &MarkKey, requester: &Pubkey) -> Result<Option<Mark>> {
+        let Some(bytes) = self.dbs.deleted.get(&self.txn, key)? else {
+            return Ok(None);
+        };
+        let mark = Mark::parse(bytes).ok_or(StoreError::Corrupt("削除の印の値の形が合わない"))?;
+        Ok((mark.requester == short(requester)).then_some(mark))
     }
 
     fn apply_deletion_request(&mut self, request: &Event) -> Result<()> {
@@ -227,12 +287,24 @@ impl<'s> Writer<'s> {
             match name.as_str() {
                 "e" => {
                     if let Some(id) = parse_hex32(value) {
-                        self.delete_by_id(&id, request)?;
+                        let found = self.find(Index::Id, &short(&id))?;
+                        let has_removed = self.discard_if(found, |rec| {
+                            rec.id() == &id
+                                && rec.pubkey() == &request.pubkey
+                                && rec.kind() != KIND_DELETION
+                        })?;
+                        self.mark(&id_mark_key(&id, &request.pubkey), has_removed, request)?;
                     }
                 }
                 "a" => {
-                    if let Some(address) = parse_address(value, &request.pubkey) {
-                        self.delete_by_address(&address, request)?;
+                    if let Some((kind, address)) = parse_address(value, &request.pubkey) {
+                        let found = self.find(Index::Replaceable, &address)?;
+                        let has_removed = self.discard_if(found, |rec| {
+                            rec.kind() == kind
+                                && rec.pubkey() == &request.pubkey
+                                && rec.created_at() <= request.created_at
+                        })?;
+                        self.mark(&address_mark_key(&address), has_removed, request)?;
                     }
                 }
                 _ => {}
@@ -241,35 +313,69 @@ impl<'s> Writer<'s> {
         Ok(())
     }
 
-    fn delete_by_id(&mut self, id: &Id, request: &Event) -> Result<()> {
-        let mark = deleted_id_key(id, &request.pubkey);
-        self.dbs.deleted.put(&mut self.txn, &mark, &[])?;
-        let Some(slot) = self.find(Index::Id, &short(id))? else {
-            return Ok(());
+    fn discard_if(
+        &mut self,
+        slot: Option<Slot>,
+        is_target: impl Fn(&Record<'_>) -> bool,
+    ) -> Result<bool> {
+        let Some(slot) = slot else {
+            return Ok(false);
         };
-        let target = read_record(&self.dbs, &self.txn, slot)?;
-        if target.id() == id && target.pubkey() == &request.pubkey && target.kind() != KIND_DELETION
-        {
-            self.remove(slot)?;
+        match read_record(&self.dbs, &self.txn, slot) {
+            Ok(rec) if is_target(&rec) => {}
+            Ok(_) | Err(StoreError::Corrupt(_)) => return Ok(false),
+            Err(error) => return Err(error),
         }
+        self.discard(slot)?;
+        Ok(true)
+    }
+
+    fn mark(&mut self, key: &MarkKey, has_removed: bool, request: &Event) -> Result<()> {
+        let mark = Mark {
+            has_removed,
+            requested_at: request.created_at,
+            requester: short(&request.pubkey),
+        };
+        let old = self.dbs.deleted.get(&self.txn, key)?;
+        let is_new = old.is_none();
+        let mark = match old.and_then(Mark::parse) {
+            Some(old) if old.requester != mark.requester => return Ok(()),
+            Some(old) => old.merge(mark),
+            None => mark,
+        };
+        if is_new
+            && !has_removed
+            && self.dbs.deleted.len(&self.txn)? >= self.limits.deletion_marks
+            && !self.evict_unused_mark(key[0])?
+        {
+            return Ok(());
+        }
+        self.dbs.deleted.put(&mut self.txn, key, &mark.to_bytes())?;
         Ok(())
     }
 
-    fn delete_by_address(&mut self, address: &Short, request: &Event) -> Result<()> {
-        let until = self
-            .deleted_until(address)?
-            .map_or(request.created_at, |until| until.max(request.created_at));
-        self.dbs
+    fn evict_unused_mark(&mut self, target: u8) -> Result<bool> {
+        let mut start = [0; 1 + SHORT_LEN];
+        start[0] = target;
+        start[1..9].copy_from_slice(&RandomState::new().hash_one(target).to_be_bytes());
+        let range = (Bound::Included(&start[..]), Bound::Unbounded);
+        let mut unused = None;
+        for entry in self
+            .dbs
             .deleted
-            .put(&mut self.txn, address, &until.to_be_bytes())?;
-        let Some(slot) = self.find(Index::Replaceable, address)? else {
-            return Ok(());
-        };
-        let target = read_record(&self.dbs, &self.txn, slot)?;
-        if target.created_at() <= request.created_at {
-            self.remove(slot)?;
+            .range(&self.txn, &range)?
+            .take(EVICTION_PROBES)
+        {
+            let (key, value) = entry?;
+            if Mark::parse(value).is_none_or(|mark| !mark.has_removed) {
+                unused = Some(key.to_vec());
+                break;
+            }
         }
-        Ok(())
+        match unused {
+            Some(key) => Ok(self.dbs.deleted.delete(&mut self.txn, &key)?),
+            None => Ok(false),
+        }
     }
 }
 
@@ -300,7 +406,7 @@ fn parse_hex32(text: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-fn parse_address(text: &str, requester: &Pubkey) -> Option<Short> {
+fn parse_address(text: &str, requester: &Pubkey) -> Option<(u16, Short)> {
     let mut parts = text.splitn(3, ':');
     let (kind, pubkey, d) = (parts.next()?, parts.next()?, parts.next()?);
     if !kind.bytes().all(|c| c.is_ascii_digit()) {
@@ -313,7 +419,7 @@ fn parse_address(text: &str, requester: &Pubkey) -> Option<Short> {
     if classify(kind) == KindClass::Replaceable && !d.is_empty() {
         return None;
     }
-    address_key(kind, requester, d)
+    Some((kind, address_key(kind, requester, d)?))
 }
 
 #[cfg(test)]
@@ -335,16 +441,11 @@ mod tests {
         let pk = [0xab; 32];
         let hex = "ab".repeat(32);
         let parse = |text: String| parse_address(&text, &pk);
-        assert_eq!(
-            parse(format!("30023:{hex}:x")),
-            address_key(30023, &pk, "x")
-        );
-        assert_eq!(
-            parse(format!("30023:{hex}:a:b")),
-            address_key(30023, &pk, "a:b")
-        );
-        assert_eq!(parse(format!("30023:{hex}:")), address_key(30023, &pk, ""));
-        assert_eq!(parse(format!("10002:{hex}:")), address_key(10002, &pk, ""));
+        let address = |kind, d| address_key(kind, &pk, d).map(|key| (kind, key));
+        assert_eq!(parse(format!("30023:{hex}:x")), address(30023, "x"));
+        assert_eq!(parse(format!("30023:{hex}:a:b")), address(30023, "a:b"));
+        assert_eq!(parse(format!("30023:{hex}:")), address(30023, ""));
+        assert_eq!(parse(format!("10002:{hex}:")), address(10002, ""));
 
         assert_eq!(parse(format!("10002:{hex}:x")), None);
         assert_eq!(parse(format!("30023:{hex}")), None);

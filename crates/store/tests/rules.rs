@@ -2,6 +2,7 @@ mod common;
 
 use common::*;
 use sabotenic_proto::Filter;
+use sabotenic_store::Cleaned;
 use sabotenic_store::WriteOutcome::*;
 
 #[test]
@@ -300,11 +301,11 @@ fn 期限を過ぎたイベントは返さず_掃除で消える() {
     };
     assert_eq!(query_ids(&t.store, vec![limited], 502, usize::MAX).len(), 4);
 
-    assert_eq!(t.store.sweep_expired(500, 10).unwrap(), 0);
-    assert_eq!(t.store.sweep_expired(503, 2).unwrap(), 2);
-    assert_eq!(t.store.stats().unwrap().events, 4);
-    assert_eq!(t.store.sweep_expired(503, 2).unwrap(), 1);
-    assert_eq!(t.store.sweep_expired(503, 2).unwrap(), 0);
+    assert_eq!(t.clean_all(500), Cleaned::default());
+    assert_eq!(t.store.stats().unwrap().events, 6);
+    assert_eq!(t.clean_all(503).removed, 3);
+    assert_eq!(t.store.stats().unwrap().events, 3);
+    assert_eq!(t.clean_all(503), Cleaned::default());
     assert_eq!(visible(503), [id(6), id(5), id(4)]);
     assert!(!t.store.contains(&id(1)).unwrap());
     t.verify();
@@ -319,7 +320,7 @@ fn 期限を過ぎた古いものは_置き換えを妨げない() {
         assert_eq!(t.write_at(&newer, 400), Stored);
         assert_eq!(t.write_at(&older, 400), Superseded);
         if sweep {
-            assert_eq!(t.store.sweep_expired(500, 10).unwrap(), 1);
+            assert_eq!(t.clean_all(500).removed, 1);
         }
         assert_eq!(t.write_at(&older, 500), Stored);
         assert_eq!(t.all(), [id(2)]);
@@ -338,7 +339,7 @@ fn 依頼が期限で消えても_削除の効果は残る() {
         &[&["e", &hex(&id(1))], &["expiration", "600"]],
     );
     assert_eq!(t.write_at(&request, 500), Stored);
-    assert_eq!(t.store.sweep_expired(600, 10).unwrap(), 1);
+    assert_eq!(t.clean_all(600).removed, 1);
     assert!(t.all().is_empty());
     assert_eq!(t.write_at(&event(1, 1, 1, 50, &[]), 600), Deleted);
 }

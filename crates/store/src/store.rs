@@ -3,19 +3,26 @@ use std::path::Path;
 
 use heed::types::Bytes;
 use heed::{
-    CommitOrAbort, DatabaseOpener, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn, WithoutTls,
+    CommitOrAbort, DatabaseOpener, DatabaseStat, Env, EnvFlags, EnvOpenOptions, RoTxn, RwTxn,
+    WithoutTls,
 };
 use sabotenic_proto::Id;
 
-use crate::keys::{Index, short};
+use crate::keys::{Index, Slot, short};
 use crate::{Result, StoreError};
 
-pub(crate) const SCHEMA_VERSION: u32 = 1;
+pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 pub(crate) const META_SCHEMA: &[u8] = b"schema";
 pub(crate) const META_NEXT_SERIAL: &[u8] = b"next_serial";
 
+pub(crate) const BYTES_PER_UNIT: usize = 4096;
+
 const MAP_SIZE_UNIT: usize = 64 * 1024;
+const RESERVED_FRACTION: usize = 8;
+const MIN_RESERVED_SIZE: usize = 256 * 1024;
+const MAX_DEFAULT_RESERVED_SIZE: usize = 512 * 1024 * 1024;
+const DEFAULT_MAX_DELETION_MARKS: u64 = 1_000_000;
 
 const MAX_DATABASES: u32 = 16;
 
@@ -32,6 +39,8 @@ pub enum Durability {
 #[derive(Debug, Clone)]
 pub struct StoreOptions {
     pub map_size: usize,
+    pub reserved_size: usize,
+    pub max_deletion_marks: u64,
     pub max_readers: u32,
     pub durability: Durability,
     pub read_ahead: bool,
@@ -41,6 +50,8 @@ impl StoreOptions {
     pub fn new(map_size: usize) -> Self {
         Self {
             map_size,
+            reserved_size: (map_size / RESERVED_FRACTION).min(MAX_DEFAULT_RESERVED_SIZE),
+            max_deletion_marks: DEFAULT_MAX_DELETION_MARKS,
             max_readers: 126,
             durability: Durability::default(),
             read_ahead: true,
@@ -52,6 +63,26 @@ impl StoreOptions {
 pub struct Store {
     pub(crate) env: Env<WithoutTls>,
     pub(crate) dbs: Dbs,
+    pub(crate) limits: Limits,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    pub(crate) save_pages: u64,
+    pub(crate) deletion_request_pages: u64,
+    pub(crate) deletion_marks: u64,
+}
+
+impl Limits {
+    fn new(options: &StoreOptions, map_size: usize, page_size: u32) -> Self {
+        let pages = |bytes: usize| bytes as u64 / u64::from(page_size.max(1));
+        let reserved = options.reserved_size.max(MIN_RESERVED_SIZE);
+        Self {
+            save_pages: pages(map_size.saturating_sub(reserved)),
+            deletion_request_pages: pages(map_size.saturating_sub(reserved / 2)),
+            deletion_marks: options.max_deletion_marks,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +90,7 @@ pub(crate) struct Dbs {
     pub(crate) meta: Db,
     pub(crate) events: Db,
     pub(crate) deleted: Db,
+    pub(crate) removing: Db,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -83,11 +115,22 @@ impl Dbs {
         }
     }
 
-    fn named(&self) -> [(&'static str, Db); 11] {
+    pub(crate) fn is_removed(&self, txn: &RoTxn<'_>, slot: Slot) -> Result<bool> {
+        Ok(self.removing.get(txn, &slot.to_bytes())?.is_some())
+    }
+
+    pub(crate) fn used_pages(&self, txn: &RoTxn<'_>) -> Result<u64> {
+        self.named()
+            .iter()
+            .try_fold(0, |total, (_, db)| Ok(total + pages(&db.stat(txn)?)))
+    }
+
+    fn named(&self) -> [(&'static str, Db); 12] {
         [
             ("meta", self.meta),
             ("events", self.events),
             ("deleted", self.deleted),
+            ("removing", self.removing),
             ("by_id", self.by_id),
             ("by_time", self.by_time),
             ("by_author", self.by_author),
@@ -100,13 +143,20 @@ impl Dbs {
     }
 }
 
+fn pages(stat: &DatabaseStat) -> u64 {
+    stat.branch_pages as u64 + stat.leaf_pages as u64 + stat.overflow_pages as u64
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stats {
     pub events: u64,
+    pub removing: u64,
+    pub deletion_marks: u64,
     pub map_size: u64,
+    pub save_limit_bytes: u64,
     pub file_bytes: u64,
     pub used_bytes: u64,
-    pub readers: u32,
+    pub peak_readers: u32,
     pub max_readers: u32,
     pub databases: Vec<DatabaseStats>,
 }
@@ -134,6 +184,7 @@ impl Store {
                     meta,
                     events,
                     open_db(opener, txn, "deleted")?,
+                    open_db(opener, txn, "removing")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -149,6 +200,7 @@ impl Store {
             meta,
             events,
             deleted,
+            removing,
             by_id,
             by_time,
             by_author,
@@ -162,6 +214,7 @@ impl Store {
             meta,
             events,
             deleted,
+            removing,
             by_id,
             by_time,
             by_author,
@@ -171,13 +224,20 @@ impl Store {
             by_replaceable,
             by_expiration,
         };
-        Ok(Self { env, dbs })
+        let page_size = {
+            let txn = env.read_txn()?;
+            dbs.meta.stat(&txn)?.page_size
+        };
+        let limits = Limits::new(options, env.info().map_size, page_size);
+        Ok(Self { env, dbs, limits })
     }
 
     pub fn contains(&self, id: &Id) -> Result<bool> {
         let txn = self.env.read_txn()?;
-        let found = self.dbs.index(Index::Id).get(&txn, &short(id))?;
-        Ok(found.is_some())
+        match self.dbs.index(Index::Id).get(&txn, &short(id))? {
+            Some(bytes) => Ok(!self.dbs.is_removed(&txn, parse_slot(bytes)?)?),
+            None => Ok(false),
+        }
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -186,20 +246,23 @@ impl Store {
         let mut databases = Vec::new();
         for (name, db) in self.dbs.named() {
             let stat = db.stat(&txn)?;
-            let pages = stat.branch_pages + stat.leaf_pages + stat.overflow_pages;
             databases.push(DatabaseStats {
                 name,
                 entries: stat.entries as u64,
-                bytes: pages as u64 * u64::from(stat.page_size),
+                bytes: pages(&stat) * u64::from(stat.page_size),
             });
         }
         let page_size = u64::from(self.dbs.events.stat(&txn)?.page_size);
+        let removing = self.dbs.removing.len(&txn)?;
         Ok(Stats {
-            events: self.dbs.events.len(&txn)?,
+            events: self.dbs.events.len(&txn)?.saturating_sub(removing),
+            removing,
+            deletion_marks: self.dbs.deleted.len(&txn)?,
             map_size: info.map_size as u64,
+            save_limit_bytes: self.limits.save_pages * page_size,
             file_bytes: (info.last_page_number as u64 + 1) * page_size,
             used_bytes: databases.iter().map(|db| db.bytes).sum(),
-            readers: info.number_of_readers,
+            peak_readers: info.number_of_readers,
             max_readers: info.maximum_number_of_readers,
             databases,
         })
@@ -274,6 +337,10 @@ fn check_schema(
         None => return Err(StoreError::Corrupt("スキーマのバージョンが無い")),
     }
     Ok(())
+}
+
+pub(crate) fn parse_slot(bytes: &[u8]) -> Result<Slot> {
+    Slot::from_bytes(bytes).ok_or(StoreError::Corrupt("索引の値の長さが合わない"))
 }
 
 pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {

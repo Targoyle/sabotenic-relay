@@ -131,6 +131,55 @@ fn matching(c: &mut Criterion) {
     }
 }
 
+fn heavy_inputs(c: &mut Criterion) {
+    const FILTERS: usize = 320;
+    const VALUES: u64 = 2000;
+    let me = bytes32(9, 1);
+    let mut group = c.benchmark_group("heavy/320x2000");
+    let mut out = Vec::new();
+
+    let mut index = build(&vec![
+        Filter {
+            tags: vec![numbered_tag(0..VALUES)],
+            since: Some(u64::MAX),
+            ..Default::default()
+        };
+        FILTERS
+    ]);
+    let ev = numbered_event(me, 0..VALUES);
+    group.bench_function("all_values_posted", |b| {
+        b.iter(|| {
+            index.find_matches(black_box(&ev), &mut out);
+            assert!(out.is_empty());
+        })
+    });
+
+    let even = (0..VALUES).map(|n| n * 2);
+    let odd = (0..VALUES).map(|n| n * 2 + 1);
+    let mut filters = vec![Filter {
+        tags: vec![numbered_tag(0..VALUES * 2)],
+        since: Some(u64::MAX),
+        ..Default::default()
+    }];
+    filters.resize(
+        FILTERS + 1,
+        Filter {
+            authors: Some(vec![me]),
+            tags: vec![numbered_tag(even)],
+            ..Default::default()
+        },
+    );
+    let mut index = build(&filters);
+    let ev = numbered_event(me, odd);
+    group.bench_function("rest_without_overlap", |b| {
+        b.iter(|| {
+            index.find_matches(black_box(&ev), &mut out);
+            assert!(out.is_empty());
+        })
+    });
+    group.finish();
+}
+
 fn updating(c: &mut Criterion) {
     let mut index = build(&population(100_000));
     let mut rng = Rng::new(13);
@@ -198,5 +247,5 @@ fn updating(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, matching, updating);
+criterion_group!(benches, matching, heavy_inputs, updating);
 criterion_main!(benches);

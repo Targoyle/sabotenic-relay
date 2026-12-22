@@ -4,6 +4,7 @@ use proptest::{collection::vec, option, prelude::*};
 use sabotenic_proto::{Event, Filter, TagFilter};
 
 use super::*;
+use crate::cost::steps_during;
 
 impl<K: Copy + Eq + Hash> SubIndex<K> {
     fn check(&self) {
@@ -16,7 +17,11 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         };
         let mut chained = 0;
         for (sub_id, sub) in self.subs.iter() {
-            assert_eq!(self.find(self.key_hash(&sub.key), &sub.key), Some(sub_id));
+            assert_eq!(
+                self.find(self.hashing.hash_one(&sub.key), &sub.key),
+                Some(sub_id)
+            );
+            assert_eq!(self.values_of(&sub.key), Some(sub.values));
             let mut id = sub.first_filter;
             while id != NIL {
                 let filter = &self.filters[id];
@@ -37,6 +42,7 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         }
         assert_eq!(self.by_key.len(), self.subs.len());
         assert_eq!(chained, self.filters.len());
+        assert!(self.last_seen_by_filter.len() >= self.filters.len());
         assert_eq!(self.heap_outside_slab, heap);
         self.terms.check(&posted, &held);
     }
@@ -50,7 +56,13 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         assert_eq!(self.memory_usage(), size_of::<Self>());
     }
 
-    fn matched(&mut self, event: &Event) -> Vec<K>
+    fn shorten_hashes_to(&mut self, kept_bits: u32) {
+        assert!(self.is_empty());
+        self.hashing.kept_bits = kept_bits;
+        self.terms.hashing.kept_bits = kept_bits;
+    }
+
+    fn matched(&mut self, event: &impl EventView) -> Vec<K>
     where
         K: Ord,
     {
@@ -149,15 +161,16 @@ fn 項目ごとに一致する() {
 #[test]
 fn 載せた項目のほかの条件も確認する() {
     let mut index = SubIndex::new();
-    let base = Filter {
+    let mut base = Filter {
         ids: Some(vec![[1; 32]]),
         authors: Some(vec![[2; 32], [3; 32]]),
         kinds: Some(vec![1]),
         tags: vec![tag(b't', &["a"])],
         since: Some(100),
         until: Some(100),
-        limit: Some(0),
+        ..Default::default()
     };
+    base.limit = Some(0);
     let variants = [
         base.clone(),
         Filter {
@@ -193,16 +206,22 @@ fn 載せた項目のほかの条件も確認する() {
 #[test]
 fn 同じキーの登録は置き換えになる() {
     let mut index = SubIndex::new();
-    assert!(!index.insert("a", &[authors(&[2, 3]), kinds(&[1])]));
-    assert!(!index.insert("b", &[authors(&[2])]));
+    let new = |values| Inserted {
+        values,
+        replaced_values: None,
+    };
+    assert_eq!(index.insert("a", &[authors(&[2, 3]), kinds(&[1])]), new(3));
+    assert_eq!(index.insert("b", &[authors(&[2])]), new(1));
     assert_eq!(index.matched(&event()), ["a", "b"]);
 
-    assert!(index.insert("a", &[authors(&[3, 4])]));
+    let replaced = index.insert("a", &[authors(&[3, 4])]);
+    assert_eq!((replaced.values, replaced.replaced_values), (2, Some(3)));
     index.check();
     assert_eq!((index.len(), index.filter_count()), (2, 2));
     assert_eq!(index.matched(&event()), ["b"]);
 
-    assert!(index.insert("b", &[]));
+    let replaced = index.insert("b", &[]);
+    assert_eq!((replaced.values, replaced.replaced_values), (0, Some(1)));
     index.check();
     assert_eq!((index.len(), index.filter_count()), (2, 1));
     assert_eq!(index.matched(&event()), [""; 0]);
@@ -214,12 +233,13 @@ fn 取り除くと一致しなくなり_メモリも返す() {
     index.insert(1, &[authors(&[2])]);
     index.insert(2, &[authors(&[2]), kinds(&[1])]);
     assert!(index.contains(&1));
-    assert!(index.remove(&1));
+    assert_eq!(index.remove(&1), Some(1));
     assert!(!index.contains(&1));
-    assert!(!index.remove(&1));
+    assert_eq!(index.values_of(&1), None);
+    assert_eq!(index.remove(&1), None);
     index.check();
     assert_eq!(index.matched(&event()), [2]);
-    assert!(index.remove(&2));
+    assert_eq!(index.remove(&2), Some(2));
     index.check_released();
     assert_eq!(index.matched(&event()), [0; 0]);
 }
@@ -309,7 +329,7 @@ fn 同じフィルターを持つ多数の購読() {
     let peak = index.memory_usage();
 
     for key in (0..5000).filter(|key| key % 100 != 0) {
-        assert!(index.remove(&key));
+        assert_eq!(index.remove(&key), Some(5));
     }
     index.check();
     assert_eq!(
@@ -319,7 +339,7 @@ fn 同じフィルターを持つ多数の購読() {
     assert!(index.memory_usage() < peak - 5000 * 3 * 12);
 
     for key in (0..5000).step_by(100) {
-        assert!(index.remove(&key));
+        assert_eq!(index.remove(&key), Some(5));
     }
     index.check_released();
 }
@@ -350,37 +370,230 @@ fn 空いた場所を使い直すので_入れ替えを続けてもメモリは�
 }
 
 #[test]
-fn 値が五千個ずつのフィルターとイベントでも_値どうしの総当たりをしない() {
-    let values: Vec<Vec<u8>> = (0..5000).map(|n| format!("v{n}").into_bytes()).collect();
+fn 値の数は載せる前に数えた数と同じで_一致しないフィルターは数えない() {
+    let mut filter = Filter {
+        ids: Some(vec![[1; 32]; 2]),
+        authors: Some(vec![[1; 32]; 3]),
+        kinds: Some(vec![1, 1, 2, 3]),
+        tags: vec![tag(b'e', &["a"; 5]), tag(b'p', &["a", "b"])],
+        ..Default::default()
+    };
+    filter.limit = Some(500);
+    let filters = [filter, Filter::default(), authors(&[]), kinds(&[7])];
+    assert_eq!(count_values(&filters), (2 + 3 + 4 + 5 + 2) + 1 + 1);
+    assert_eq!(count_values(&[]), 0);
+
     let mut index = SubIndex::new();
-    for key in 0..200 {
-        let missing = tag(b'x', &["none"; 5001]);
+    assert_eq!(index.insert(1, &filters).values, 18);
+    assert_eq!(index.values_of(&1), Some(18));
+    assert_eq!(index.remove(&1), Some(18));
+}
+
+fn numbered(numbers: impl Iterator<Item = usize>) -> TagFilter {
+    TagFilter {
+        name: b'p',
+        values: numbers.map(|n| format!("v{n}").into_bytes()).collect(),
+    }
+}
+
+fn numbered_event(numbers: impl Iterator<Item = usize>) -> Event {
+    Event {
+        tags: numbers
+            .map(|n| vec!["p".to_string(), format!("v{n}")])
+            .collect(),
+        ..event()
+    }
+}
+
+#[test]
+fn 値が五千個ずつのフィルターとイベントでも_値どうしの総当たりをしない() {
+    const VALUES: usize = 5000;
+    const FILTERS: usize = 20;
+    let mut index = SubIndex::new();
+    index.insert(
+        0,
+        &[Filter {
+            tags: vec![numbered(0..VALUES * 2)],
+            since: Some(u64::MAX),
+            ..Default::default()
+        }],
+    );
+    for key in 1..=FILTERS {
         index.insert(
             key,
             &[Filter {
-                tags: vec![
-                    TagFilter {
-                        name: b'p',
-                        values: values.clone(),
-                    },
-                    missing,
-                ],
-                ..Default::default()
+                tags: vec![numbered((0..VALUES).map(|n| n * 2))],
+                ..authors(&[2])
             }],
         );
     }
-    let ev = Event {
-        tags: (0..20_000)
-            .map(|n| vec!["p".into(), format!("v{}", n % 5000)])
-            .collect(),
-        ..event()
+    let ev = numbered_event((0..VALUES).map(|n| n * 2 + 1));
+    let steps = steps_during(|| assert_eq!(index.matched(&ev), [0; 0]));
+    let walked_postings = FILTERS + VALUES;
+    assert_eq!(steps, walked_postings + FILTERS * VALUES);
+}
+
+#[test]
+fn 片方の値が少なければ_多いほうを数え上げない() {
+    const VALUES: usize = 5000;
+    let mut index = SubIndex::new();
+    index.insert(
+        1,
+        &[Filter {
+            tags: vec![numbered(0..VALUES)],
+            ..authors(&[2])
+        }],
+    );
+    let few_in_event = steps_during(|| {
+        index.matched(&numbered_event(4999..5000));
+    });
+    assert!(few_in_event < 20, "{few_in_event}");
+
+    index.insert(
+        2,
+        &[Filter {
+            tags: vec![numbered(7..8)],
+            ..authors(&[2])
+        }],
+    );
+    index.insert(
+        1,
+        &[Filter {
+            tags: vec![numbered(0..VALUES)],
+            since: Some(u64::MAX),
+            ..authors(&[2])
+        }],
+    );
+    let few_in_filter = steps_during(|| {
+        assert_eq!(index.matched(&numbered_event(0..VALUES)), [2]);
+    });
+    assert!(few_in_filter < 5, "{few_in_filter}");
+}
+
+#[test]
+fn 登録だけならメモリは_readme_の目安に収まる() {
+    let distinct = |n: usize| -> Vec<Filter> {
+        vec![Filter {
+            tags: vec![numbered(n * 500..(n + 1) * 500)],
+            ..Default::default()
+        }]
     };
-    let far_below_quadratic = std::time::Duration::from_secs(30);
-    let start = std::time::Instant::now();
-    for _ in 0..10 {
-        assert_eq!(index.matched(&ev), [0; 0]);
+    let in_pairs = |n: usize| distinct(n / 2);
+    let only_checked = |n: usize| -> Vec<Filter> {
+        vec![Filter {
+            tags: distinct(n).remove(0).tags,
+            ..authors(&[2])
+        }]
+    };
+    let one_per_condition = |n: usize, digits: usize| -> Vec<Filter> {
+        let names = (b'a'..=b'z').chain(b'A'..=b'Z');
+        let value = format!("{n:0digits$}");
+        vec![
+            Filter {
+                tags: names.map(|name| tag(name, &[&value])).collect(),
+                ..authors(&[2])
+            },
+            kinds(&[n as u16]),
+            Filter::default(),
+        ]
+    };
+    let short_values = |n: usize| one_per_condition(n, 37);
+    let long_values = |n: usize| one_per_condition(n, 200);
+    let shapes: [&dyn Fn(usize) -> Vec<Filter>; 5] = [
+        &distinct,
+        &in_pairs,
+        &only_checked,
+        &short_values,
+        &long_values,
+    ];
+    for (shape, filters_for) in shapes.into_iter().enumerate() {
+        let mut index = SubIndex::new();
+        let (mut values, mut filters, mut long) = (0, 0, 0);
+        for n in 0..300usize {
+            let given = filters_for(n);
+            values += index.insert((n, 0usize), &given).values;
+            filters += given.len();
+            long += (given.iter().flat_map(|f| &f.tags).flat_map(|t| &t.values))
+                .filter(|value| value.len() > 37)
+                .map(|value| value.len() + 16)
+                .sum::<usize>();
+            let guide = 160 * values + 256 * filters + 128 * index.len() + long + 1024;
+            let used = index.memory_usage();
+            assert!(used <= guide, "{shape} {n}: {used} > {guide}");
+        }
+        index.check();
     }
-    assert!(start.elapsed() < far_below_quadratic);
+}
+
+#[derive(Debug)]
+struct PackedRecord {
+    bytes: Vec<u8>,
+}
+
+impl PackedRecord {
+    fn new(event: &Event) -> Self {
+        let mut bytes = Vec::new();
+        bytes.extend(event.kind.to_be_bytes());
+        bytes.extend(event.created_at.to_be_bytes());
+        bytes.extend(event.id);
+        bytes.extend(event.pubkey);
+        for (name, value) in event.indexed_tags() {
+            bytes.push(name);
+            bytes.extend((value.len() as u16).to_be_bytes());
+            bytes.extend(value);
+        }
+        Self { bytes }
+    }
+
+    fn part<const N: usize>(&self, start: usize) -> &[u8; N] {
+        self.bytes[start..].first_chunk().unwrap()
+    }
+}
+
+impl EventView for PackedRecord {
+    fn id(&self) -> &[u8; 32] {
+        self.part(10)
+    }
+
+    fn pubkey(&self) -> &[u8; 32] {
+        self.part(42)
+    }
+
+    fn created_at(&self) -> u64 {
+        u64::from_be_bytes(*self.part(2))
+    }
+
+    fn kind(&self) -> u16 {
+        u16::from_be_bytes(*self.part(0))
+    }
+
+    fn indexed_tags(&self) -> impl Iterator<Item = (u8, &[u8])> {
+        let mut rest = &self.bytes[74..];
+        std::iter::from_fn(move || {
+            let (&[name, high, low], after) = rest.split_first_chunk()?;
+            let (value, next) = after.split_at(usize::from(u16::from_be_bytes([high, low])));
+            rest = next;
+            Some((name, value))
+        })
+    }
+}
+
+#[test]
+fn 保存の記録のような別の形のイベントでも同じ答えになる() {
+    let hex = "ab".repeat(32);
+    let ev = with_tags(&[("p", &hex), ("t", ""), ("title", "x"), ("e", "z")]);
+    let record = PackedRecord::new(&ev);
+    assert!(record.indexed_tags().eq(ev.indexed_tags()));
+    let mut index = SubIndex::new();
+    let one_tag = |name, value: &str| Filter {
+        tags: vec![tag(name, &[value])],
+        ..Default::default()
+    };
+    index.insert(1, &[one_tag(b'p', &hex)]);
+    index.insert(2, &[one_tag(b't', "")]);
+    index.insert(3, &[one_tag(b'e', "x")]);
+    index.insert(4, &[authors(&[2]), kinds(&[0])]);
+    assert_eq!(index.matched(&record), [1, 2, 4]);
 }
 
 fn bytes32(limit: u8) -> impl Strategy<Value = [u8; 32]> {
@@ -439,14 +652,18 @@ fn filter_strategy(size: usize) -> impl Strategy<Value = Filter> {
         option::weighted(0.2, 0..10u64),
         option::of(0..3u64),
     )
-        .prop_map(|(ids, authors, kinds, tags, since, until, limit)| Filter {
-            ids,
-            authors,
-            kinds,
-            tags,
-            since,
-            until,
-            limit,
+        .prop_map(|(ids, authors, kinds, tags, since, until, limit)| {
+            let mut filter = Filter {
+                ids,
+                authors,
+                kinds,
+                tags,
+                since,
+                until,
+                ..Default::default()
+            };
+            filter.limit = limit;
+            filter
         })
 }
 
@@ -466,17 +683,31 @@ fn ops(keys: u8, size: usize, len: usize) -> impl Strategy<Value = Vec<Op>> {
     vec(op, 0..len)
 }
 
-fn compare_with_brute_force(ops: Vec<Op>) -> Result<(), TestCaseError> {
+const WHOLE_HASH: u32 = !0;
+const TWO_BITS_OF_HASH: u32 = 0b11;
+
+fn compare_with_brute_force(ops: Vec<Op>, kept_hash_bits: u32) -> Result<(), TestCaseError> {
     let mut index = SubIndex::new();
+    index.shorten_hashes_to(kept_hash_bits);
     let mut model: BTreeMap<u8, Vec<Filter>> = BTreeMap::new();
+    let mut total_values = 0;
     for op in ops {
         match op {
             Op::Insert(key, filters) => {
-                let replaced = index.insert(key, &filters);
-                prop_assert_eq!(replaced, model.insert(key, filters).is_some());
+                let inserted = index.insert(key, &filters);
+                total_values -= inserted.replaced_values.unwrap_or(0);
+                total_values += inserted.values;
+                prop_assert_eq!(inserted.values, count_values(&filters));
+                let replaced = model.insert(key, filters);
+                prop_assert_eq!(
+                    inserted.replaced_values,
+                    replaced.as_deref().map(count_values)
+                );
             }
             Op::Remove(key) => {
-                prop_assert_eq!(index.remove(&key), model.remove(&key).is_some());
+                let removed = index.remove(&key);
+                total_values -= removed.unwrap_or(0);
+                prop_assert_eq!(removed, model.remove(&key).as_deref().map(count_values));
             }
             Op::Match(event) => {
                 let expected: Vec<u8> = model
@@ -484,17 +715,26 @@ fn compare_with_brute_force(ops: Vec<Op>) -> Result<(), TestCaseError> {
                     .filter(|(_, filters)| filters.iter().any(|f| f.matches(&event)))
                     .map(|(key, _)| *key)
                     .collect();
-                prop_assert_eq!(index.matched(&event), expected);
+                let mut matched = Vec::new();
+                let steps = steps_during(|| matched = index.matched(&event));
+                prop_assert_eq!(&matched, &expected);
+                prop_assert!(steps <= total_values, "{} > {}", steps, total_values);
+                prop_assert_eq!(index.matched(&PackedRecord::new(&event)), expected);
             }
         }
         index.check();
         prop_assert_eq!(index.len(), model.len());
+        prop_assert_eq!(
+            total_values,
+            model.values().map(|f| count_values(f)).sum::<usize>()
+        );
         let live = model.values().flatten().filter(|f| !f.is_empty_set());
         prop_assert_eq!(index.filter_count(), live.count());
     }
     for key in model.keys() {
-        prop_assert!(index.remove(key));
+        total_values -= index.remove(key).unwrap_or(0);
     }
+    prop_assert_eq!(total_values, 0);
     index.check_released();
     Ok(())
 }
@@ -503,8 +743,13 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
     #[test]
-    fn 総当たりと同じ答えになる(ops in ops(12, 5, 60)) {
-        compare_with_brute_force(ops)?;
+    fn 総当たりと同じ答えになり_手間は値の総数を超えない(ops in ops(12, 5, 60)) {
+        compare_with_brute_force(ops, WHOLE_HASH)?;
+    }
+
+    #[test]
+    fn ハッシュ値が何度も一致しても総当たりと同じ答えになる(ops in ops(12, 5, 60)) {
+        compare_with_brute_force(ops, TWO_BITS_OF_HASH)?;
     }
 }
 
@@ -513,6 +758,6 @@ proptest! {
 
     #[test]
     fn 購読と値が多くても総当たりと同じ答えになる(ops in ops(200, 25, 400)) {
-        compare_with_brute_force(ops)?;
+        compare_with_brute_force(ops, WHOLE_HASH)?;
     }
 }
