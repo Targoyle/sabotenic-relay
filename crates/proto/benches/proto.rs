@@ -228,6 +228,42 @@ fn bench_heavy_matches(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_matches_by_value_count(c: &mut Criterion) {
+    let events = events();
+    let (note, contacts) = (&events[0].1, &events[2].1);
+    let mut group = c.benchmark_group("filter/matches_by_value_count");
+    for count in [1, 8, 16, 32, 64] {
+        let mut keys: Vec<[u8; 32]> = (1_000..)
+            .take(count)
+            .map(|seed| SigningKey::from_seed(seed).pubkey())
+            .collect();
+        keys.sort_unstable();
+        let by_tag = Filter {
+            tags: vec![tag_filter(b'p', keys.iter().map(|key| hex::encode(key)))],
+            ..Filter::default()
+        };
+        let by_last_author = Event {
+            pubkey: keys[count - 1],
+            ..note.clone()
+        };
+        let by_author = Filter {
+            authors: Some(keys),
+            ..Filter::default()
+        };
+        for (name, filter, event, expected) in [
+            ("tag_miss_1_tag", &by_tag, note, false),
+            ("tag_miss_500_tags", &by_tag, contacts, false),
+            ("last_author", &by_author, &by_last_author, true),
+        ] {
+            assert_eq!(filter.matches(event), expected, "{name}/{count}");
+            group.bench_function(format!("{name}/{count}"), |b| {
+                b.iter(|| black_box(filter).matches(black_box(event)));
+            });
+        }
+    }
+    group.finish();
+}
+
 fn bench_message(c: &mut Criterion) {
     let limits = MessageLimits::default();
     let events = events();
@@ -321,6 +357,7 @@ criterion_group!(
     bench_event,
     bench_filter,
     bench_heavy_matches,
+    bench_matches_by_value_count,
     bench_message
 );
 criterion_main!(benches);
