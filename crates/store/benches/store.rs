@@ -235,6 +235,14 @@ fn reads(c: &mut Criterion) {
                 ..Default::default()
             },
         ),
+        (
+            "authors_500_kind_1",
+            Filter {
+                authors: Some((0..500).map(pubkey).collect()),
+                kinds: Some(vec![1]),
+                ..Default::default()
+            },
+        ),
     ];
     let mut group = c.benchmark_group("count");
     for (name, filter) in &counts {

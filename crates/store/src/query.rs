@@ -197,7 +197,8 @@ impl Engine {
                 let Some(filter) = self.waiting.find(|filter| !returns_nothing(filter)) else {
                     break;
                 };
-                self.scans.push(Scan::new(filter));
+                let only_counts = index_only && self.scans.is_empty();
+                self.scans.push(Scan::new(filter, only_counts));
             }
             let Some((scan, earlier)) = self.scans.split_last_mut() else {
                 break;
@@ -245,6 +246,7 @@ impl<'t> Context<'_, 't, '_> {
 struct Scan {
     filter: Filter,
     plan: Plan,
+    counts_by_source: bool,
     comparisons_per_tag: usize,
     remaining: Option<u64>,
 
@@ -274,11 +276,14 @@ struct Cursor<'t> {
 }
 
 impl Scan {
-    fn new(mut filter: Filter) -> Self {
+    fn new(mut filter: Filter, only_counts: bool) -> Self {
         sort_values(&mut filter);
         let plan = Plan::new(&filter);
         let comparisons = |values: usize| 1 + values.checked_ilog2().unwrap_or(0) as usize;
         Self {
+            counts_by_source: only_counts
+                && plan.settled_by_index
+                && has_separate_sources(&filter, &plan),
             comparisons_per_tag: filter
                 .tags
                 .iter()
@@ -308,6 +313,15 @@ impl Scan {
         while self.end.is_none() && meter.left > 0 {
             if let Some(slot) = self.pending.pop_front() {
                 if self.examine(ctx, slot, meter, sink)?.is_break() {
+                    return Ok(ControlFlow::Break(()));
+                }
+            } else if self.counts_by_source
+                && let Some(Reverse(head)) = self.heads.pop()
+            {
+                let mut next = Some(head);
+                let counted = self.count_entries(ctx, &mut cursors, &mut next, meter, sink);
+                self.heads.extend(next.map(Reverse));
+                if counted?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             } else if self.opened < self.plan.source_count {
@@ -471,6 +485,31 @@ impl Scan {
         Ok(None)
     }
 
+    fn count_entries<'t>(
+        &mut self,
+        ctx: &Context<'_, 't, '_>,
+        cursors: &mut Vec<Option<Cursor<'t>>>,
+        next: &mut Option<Head>,
+        meter: &mut Meter,
+        sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>> {
+        while meter.left > 0
+            && let Some(head) = *next
+        {
+            meter.spend(1);
+            let mut damaged = false;
+            *next = self.read_head(ctx, cursors, head.source, Some(head.tail), &mut damaged)?;
+            if damaged {
+                self.pending.extend((!head.skip).then_some(head.tail.slot));
+                return Err(DAMAGED_ENTRY);
+            }
+            if !head.skip && self.examine(ctx, head.tail.slot, meter, sink)?.is_break() {
+                return Ok(ControlFlow::Break(()));
+            }
+        }
+        Ok(ControlFlow::Continue(()))
+    }
+
     fn take_next_group<'t>(
         &mut self,
         ctx: &Context<'_, 't, '_>,
@@ -480,7 +519,6 @@ impl Scan {
         let Some(&Reverse(first)) = self.heads.peek() else {
             return Ok(false);
         };
-        let mut slots: Vec<Slot> = Vec::new();
         let mut damaged = false;
         let mut failure = None;
         while let Some(&Reverse(head)) = self.heads.peek()
@@ -503,32 +541,34 @@ impl Scan {
                     }
                 }
             }
-            if !head.skip && slots.last() != Some(&head.tail.slot) {
-                slots.push(head.tail.slot);
+            if !head.skip && self.pending.back() != Some(&head.tail.slot) {
+                self.pending.push_back(head.tail.slot);
             }
         }
 
-        if slots.len() > 1 {
-            let mut with_id: Vec<(Id, Slot)> = Vec::with_capacity(slots.len());
-            for slot in slots {
-                meter.spend(1);
-                match ctx.read_record(slot) {
-                    Ok(Some(rec)) => with_id.push((*rec.id(), slot)),
-                    Ok(None) => {}
-                    Err(_) => with_id.push(([u8::MAX; 32], slot)),
-                }
-            }
-            with_id.sort_unstable();
-            self.pending
-                .extend(with_id.into_iter().map(|(_, slot)| slot));
-        } else {
-            self.pending.extend(slots);
+        if self.pending.len() > 1 {
+            self.sort_pending_by_id(ctx, meter);
         }
         match failure {
             Some(error) => Err(error),
             None if damaged => Err(DAMAGED_ENTRY),
             None => Ok(true),
         }
+    }
+
+    fn sort_pending_by_id(&mut self, ctx: &Context<'_, '_, '_>, meter: &mut Meter) {
+        let mut with_id: Vec<(Id, Slot)> = Vec::with_capacity(self.pending.len());
+        for slot in self.pending.drain(..) {
+            meter.spend(1);
+            match ctx.read_record(slot) {
+                Ok(Some(rec)) => with_id.push((*rec.id(), slot)),
+                Ok(None) => {}
+                Err(_) => with_id.push(([u8::MAX; 32], slot)),
+            }
+        }
+        with_id.sort_unstable();
+        self.pending
+            .extend(with_id.into_iter().map(|(_, slot)| slot));
     }
 
     fn examine(
@@ -654,6 +694,18 @@ impl Plan {
     }
 }
 
+fn has_separate_sources(sorted: &Filter, plan: &Plan) -> bool {
+    match plan.sources {
+        Sources::Ids => false,
+        Sources::AuthorKinds | Sources::Authors => {
+            let authors = sorted.authors.as_deref().unwrap_or_default();
+            authors.is_sorted_by(|a, b| short(a) < short(b))
+        }
+        Sources::TagValues { .. } => plan.source_count == 1,
+        Sources::Kinds | Sources::Everything => true,
+    }
+}
+
 fn returns_nothing(filter: &Filter) -> bool {
     filter.is_empty_set() || filter.limit == Some(0)
 }
@@ -706,7 +758,7 @@ mod tests {
     }
 
     fn chosen(filter: &Filter) -> (Option<Index>, usize, bool) {
-        let scan = Scan::new(filter.clone());
+        let scan = Scan::new(filter.clone(), false);
         let Plan {
             sources,
             source_count,
