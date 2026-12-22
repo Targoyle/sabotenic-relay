@@ -1,4 +1,4 @@
-use crate::memory::allocated;
+use crate::{cost::count_copies, memory::allocated};
 
 #[derive(Debug, Default)]
 pub(crate) struct Marks {
@@ -14,6 +14,9 @@ impl Marks {
     pub(crate) fn make_room_for(&mut self, id: u32) {
         let (word, _) = place(id);
         if word >= self.words.len() {
+            if word >= self.words.capacity() {
+                count_copies(self.words.len());
+            }
             self.words.resize(word + 1, 0);
         }
     }

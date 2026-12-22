@@ -1,5 +1,7 @@
 use std::hash::{BuildHasher, DefaultHasher, Hash, RandomState};
 
+const ODD: u32 = 0x9E37_79B1;
+
 #[derive(Debug, Clone)]
 pub(crate) struct SecretSeeded {
     state: RandomState,
@@ -27,7 +29,16 @@ impl SecretSeeded {
 
     #[inline]
     pub(crate) fn shorten(&self, full: u64) -> u32 {
-        let short = (full >> 32) as u32;
+        self.keep((full >> 32) as u32)
+    }
+
+    #[inline]
+    pub(crate) fn hash_of_small(&self, value: u32) -> u32 {
+        self.keep(value.wrapping_mul(ODD))
+    }
+
+    #[inline]
+    fn keep(&self, short: u32) -> u32 {
         #[cfg(test)]
         let short = short & self.kept_bits;
         short

@@ -31,19 +31,19 @@ enum OwnedKey {
     Any,
 }
 
-const SHORT: usize = 37;
+pub(crate) const LONGEST_VALUE_INSIDE_TERM: usize = 37;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ShortTag {
     name: u8,
     len: u8,
-    bytes: [u8; SHORT],
+    bytes: [u8; LONGEST_VALUE_INSIDE_TERM],
 }
 
 impl ShortTag {
     fn new(name: u8, value: &[u8]) -> Option<Self> {
         let len = u8::try_from(value.len()).ok()?;
-        let mut bytes = [0; SHORT];
+        let mut bytes = [0; LONGEST_VALUE_INSIDE_TERM];
         bytes.get_mut(..value.len())?.copy_from_slice(value);
         Some(Self { name, len, bytes })
     }
@@ -55,9 +55,8 @@ impl ShortTag {
 
 const ID_DOMAIN: u32 = 0;
 const AUTHOR_DOMAIN: u32 = 1;
-const ANY_DOMAIN: u32 = 2;
 const TAG_DOMAIN: u32 = 0x100;
-const KIND_DOMAIN: u32 = 0x1_0000;
+const ANY: u32 = 0x1_0000;
 
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -134,7 +133,7 @@ struct Term {
     key: OwnedKey,
     postings: Postings,
     hash: u32,
-    held_for_check: u32,
+    holds: u32,
 }
 
 #[derive(Debug)]
@@ -159,12 +158,8 @@ impl Terms {
         }
     }
 
-    pub(crate) fn with_room_for(other: &Self) -> Self {
-        Self {
-            terms: Slab::with_capacity(other.terms.len()),
-            table: IdTable::with_capacity(other.table.len()),
-            ..Self::new(other.hashing.clone())
-        }
+    pub(crate) fn release_next_empty_segment(&mut self) -> Option<usize> {
+        self.terms.release_next_empty_segment()
     }
 
     pub(crate) fn dismantle_some(&mut self) -> Option<usize> {
@@ -175,23 +170,15 @@ impl Terms {
 
     #[inline]
     fn hash(&self, key: Key) -> u32 {
-        let mut hasher = self.hashing.hasher();
-        let domain = match key {
-            Key::Id(id) => {
-                hasher.write(id);
-                ID_DOMAIN
-            }
-            Key::Author(pubkey) => {
-                hasher.write(pubkey);
-                AUTHOR_DOMAIN
-            }
-            Key::Tag(name, value) => {
-                hasher.write(value);
-                TAG_DOMAIN | u32::from(name)
-            }
-            Key::Kind(kind) => KIND_DOMAIN | u32::from(kind),
-            Key::Any => ANY_DOMAIN,
+        let (value, domain): (&[u8], u32) = match key {
+            Key::Id(id) => (id, ID_DOMAIN),
+            Key::Author(pubkey) => (pubkey, AUTHOR_DOMAIN),
+            Key::Tag(name, value) => (value, TAG_DOMAIN | u32::from(name)),
+            Key::Kind(kind) => return self.hashing.hash_of_small(u32::from(kind)),
+            Key::Any => return self.hashing.hash_of_small(ANY),
         };
+        let mut hasher = self.hashing.hasher();
+        hasher.write(value);
         hasher.write_u32(domain);
         self.hashing.shorten(hasher.finish())
     }
@@ -206,74 +193,79 @@ impl Terms {
         self.find_hashed(self.hash(key), key)
     }
 
-    fn intern(&mut self, key: Key) -> u32 {
+    pub(crate) fn hold(&mut self, key: Key) -> u32 {
         let hash = self.hash(key);
-        self.find_hashed(hash, key)
-            .unwrap_or_else(|| self.add(hash, OwnedKey::new(key)))
+        let known = self.find_hashed(hash, key);
+        self.hold_known_or_add(known, hash, || OwnedKey::new(key))
     }
 
-    fn adopt(&mut self, from: &Self, id: u32) -> u32 {
+    pub(crate) fn hold_same_as(&mut self, from: &Self, id: u32) -> u32 {
         let Term { key, hash, .. } = &from.terms[id];
-        self.table
-            .find(*hash, |id| self.terms[id].key == *key)
-            .unwrap_or_else(|| self.add(*hash, key.clone()))
+        let known = self.table.find(*hash, |id| self.terms[id].key == *key);
+        self.hold_known_or_add(known, *hash, || key.clone())
     }
 
-    fn add(&mut self, hash: u32, key: OwnedKey) -> u32 {
+    #[inline]
+    fn hold_known_or_add(
+        &mut self,
+        known: Option<u32>,
+        hash: u32,
+        key: impl FnOnce() -> OwnedKey,
+    ) -> u32 {
+        match known {
+            Some(id) => {
+                self.terms[id].holds += 1;
+                id
+            }
+            None => self.add_held(hash, key()),
+        }
+    }
+
+    fn add_held(&mut self, hash: u32, key: OwnedKey) -> u32 {
         self.long_key_bytes += key.heap_bytes();
         let id = self.terms.insert(Term {
             key,
             postings: Postings::default(),
             hash,
-            held_for_check: 0,
+            holds: 1,
         });
         self.table.insert(hash, id);
         self.marks.make_room_for(id);
         id
     }
 
-    pub(crate) fn intern_all<'a>(&mut self, keys: impl Iterator<Item = Key<'a>>) -> Box<[u32]> {
-        let mut ids: Vec<u32> = keys.map(|key| self.intern(key)).collect();
+    pub(crate) fn sort_and_release_repeated(&mut self, ids: &mut Vec<u32>) {
         ids.sort_unstable();
-        ids.dedup();
-        ids.into_boxed_slice()
+        ids.dedup_by(|id, kept| {
+            let is_repeated = id == kept;
+            if is_repeated {
+                self.release(*id);
+            }
+            is_repeated
+        });
     }
 
-    pub(crate) fn adopt_all(&mut self, from: &Self, ids: impl Iterator<Item = u32>) -> Box<[u32]> {
-        let mut ids: Box<[u32]> = ids.map(|id| self.adopt(from, id)).collect();
-        ids.sort_unstable();
-        ids
-    }
-
-    pub(crate) fn post(&mut self, id: u32, posting: Posting) -> u32 {
-        let postings = &mut self.terms[id].postings;
-        let before = postings.heap_bytes();
-        let pos = postings.push(posting);
-        self.postings_bytes += postings.heap_bytes() - before;
-        pos
+    pub(crate) fn turn_hold_into_posting(&mut self, id: u32, posting: Posting) -> u32 {
+        let term = &mut self.terms[id];
+        term.holds -= 1;
+        term.postings.push(posting, &mut self.postings_bytes)
     }
 
     pub(crate) fn unpost(&mut self, id: u32, pos: u32) -> Option<Owner> {
         let postings = &mut self.terms[id].postings;
-        self.postings_bytes -= postings.heap_bytes();
-        let moved = postings.swap_remove(pos);
-        self.postings_bytes += postings.heap_bytes();
+        let moved = postings.swap_remove(pos, &mut self.postings_bytes);
         self.drop_if_unused(id);
         moved
     }
 
-    pub(crate) fn hold(&mut self, id: u32) {
-        self.terms[id].held_for_check += 1;
-    }
-
     pub(crate) fn release(&mut self, id: u32) {
-        self.terms[id].held_for_check -= 1;
+        self.terms[id].holds -= 1;
         self.drop_if_unused(id);
     }
 
     fn drop_if_unused(&mut self, id: u32) {
         let term = &self.terms[id];
-        if term.held_for_check == 0 && term.postings.is_empty() {
+        if term.holds == 0 && term.postings.is_empty() {
             self.table.remove(term.hash, id);
             let term = self.terms.remove(id);
             self.long_key_bytes -= term.key.heap_bytes();
@@ -322,13 +314,13 @@ impl Terms {
         self.terms.len()
     }
 
-    pub(crate) fn check(&self, posted: &[usize], held_for_check: &[usize]) {
+    pub(crate) fn check(&self, posted: &[usize], held: &[usize]) {
         let count = |counts: &[usize], id: u32| counts.get(id as usize).copied().unwrap_or(0);
         let (mut postings, mut long_keys) = (0, 0);
         for (id, term) in self.terms.iter() {
             assert_eq!(term.postings.len(), count(posted, id));
-            assert_eq!(term.held_for_check as usize, count(held_for_check, id));
-            assert!(!term.postings.is_empty() || term.held_for_check > 0);
+            assert_eq!(term.holds as usize, count(held, id));
+            assert!(!term.postings.is_empty() || term.holds > 0);
             assert_eq!(self.table.find(term.hash, |other| other == id), Some(id));
             postings += term.postings.heap_bytes();
             long_keys += term.key.heap_bytes();
@@ -377,7 +369,11 @@ mod tests {
         for len in [0, 1, 36, 37, 38, 255, 256, 5000] {
             let value = vec![b'x'; len];
             let key = OwnedKey::new(Key::Tag(b't', &value));
-            assert_eq!(key.heap_bytes() == 0, len <= SHORT, "{len}");
+            assert_eq!(
+                key.heap_bytes() == 0,
+                len <= LONGEST_VALUE_INSIDE_TERM,
+                "{len}"
+            );
             assert!(key.is(Key::Tag(b't', &value)));
             assert!(!key.is(Key::Tag(b'd', &value)));
             assert!(!key.is(Key::Tag(b't', &vec![b'x'; len + 1])));
@@ -401,20 +397,22 @@ mod tests {
             Key::Kind(7),
             Key::Any,
         ];
-        let ids = terms.intern_all(keys.into_iter().chain(keys));
-        assert_eq!(ids.len(), keys.len());
+        let hold_twice = |terms: &mut Terms, hold: &dyn Fn(&mut Terms, usize) -> u32| {
+            let mut ids: Vec<u32> = (0..2 * keys.len()).map(|n| hold(terms, n)).collect();
+            terms.sort_and_release_repeated(&mut ids);
+            assert_eq!((ids.len(), terms.len()), (keys.len(), keys.len()));
+            ids
+        };
+        let ids = hold_twice(&mut terms, &|terms, n| terms.hold(keys[n % keys.len()]));
+        let mut other = Terms::new(terms.hashing.clone());
+        hold_twice(&mut other, &|other, n| {
+            other.hold_same_as(&terms, ids[n % ids.len()])
+        });
         for key in keys {
             assert!(terms.find(key).is_some());
-        }
-        let mut other = Terms::with_room_for(&terms);
-        let adopted = other.adopt_all(&terms, ids.iter().chain(&ids).copied());
-        assert_eq!(adopted.len(), 2 * keys.len());
-        assert_eq!(other.len(), keys.len());
-        for key in keys {
             assert!(other.find(key).is_some());
         }
         for id in ids {
-            terms.hold(id);
             terms.release(id);
         }
         assert_eq!(terms.len(), 0);
