@@ -234,10 +234,8 @@ impl Store {
 
     pub fn contains(&self, id: &Id) -> Result<bool> {
         let txn = self.env.read_txn()?;
-        match self.dbs.index(Index::Id).get(&txn, &short(id))? {
-            Some(bytes) => Ok(!self.dbs.is_removed(&txn, parse_slot(bytes)?)?),
-            None => Ok(false),
-        }
+        let found = self.dbs.index(Index::Id).get(&txn, &short(id))?;
+        Ok(found.map(parse_slot).transpose()?.is_some())
     }
 
     pub fn stats(&self) -> Result<Stats> {

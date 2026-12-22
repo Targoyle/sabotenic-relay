@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use common::*;
 use sabotenic_proto::{Event, EventView, Filter, Id};
 use sabotenic_store::WriteOutcome::*;
-use sabotenic_store::{Query, Store, StoreError};
+use sabotenic_store::{Count, Query, Store, StoreError};
 
 fn query_with_errors(store: &Store, filter: Filter, budget: usize) -> (Vec<Id>, usize) {
     let mut query = Query::new(vec![filter], NOW);
@@ -24,6 +24,19 @@ fn query_with_errors(store: &Store, filter: Filter, budget: usize) -> (Vec<Id>, 
         }
     }
     (got, errors)
+}
+
+fn count_with_errors(store: &Store, filter: Filter, budget: usize) -> (u64, usize) {
+    let mut count = Count::new(vec![filter], NOW);
+    let mut errors = 0;
+    while !count.is_done() {
+        match store.count_step(&mut count, budget) {
+            Ok(_) => {}
+            Err(StoreError::Corrupt(_)) => errors += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    (count.total(), errors)
 }
 
 fn is_corrupt<T>(result: Result<T, StoreError>) -> bool {
@@ -104,6 +117,10 @@ fn 索引の項目が壊れていても_残りを欠かさずに返す() {
         let (got, errors) = query_with_errors(&t.store, Filter::default(), budget);
         assert_eq!(got, [id(3), id(2), id(1)]);
         assert_eq!(errors, 1, "範囲の外にある項目には当たらない");
+        let counted = count_with_errors(&t.store, Filter::default(), budget);
+        assert_eq!(counted, (3, 1));
+        let counted = count_with_errors(&t.store, by_tag_and_kind.clone(), budget);
+        assert_eq!(counted, (3, 1));
         let (got, errors) = query_with_errors(&t.store, by_tag_and_kind.clone(), budget);
         assert_eq!(got, [id(3), id(2), id(1)]);
         assert_eq!(errors, 1);
@@ -135,6 +152,25 @@ fn 壊れた項目が先頭にあっても掃除は進む() {
     assert_eq!(t.entries("events"), 1);
     let visible = query_ids(&t.store, vec![Filter::default()], 1_001, usize::MAX);
     assert_eq!(visible, [id(4)]);
+}
+
+#[test]
+fn 消す予定だけがあって_id_の索引が残っていても_片付けられる() {
+    let t = TestStore::new();
+    let events = three_events();
+    t.write_many(&events);
+    let slot = (2u64 << 1).to_be_bytes();
+    let t = t.edit(|dir| put_raw(dir, "removing", &slot, &[0; 8]));
+    assert_eq!(t.entries("by_id"), 3);
+    assert_eq!(t.all(), [id(3), id(1)]);
+    let counted = count_with_errors(&t.store, Filter::default(), 1);
+    assert_eq!(counted, (2, 0));
+    t.verify();
+    let cleaned = t.clean_all(NOW);
+    assert_eq!((cleaned.removed, cleaned.damaged), (1, 0));
+    assert!(!t.store.contains(&id(2)).unwrap());
+    assert_eq!(t.write(&events[1]), Stored);
+    t.verify();
 }
 
 #[test]
