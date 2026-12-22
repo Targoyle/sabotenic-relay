@@ -82,6 +82,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 - `docs/setup.md`：環境の作り方、commit 前の検査の有効化、プロジェクトの外に残るキャッシュ
 - `docs/tools.md`：開発用のツール（参照用のリレー、適合性の検査、負荷の生成）の使い方と、検査の根拠の表
 - `docs/benchmarks.md`：計測の記録。条件と数値
+- `docs/interop.md`：ほかの実装との違い。仕様の本文と実際の動きが食い違う点
 - `crates/<名前>/README.md`：そのクレートの公開 API の使い方、設計の判断、`unsafe` の前提
 
 ## 認証情報
