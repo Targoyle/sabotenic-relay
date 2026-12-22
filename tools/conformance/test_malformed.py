@@ -55,13 +55,23 @@ async def test_connection_survives_garbage(relay_url, key, data):
 
 @pytest.mark.nip("01")
 @pytest.mark.unspecified
-@pytest.mark.parametrize("name", ["not-json", "object", "empty-array", "unknown-type", "truncated"])
+@pytest.mark.parametrize("name", ["not-json", "object", "empty-array", "unknown-type"])
 async def test_garbage_gets_notice(relay_url, name):
     async with await open_relay(relay_url) as client:
         await client.send_raw(GARBAGE[name])
         message = await client.recv()
     assert message[0] == "NOTICE"
     assert isinstance(message[1], str)
+
+
+@pytest.mark.nip("01")
+@pytest.mark.unspecified
+async def test_truncated_req_gets_notice_or_closed(relay_url):
+    async with await open_relay(relay_url) as client:
+        await client.send_raw(GARBAGE["truncated"])
+        message = await client.recv()
+    assert message[0] == "NOTICE" or message[:2] == ["CLOSED", "a"], message
+    assert isinstance(message[-1], str)
 
 
 @pytest.mark.nip("01")

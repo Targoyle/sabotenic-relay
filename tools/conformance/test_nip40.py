@@ -25,8 +25,11 @@ def _expiring(key, expiration, kind=1):
     )
 
 
+CLOCK_DIFFERENCE_ALLOWED = 1.0
+
+
 async def _wait_until(timestamp):
-    await asyncio.sleep(max(0.0, timestamp - time.time()) + 0.2)
+    await asyncio.sleep(max(0.0, timestamp - time.time()) + CLOCK_DIFFERENCE_ALLOWED)
 
 
 @pytest.mark.nip("40", level="SHOULD")

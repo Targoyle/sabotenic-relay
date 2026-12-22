@@ -235,6 +235,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | --- | --- | --- | --- |
 | `test_connection_survives_garbage` | 01 | 決まらない | 読めない入力のあとも、同じ接続で問い合わせと投稿ができる。 |
 | `test_garbage_gets_notice` | 01 | 決まらない | 読めない入力に `NOTICE` で答える。本文は `NOTICE` の使い方を決めていない。 |
+| `test_truncated_req_gets_notice_or_closed` | 01 | 決まらない | 途中で切れた `REQ` には、`NOTICE` か、読めた購読 ID を付けた `CLOSED` で答える。全体を読んでから断る実装と、読めた ID で断る実装の、どちらも通す。 |
 | `test_lone_surrogate_content_is_not_accepted` | 01 | 決まらない | 対になっていないサロゲートは UTF-8 にできないので、受け付けない。`id` は読めるので、`OK` の false で答える。 |
 | `test_valid_subscription_ids` | 01 | 定義 | 購読 ID は、空でない 64 文字までの任意の文字列。 |
 | `test_invalid_subscription_id_gets_eose_or_closed` | 01、45 | MUST | `REQ` や `COUNT` を断るときは `CLOSED` を返す。空や長すぎる購読 ID を断るかは問わないが、`NOTICE` は通さない。 |
