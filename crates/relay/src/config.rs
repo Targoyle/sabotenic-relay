@@ -4,8 +4,12 @@ use std::path::{Path, PathBuf};
 use sabotenic_store::StoreOptions;
 use serde::Deserialize;
 
+use crate::backlog::HOPELESS_MULTIPLE;
+
 const MIB: usize = 1024 * 1024;
 const MAX_INDEX_MIB: usize = 1024 * 1024;
+const MAX_SEND_MEMORY_MIB: usize = 1024 * 1024;
+const LARGEST_MESSAGES_IN_SEND_BUFFER: usize = 4;
 const BYTES_PER_WRITE_UNIT: usize = 4096;
 const WRITE_ROUNDS_KEPT_FREE: usize = 4;
 const WRITER_READERS: usize = 1;
@@ -82,6 +86,8 @@ pub struct Limits {
     pub created_at_past_secs: u64,
     pub created_at_future_secs: u64,
     pub send_buffer_bytes: usize,
+    pub send_buffer_grace_secs: u64,
+    pub max_send_memory_mib: usize,
     pub event_rate_per_sec: u32,
     pub event_burst: u32,
     pub req_rate_per_sec: u32,
@@ -171,6 +177,8 @@ impl Default for Limits {
             created_at_past_secs: 0,
             created_at_future_secs: 900,
             send_buffer_bytes: 2 * 1024 * 1024,
+            send_buffer_grace_secs: 5,
+            max_send_memory_mib: 256,
             event_rate_per_sec: 10,
             event_burst: 50,
             req_rate_per_sec: 20,
@@ -296,6 +304,7 @@ impl Config {
             ("limits.ping_interval_secs", l.ping_interval_secs),
             ("limits.idle_timeout_secs", l.idle_timeout_secs),
             ("limits.message_timeout_secs", l.message_timeout_secs),
+            ("limits.send_buffer_grace_secs", l.send_buffer_grace_secs),
         ];
         if let Some((name, _)) = intervals.iter().find(|(_, secs)| *secs > MAX_INTERVAL_SECS) {
             return Err(ConfigError::Invalid(format!(
@@ -348,8 +357,27 @@ impl Config {
                 "limits.max_limit は 1 以上、limits.default_limit は 1 以上 max_limit 以下にする",
             );
         }
-        if l.send_buffer_bytes < l.max_message_bytes {
-            return invalid("limits.send_buffer_bytes は limits.max_message_bytes 以上にする");
+        let least_send_buffer = l
+            .max_message_bytes
+            .saturating_mul(LARGEST_MESSAGES_IN_SEND_BUFFER);
+        if l.send_buffer_bytes < least_send_buffer {
+            return Err(ConfigError::Invalid(format!(
+                "limits.send_buffer_bytes は limits.max_message_bytes の {LARGEST_MESSAGES_IN_SEND_BUFFER} 倍（{least_send_buffer}）以上にする"
+            )));
+        }
+        if l.send_buffer_grace_secs == 0 {
+            return invalid("limits.send_buffer_grace_secs は 1 以上にする");
+        }
+        let least_send_memory = l
+            .send_buffer_bytes
+            .saturating_mul(HOPELESS_MULTIPLE)
+            .saturating_add(s.write_queue_bytes);
+        if self.max_send_memory() < least_send_memory || l.max_send_memory_mib > MAX_SEND_MEMORY_MIB
+        {
+            return Err(ConfigError::Invalid(format!(
+                "limits.max_send_memory_mib は、limits.send_buffer_bytes の {HOPELESS_MULTIPLE} 倍と storage.write_queue_bytes の合計（{} MiB）以上 {MAX_SEND_MEMORY_MIB} 以下にする",
+                least_send_memory.div_ceil(MIB)
+            )));
         }
         if (l.event_rate_per_sec == 0) != (l.event_burst == 0) {
             return invalid(
@@ -371,6 +399,10 @@ impl Config {
             return invalid("info.pubkey は空か、64 文字の小文字の 16 進数にする");
         }
         Ok(())
+    }
+
+    pub fn max_send_memory(&self) -> usize {
+        self.limits.max_send_memory_mib.saturating_mul(MIB)
     }
 
     pub fn map_size(&self) -> usize {
@@ -414,7 +446,7 @@ mod tests {
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 5);
         assert_eq!(count("storage"), 12);
-        assert_eq!(count("limits"), 25);
+        assert_eq!(count("limits"), 27);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
     }
@@ -452,6 +484,10 @@ mod tests {
             "[limits]\nping_interval_secs = 60\nidle_timeout_secs = 60\n",
             "[limits]\nevent_rate_per_sec = 0\n",
             "[limits]\nsend_buffer_bytes = 1024\n",
+            "[limits]\nsend_buffer_bytes = 524287\n",
+            "[limits]\nsend_buffer_grace_secs = 0\n",
+            "[limits]\nmax_send_memory_mib = 23\n",
+            "[limits]\nmax_send_memory_mib = 1048577\n",
             "[storage]\nmap_size_mib = 0\n",
             "[storage]\nquery_threads = 0\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 6\n",
@@ -482,6 +518,8 @@ mod tests {
 
         let good = [
             "[limits]\nevent_rate_per_sec = 0\nevent_burst = 0\n",
+            "[limits]\nsend_buffer_bytes = 524288\n",
+            "[limits]\nmax_send_memory_mib = 24\n",
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\", \"::1\"]\n",
             "[server]\nclient_ip_header = \"cf-connecting-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
             "[storage]\ndurability = \"no-meta-sync\"\n",

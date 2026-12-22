@@ -138,6 +138,7 @@ fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
             SliceEnd::Failed
         }
     };
+    frames.shrink_to_fit();
     Slice {
         job,
         frames: Bytes::from(frames),

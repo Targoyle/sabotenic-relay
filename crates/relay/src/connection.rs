@@ -14,9 +14,9 @@ use tokio::task::yield_now;
 use tokio::time::{Instant, Sleep, sleep_until, timeout};
 
 use crate::admission::ConnectionPermit;
+use crate::backlog::BacklogWatch;
 use crate::handshake::Answer;
 use crate::outbox::Outbox;
-use crate::query::QueryJob;
 use crate::session::Phase;
 use crate::worker::{Blocked, Conn, Worker};
 
@@ -52,12 +52,24 @@ pub async fn serve(
     tracing::debug!(%peer, conn = registration.conn.id, "接続を開いた");
     let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
     let ending = connection.run().await;
-    let stream = connection.stream;
+    let Connection {
+        stream,
+        submission_wait,
+        ..
+    } = connection;
     tracing::debug!(%peer, conn = registration.conn.id, ?ending, "接続を閉じた");
     registration.end_subscriptions();
-    if ending == Ending::Closed {
-        finish_writing(stream).await;
-    }
+    let close = async {
+        if ending == Ending::Closed {
+            finish_writing(stream).await;
+        }
+    };
+    let hand_over_the_last_event = async {
+        if let Some(wait) = submission_wait {
+            wait.await;
+        }
+    };
+    tokio::join!(close, hand_over_the_last_event);
 }
 
 enum Greeting {
@@ -129,9 +141,17 @@ enum Ending {
 
 enum Step {
     GiveWay,
-    WaitForSubmission(Blocked),
-    WaitForQueryQueue(QueryJob),
     End(Ending),
+}
+
+type Wait<'w> = Pin<Box<dyn Future<Output = ()> + 'w>>;
+
+fn finish_if_ready(wait: &mut Option<Wait<'_>>, cx: &mut Context<'_>) {
+    if let Some(waiting) = wait
+        && waiting.as_mut().poll(cx).is_ready()
+    {
+        *wait = None;
+    }
 }
 
 #[derive(Default)]
@@ -175,6 +195,9 @@ struct Connection<'w> {
     next_ping: Instant,
     unfinished_message: Option<UnfinishedMessage>,
     close_deadline: Option<Instant>,
+    backlog: BacklogWatch,
+    submission_wait: Option<Wait<'w>>,
+    query_wait: Option<Wait<'w>>,
 }
 
 impl<'w> Connection<'w> {
@@ -204,6 +227,12 @@ impl<'w> Connection<'w> {
             next_ping: now + timing.ping_interval,
             unfinished_message: None,
             close_deadline: None,
+            backlog: BacklogWatch::new(
+                limits.send_buffer_bytes,
+                Duration::from_secs(limits.send_buffer_grace_secs),
+            ),
+            submission_wait: None,
+            query_wait: None,
         }
     }
 
@@ -212,10 +241,6 @@ impl<'w> Connection<'w> {
         loop {
             match poll_fn(|cx| self.poll_step(cx, timer.as_mut())).await {
                 Step::GiveWay => yield_now().await,
-                Step::WaitForSubmission(blocked) => {
-                    self.worker.submit_blocked(self.conn.id, blocked).await;
-                }
-                Step::WaitForQueryQueue(job) => self.worker.query_when_free(job).await,
                 Step::End(ending) => return ending,
             }
         }
@@ -232,9 +257,13 @@ impl<'w> Connection<'w> {
             if let Some(ending) = self.ending() {
                 return Poll::Ready(Step::End(ending));
             }
+            finish_if_ready(&mut self.submission_wait, cx);
+            finish_if_ready(&mut self.query_wait, cx);
+            let worker = self.worker;
             let job = self.conn.session.borrow_mut().take_job_if_ready();
-            if let Some(refused) = job.and_then(|job| self.worker.try_query(job)) {
-                return Poll::Ready(Step::WaitForQueryQueue(refused));
+            if let Some(refused) = job.and_then(|job| worker.try_query(job)) {
+                self.query_wait = Some(Box::pin(worker.query_when_free(refused)));
+                continue;
             }
 
             if self.may_read() {
@@ -244,7 +273,9 @@ impl<'w> Connection<'w> {
                 match self.poll_read(cx, &mut messages_left) {
                     Poll::Ready(Received::Processed) => continue,
                     Poll::Ready(Received::Blocked(blocked)) => {
-                        return Poll::Ready(Step::WaitForSubmission(blocked));
+                        let submission = worker.submit_blocked(self.conn.id, blocked);
+                        self.submission_wait = Some(Box::pin(submission));
+                        continue;
                     }
                     Poll::Ready(Received::End(ending)) => {
                         return Poll::Ready(Step::End(ending));
@@ -275,7 +306,14 @@ impl<'w> Connection<'w> {
     fn ending(&mut self) -> Option<Ending> {
         let mut session = self.conn.session.borrow_mut();
         match session.phase() {
-            Phase::Open => None,
+            Phase::Open => {
+                let delivery_bytes = session.outbox().delivery_bytes();
+                if self.backlog.is_hopeless(delivery_bytes, Instant::now()) {
+                    session.abandon(self.worker);
+                    return Some(Ending::TooSlow);
+                }
+                None
+            }
             Phase::Abandoned => Some(Ending::TooSlow),
             Phase::Closing => {
                 self.decoder = None;
@@ -298,6 +336,8 @@ impl<'w> Connection<'w> {
         let session = self.conn.session.borrow();
         session.phase() == Phase::Open
             && !self.worker.is_stopping()
+            && self.submission_wait.is_none()
+            && self.query_wait.is_none()
             && session.has_room_for_replies()
     }
 
@@ -306,11 +346,13 @@ impl<'w> Connection<'w> {
             return deadline;
         }
         let idle = self.last_heard + self.timing.idle_timeout;
-        let earliest = self.next_ping.min(idle);
-        match self.unfinished_message {
-            Some(unfinished) => earliest.min(unfinished.since + self.timing.message_timeout),
-            None => earliest,
-        }
+        let message = self
+            .unfinished_message
+            .map(|unfinished| unfinished.since + self.timing.message_timeout);
+        [message, self.backlog.deadline()]
+            .into_iter()
+            .flatten()
+            .fold(self.next_ping.min(idle), Instant::min)
     }
 
     fn on_timer(&mut self, now: Instant) {
@@ -320,12 +362,16 @@ impl<'w> Connection<'w> {
         let is_paused = !self.may_read();
         let mut session = self.conn.session.borrow_mut();
         if now >= self.last_heard + self.timing.idle_timeout {
-            session.begin_close(
-                self.worker,
-                Some(CloseCode::POLICY_VIOLATION),
-                "nothing was received for too long",
-            );
-            return;
+            let is_our_own_delay = is_paused && session.outbox().is_empty();
+            if !is_our_own_delay {
+                session.begin_close(
+                    self.worker,
+                    Some(CloseCode::POLICY_VIOLATION),
+                    "nothing was received for too long",
+                );
+                return;
+            }
+            self.last_heard = now;
         }
         if let Some(unfinished) = &mut self.unfinished_message
             && now >= unfinished.since + self.timing.message_timeout
@@ -348,10 +394,12 @@ impl<'w> Connection<'w> {
     }
 
     fn poll_write(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
-        let was_paused = !self.may_read();
         let mut session = self.conn.session.borrow_mut();
-        let written = write_outbox(&mut self.stream, session.outbox_mut(), cx)?;
-        if written && was_paused {
+        let outbox = session.outbox_mut();
+        let was_stuck = outbox.left_by_last_write() > 0;
+        let wrote_any = write_outbox(&mut self.stream, outbox, cx)?;
+        outbox.finish_write_attempt();
+        if wrote_any && was_stuck {
             self.last_heard = Instant::now();
         }
         Ok(())

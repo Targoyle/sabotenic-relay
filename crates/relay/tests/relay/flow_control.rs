@@ -11,7 +11,7 @@ fn small_buffers(config: &mut sabotenic_relay::config::Config) {
     config.storage.map_size_mib = 128;
     config.storage.query_budget = 32;
     config.storage.query_slice_bytes = 4096;
-    config.limits.send_buffer_bytes = config.limits.max_message_bytes;
+    config.limits.send_buffer_bytes = 4 * config.limits.max_message_bytes;
 }
 
 #[test]
@@ -66,7 +66,7 @@ fn 問い合わせの途中に届きすぎたら_その購読だけを閉じる(
     assert_eq!(slow.recv()[1], "slow");
     let base = now();
     for i in 0..3 {
-        publisher.publish_accepted(&note(2, base - i, "y".repeat(LARGE / 3)));
+        publisher.publish_accepted(&note(2, base - i, "y".repeat(LARGE)));
     }
     let closed = loop {
         let message = slow.recv();
@@ -81,8 +81,11 @@ fn 問い合わせの途中に届きすぎたら_その購読だけを閉じる(
 }
 
 #[test]
-fn 配信を読み切れない接続だけを切る() {
-    let relay = TestRelay::start(small_buffers);
+fn 上限の何倍も読み残した接続だけを_猶予を待たずに切る() {
+    let relay = TestRelay::start(|config| {
+        small_buffers(config);
+        config.limits.send_buffer_grace_secs = 3600;
+    });
     let mut slow = relay.connect();
     let mut quick = relay.connect();
     slow.query("s", json!({"kinds": [1], "limit": 0}));
@@ -172,6 +175,58 @@ fn 多くの購読を同時に開いても_それぞれが全部を受け取る(
                 finished += 1;
             }
             _ => panic!("{message}"),
+        }
+    }
+}
+
+#[test]
+fn 大きいイベントがまとめて届いても_読んでいる接続は切られない() {
+    const PUBLISHERS: u64 = 4;
+    const EVENTS_PER_PUBLISHER: u64 = 25;
+    let base = now();
+    for kind in [1, 20_001] {
+        let relay = TestRelay::start(|config| {
+            config.server.workers = 2;
+            config.storage.map_size_mib = 128;
+        });
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let mut reader = relay.connect();
+                reader.query("s", json!({"kinds": [kind], "limit": 0}));
+                std::thread::spawn(move || {
+                    let mut ids: Vec<String> = (0..PUBLISHERS * EVENTS_PER_PUBLISHER)
+                        .map(|_| reader.recv()[2]["id"].as_str().unwrap().to_owned())
+                        .collect();
+                    ids.sort();
+                    ids
+                })
+            })
+            .collect();
+        let publishers: Vec<_> = (0..PUBLISHERS)
+            .map(|seed| {
+                let mut client = relay.connect();
+                let key = SigningKey::from_seed(seed + 1);
+                let events: Vec<_> = (0..EVENTS_PER_PUBLISHER)
+                    .map(|i| key.sign_event(base - i, kind, vec![], "x".repeat(130_000)))
+                    .collect();
+                std::thread::spawn(move || {
+                    for event in &events {
+                        client.send_text(event_message(event));
+                    }
+                    for _ in &events {
+                        assert_eq!(client.recv()[2], true);
+                    }
+                    events.iter().map(hex_id).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut published: Vec<String> = publishers
+            .into_iter()
+            .flat_map(|publisher| publisher.join().unwrap())
+            .collect();
+        published.sort();
+        for reader in readers {
+            assert_eq!(reader.join().unwrap(), published, "kind {kind}");
         }
     }
 }
