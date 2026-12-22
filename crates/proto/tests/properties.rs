@@ -333,6 +333,19 @@ proptest! {
     }
 
     #[test]
+    fn タグの要素の総数がちょうど上限のイベントだけを通す(event in event()) {
+        let total: usize = event.tags.iter().map(Vec::len).sum();
+        let parse = |max_total_tag_elements| {
+            let limits = EventLimits { max_total_tag_elements, ..EventLimits::default() };
+            Event::from_json(&write(&event), &limits)
+        };
+        prop_assert_eq!(parse(total), Ok(event.clone()));
+        if let Some(max) = total.checked_sub(1) {
+            prop_assert_eq!(parse(max), Err(EventError::TooManyTotalTagElements { max }));
+        }
+    }
+
+    #[test]
     fn 書いた_json_は_serde_json_の書いたものと同じ(event in event()) {
         let expected = format!(
             r#"{{"id":{},"pubkey":{},"created_at":{},"kind":{},"tags":{},"content":{},"sig":{}}}"#,

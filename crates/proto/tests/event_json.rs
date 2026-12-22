@@ -351,6 +351,7 @@ fn 大きさの上限() {
         max_bytes: json.len(),
         max_tags: 3,
         max_tag_elements: 3,
+        max_total_tag_elements: 4,
     };
     let parse = |limits: EventLimits| Event::from_json(json.as_bytes(), &limits).map(drop);
     assert_eq!(parse(limits.clone()), Ok(()));
@@ -372,9 +373,19 @@ fn 大きさの上限() {
     assert_eq!(
         parse(EventLimits {
             max_tag_elements: 2,
-            ..limits
+            ..limits.clone()
         }),
         Err(EventError::TooManyTagElements { max: 2 })
+    );
+    let error = parse(EventLimits {
+        max_total_tag_elements: 3,
+        ..limits
+    })
+    .unwrap_err();
+    assert_eq!(error, EventError::TooManyTotalTagElements { max: 3 });
+    assert_eq!(
+        error.to_string(),
+        "event has more than 3 tag elements in total"
     );
 
     let max = 3;
@@ -390,6 +401,25 @@ fn 大きさの上限() {
         Event::from_json(b"\xff\xff\xff", &limits),
         Err(EventError::InvalidUtf8)
     );
+}
+
+#[test]
+fn 短い要素を詰め込んだイベントを_要素の総数の既定の上限で断る() {
+    let event_with = |tags: Vec<Vec<&str>>| {
+        let tags = serde_json::to_string(&tags).unwrap();
+        with(EventField::Tags, Some(&tags))
+    };
+    let mut tags = vec![vec!["a"; 8]; 2_000];
+    let event = parse(&event_with(tags.clone())).unwrap();
+    assert_eq!(event.tags.iter().map(Vec::len).sum::<usize>(), 16_000);
+
+    tags[1_999].push("a");
+    let too_many = Err(EventError::TooManyTotalTagElements { max: 16_000 });
+    assert_eq!(parse(&event_with(tags)), too_many);
+
+    let packed = event_with(vec![vec![""; 250]; 160]);
+    assert!(packed.len() < EventLimits::default().max_bytes);
+    assert_eq!(parse(&packed), too_many);
 }
 
 #[test]
