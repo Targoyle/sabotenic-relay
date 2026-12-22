@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::backlog::HOPELESS_MULTIPLE;
 
 const MIB: usize = 1024 * 1024;
-const MAX_INDEX_MIB: usize = 1024 * 1024;
+const MAX_SUBSCRIPTION_MEMORY_MIB: usize = 1024 * 1024;
 const MAX_SEND_MEMORY_MIB: usize = 1024 * 1024;
 const LARGEST_MESSAGES_IN_SEND_BUFFER: usize = 4;
 const BYTES_PER_WRITE_UNIT: usize = 4096;
@@ -50,6 +50,7 @@ pub struct Storage {
     pub expiration_sweep_secs: u64,
     pub query_budget: usize,
     pub query_slice_bytes: usize,
+    pub max_query_effort: u64,
     pub write_queue_bytes: usize,
 }
 
@@ -80,7 +81,7 @@ pub struct Limits {
     pub max_filter_values: usize,
     pub max_filter_values_per_request: usize,
     pub max_filter_values_per_connection: usize,
-    pub max_subscription_index_mib: usize,
+    pub max_subscription_memory_mib: usize,
     pub max_limit: u64,
     pub default_limit: u64,
     pub created_at_past_secs: u64,
@@ -148,6 +149,7 @@ impl Default for Storage {
             expiration_sweep_secs: 60,
             query_budget: 512,
             query_slice_bytes: 64 * 1024,
+            max_query_effort: 2_000_000,
             write_queue_bytes: 16 * 1024 * 1024,
         }
     }
@@ -171,7 +173,7 @@ impl Default for Limits {
             max_filter_values: 2000,
             max_filter_values_per_request: 5000,
             max_filter_values_per_connection: 20_000,
-            max_subscription_index_mib: 256,
+            max_subscription_memory_mib: 256,
             max_limit: 500,
             default_limit: 500,
             created_at_past_secs: 0,
@@ -349,9 +351,11 @@ impl Config {
                 "limits の max_filter_values、max_filter_values_per_request、max_filter_values_per_connection は、この順に大きくするか、同じにする",
             );
         }
-        if l.max_subscription_index_mib == 0 || l.max_subscription_index_mib > MAX_INDEX_MIB {
+        if l.max_subscription_memory_mib == 0
+            || l.max_subscription_memory_mib > MAX_SUBSCRIPTION_MEMORY_MIB
+        {
             return Err(ConfigError::Invalid(format!(
-                "limits.max_subscription_index_mib は 1 以上 {MAX_INDEX_MIB} 以下にする"
+                "limits.max_subscription_memory_mib は 1 以上 {MAX_SUBSCRIPTION_MEMORY_MIB} 以下にする"
             )));
         }
         if l.max_subid_length == 0 || l.max_subid_length > 64 {
@@ -434,8 +438,8 @@ impl Config {
         }
     }
 
-    pub fn index_bytes_per_worker(&self) -> usize {
-        self.limits.max_subscription_index_mib.saturating_mul(MIB) / self.worker_count()
+    pub fn max_subscription_memory(&self) -> usize {
+        self.limits.max_subscription_memory_mib.saturating_mul(MIB)
     }
 
     pub fn worker_count(&self) -> usize {
@@ -463,7 +467,7 @@ mod tests {
         let table: toml::Table = EXAMPLE.parse().expect("見本のファイルを読める");
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 5);
-        assert_eq!(count("storage"), 12);
+        assert_eq!(count("storage"), 13);
         assert_eq!(count("limits"), 27);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
@@ -517,7 +521,7 @@ mod tests {
             "[storage]\nreserved_size_mib = 32\n",
             "[storage]\nreserved_size_mib = 513\n",
             "[storage]\nquery_budget = 0\n",
-            "[limits]\nmax_subscription_index_mib = 0\n",
+            "[limits]\nmax_subscription_memory_mib = 0\n",
             "[storage]\nwrite_queue_bytes = 131071\n",
             "[limits]\nmessage_timeout_secs = 0\n",
             "[limits]\nidle_timeout_secs = 9223372036854775807\n",

@@ -12,6 +12,7 @@ mod flow;
 mod handshake;
 mod info;
 mod listen;
+mod memory;
 #[cfg(target_os = "linux")]
 mod open_files;
 mod outbox;

@@ -195,6 +195,7 @@ mod tests {
 
     use super::*;
     use crate::flow::{EventBody, EventBudget};
+    use crate::memory::MemoryTotal;
     use crate::test_support::{TemporaryDir, temporary_store};
 
     struct Bench {
@@ -231,7 +232,7 @@ mod tests {
             event.write_json(&mut json);
             let live = LiveEvent {
                 event,
-                body: EventBody::from_json(json, self.budget.send_memory()),
+                body: EventBody::from_json(json, &MemoryTotal::default()),
             };
             let incoming = IncomingEvent {
                 worker,

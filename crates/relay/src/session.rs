@@ -6,15 +6,15 @@ use sabotenic_proto::{
     ClientMessage, Event, KindClass, RelayMessage, Request, SubscriptionId, classify,
 };
 use sabotenic_store::WriteOutcome;
-use sabotenic_subs::count_values;
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
 use crate::clock::unix_now;
 use crate::config::Limits;
-use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, SendMemory, WriteResult};
+use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, WriteResult};
+use crate::memory::MemoryTotal;
 use crate::outbox::Outbox;
-use crate::policy;
+use crate::policy::{self, Weight};
 use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
 use crate::rate::{RateLimit, TokenBucket, WaitMillis};
 use crate::worker::{SubKey, Worker};
@@ -22,6 +22,7 @@ use crate::worker::{SubKey, Worker};
 const MAX_UNREAD_REPLY_BYTES: usize = 64 * 1024;
 const RECEIPT_BYTES_ESTIMATE: usize = 256;
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
+const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -35,7 +36,17 @@ struct Subscription {
     id: SubscriptionId,
     serial: u64,
     event_prefix: Box<[u8]>,
+    weight: Weight,
     held_until_eose: Option<Vec<Bytes>>,
+}
+
+impl Subscription {
+    fn load(&self) -> usize {
+        match self.held_until_eose {
+            Some(_) => self.weight.while_running(),
+            None => self.weight.after_running(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -55,7 +66,7 @@ pub struct Session {
     waiting_jobs: VecDeque<QueryJob>,
     slice_in_flight: bool,
     pending_counts: usize,
-    filter_values: usize,
+    load: usize,
     held_bytes: usize,
     receipts_expected: usize,
     event_rate: TokenBucket,
@@ -68,7 +79,7 @@ impl Session {
         conn: ConnId,
         limits: Arc<Limits>,
         query_slice_bytes: usize,
-        send_memory: &SendMemory,
+        send_memory: &MemoryTotal,
     ) -> Self {
         let now = Instant::now();
         let event_rate = RateLimit {
@@ -89,7 +100,7 @@ impl Session {
             waiting_jobs: VecDeque::new(),
             slice_in_flight: false,
             pending_counts: 0,
-            filter_values: 0,
+            load: 0,
             held_bytes: 0,
             receipts_expected: 0,
             event_rate: TokenBucket::new(event_rate, now),
@@ -283,7 +294,8 @@ impl Session {
 
     fn on_req(&mut self, worker: &Worker, request: Request) {
         self.end_subscription(worker, request.id.as_str());
-        if !self.admits(&request, worker.has_room_for_subscriptions()) {
+        let weight = Weight::of_req(&request.filters);
+        if !self.admits(worker, &request.id, weight) {
             return;
         }
         let Request { id, mut filters } = request;
@@ -295,14 +307,23 @@ impl Session {
         self.next_serial += 1;
 
         let slot = self.free_slot();
-        self.filter_values += worker.subscribe(self.key(slot), &filters);
-        let stored = StoredQuery::new(serial, event_prefix.clone(), filters, unix_now());
+        worker.subscribe(self.key(slot), &filters);
+        let stored = StoredQuery::new(
+            serial,
+            event_prefix.clone(),
+            filters,
+            weight,
+            unix_now(),
+            worker.subscription_memory(),
+        );
         let subscription = Subscription {
             id,
             serial,
             event_prefix,
+            weight,
             held_until_eose: Some(Vec::new()),
         };
+        self.load += subscription.load();
         if let Some(place) = self.subscriptions.get_mut(slot) {
             *place = Some(subscription);
         }
@@ -318,54 +339,61 @@ impl Session {
     }
 
     fn on_count(&mut self, worker: &Worker, request: Request) {
-        if !self.admits(&request, true) {
+        let weight = Weight::of_count(&request.filters);
+        if !self.admits(worker, &request.id, weight) {
             return;
         }
         let Request { id, filters } = request;
-        let filter_values = count_values(&filters);
-        self.filter_values += filter_values;
+        self.load += weight.while_running();
         self.pending_counts += 1;
         self.waiting_jobs.push_back(QueryJob {
             worker: worker.index(),
             conn: self.conn,
-            work: Work::Count(CountQuery::new(id, filter_values, filters, unix_now())),
+            work: Work::Count(CountQuery::new(
+                id,
+                filters,
+                weight,
+                unix_now(),
+                worker.subscription_memory(),
+            )),
         });
     }
 
-    fn admits(&mut self, request: &Request, has_index_room: bool) -> bool {
+    fn admits(&mut self, worker: &Worker, id: &SubscriptionId, weight: Weight) -> bool {
         if let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) {
             self.outbox.push_message(RelayMessage::Closed {
-                subscription_id: request.id.as_str(),
+                subscription_id: id.as_str(),
                 message: "rate-limited: too many requests",
                 params: Some(&wait.to_string()),
             });
             return false;
         }
-        let refusal = policy::refuse_subscription_id(&self.limits, &request.id)
-            .or_else(|| self.refuse_for_open_work(count_values(&request.filters)))
+        let refusal = policy::refuse_subscription_id(&self.limits, id)
+            .or_else(|| policy::refuse_heavy_request(&self.limits, weight))
+            .or_else(|| self.refuse_for_open_work(weight))
             .or_else(|| {
-                (!has_index_room).then(|| "error: the relay has too many subscriptions".to_owned())
+                (!worker.has_room_for_subscriptions())
+                    .then(|| "error: the relay has too many subscriptions and queries".to_owned())
             });
         if let Some(reason) = &refusal {
-            self.reply_closed(&request.id, reason);
+            self.reply_closed(id, reason);
         }
         refusal.is_none()
     }
 
-    fn refuse_for_open_work(&self, filter_values: usize) -> Option<String> {
+    fn refuse_for_open_work(&self, weight: Weight) -> Option<String> {
         let max_open = self.limits.max_subscriptions;
         if self.subscriptions.iter().flatten().count() + self.pending_counts >= max_open {
             return Some(format!(
                 "error: too many open subscriptions (at most {max_open})"
             ));
         }
-        let max_values = self.limits.max_filter_values_per_connection;
-        if self.filter_values + filter_values > max_values {
-            return Some(format!(
-                "error: too many filter values in open subscriptions (at most {max_values})"
-            ));
-        }
-        None
+        let max_load = self.limits.max_filter_values_per_connection;
+        (self.load + weight.while_running() > max_load).then(|| {
+            format!(
+                "error: open subscriptions have too many filter values or author and kind pairs (at most {max_load})"
+            )
+        })
     }
 
     fn reply_closed(&mut self, id: &SubscriptionId, reason: &str) {
@@ -405,7 +433,8 @@ impl Session {
 
     fn end_slot(&mut self, worker: &Worker, slot: usize) -> Option<Subscription> {
         let ended = self.subscriptions.get_mut(slot)?.take()?;
-        self.filter_values -= worker.unsubscribe(self.key(slot));
+        worker.unsubscribe(self.key(slot));
+        self.load -= ended.load();
         self.held_bytes -= ended
             .held_until_eose
             .iter()
@@ -467,6 +496,7 @@ impl Session {
                 match end {
                     SliceEnd::More => self.waiting_jobs.push_back(job),
                     SliceEnd::Done => self.finish_stored_events(slot),
+                    SliceEnd::TooMuchWork => self.close_slot(worker, slot, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
                         self.close_slot(worker, slot, "error: could not read the stored events");
                     }
@@ -480,12 +510,13 @@ impl Session {
                         count: count.total(),
                         approximate: false,
                     }),
+                    SliceEnd::TooMuchWork => self.reply_closed(&count.id, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
                         self.reply_closed(&count.id, "error: could not count the stored events");
                     }
                 }
                 self.pending_counts -= 1;
-                self.filter_values -= count.filter_values;
+                self.load -= count.weight.while_running();
             }
         }
     }
@@ -497,7 +528,10 @@ impl Session {
         self.outbox.push_message(RelayMessage::Eose {
             subscription_id: subscription.id.as_str(),
         });
-        for held in subscription.held_until_eose.take().into_iter().flatten() {
+        self.load -= subscription.load();
+        let held_until_eose = subscription.held_until_eose.take();
+        self.load += subscription.load();
+        for held in held_until_eose.into_iter().flatten() {
             self.held_bytes -= held_cost(&held);
             self.outbox
                 .push_shared_text(&subscription.event_prefix, &held);

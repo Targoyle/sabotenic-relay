@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use socket2::{Domain, Protocol, Socket, Type};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_local;
@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep, timeout};
 
 use crate::admission::{Admission, ConnectionPermit};
 use crate::client_address::ClientAddressPolicy;
-use crate::connection::serve;
+use crate::connection::{finish_writing, serve};
 use crate::handshake::{REFUSAL_FOR_SOURCE, REFUSAL_WHEN_FULL};
 use crate::worker::Worker;
 
@@ -24,7 +24,6 @@ const PAUSE_AFTER_ACCEPT_ERROR: Duration = Duration::from_millis(100);
 const REPORT_SAME_FAILURE_EVERY: Duration = Duration::from_secs(60);
 pub const REFUSALS_IN_PROGRESS_PER_LISTENER: usize = 16;
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
-const REFUSAL_LINGER_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Port {
@@ -116,7 +115,7 @@ impl<'a> Reception<'a> {
             return refuse_without_waiting(stream, response);
         };
         tokio::spawn(async move {
-            let _ = timeout(REFUSAL_TIMEOUT, refuse_and_linger(stream, response)).await;
+            let _ = timeout(REFUSAL_TIMEOUT, refuse(stream, response)).await;
             drop(room);
         });
     }
@@ -172,18 +171,10 @@ fn refuse_without_waiting(stream: TcpStream, response: &[u8]) {
     }
 }
 
-async fn refuse_and_linger(mut stream: TcpStream, response: &[u8]) -> io::Result<()> {
-    stream.write_all(response).await?;
-    stream.shutdown().await?;
-    let mut discarded = 0;
-    let mut buffer = [0; 1024];
-    while discarded < REFUSAL_LINGER_BYTES {
-        match stream.read(&mut buffer).await? {
-            0 => break,
-            len => discarded += len,
-        }
+async fn refuse(mut stream: TcpStream, response: &[u8]) {
+    if stream.write_all(response).await.is_ok() {
+        finish_writing(stream).await;
     }
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]

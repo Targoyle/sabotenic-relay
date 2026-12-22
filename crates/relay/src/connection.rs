@@ -113,7 +113,7 @@ async fn shake_hands(
     })
 }
 
-async fn finish_writing(mut stream: TcpStream) {
+pub async fn finish_writing(mut stream: TcpStream) {
     if stream.shutdown().await.is_err() {
         return;
     }
