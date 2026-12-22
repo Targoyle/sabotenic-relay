@@ -150,6 +150,41 @@ fn 後ろのフィルターが空でも_前のフィルターを最後まで調�
 }
 
 #[test]
+fn 結果が無いと分かる問い合わせは_作った時点で終わっている() {
+    let nothing = [
+        limit(Filter::default(), 0),
+        Filter {
+            authors: Some(vec![]),
+            kinds: Some(vec![1]),
+            ..Default::default()
+        },
+        tag_filter(b't', &[]),
+        Filter {
+            since: Some(2),
+            until: Some(1),
+            ..Default::default()
+        },
+    ];
+    for filter in &nothing {
+        assert!(Query::new(vec![filter.clone()], NOW).is_done());
+        assert_eq!(Query::sources_needed(std::slice::from_ref(filter)), 0);
+    }
+    assert!(Query::new(nothing.to_vec(), NOW).is_done());
+    assert!(Query::new(vec![], NOW).is_done());
+    assert!(Count::new(nothing[1..].to_vec(), NOW).is_done());
+    assert_eq!(Count::sources_needed(&nothing[1..]), 0);
+
+    assert!(!Count::new(nothing.to_vec(), NOW).is_done());
+    assert_eq!(
+        Count::sources_needed(&nothing),
+        1,
+        "件数では limit を見ない"
+    );
+    let with_result = [&nothing[..], &[Filter::default()]].concat();
+    assert!(!Query::new(with_result, NOW).is_done());
+}
+
+#[test]
 fn 途中でやめても_続きから進められる() {
     let t = TestStore::new();
     for n in 1..=5u8 {
@@ -397,6 +432,12 @@ fn 公開鍵の先頭_16_バイトが同じでも別の著者として扱う() {
         let both = vec![author([1; 32], kinds.clone()), author(twin.pubkey, kinds)];
         assert_eq!(query_ids(&t.store, both, NOW, 1), [id(1), id(2)]);
     }
+    let both = Filter {
+        authors: Some(vec![[1; 32], twin.pubkey]),
+        ..Default::default()
+    };
+    assert_eq!(t.query(both.clone()), [id(2), id(1)]);
+    assert_eq!(t.store.count_all(vec![both], NOW).unwrap(), 2);
 
     let mut unknown = [1; 32];
     unknown[31] = 7;

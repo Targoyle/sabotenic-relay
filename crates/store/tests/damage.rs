@@ -11,10 +11,12 @@ fn query_with_errors(store: &Store, filter: Filter, budget: usize) -> (Vec<Id>, 
     let mut query = Query::new(vec![filter], NOW);
     let (mut got, mut errors) = (Vec::new(), 0);
     while !query.is_done() {
+        let effort = query.effort();
         let result = store.query_step(&mut query, budget, |rec| {
             got.push(*rec.id());
             ControlFlow::Continue(())
         });
+        assert!(query.effort() > effort || query.is_done());
         match result {
             Ok(_) => {}
             Err(StoreError::Corrupt(_)) => errors += 1,

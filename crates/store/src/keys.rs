@@ -179,7 +179,7 @@ impl Tail {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Prefix {
     bytes: [u8; MAX_PREFIX_LEN],
     len: u8,
@@ -215,8 +215,8 @@ impl Prefix {
         Self::concat(&[&kind.to_be_bytes()])
     }
 
-    pub(crate) fn tag(name: u8, value: &[u8]) -> Self {
-        Self::concat(&[&tag_key(name, value)])
+    pub(crate) fn tag(key: &Short) -> Self {
+        Self::concat(&[key])
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -357,7 +357,7 @@ pub(crate) fn index_entries<E: EventView>(
     .chain(ev.indexed_tags().map(move |(name, value)| {
         entry(
             Index::Tag,
-            Prefix::tag(name, value).key(tail),
+            Prefix::tag(&tag_key(name, value)).key(tail),
             IndexValue::Kind(kind.to_be_bytes()),
         )
     }))
