@@ -1,3 +1,5 @@
+use crate::memory::allocated;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Kinds {
     Any,
@@ -49,7 +51,7 @@ impl Kinds {
     pub(crate) fn heap_bytes(&self) -> usize {
         match self {
             Self::Any | Self::Few { .. } => 0,
-            Self::Many(kinds) => size_of_val(&**kinds),
+            Self::Many(kinds) => allocated(size_of_val(&**kinds)),
         }
     }
 }
