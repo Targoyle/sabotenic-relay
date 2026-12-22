@@ -26,16 +26,6 @@ pub struct TagFilter {
 
 impl Filter {
     pub fn matches<E: EventView + ?Sized>(&self, ev: &E) -> bool {
-        if let Some(ids) = &self.ids
-            && !lookup::contains_one(ids, ev.id())
-        {
-            return false;
-        }
-        if let Some(authors) = &self.authors
-            && !lookup::contains_one(authors, ev.pubkey())
-        {
-            return false;
-        }
         if let Some(kinds) = &self.kinds
             && !lookup::contains_one(kinds, &ev.kind())
         {
@@ -46,6 +36,16 @@ impl Filter {
             return false;
         }
         if self.until.is_some_and(|until| created_at > until) {
+            return false;
+        }
+        if let Some(ids) = &self.ids
+            && !lookup::contains_one(ids, ev.id())
+        {
+            return false;
+        }
+        if let Some(authors) = &self.authors
+            && !lookup::contains_one(authors, ev.pubkey())
+        {
             return false;
         }
         lookup::all_conditions_met(&self.tags, ev)
