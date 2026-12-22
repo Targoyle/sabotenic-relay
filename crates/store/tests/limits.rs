@@ -71,6 +71,7 @@ fn 多くのイベントを指す削除の依頼は_すぐに効き_少しずつ
         };
         assert!(t.query(by_ids).is_empty());
         assert!(events.iter().all(|ev| !t.store.contains(&ev.id).unwrap()));
+        assert_eq!(t.entries("by_id"), 2, "消し終える前に ID では引けなくなる");
         assert_eq!(t.store.stats().unwrap().events, 2);
         t.verify();
 
@@ -163,6 +164,8 @@ fn 期限切れの掃除も索引の項目の数で区切る() {
         let before = index_entries(&t);
         let cleaned = t.store.clean_up(now, 1_000).unwrap();
         assert!(before - index_entries(&t) <= 1_000);
+        let findable = events.iter().filter(|ev| t.store.contains(&ev.id).unwrap());
+        assert_eq!(findable.count() as u64, t.store.stats().unwrap().events);
         (steps, removed) = (steps + 1, removed + cleaned.removed);
         t.verify();
         if !cleaned.has_backlog {

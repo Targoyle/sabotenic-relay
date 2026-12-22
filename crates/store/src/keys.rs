@@ -313,6 +313,14 @@ pub(crate) struct IndexEntry {
 }
 
 impl IndexEntry {
+    pub(crate) fn by_id(id: &Id, slot: Slot) -> Self {
+        Self {
+            index: Index::Id,
+            key: IndexKey::from_short(&short(id)),
+            value: IndexValue::Slot(slot.to_bytes()),
+        }
+    }
+
     pub(crate) fn value(&self) -> &[u8] {
         match &self.value {
             IndexValue::Empty => &[],
@@ -339,7 +347,7 @@ pub(crate) fn index_entries<E: EventView>(
     let ordered = |index, prefix: Prefix| entry(index, prefix.key(tail), IndexValue::Empty);
 
     [
-        entry(Index::Id, IndexKey::from_short(&short(ev.id())), to_slot),
+        IndexEntry::by_id(ev.id(), slot),
         ordered(Index::Time, Prefix::time()),
         ordered(Index::Author, Prefix::author(pubkey)),
         ordered(Index::AuthorKind, Prefix::author_kind(pubkey, kind)),

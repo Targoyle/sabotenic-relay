@@ -1,3 +1,5 @@
+use sabotenic_proto::EventView;
+
 use crate::keys::{Index, IndexEntry, Slot, index_entries, parse_expiration_key};
 use crate::record::Record;
 use crate::store::Store;
@@ -39,7 +41,13 @@ enum Task {
 
 impl Writer<'_> {
     pub(crate) fn discard(&mut self, slot: Slot) -> Result<()> {
-        self.save_progress(slot, 0)
+        self.save_progress(slot, 0)?;
+        let bytes = self.dbs.events.get(&self.txn, &slot.serial_key())?;
+        let Some(Ok(rec)) = bytes.map(Record::parse) else {
+            return Ok(());
+        };
+        let by_id = IndexEntry::by_id(rec.id(), slot);
+        self.remove_entry(&by_id)
     }
 
     pub(crate) fn clean(&mut self, now: u64, budget: usize) -> Result<Cleaned> {
@@ -94,6 +102,7 @@ impl Writer<'_> {
             } => {
                 by_expiration.delete(&mut self.txn, &expiration_key)?;
                 self.discard(slot)?;
+                return Ok(2);
             }
             Task::DropBrokenRemoval(key) => {
                 self.dbs.removing.delete(&mut self.txn, &key)?;
