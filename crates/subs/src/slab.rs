@@ -1,4 +1,4 @@
-use crate::memory::{allocated, reserve_half_more};
+use crate::memory::{allocated, dismantle_some, reserve_half_more};
 
 const MIN_GROWTH: usize = 4;
 
@@ -23,6 +23,13 @@ impl<T> Slab<T> {
             slots: Vec::new(),
             first_free: NIL,
             len: 0,
+        }
+    }
+
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(capacity),
+            ..Self::new()
         }
     }
 
@@ -66,14 +73,30 @@ impl<T> Slab<T> {
         };
         self.first_free = id;
         self.len -= 1;
-        if self.len == 0 {
-            *self = Self::new();
-        }
         value
+    }
+
+    pub(crate) fn first_used_from(&self, start: u32) -> Option<u32> {
+        if self.len == 0 {
+            return None;
+        }
+        let rest = self.slots.get(start as usize..)?;
+        let skipped = rest.iter().position(|slot| matches!(slot, Slot::Used(_)))?;
+        Some(start + skipped as u32)
+    }
+
+    pub(crate) fn dismantle_some(&mut self) -> Option<usize> {
+        debug_assert_eq!(self.len, 0);
+        self.first_free = NIL;
+        dismantle_some(&mut self.slots)
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
         allocated(self.slots.capacity() * size_of::<Slot<T>>())
+    }
+
+    pub(crate) fn free_bytes(&self) -> usize {
+        (self.slots.capacity() - self.len) * size_of::<Slot<T>>()
     }
 
     #[cfg(test)]

@@ -20,7 +20,7 @@ pub(crate) enum Key<'a> {
     Any,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum OwnedKey {
     Id(Id),
     Author(Pubkey),
@@ -33,7 +33,7 @@ enum OwnedKey {
 
 const SHORT: usize = 37;
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ShortTag {
     name: u8,
     len: u8,
@@ -143,18 +143,34 @@ pub(crate) struct Terms {
     table: IdTable,
     pub(crate) hashing: SecretSeeded,
     marks: Marks,
-    heap_outside_slab: usize,
+    postings_bytes: usize,
+    long_key_bytes: usize,
 }
 
 impl Terms {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(hashing: SecretSeeded) -> Self {
         Self {
             terms: Slab::new(),
             table: IdTable::default(),
-            hashing: SecretSeeded::new(),
+            hashing,
             marks: Marks::default(),
-            heap_outside_slab: 0,
+            postings_bytes: 0,
+            long_key_bytes: 0,
         }
+    }
+
+    pub(crate) fn with_room_for(other: &Self) -> Self {
+        Self {
+            terms: Slab::with_capacity(other.terms.len()),
+            table: IdTable::with_capacity(other.table.len()),
+            ..Self::new(other.hashing.clone())
+        }
+    }
+
+    pub(crate) fn dismantle_some(&mut self) -> Option<usize> {
+        self.terms
+            .dismantle_some()
+            .or_else(|| self.table.dismantle_some())
     }
 
     #[inline]
@@ -192,11 +208,19 @@ impl Terms {
 
     fn intern(&mut self, key: Key) -> u32 {
         let hash = self.hash(key);
-        if let Some(id) = self.find_hashed(hash, key) {
-            return id;
-        }
-        let key = OwnedKey::new(key);
-        self.heap_outside_slab += key.heap_bytes();
+        self.find_hashed(hash, key)
+            .unwrap_or_else(|| self.add(hash, OwnedKey::new(key)))
+    }
+
+    fn adopt(&mut self, from: &Self, id: u32) -> u32 {
+        let Term { key, hash, .. } = &from.terms[id];
+        self.table
+            .find(*hash, |id| self.terms[id].key == *key)
+            .unwrap_or_else(|| self.add(*hash, key.clone()))
+    }
+
+    fn add(&mut self, hash: u32, key: OwnedKey) -> u32 {
+        self.long_key_bytes += key.heap_bytes();
         let id = self.terms.insert(Term {
             key,
             postings: Postings::default(),
@@ -215,19 +239,25 @@ impl Terms {
         ids.into_boxed_slice()
     }
 
+    pub(crate) fn adopt_all(&mut self, from: &Self, ids: impl Iterator<Item = u32>) -> Box<[u32]> {
+        let mut ids: Box<[u32]> = ids.map(|id| self.adopt(from, id)).collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub(crate) fn post(&mut self, id: u32, posting: Posting) -> u32 {
         let postings = &mut self.terms[id].postings;
         let before = postings.heap_bytes();
         let pos = postings.push(posting);
-        self.heap_outside_slab += postings.heap_bytes() - before;
+        self.postings_bytes += postings.heap_bytes() - before;
         pos
     }
 
     pub(crate) fn unpost(&mut self, id: u32, pos: u32) -> Option<Owner> {
         let postings = &mut self.terms[id].postings;
-        self.heap_outside_slab -= postings.heap_bytes();
+        self.postings_bytes -= postings.heap_bytes();
         let moved = postings.swap_remove(pos);
-        self.heap_outside_slab += postings.heap_bytes();
+        self.postings_bytes += postings.heap_bytes();
         self.drop_if_unused(id);
         moved
     }
@@ -246,10 +276,7 @@ impl Terms {
         if term.held_for_check == 0 && term.postings.is_empty() {
             self.table.remove(term.hash, id);
             let term = self.terms.remove(id);
-            self.heap_outside_slab -= term.key.heap_bytes();
-            if self.terms.len() == 0 {
-                self.marks = Marks::default();
-            }
+            self.long_key_bytes -= term.key.heap_bytes();
         }
     }
 
@@ -273,10 +300,19 @@ impl Terms {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.heap_outside_slab
+        self.postings_bytes
+            + self.long_key_bytes
             + self.terms.heap_bytes()
             + self.table.heap_bytes()
             + self.marks.heap_bytes()
+    }
+
+    pub(crate) fn long_key_bytes(&self) -> usize {
+        self.long_key_bytes
+    }
+
+    pub(crate) fn free_bytes(&self) -> usize {
+        self.terms.free_bytes() + self.table.free_bytes()
     }
 }
 
@@ -288,16 +324,18 @@ impl Terms {
 
     pub(crate) fn check(&self, posted: &[usize], held_for_check: &[usize]) {
         let count = |counts: &[usize], id: u32| counts.get(id as usize).copied().unwrap_or(0);
-        let mut heap = 0;
+        let (mut postings, mut long_keys) = (0, 0);
         for (id, term) in self.terms.iter() {
             assert_eq!(term.postings.len(), count(posted, id));
             assert_eq!(term.held_for_check as usize, count(held_for_check, id));
             assert!(!term.postings.is_empty() || term.held_for_check > 0);
             assert_eq!(self.table.find(term.hash, |other| other == id), Some(id));
-            heap += term.postings.heap_bytes() + term.key.heap_bytes();
+            postings += term.postings.heap_bytes();
+            long_keys += term.key.heap_bytes();
         }
         assert_eq!(self.table.len(), self.terms.len());
-        assert_eq!(self.heap_outside_slab, heap);
+        assert_eq!(self.postings_bytes, postings);
+        assert_eq!(self.long_key_bytes, long_keys);
         assert!(self.marks.is_clear());
     }
 }
@@ -352,7 +390,7 @@ mod tests {
 
     #[test]
     fn 種類が違えば別の語になる() {
-        let mut terms = Terms::new();
+        let mut terms = Terms::new(SecretSeeded::new());
         let bytes = [7; 32];
         let keys = [
             Key::Id(&bytes),
@@ -368,12 +406,19 @@ mod tests {
         for key in keys {
             assert!(terms.find(key).is_some());
         }
+        let mut other = Terms::with_room_for(&terms);
+        let adopted = other.adopt_all(&terms, ids.iter().chain(&ids).copied());
+        assert_eq!(adopted.len(), 2 * keys.len());
+        assert_eq!(other.len(), keys.len());
+        for key in keys {
+            assert!(other.find(key).is_some());
+        }
         for id in ids {
             terms.hold(id);
             terms.release(id);
         }
         assert_eq!(terms.len(), 0);
-        assert_eq!(terms.heap_bytes(), 0);
+        assert!(keys.iter().all(|&key| terms.find(key).is_none()));
     }
 
     #[test]
