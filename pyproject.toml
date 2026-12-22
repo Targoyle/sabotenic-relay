@@ -1,0 +1,22 @@
+[project]
+name = "sabotenic-relay-tools"
+version = "0.1.0"
+description = "sabotenic-relay の開発用ツール（適合性の検査、負荷の生成、計測の集計）"
+requires-python = ">=3.12"
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest", "ruff"]
+
+[tool.uv]
+# 開発用のスクリプトの集まりで、配布するパッケージではない。
+package = false
+# キャッシュをプロジェクトの中に置く。
+cache-dir = ".uv-cache"
+
+[tool.pytest.ini_options]
+testpaths = ["tools"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"

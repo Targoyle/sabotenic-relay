@@ -1,0 +1,13 @@
+[package]
+name = "sabotenic-store"
+description = "イベントの保存と問い合わせ（LMDB）"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sabotenic-proto.workspace = true

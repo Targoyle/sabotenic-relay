@@ -1,0 +1,4 @@
+[build]
+# ビルド生成物をプロジェクトの中の、名前が「.」で始まる場所に置く。
+# 同じフォルダを Windows と Linux で共有しない。Linux 側の指定は docs/setup.md。
+target-dir = ".build/cargo"

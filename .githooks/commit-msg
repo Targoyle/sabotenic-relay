@@ -1,0 +1,19 @@
+#!/bin/sh
+# 公開してはいけない文字列が commit メッセージに入るのを止める。
+# 一覧と書式は pre-commit と同じ（denylist.local.txt）。
+
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
+list="$(dirname "$common")/denylist.local.txt"
+[ -f "$list" ] || exit 0
+
+pat=$(mktemp) || exit 0
+trap 'rm -f "$pat"' EXIT
+tr -d '\r' < "$list" | grep -v -e '^[[:space:]]*$' -e '^#' > "$pat"
+[ -s "$pat" ] || exit 0
+
+if grep -v '^#' "$1" | grep -i -n -F -f "$pat" >&2; then
+    echo >&2
+    echo "commit-msg: 公開してはいけない文字列が含まれている（denylist.local.txt）。" >&2
+    exit 1
+fi
+exit 0

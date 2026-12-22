@@ -1,0 +1,12 @@
+[package]
+name = "sabotenic-proto"
+description = "Nostr のプロトコルの型と処理。入出力を持たない"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]

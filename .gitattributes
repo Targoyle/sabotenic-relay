@@ -1,0 +1,5 @@
+# 改行コードを LF にそろえる。Windows と Linux の両方で作業するため。
+* text=auto eol=lf
+
+*.mdb binary
+*.png binary

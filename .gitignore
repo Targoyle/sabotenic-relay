@@ -1,0 +1,25 @@
+# 認証情報
+.env
+
+# 手元だけのファイル（特定の PC、サーバー、人に関する情報）
+*.local.*
+
+# Rust: ビルド生成物と、プロジェクト内に入れたツール
+.build/
+.tools/
+target/
+
+# Python (uv)
+.venv/
+.uv-cache/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+
+# 実行時のデータ
+/data/
+*.mdb
+
+# エージェントの作業用
+.claude/worktrees/
+.codegraph/

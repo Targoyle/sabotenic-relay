@@ -1,0 +1,25 @@
+#!/bin/sh
+# 公開してはいけない文字列が commit に入るのを止める。
+#
+# 文字列の一覧は、メインの作業ツリーにある denylist.local.txt（git 管理外）。
+# 1 行に 1 つ書く。空行と # で始まる行は読み飛ばす。大文字と小文字は区別しない。
+# 一覧が無ければ何もしない。有効にする手順は docs/setup.md。
+
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
+list="$(dirname "$common")/denylist.local.txt"
+[ -f "$list" ] || exit 0
+
+pat=$(mktemp) || exit 0
+trap 'rm -f "$pat"' EXIT
+tr -d '\r' < "$list" | grep -v -e '^[[:space:]]*$' -e '^#' > "$pat"
+[ -s "$pat" ] || exit 0
+
+# 追加される行だけを調べる。ファイル名も対象にする。
+if { git diff --cached --no-color -U0 | grep '^+'; git diff --cached --name-only; } \
+    | grep -i -n -F -f "$pat" >&2; then
+    echo >&2
+    echo "pre-commit: 公開してはいけない文字列が含まれている（denylist.local.txt）。" >&2
+    echo "pre-commit: 該当の内容は、名前に .local. を含むファイルへ移すこと。" >&2
+    exit 1
+fi
+exit 0
