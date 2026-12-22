@@ -1,11 +1,12 @@
-use sabotenic_proto::Filter;
+use std::ops::Range;
+
+use sabotenic_proto::{Filter, Id, Pubkey};
 
 use crate::{
     cost::count_step,
     kinds::Kinds,
     marks::Marks,
     memory::allocated,
-    postings::{Owner, Posting},
     slab::NIL,
     terms::{Key, Terms},
 };
@@ -16,13 +17,41 @@ pub(crate) struct Place {
     pub(crate) pos: u32,
 }
 
+impl Place {
+    const NOWHERE: Self = Self { term: NIL, pos: 0 };
+
+    pub(crate) fn is_posted(self) -> bool {
+        self.term != NIL
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum Places {
     One(Place),
     Many(Box<[Place]>),
 }
 
+impl Default for Places {
+    fn default() -> Self {
+        Self::One(Place::NOWHERE)
+    }
+}
+
 impl Places {
+    pub(crate) fn with_room_for(count: usize) -> Self {
+        match count {
+            1 => Self::default(),
+            _ => Self::Many(vec![Place::NOWHERE; count].into_boxed_slice()),
+        }
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        match self {
+            Self::One(_) => 0,
+            Self::Many(places) => allocated(size_of_val(&**places)),
+        }
+    }
+
     pub(crate) fn as_slice(&self) -> &[Place] {
         match self {
             Self::One(place) => std::slice::from_ref(place),
@@ -39,7 +68,7 @@ impl Places {
 }
 
 #[derive(Debug)]
-struct Rest {
+pub(crate) struct Rest {
     authors: Option<Box<[u32]>>,
     tags: Box<[Box<[u32]>]>,
 }
@@ -50,7 +79,7 @@ pub(crate) struct Compiled {
     until: u64,
     kinds_to_check: Kinds,
     pub(crate) places: Places,
-    rest: Option<Box<Rest>>,
+    pub(crate) rest: Option<Box<Rest>>,
     pub(crate) sub: u32,
     pub(crate) next_in_sub: u32,
 }
@@ -63,115 +92,220 @@ pub(crate) struct Probe<'a> {
     pub(crate) marks: &'a Marks,
 }
 
-pub fn count_values(filters: &[Filter]) -> usize {
-    filters.iter().map(values_in).sum()
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum PostedField {
+    Ids,
+    Authors,
+    Tag(usize),
+    Kinds,
+    Any,
 }
 
-fn values_in(filter: &Filter) -> usize {
-    if filter.is_empty_set() {
-        return 0;
+impl PostedField {
+    fn most_selective_of(filter: &Filter) -> Self {
+        if filter.ids.is_some() {
+            Self::Ids
+        } else if filter.authors.is_some() {
+            Self::Authors
+        } else if let Some((index, _)) =
+            (filter.tags.iter().enumerate()).min_by_key(|(_, tag)| tag.values.len())
+        {
+            Self::Tag(index)
+        } else if filter.kinds.is_some() {
+            Self::Kinds
+        } else {
+            Self::Any
+        }
     }
-    let listed = filter.ids.as_ref().map_or(0, Vec::len)
-        + filter.authors.as_ref().map_or(0, Vec::len)
-        + filter.kinds.as_ref().map_or(0, Vec::len)
-        + filter
-            .tags
-            .iter()
-            .map(|tag| tag.values.len())
-            .sum::<usize>();
-    listed.max(1)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    New(&'a Filter),
+    Moved(&'a Compiled, &'a Terms),
+}
+
+pub(crate) enum Values<'a> {
+    Ids(&'a [Id]),
+    Authors(&'a [Pubkey]),
+    Tag(u8, &'a [Vec<u8>]),
+    Kinds(&'a [u16]),
+    Any,
+    Posted(&'a Terms, &'a [Place]),
+    Held(&'a Terms, &'a [u32]),
+}
+
+impl<'a> Source<'a> {
+    pub(crate) fn outline(&self, sub: u32) -> (Compiled, PostedField) {
+        let (since, until, kinds_to_check, has_authors, tags, field) = match self {
+            Self::New(filter) => {
+                let field = PostedField::most_selective_of(filter);
+                let kinds = match field {
+                    PostedField::Kinds => None,
+                    _ => filter.kinds.as_deref(),
+                };
+                (
+                    filter.since.unwrap_or(0),
+                    filter.until.unwrap_or(u64::MAX),
+                    Kinds::new(kinds),
+                    filter.authors.is_some() && !matches!(field, PostedField::Authors),
+                    filter.tags.len() - usize::from(matches!(field, PostedField::Tag(_))),
+                    field,
+                )
+            }
+            Self::Moved(filter, _) => (
+                filter.since,
+                filter.until,
+                filter.kinds_to_check.clone(),
+                (filter.rest.as_ref()).is_some_and(|rest| rest.authors.is_some()),
+                filter.rest.as_ref().map_or(0, |rest| rest.tags.len()),
+                PostedField::Any,
+            ),
+        };
+        let rest = (has_authors || tags > 0).then(|| {
+            Box::new(Rest {
+                authors: has_authors.then(Box::default),
+                tags: std::iter::repeat_with(Box::default).take(tags).collect(),
+            })
+        });
+        let outline = Compiled {
+            since,
+            until,
+            kinds_to_check,
+            places: Places::default(),
+            rest,
+            sub,
+            next_in_sub: NIL,
+        };
+        (outline, field)
+    }
+
+    pub(crate) fn posted_values(&self, field: PostedField) -> Values<'a> {
+        match (*self, field) {
+            (Self::Moved(filter, terms), _) => Values::Posted(terms, filter.places.as_slice()),
+            (Self::New(filter), PostedField::Ids) => {
+                Values::Ids(filter.ids.as_deref().unwrap_or_default())
+            }
+            (Self::New(filter), PostedField::Authors) => {
+                Values::Authors(filter.authors.as_deref().unwrap_or_default())
+            }
+            (Self::New(filter), PostedField::Tag(index)) => tag_values(filter, index),
+            (Self::New(filter), PostedField::Kinds) => {
+                Values::Kinds(filter.kinds.as_deref().unwrap_or_default())
+            }
+            (Self::New(_), PostedField::Any) => Values::Any,
+        }
+    }
+
+    pub(crate) fn values_to_check(&self, field: PostedField, part: RestPart) -> Values<'a> {
+        match (*self, part) {
+            (Self::Moved(filter, terms), part) => {
+                let ids = filter.rest.as_ref().and_then(|rest| rest.part(part));
+                Values::Held(terms, ids.unwrap_or_default())
+            }
+            (Self::New(filter), RestPart::Authors) => {
+                Values::Authors(filter.authors.as_deref().unwrap_or_default())
+            }
+            (Self::New(filter), RestPart::Tag(index)) => match field {
+                PostedField::Tag(posted) if index >= posted => tag_values(filter, index + 1),
+                _ => tag_values(filter, index),
+            },
+        }
+    }
+}
+
+fn tag_values(filter: &Filter, index: usize) -> Values<'_> {
+    match filter.tags.get(index) {
+        Some(tag) => Values::Tag(tag.name, &tag.values),
+        None => Values::Tag(0, &[]),
+    }
+}
+
+impl Values<'_> {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Ids(ids) => ids.len(),
+            Self::Authors(authors) => authors.len(),
+            Self::Tag(_, values) => values.len(),
+            Self::Kinds(kinds) => kinds.len(),
+            Self::Any => 1,
+            Self::Posted(_, places) => places.len(),
+            Self::Held(_, ids) => ids.len(),
+        }
+    }
+
+    pub(crate) fn hold_some(&self, range: Range<usize>, terms: &mut Terms, held: &mut Vec<u32>) {
+        fn within<T>(items: &[T], range: Range<usize>) -> impl Iterator<Item = &T> {
+            items.get(range).into_iter().flatten()
+        }
+        match *self {
+            Self::Ids(ids) => {
+                held.extend(within(ids, range).map(|id| terms.hold(Key::Id(id))));
+            }
+            Self::Authors(authors) => {
+                held.extend(within(authors, range).map(|author| terms.hold(Key::Author(author))));
+            }
+            Self::Tag(name, values) => {
+                held.extend(within(values, range).map(|value| terms.hold(Key::Tag(name, value))));
+            }
+            Self::Kinds(kinds) => {
+                held.extend(within(kinds, range).map(|&kind| terms.hold(Key::Kind(kind))));
+            }
+            Self::Any => held.extend(range.map(|_| terms.hold(Key::Any))),
+            Self::Posted(from, places) => {
+                let places = within(places, range);
+                held.extend(places.map(|place| terms.hold_same_as(from, place.term)));
+            }
+            Self::Held(from, ids) => {
+                held.extend(within(ids, range).map(|&id| terms.hold_same_as(from, id)));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RestPart {
+    Authors,
+    Tag(usize),
+}
+
+impl RestPart {
+    pub(crate) fn following(self) -> Self {
+        match self {
+            Self::Authors => Self::Tag(0),
+            Self::Tag(index) => Self::Tag(index + 1),
+        }
+    }
 }
 
 impl Compiled {
-    pub(crate) fn new(terms: &mut Terms, id: u32, sub: u32, filter: &Filter) -> Self {
-        let mut kinds = Kinds::new(filter.kinds.as_deref());
-        let mut authors = filter.authors.as_deref();
-        let mut posted_tag = None;
-
-        let posted = if let Some(ids) = &filter.ids {
-            terms.intern_all(ids.iter().map(Key::Id))
-        } else if let Some(authors) = authors.take() {
-            terms.intern_all(authors.iter().map(Key::Author))
-        } else if let Some((index, tag)) =
-            (filter.tags.iter().enumerate()).min_by_key(|(_, tag)| tag.values.len())
-        {
-            posted_tag = Some(index);
-            terms.intern_all(tag.values.iter().map(|value| Key::Tag(tag.name, value)))
-        } else if let Some(values) = &filter.kinds {
-            kinds = Kinds::Any;
-            terms.intern_all(values.iter().map(|&kind| Key::Kind(kind)))
-        } else {
-            terms.intern_all(std::iter::once(Key::Any))
-        };
-
-        let places = post_all(terms, &posted, id, kinds.summary());
-        let mut hold = |keys: &mut dyn Iterator<Item = Key>| {
-            let ids = terms.intern_all(keys);
-            hold_all(terms, ids)
-        };
-        let authors = authors.map(|authors| hold(&mut authors.iter().map(Key::Author)));
-        let tags: Box<[_]> = (filter.tags.iter().enumerate())
-            .filter(|(index, _)| Some(*index) != posted_tag)
-            .map(|(_, tag)| hold(&mut tag.values.iter().map(|value| Key::Tag(tag.name, value))))
-            .collect();
-        let rest =
-            (authors.is_some() || !tags.is_empty()).then(|| Box::new(Rest { authors, tags }));
-
-        Self {
-            since: filter.since.unwrap_or(0),
-            until: filter.until.unwrap_or(u64::MAX),
-            kinds_to_check: kinds,
-            places,
-            rest,
-            sub,
-            next_in_sub: NIL,
-        }
+    pub(crate) fn kinds_summary(&self) -> u32 {
+        self.kinds_to_check.summary()
     }
 
-    pub(crate) fn copy_to(&self, to: &mut Terms, from: &Terms, id: u32, sub: u32) -> Self {
-        let posted = to.adopt_all(from, self.places.as_slice().iter().map(|place| place.term));
-        let places = post_all(to, &posted, id, self.kinds_to_check.summary());
-        let mut hold = |ids: &[u32]| {
-            let ids = to.adopt_all(from, ids.iter().copied());
-            hold_all(to, ids)
-        };
-        let rest = self.rest.as_ref().map(|rest| {
+    pub(crate) fn hand_over_to_rest(&mut self, ids: Vec<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        let rest = self.rest.get_or_insert_with(|| {
             Box::new(Rest {
-                authors: rest.authors.as_deref().map(&mut hold),
-                tags: rest.tags.iter().map(|ids| hold(ids)).collect(),
+                authors: None,
+                tags: Box::default(),
             })
         });
-        Self {
-            since: self.since,
-            until: self.until,
-            kinds_to_check: self.kinds_to_check.clone(),
-            places,
-            rest,
-            sub,
-            next_in_sub: NIL,
-        }
-    }
-
-    pub(crate) fn release_rest(&self, terms: &mut Terms) {
-        for &id in self.rest_ids() {
-            terms.release(id);
-        }
-    }
-
-    pub(crate) fn rest_ids(&self) -> impl Iterator<Item = &u32> {
-        self.rest.iter().flat_map(|rest| {
-            rest.authors
-                .iter()
-                .flatten()
-                .chain(rest.tags.iter().flatten())
-        })
+        let mut tags = std::mem::take(&mut rest.tags).into_vec();
+        tags.push(ids.into_boxed_slice());
+        rest.tags = tags.into_boxed_slice();
     }
 
     #[inline]
-    pub(crate) fn matches_scalars(&self, probe: &Probe) -> bool {
-        self.since <= probe.created_at
-            && probe.created_at <= self.until
-            && self.kinds_to_check.contains(probe.kind)
+    pub(crate) fn matches_time(&self, probe: &Probe) -> bool {
+        (self.since <= probe.created_at) & (probe.created_at <= self.until)
+    }
+
+    #[inline]
+    pub(crate) fn matches_kind(&self, probe: &Probe) -> bool {
+        self.kinds_to_check.contains(probe.kind)
     }
 
     #[inline]
@@ -180,38 +314,43 @@ impl Compiled {
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        let places = match &self.places {
-            Places::One(_) => 0,
-            Places::Many(places) => allocated(size_of_val(&**places)),
-        };
         let rest = self.rest.as_ref().map_or(0, |rest| rest.heap_bytes());
-        self.kinds_to_check.heap_bytes() + places + rest
+        self.kinds_to_check.heap_bytes() + self.places.heap_bytes() + rest
     }
 }
 
-fn post_all(terms: &mut Terms, posted: &[u32], filter: u32, kinds: u32) -> Places {
-    let mut place = |(term, slot): (u32, u32)| Place {
-        term,
-        pos: terms.post(
-            term,
-            Posting {
-                kinds,
-                owner: Owner { filter, slot },
-            },
-        ),
-    };
-    match *posted {
-        [term] => Places::One(place((term, 0))),
-        _ => Places::Many(posted.iter().copied().zip(0..).map(place).collect()),
-    }
-}
-
-fn hold_all(terms: &mut Terms, ids: Box<[u32]>) -> Box<[u32]> {
-    ids.iter().for_each(|&id| terms.hold(id));
-    ids
+pub(crate) fn heap_bytes_of_ids(ids: &[u32]) -> usize {
+    allocated(size_of_val(ids))
 }
 
 impl Rest {
+    fn part(&self, part: RestPart) -> Option<&[u32]> {
+        match part {
+            RestPart::Authors => self.authors.as_deref(),
+            RestPart::Tag(index) => self.tags.get(index).map(|ids| &**ids),
+        }
+    }
+
+    pub(crate) fn first_part_from(
+        &mut self,
+        from: RestPart,
+    ) -> Option<(RestPart, &mut Box<[u32]>)> {
+        match (from, &mut self.authors) {
+            (RestPart::Authors, Some(authors)) => Some((RestPart::Authors, authors)),
+            (RestPart::Authors, None) => Some((RestPart::Tag(0), self.tags.first_mut()?)),
+            (RestPart::Tag(index), _) => Some((from, self.tags.get_mut(index)?)),
+        }
+    }
+
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &u32> {
+        (self.authors.iter().flatten()).chain(self.tags.iter().flatten())
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.authors.as_deref().map_or(0, <[u32]>::len)
+            + self.tags.iter().map(|ids| ids.len()).sum::<usize>()
+    }
+
     fn matches(&self, probe: &Probe) -> bool {
         let author = self.authors.as_ref().is_none_or(|authors| {
             probe
@@ -226,11 +365,12 @@ impl Rest {
     }
 
     fn heap_bytes(&self) -> usize {
-        let ids = |ids: &[u32]| allocated(size_of_val(ids));
         allocated(size_of::<Self>())
-            + self.authors.as_deref().map_or(0, ids)
+            + self.authors.as_deref().map_or(0, heap_bytes_of_ids)
             + allocated(size_of_val(&*self.tags))
-            + self.tags.iter().map(|values| ids(values)).sum::<usize>()
+            + (self.tags.iter())
+                .map(|ids| heap_bytes_of_ids(ids))
+                .sum::<usize>()
     }
 }
 

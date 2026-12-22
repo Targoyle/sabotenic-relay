@@ -1,6 +1,7 @@
-use crate::memory::{allocated, dismantle_some, reserve_half_more};
-
-const MIN_GROWTH: usize = 4;
+use crate::{
+    memory::allocated,
+    segmented::{Segmented, segment_of},
+};
 
 pub(crate) const NIL: u32 = u32::MAX;
 
@@ -12,24 +13,21 @@ enum Slot<T> {
 
 #[derive(Debug)]
 pub(crate) struct Slab<T> {
-    slots: Vec<Slot<T>>,
+    slots: Segmented<Slot<T>>,
     first_free: u32,
     len: usize,
+    used_in_segment: Vec<u32>,
+    segments_to_release: usize,
 }
 
 impl<T> Slab<T> {
     pub(crate) const fn new() -> Self {
         Self {
-            slots: Vec::new(),
+            slots: Segmented::new(),
             first_free: NIL,
             len: 0,
-        }
-    }
-
-    pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self {
-            slots: Vec::with_capacity(capacity),
-            ..Self::new()
+            used_in_segment: Vec::new(),
+            segments_to_release: 0,
         }
     }
 
@@ -49,50 +47,72 @@ impl<T> Slab<T> {
 
     pub(crate) fn insert(&mut self, value: T) -> u32 {
         let id = self.next_id();
-        match self.slots.get_mut(id as usize) {
-            None => {
-                reserve_half_more(&mut self.slots, MIN_GROWTH);
-                self.slots.push(Slot::Used(value));
-            }
-            Some(slot) => {
-                let Slot::Free(next) = *slot else {
-                    unreachable!("空き場所の列が、使用中の場所を指している");
-                };
-                self.first_free = next;
-                *slot = Slot::Used(value);
-            }
+        if self.first_free == NIL {
+            self.slots.push(Slot::Used(value));
+        } else if let Some(slot) = self.slots.get_mut(id as usize) {
+            let Slot::Free(next) = *slot else {
+                unreachable!("空き場所の列が、使用中の場所を指している");
+            };
+            self.first_free = next;
+            *slot = Slot::Used(value);
         }
         self.len += 1;
+        match self.used_in_segment.get_mut(segment_of(id as usize)) {
+            Some(used) => *used += 1,
+            None => self.used_in_segment.push(1),
+        }
         id
     }
 
     pub(crate) fn remove(&mut self, id: u32) -> T {
-        let slot = std::mem::replace(&mut self.slots[id as usize], Slot::Free(self.first_free));
-        let Slot::Used(value) = slot else {
+        let freed = Slot::Free(self.first_free);
+        let slot = self.slots.get_mut(id as usize);
+        let Some(Slot::Used(value)) = slot.map(|slot| std::mem::replace(slot, freed)) else {
             unreachable!("使用中でない場所を取り除こうとした");
         };
         self.first_free = id;
         self.len -= 1;
+        let segment = segment_of(id as usize);
+        if let Some(used) = self.used_in_segment.get_mut(segment) {
+            *used -= 1;
+            if *used == 0 && segment < self.segments_to_release {
+                self.slots.release_segment(segment);
+            }
+        }
         value
     }
 
-    pub(crate) fn first_used_from(&self, start: u32) -> Option<u32> {
-        if self.len == 0 {
-            return None;
+    pub(crate) fn has_slot(&self, id: u32) -> bool {
+        (id as usize) < self.slots.len()
+    }
+
+    #[inline]
+    pub(crate) fn get(&self, id: u32) -> Option<&T> {
+        match self.slots.get(id as usize) {
+            Some(Slot::Used(value)) => Some(value),
+            _ => None,
         }
-        let rest = self.slots.get(start as usize..)?;
-        let skipped = rest.iter().position(|slot| matches!(slot, Slot::Used(_)))?;
-        Some(start + skipped as u32)
+    }
+
+    pub(crate) fn release_next_empty_segment(&mut self) -> Option<usize> {
+        loop {
+            let segment = self.segments_to_release;
+            let used = self.used_in_segment.get(segment)?;
+            self.segments_to_release += 1;
+            if *used == 0 {
+                return Some(self.slots.release_segment(segment));
+            }
+        }
     }
 
     pub(crate) fn dismantle_some(&mut self) -> Option<usize> {
         debug_assert_eq!(self.len, 0);
         self.first_free = NIL;
-        dismantle_some(&mut self.slots)
+        self.slots.dismantle_some()
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        allocated(self.slots.capacity() * size_of::<Slot<T>>())
+        self.slots.heap_bytes() + allocated(self.used_in_segment.capacity() * size_of::<u32>())
     }
 
     pub(crate) fn free_bytes(&self) -> usize {
@@ -101,9 +121,9 @@ impl<T> Slab<T> {
 
     #[cfg(test)]
     pub(crate) fn iter(&self) -> impl Iterator<Item = (u32, &T)> {
-        self.slots.iter().zip(0..).filter_map(|(slot, id)| {
+        self.slots.iter().filter_map(|(at, slot)| {
             let Slot::Used(value) = slot else { return None };
-            Some((id, value))
+            Some((at as u32, value))
         })
     }
 }
@@ -113,7 +133,7 @@ impl<T> std::ops::Index<u32> for Slab<T> {
 
     #[inline]
     fn index(&self, id: u32) -> &T {
-        let Slot::Used(value) = &self.slots[id as usize] else {
+        let Some(Slot::Used(value)) = self.slots.get(id as usize) else {
             unreachable!("使用中でない番号で引いた");
         };
         value
@@ -123,7 +143,7 @@ impl<T> std::ops::Index<u32> for Slab<T> {
 impl<T> std::ops::IndexMut<u32> for Slab<T> {
     #[inline]
     fn index_mut(&mut self, id: u32) -> &mut T {
-        let Slot::Used(value) = &mut self.slots[id as usize] else {
+        let Some(Slot::Used(value)) = self.slots.get_mut(id as usize) else {
             unreachable!("使用中でない番号で引いた");
         };
         value

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod cost;
+mod draft;
 mod filter;
 mod hash;
 mod kinds;
@@ -8,22 +9,39 @@ mod marks;
 mod memory;
 mod part;
 mod postings;
+mod segmented;
+mod size;
 mod slab;
+mod steps;
 mod table;
 mod terms;
 #[cfg(test)]
 mod tests;
 
-use std::{fmt, hash::Hash};
+use std::{
+    collections::HashMap,
+    fmt,
+    hash::{Hash, RandomState},
+};
 
 use sabotenic_proto::{EventView, Filter};
 
-pub use crate::filter::count_values;
+pub use crate::size::count_values;
 
-use crate::{hash::SecretSeeded, part::Part};
+use crate::{
+    draft::Draft,
+    filter::Source,
+    hash::SecretSeeded,
+    memory::allocated,
+    part::{Part, Scan},
+    size::Size,
+    slab::NIL,
+    steps::Steps,
+};
 
-const TOLERATED_FREE_BYTES: usize = 64 * 1024;
-const STEPS_PER_CHANGE: usize = 2;
+const TOLERATED_TIMES_IN_USE: usize = 3;
+const MOST_STEPS_OWED_PER_VALUE: usize = 6;
+const STEPS_AHEAD_PER_INSERTED_VALUE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inserted {
@@ -35,13 +53,50 @@ pub struct SubIndex<K> {
     hashing: SecretSeeded,
     current: Part<K>,
     vacating: Option<Vacating<K>>,
-    steps_owed: isize,
+    insertions: HashMap<K, Insertion, RandomState>,
+    insertions_heap_bytes: usize,
+    is_tidy: bool,
+    pace: Pace,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Pace {
     tolerated_free_bytes: usize,
+    tolerated_backlog_bytes: usize,
+    steps_per_call: usize,
+}
+
+impl Pace {
+    const USUAL: Self = Self {
+        tolerated_free_bytes: 64 * 1024,
+        tolerated_backlog_bytes: 4 * 1024 * 1024,
+        steps_per_call: 32,
+    };
 }
 
 struct Vacating<K> {
     part: Part<K>,
     next_sub: u32,
+    moving: Option<Moving>,
+}
+
+struct Moving {
+    from_sub: u32,
+    next_filter: u32,
+    draft: Draft,
+}
+
+struct Insertion {
+    size: Size,
+    next_filter: usize,
+    compiled_filters: u32,
+    draft: Draft,
+}
+
+impl Insertion {
+    fn is_complete(&self) -> bool {
+        self.compiled_filters == self.size.filters && !self.draft.is_compiling()
+    }
 }
 
 impl<K> SubIndex<K> {
@@ -61,29 +116,53 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
             hashing: SecretSeeded::new(),
             current: Part::new(SecretSeeded::new()),
             vacating: None,
-            steps_owed: 0,
-            tolerated_free_bytes: TOLERATED_FREE_BYTES,
+            insertions: HashMap::default(),
+            insertions_heap_bytes: 0,
+            is_tidy: true,
+            pace: Pace::USUAL,
         }
     }
 
     pub fn insert(&mut self, key: K, filters: &[Filter]) -> Inserted {
-        let hash = self.hashing.hash_one(&key);
-        let values = count_values(filters);
-        let replaced_here = self.current.insert(hash, key, values, filters);
-        let replaced_values = replaced_here.or_else(|| self.remove_from_vacating(hash, &key));
-        self.compact(work_of(values) + replaced_values.map_or(0, work_of));
-        Inserted {
-            values,
-            replaced_values,
+        self.cancel_insertion(&key);
+        if !self.is_tidy {
+            let ahead = work_of(count_values(filters));
+            self.tidy(ahead.saturating_mul(STEPS_AHEAD_PER_INSERTED_VALUE));
         }
+        let mut insertion = self.start_insertion(key, filters);
+        self.continue_insertion(&mut insertion, filters, &mut Steps::unlimited());
+        self.finish_insertion(key, insertion)
+    }
+
+    pub fn insert_some(&mut self, key: K, filters: &[Filter], steps: usize) -> Option<Inserted> {
+        let steps = steps.max(1);
+        let ahead = if self.is_tidy { 0 } else { steps / 2 };
+        self.tidy(ahead);
+        let mut insertion =
+            (self.take_insertion(&key)).unwrap_or_else(|| self.start_insertion(key, filters));
+        if self.continue_insertion(&mut insertion, filters, &mut Steps::new(steps - ahead)) {
+            if insertion.is_complete() {
+                return Some(self.finish_insertion(key, insertion));
+            }
+            self.discard(insertion.draft);
+            insertion = self.start_insertion(key, filters);
+        }
+        self.insertions_heap_bytes += insertion.draft.heap_bytes();
+        self.insertions.insert(key, insertion);
+        self.tidy_along(steps);
+        None
     }
 
     pub fn remove(&mut self, key: &K) -> Option<usize> {
-        let hash = self.hashing.hash_one(key);
-        let removed_here = self.current.remove(hash, key);
-        let values = removed_here.or_else(|| self.remove_from_vacating(hash, key))?;
-        self.compact(work_of(values));
-        Some(values)
+        self.cancel_insertion(key);
+        let removed = self.withdraw(self.hashing.hash_one(key), key);
+        self.tidy_along(removed.map_or(0, work_of));
+        removed
+    }
+
+    pub fn tidy(&mut self, steps: usize) -> bool {
+        self.tidy_some(&mut Steps::new(steps));
+        !self.is_tidy
     }
 
     pub fn values_of(&self, key: &K) -> Option<usize> {
@@ -100,6 +179,7 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         if let Some(vacating) = &mut self.vacating {
             vacating.part.find_matches(event, out);
         }
+        self.tidy_along(0);
     }
 
     pub fn len(&self) -> usize {
@@ -115,53 +195,202 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
     }
 
     pub fn memory_usage(&self) -> usize {
-        size_of::<Self>() + self.parts().map(Part::heap_bytes).sum::<usize>()
+        let moving = self.vacating.as_ref().and_then(|v| v.moving.as_ref());
+        size_of::<Self>()
+            + self.parts().map(Part::heap_bytes).sum::<usize>()
+            + moving.map_or(0, |moving| moving.draft.heap_bytes())
+            + allocated(self.insertions.capacity() * size_of::<(K, Insertion)>())
+            + self.insertions_heap_bytes
     }
 
     pub fn memory_in_use(&self) -> usize {
-        self.memory_usage() - self.parts().map(Part::free_bytes).sum::<usize>()
+        let occupied = self.memory_usage() - self.parts().map(Part::free_bytes).sum::<usize>();
+        let uncounted: usize = self.parts().map(Part::uncounted_weight).sum();
+        if uncounted == 0 {
+            return occupied;
+        }
+        let counted: usize = self.parts().map(Part::counted_weight).sum();
+        let heap = (occupied - size_of::<Self>()) as u128;
+        let share = heap * counted as u128 / (counted as u128 + uncounted as u128);
+        size_of::<Self>() + share as usize
     }
 
-    fn remove_from_vacating(&mut self, hash: u32, key: &K) -> Option<usize> {
-        self.vacating.as_mut()?.part.remove(hash, key)
+    fn start_insertion(&mut self, key: K, filters: &[Filter]) -> Insertion {
+        let size = Size::of(filters);
+        Insertion {
+            size,
+            next_filter: 0,
+            compiled_filters: 0,
+            draft: Draft::new(self.current.add_hidden_sub(key, size, true)),
+        }
     }
 
-    fn compact(&mut self, changed: usize) {
-        if self.is_empty() {
-            self.current = Part::new(self.current.terms_hashing().clone());
-            self.vacating = None;
-            self.steps_owed = 0;
+    fn continue_insertion(
+        &mut self,
+        insertion: &mut Insertion,
+        filters: &[Filter],
+        steps: &mut Steps,
+    ) -> bool {
+        while let Some(filter) = filters.get(insertion.next_filter) {
+            if insertion.draft.is_compiling() || !filter.is_empty_set() {
+                let source = Source::New(filter);
+                if !(insertion.draft).compile_some(&mut self.current, source, steps) {
+                    return false;
+                }
+                insertion.compiled_filters += 1;
+            }
+            insertion.next_filter += 1;
+        }
+        true
+    }
+
+    fn finish_insertion(&mut self, key: K, insertion: Insertion) -> Inserted {
+        let hash = self.hashing.hash_one(&key);
+        let replaced_values = self.withdraw(hash, &key);
+        self.current.publish(hash, insertion.draft.sub);
+        let values = insertion.size.values;
+        self.tidy_along(work_of(values) + replaced_values.map_or(0, work_of));
+        Inserted {
+            values,
+            replaced_values,
+        }
+    }
+
+    fn take_insertion(&mut self, key: &K) -> Option<Insertion> {
+        if self.insertions.is_empty() {
+            return None;
+        }
+        let insertion = self.insertions.remove(key)?;
+        self.insertions_heap_bytes -= insertion.draft.heap_bytes();
+        if self.insertions.is_empty() {
+            self.insertions = HashMap::default();
+        }
+        Some(insertion)
+    }
+
+    fn cancel_insertion(&mut self, key: &K) {
+        if let Some(insertion) = self.take_insertion(key) {
+            self.discard(insertion.draft);
+        }
+    }
+
+    fn discard(&mut self, draft: Draft) {
+        self.current.discard(draft);
+        self.is_tidy = false;
+    }
+
+    fn withdraw(&mut self, hash: u32, key: &K) -> Option<usize> {
+        let size = if let Some(id) = self.current.find(hash, key) {
+            self.current.withdraw(hash, id)
+        } else {
+            let vacating = self.vacating.as_mut()?;
+            let id = vacating.part.find(hash, key)?;
+            if let Some(moving) = vacating.moving.take_if(|moving| moving.from_sub == id) {
+                self.current.discard(moving.draft);
+            }
+            vacating.part.withdraw(hash, id)
+        };
+        self.is_tidy = false;
+        Some(size.values)
+    }
+
+    #[inline]
+    fn tidy_along(&mut self, changed_values: usize) {
+        if self.is_tidy {
             return;
         }
-        let steps = changed.saturating_mul(STEPS_PER_CHANGE);
-        self.steps_owed = self.steps_owed.saturating_add_unsigned(steps);
-        while self.steps_owed > 0 {
-            if self.vacating.is_none() && self.current.is_sparse(self.tolerated_free_bytes) {
+        let owed = changed_values.saturating_mul(self.steps_owed_per_value());
+        self.tidy_some(&mut Steps::new(
+            owed.saturating_add(self.pace.steps_per_call),
+        ));
+    }
+
+    fn steps_owed_per_value(&self) -> usize {
+        let above_tolerated =
+            (self.memory_usage()).saturating_sub(self.pace.tolerated_backlog_bytes);
+        let times_in_use = above_tolerated / self.memory_in_use();
+        if times_in_use < TOLERATED_TIMES_IN_USE {
+            0
+        } else {
+            times_in_use.min(MOST_STEPS_OWED_PER_VALUE)
+        }
+    }
+
+    fn tidy_some(&mut self, steps: &mut Steps) {
+        while steps.are_left() && !self.is_tidy {
+            if self.current.has_dying_subs() {
+                self.current.clear_some(steps);
+            } else if let Some(vacating) = &mut self.vacating {
+                if vacating.part.has_dying_subs() {
+                    vacating.part.clear_some(steps);
+                } else if let Some(taken) = vacating.part.release_next_empty_segment() {
+                    steps.spend(taken);
+                } else if vacating.move_some(&mut self.current, &self.hashing, steps) {
+                    continue;
+                } else if let Some(taken) = vacating.part.dismantle_some() {
+                    steps.spend(taken);
+                } else {
+                    self.vacating = None;
+                }
+            } else if self
+                .current
+                .is_worth_vacating(self.pace.tolerated_free_bytes)
+            {
                 self.start_vacating();
-            }
-            let Some(vacating) = &mut self.vacating else {
-                self.steps_owed = 0;
-                return;
-            };
-            if let Some((id, key)) = vacating.part.first_sub_from(vacating.next_sub) {
-                let hash = self.hashing.hash_one(&key);
-                vacating.next_sub = id + 1;
-                let values = self.current.take_over(&mut vacating.part, hash, id);
-                self.steps_owed = self.steps_owed.saturating_sub_unsigned(work_of(values));
-            } else if let Some(steps) = vacating.part.dismantle_some() {
-                self.steps_owed = self.steps_owed.saturating_sub_unsigned(steps);
             } else {
-                self.vacating = None;
+                self.is_tidy = true;
             }
         }
     }
 
     fn start_vacating(&mut self) {
-        let roomy = Part::with_room_for(&self.current);
+        for insertion in std::mem::take(&mut self.insertions).into_values() {
+            self.current.discard(insertion.draft);
+        }
+        self.insertions_heap_bytes = 0;
+        let roomy = Part::new(self.current.terms_hashing().clone());
         self.vacating = Some(Vacating {
             part: std::mem::replace(&mut self.current, roomy),
             next_sub: 0,
+            moving: None,
         });
+    }
+}
+
+impl<K: Copy + Eq + Hash> Vacating<K> {
+    fn move_some(&mut self, to: &mut Part<K>, hashing: &SecretSeeded, steps: &mut Steps) -> bool {
+        while steps.are_left() {
+            let Some(mut moving) = self.moving.take() else {
+                match self.part.next_live_sub(self.next_sub, steps) {
+                    Scan::Found(id) => {
+                        let sub = &self.part.subs[id];
+                        self.next_sub = id + 1;
+                        self.moving = Some(Moving {
+                            from_sub: id,
+                            next_filter: sub.first_filter,
+                            draft: Draft::new(to.add_hidden_sub(sub.key, sub.size, false)),
+                        });
+                    }
+                    Scan::NotYet(id) => self.next_sub = id,
+                    Scan::End => return false,
+                }
+                continue;
+            };
+            if moving.next_filter == NIL {
+                let hash = hashing.hash_one(&self.part.subs[moving.from_sub].key);
+                self.part.withdraw(hash, moving.from_sub);
+                to.publish(hash, moving.draft.sub);
+                steps.spend(1);
+                return true;
+            }
+            let filter = &self.part.filters[moving.next_filter].compiled;
+            let source = Source::Moved(filter, &self.part.terms);
+            if moving.draft.compile_some(to, source, steps) {
+                moving.next_filter = filter.next_in_sub;
+            }
+            self.moving = Some(moving);
+        }
+        true
     }
 }
 
