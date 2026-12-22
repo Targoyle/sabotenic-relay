@@ -10,4 +10,24 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# 表の実体。標準の HashMap の中身と同じもの（rust-lang が保守、MIT OR Apache-2.0）。
+# 直接使うのは、キーを表の外に置いて番号だけを入れる `HashTable` が標準に無いため。
+# 既定のハッシュ関数（foldhash）は使わないので、機能を外す。
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 sabotenic-proto.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[lib]
+# criterion の引数を、単体テストの実行ファイルに渡さないようにする。
+bench = false
+
+[[bench]]
+name = "index"
+harness = false
+
+[[bench]]
+name = "memory"
+harness = false
