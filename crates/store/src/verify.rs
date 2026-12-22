@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 
-use crate::keys::{Index, Slot, for_each_index_entry};
+use crate::cleanup::parse_progress;
+use crate::keys::{Index, MARK_KEY_LEN, Mark, Slot, index_entries};
 use crate::record::Record;
 use crate::store::{Store, read_next_serial};
 use crate::{Result, StoreError};
@@ -11,6 +12,7 @@ impl Store {
         read_next_serial(&self.dbs, &txn)?;
 
         let mut expected = [0u64; Index::ALL.len()];
+        let mut removing = 0;
         for entry in self.dbs.events.iter(&txn)? {
             let (key, bytes) = entry?;
             let serial = key
@@ -20,26 +22,45 @@ impl Store {
             let rec = Record::parse(bytes)?;
             rec.check_tags()?;
 
+            let slot = Slot::new(serial, rec.expiration().is_some());
+            let entries_done = match self.dbs.removing.get(&txn, &slot.to_bytes())? {
+                Some(bytes) => {
+                    removing += 1;
+                    Some(
+                        parse_progress(bytes)
+                            .ok_or(StoreError::Corrupt("削除の進み具合の値の長さが合わない"))?,
+                    )
+                }
+                None => None,
+            };
+
             let mut seen = BTreeSet::new();
-            for_each_index_entry(
-                &rec,
-                rec.address(),
-                rec.expiration(),
-                Slot::new(serial, rec.expiration().is_some()),
-                |index, key, value| {
-                    if self.dbs.index(index).get(&txn, key)? != Some(value) {
-                        return Err(StoreError::Corrupt("記録に対応する索引の項目が無い"));
+            for entry in index_entries(&rec, rec.address(), rec.expiration(), slot)
+                .skip(entries_done.unwrap_or(0))
+            {
+                let key = entry.key.as_slice();
+                if self.dbs.index(entry.index).get(&txn, key)? == Some(entry.value()) {
+                    if seen.insert((entry.index, key.to_vec())) {
+                        expected[entry.index as usize] += 1;
                     }
-                    if seen.insert((index, key.to_vec())) {
-                        expected[index as usize] += 1;
-                    }
-                    Ok(())
-                },
-            )?;
+                } else if entries_done.is_none() {
+                    return Err(StoreError::Corrupt("記録に対応する索引の項目が無い"));
+                }
+            }
         }
         for index in Index::ALL {
             if self.dbs.index(index).len(&txn)? != expected[index as usize] {
                 return Err(StoreError::Corrupt("記録の無い索引の項目が残っている"));
+            }
+        }
+        if self.dbs.removing.len(&txn)? != removing {
+            return Err(StoreError::Corrupt("記録の無い削除の予定が残っている"));
+        }
+
+        for entry in self.dbs.deleted.iter(&txn)? {
+            let (key, value) = entry?;
+            if key.len() != MARK_KEY_LEN || Mark::parse(value).is_none() {
+                return Err(StoreError::Corrupt("削除の印の形が合わない"));
             }
         }
         Ok(())

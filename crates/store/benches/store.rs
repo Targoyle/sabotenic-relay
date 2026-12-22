@@ -6,7 +6,7 @@ use criterion::{
     BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
 use sabotenic_proto::{Event, Filter, TagFilter};
-use sabotenic_store::{Durability, Store, StoreOptions};
+use sabotenic_store::{Durability, Progress, Query, Store, StoreOptions};
 use tempfile::TempDir;
 
 const EVENTS: u64 = 100_000;
@@ -16,6 +16,11 @@ const NOW: u64 = OLDEST + EVENTS;
 const JSON_LEN: usize = 500;
 const EVENTS_PER_REPLY_TO_FIRST: u64 = 1_000;
 const MAP_SIZE: usize = 1 << 30;
+const HEAVY_EVENTS: u64 = 100;
+const HEAVY_TAGS: u64 = 1_999;
+const HEAVY_JSON_LEN: usize = 25_000;
+const WRITE_BUDGET: usize = 4_096;
+const QUERY_BUDGET: usize = 512;
 
 fn split_mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -77,6 +82,14 @@ fn event(n: u64) -> Event {
     }
 }
 
+fn tag_filter(name: u8, values: impl IntoIterator<Item = Vec<u8>>) -> Filter {
+    let values = values.into_iter().collect();
+    Filter {
+        tags: vec![TagFilter { name, values }],
+        ..Default::default()
+    }
+}
+
 fn open(durability: Durability) -> (Store, TempDir) {
     let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let options = StoreOptions {
@@ -87,8 +100,17 @@ fn open(durability: Durability) -> (Store, TempDir) {
 }
 
 fn write(store: &Store, events: &[Event], json: &[u8]) {
-    let items = events.iter().map(|ev| (ev, json));
-    black_box(store.write_batch(items, NOW).unwrap());
+    write_with(store, events, json, usize::MAX);
+}
+
+fn write_with(store: &Store, events: &[Event], json: &[u8], budget: usize) {
+    let mut done = 0;
+    while done < events.len() {
+        let items = events[done..].iter().map(|ev| (ev, json));
+        let written = black_box(store.write_batch(items, NOW, budget).unwrap());
+        assert!(written.outcomes.iter().all(|outcome| outcome.is_stored()));
+        done += written.outcomes.len();
+    }
 }
 
 fn write_batches(c: &mut Criterion) {
@@ -151,10 +173,7 @@ fn reads(c: &mut Criterion) {
     }
     group.finish();
 
-    let first_event = TagFilter {
-        name: b'e',
-        values: vec![hex(&event_id(0)).into_bytes()],
-    };
+    let replies = tag_filter(b'e', [hex(&event_id(0)).into_bytes()]);
     let queries = [
         (
             "author_1_latest_20",
@@ -173,13 +192,7 @@ fn reads(c: &mut Criterion) {
                 ..Default::default()
             },
         ),
-        (
-            "e_tag_1",
-            Filter {
-                tags: vec![first_event.clone()],
-                ..Default::default()
-            },
-        ),
+        ("e_tag_1", replies.clone()),
         (
             "kind_7_latest_100",
             Filter {
@@ -208,8 +221,7 @@ fn reads(c: &mut Criterion) {
             "e_tag_1_kind_7",
             Filter {
                 kinds: Some(vec![7]),
-                tags: vec![first_event],
-                ..Default::default()
+                ..replies
             },
         ),
         (
@@ -229,5 +241,89 @@ fn reads(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, write_batches, reads);
+fn heavy_event(n: u64) -> Event {
+    let mut ev = event(n);
+    ev.kind = 1;
+    ev.pubkey = pubkey(0);
+    ev.tags = vec![vec!["a".to_string(), "x".to_string()]];
+    ev.tags.extend((0..HEAVY_TAGS).map(|tag| {
+        let value = split_mix(n * HEAVY_TAGS + tag);
+        vec!["t".to_string(), format!("{value:x}")]
+    }));
+    ev
+}
+
+fn unmatched_filter(salt: u64) -> Filter {
+    let values = (0..2_000).map(|n| format!("none-{salt}-{n}").into_bytes());
+    tag_filter(b't', values)
+}
+
+fn repeat(name: &str, mut has_more_after_step: impl FnMut() -> bool) {
+    let mut steps = Vec::new();
+    loop {
+        let start = Instant::now();
+        let has_more = has_more_after_step();
+        steps.push(start.elapsed());
+        if !has_more {
+            break;
+        }
+    }
+    println!(
+        "heavy/{name}: {} 回、合計 {:?}、最長 {:?}",
+        steps.len(),
+        steps.iter().sum::<Duration>(),
+        steps.iter().max().unwrap()
+    );
+}
+
+fn heavy_inputs(_: &mut Criterion) {
+    let (store, _dir) = open(Durability::Full);
+    let json = vec![b'x'; HEAVY_JSON_LEN];
+    let events: Vec<Event> = (0..HEAVY_EVENTS).map(heavy_event).collect();
+    let mut waiting = events.as_slice();
+    repeat("write_batch", || {
+        let items = waiting.iter().map(|ev| (ev, json.as_slice()));
+        let written = store.write_batch(items, NOW, WRITE_BUDGET).unwrap();
+        waiting = &waiting[written.outcomes.len()..];
+        !waiting.is_empty()
+    });
+
+    let shared_tag = tag_filter(b'a', [b"x".to_vec()]);
+    let mut both_tags = shared_tag.clone();
+    both_tags.tags.extend(unmatched_filter(0).tags);
+    let mut ten_filters: Vec<Filter> = (0..9).map(unmatched_filter).collect();
+    ten_filters.push(shared_tag);
+    for (name, filters) in [
+        ("query/both_tags", vec![both_tags]),
+        ("query/ten_filters", ten_filters),
+    ] {
+        let mut query = Query::new(filters, NOW);
+        repeat(name, || {
+            let step = store.query_step(&mut query, QUERY_BUDGET, |rec| {
+                black_box(rec.json());
+                ControlFlow::Continue(())
+            });
+            step.unwrap() == Progress::More
+        });
+    }
+
+    let request = Event {
+        kind: 5,
+        tags: events
+            .iter()
+            .map(|ev| vec!["e".to_string(), hex(&ev.id)])
+            .collect(),
+        ..heavy_event(HEAVY_EVENTS)
+    };
+    repeat("deletion_request", || {
+        let items = [(&request, json.as_slice())];
+        let _ = black_box(store.write_batch(items, NOW, WRITE_BUDGET).unwrap());
+        false
+    });
+    repeat("clean_up", || {
+        store.clean_up(NOW, WRITE_BUDGET).unwrap().has_backlog
+    });
+}
+
+criterion_group!(benches, write_batches, reads, heavy_inputs);
 criterion_main!(benches);

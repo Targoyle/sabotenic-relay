@@ -1,0 +1,252 @@
+mod common;
+
+use std::ops::ControlFlow;
+
+use common::*;
+use sabotenic_proto::{Event, EventView, Filter, Id};
+use sabotenic_store::WriteOutcome::*;
+use sabotenic_store::{Query, Store, StoreError};
+
+fn query_with_errors(store: &Store, filter: Filter, budget: usize) -> (Vec<Id>, usize) {
+    let mut query = Query::new(vec![filter], NOW);
+    let (mut got, mut errors) = (Vec::new(), 0);
+    while !query.is_done() {
+        let result = store.query_step(&mut query, budget, |rec| {
+            got.push(*rec.id());
+            ControlFlow::Continue(())
+        });
+        match result {
+            Ok(_) => {}
+            Err(StoreError::Corrupt(_)) => errors += 1,
+            Err(error) => panic!("{error}"),
+        }
+    }
+    (got, errors)
+}
+
+fn is_corrupt<T>(result: Result<T, StoreError>) -> bool {
+    matches!(result, Err(StoreError::Corrupt(_)))
+}
+
+fn three_events() -> Vec<Event> {
+    (1..=3u8)
+        .map(|n| event(n, 1, 1, u64::from(n), &[&["t", "x"]]))
+        .collect()
+}
+
+#[test]
+fn スキーマのバージョンが違えば開かない() {
+    let dir = temp_dir();
+    drop(open(dir.path()));
+    put_raw(dir.path(), "meta", b"schema", &999u32.to_be_bytes());
+    let error = Store::open(dir.path(), &options()).unwrap_err();
+    assert!(
+        matches!(error, StoreError::SchemaVersion { found: 999, .. }),
+        "{error}"
+    );
+    put_raw(dir.path(), "meta", b"schema", b"?");
+    assert!(is_corrupt(Store::open(dir.path(), &options())));
+}
+
+#[test]
+fn 壊れた記録はエラーになり_次の呼び出しで飛ばせる() {
+    let t = TestStore::new();
+    t.write_many(&three_events());
+    let t = t.edit(|dir| put_raw(dir, "events", &2u64.to_be_bytes(), b"broken"));
+    assert!(is_corrupt(t.store.verify()));
+
+    let by_tag = tag_filter(b't', &["x"]);
+    let filters = [
+        Filter::default(),
+        by_tag.clone(),
+        Filter {
+            ids: Some(vec![id(1), id(2), id(3)]),
+            ..Default::default()
+        },
+        Filter {
+            authors: Some(vec![[1; 32]]),
+            ..by_tag
+        },
+    ];
+    for filter in filters {
+        let (got, errors) = query_with_errors(&t.store, filter, usize::MAX);
+        assert_eq!(got, [id(3), id(1)]);
+        assert_eq!(errors, 1);
+    }
+}
+
+#[test]
+fn 索引の項目が壊れていても_残りを欠かさずに返す() {
+    let t = TestStore::new();
+    t.write_many(&three_events());
+    let short_key = [&(!2u64).to_be_bytes()[..], &[0; 3]].concat();
+    let by_tag_key = [
+        hash_key(&[b"t", b"x"]),
+        (!2u64).to_be_bytes().to_vec(),
+        vec![0; 16],
+    ]
+    .concat();
+    let first_key = vec![0; 3];
+    let t = t.edit(|dir| {
+        put_raw(dir, "by_time", &first_key, &[]);
+        put_raw(dir, "by_time", &short_key, &[]);
+        put_raw(dir, "by_tag", &by_tag_key, &[1, 2, 3]);
+    });
+    assert!(is_corrupt(t.store.verify()));
+
+    let by_tag_and_kind = Filter {
+        kinds: Some(vec![1]),
+        ..tag_filter(b't', &["x"])
+    };
+    for budget in [1, 2, usize::MAX] {
+        let (got, errors) = query_with_errors(&t.store, Filter::default(), budget);
+        assert_eq!(got, [id(3), id(2), id(1)]);
+        assert_eq!(errors, 1, "範囲の外にある項目には当たらない");
+        let (got, errors) = query_with_errors(&t.store, by_tag_and_kind.clone(), budget);
+        assert_eq!(got, [id(3), id(2), id(1)]);
+        assert_eq!(errors, 1);
+    }
+}
+
+#[test]
+fn 壊れた項目が先頭にあっても掃除は進む() {
+    let t = TestStore::new();
+    let mut events = three_events();
+    for ev in &mut events {
+        ev.tags.push(vec!["expiration".into(), "1001".into()]);
+    }
+    events.push(event(4, 1, 1, 4, &[]));
+    t.write_many(&events);
+    let missing = [1u64.to_be_bytes(), (99u64 << 1 | 1).to_be_bytes()].concat();
+    let t = t.edit(|dir| {
+        put_raw(dir, "events", &1u64.to_be_bytes(), b"broken");
+        put_raw(dir, "by_expiration", &[0; 3], &[]);
+        put_raw(dir, "by_expiration", &missing, &[]);
+        put_raw(dir, "removing", &[0; 5], &[]);
+        put_raw(dir, "removing", &(2u64 << 1 | 1).to_be_bytes(), b"?");
+    });
+    let cleaned = clean_all(&t.store, 1_001, 2);
+    assert_eq!(cleaned.removed, 4);
+    assert_eq!(cleaned.damaged, 4);
+    assert_eq!(t.entries("removing"), 0);
+    assert_eq!(t.entries("by_expiration"), 0);
+    assert_eq!(t.entries("events"), 1);
+    let visible = query_ids(&t.store, vec![Filter::default()], 1_001, usize::MAX);
+    assert_eq!(visible, [id(4)]);
+}
+
+#[test]
+fn 壊れた削除の印に当たった_1_件だけが失敗する() {
+    let events = three_events();
+    let key = [b"e".to_vec(), hash_key(&[b"e", &id(2), &[1; 32]])].concat();
+    for broken in [&b""[..], &[0; 8], &[9; 25]] {
+        let t = TestStore::new().edit(|dir| put_raw(dir, "deleted", &key, broken));
+        assert!(is_corrupt(t.store.verify()));
+
+        let json = b"{}".as_slice();
+        let items = events.iter().map(|ev| (ev, json));
+        let write = |skip| t.store.write_batch(items.clone().skip(skip), NOW, BUDGET);
+        assert_eq!(write(0).unwrap().outcomes, [Stored]);
+        assert!(is_corrupt(write(1)));
+        assert_eq!(write(2).unwrap().outcomes, [Stored]);
+        assert_eq!(t.all(), [id(3), id(1)]);
+
+        t.write(&request_for(9, 1, &events[1..2]));
+        assert_eq!(t.write(&events[1]), Deleted, "依頼が届けば印は直る");
+        t.verify();
+    }
+}
+
+#[test]
+fn アドレスのキーが衝突しても_他人のイベントは置き換えも削除もできない() {
+    let t = TestStore::new();
+    let mine = event(1, 1, 30023, 100, &[&["d", "x"]]);
+    let other_kind = event(2, 2, 30024, 100, &[&["d", "x"]]);
+    t.write_many(&[mine.clone(), other_kind.clone()]);
+    let address = hash_key(&[b"a", &30023u16.to_be_bytes(), &[2; 32], b"x"]);
+    let request = event(
+        9,
+        2,
+        5,
+        500,
+        &[&["a", &format!("30023:{}:x", hex(&[2; 32]))]],
+    );
+    let attack = event(3, 2, 30023, 600, &[&["d", "x"]]);
+    let mut t = t;
+    for serial in [1u64, 2] {
+        t = t.edit(|dir| {
+            put_raw(
+                dir,
+                "by_replaceable",
+                &address,
+                &(serial << 1).to_be_bytes(),
+            )
+        });
+        assert_eq!(t.write(&attack), Superseded);
+        t.write(&Event {
+            id: id(10 + serial as u8),
+            ..request.clone()
+        });
+        assert!(t.store.contains(&mine.id).unwrap());
+        assert!(t.store.contains(&other_kind.id).unwrap());
+    }
+}
+
+#[test]
+fn 削除の印のキーが衝突しても_他人のイベントは断らない() {
+    let mark_by_another = [&[0][..], &200u64.to_be_bytes(), &[2; 16]].concat();
+    let ev = event(1, 1, 30023, 100, &[&["d", "x"]]);
+    let address = hash_key(&[b"a", &30023u16.to_be_bytes(), &[1; 32], b"x"]);
+    let t = TestStore::new().edit(|dir| {
+        let by_id = hash_key(&[b"e", &ev.id, &[1; 32]]);
+        put_raw(
+            dir,
+            "deleted",
+            &[b"e", &by_id[..]].concat(),
+            &mark_by_another,
+        );
+        put_raw(
+            dir,
+            "deleted",
+            &[b"a", &address[..]].concat(),
+            &mark_by_another,
+        );
+        put_raw(dir, "deleted", &[b"e", &address[..]].concat(), b"broken");
+    });
+    assert_eq!(t.write(&ev), Stored);
+    let request = event(
+        9,
+        1,
+        5,
+        500,
+        &[&["a", &format!("30023:{}:x", hex(&[1; 32]))]],
+    );
+    t.write(&request);
+    assert!(!t.store.contains(&ev.id).unwrap());
+    let t = t.edit(|dir| {
+        let marks = read_raw(dir, "deleted");
+        let kept = marks.iter().filter(|(_, mark)| *mark == mark_by_another);
+        assert_eq!(kept.count(), 2, "先にある印を書き換えない");
+    });
+    assert_eq!(t.entries("deleted"), 3);
+}
+
+#[test]
+fn 最後のイベントを消して開き直しても_通し番号を使い回さない() {
+    let t = TestStore::new();
+    t.write_many(&[
+        event(1, 1, 1, 1, &[]),
+        event(2, 1, 1, 2, &[&["expiration", "1001"]]),
+    ]);
+    assert_eq!(t.clean_all(1_001).removed, 1);
+    let t = t.reopen();
+    t.write(&event(3, 1, 1, 3, &[]));
+    t.verify();
+    t.edit(|dir| {
+        let serials: Vec<_> = read_raw(dir, "events")
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(serials, [1u64, 3].map(|n| n.to_be_bytes().to_vec()));
+    });
+}
