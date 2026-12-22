@@ -24,6 +24,7 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         let insertions_heap = self.insertions.values().map(|i| i.draft.heap_bytes());
         assert_eq!(self.insertions_heap_bytes, insertions_heap.sum::<usize>());
         assert!(self.memory_in_use() <= self.memory_usage());
+        assert!(self.memory_of_live_subs() <= self.memory_in_use());
         if self.is_tidy {
             assert!(self.vacating.is_none() && !self.current.has_dying_subs());
             let tolerated = Pace::USUAL.tolerated_free_bytes;
@@ -646,7 +647,7 @@ fn どの順に外しても_メモリは残った値に見合う量に戻る() {
                     };
                     let used = index.memory_usage();
                     assert!(used <= most, "{shape} {order} {call}: {used} > {most}");
-                    let in_use = index.memory_in_use();
+                    let in_use = index.memory_of_live_subs();
                     let guide = load.guide() + SMALL_FIXED_COST;
                     assert!(
                         in_use <= guide,
@@ -802,8 +803,55 @@ fn 使用中の量で受け入れを止めても_確保する量はその上限�
     }
 }
 
+fn has_room_after_tidying(index: &mut SubIndex<usize>, limit: usize, steps: usize) -> bool {
+    while index.memory_in_use() >= limit && index.tidy(steps) {}
+    index.memory_in_use() < limit
+}
+
 #[test]
-fn 上限まで入れた購読をすべて外しても_同じ購読を同じ数だけ入れ直せる() {
+fn 片付け待ちが多くても_使用中の量で受け入れを止めれば_確保する量は上限の三倍に収まる() {
+    const LIMIT: usize = 8 << 20;
+    let shared_values = |author: u8| {
+        vec![Filter {
+            tags: vec![numbered(0..5000)],
+            ..authors(&[author])
+        }]
+    };
+    let one_long_value = |n: usize| {
+        let value = format!("{n}-{}", "x".repeat(100_000));
+        vec![Filter {
+            tags: vec![tag(b't', &[&value])],
+            ..Default::default()
+        }]
+    };
+    for tidy_steps in [0, 500] {
+        let mut index = SubIndex::new();
+        for n in 0..200 {
+            index.insert(20_000 + n, &shared_values(2));
+        }
+        assert!(index.memory_in_use() < LIMIT);
+        let before = index.memory_in_use();
+        for n in 0..200 {
+            index.remove(&(20_000 + n));
+            let in_use = index.memory_in_use();
+            assert!(in_use <= before + 4096, "{n}: {before} -> {in_use}");
+        }
+        let mut n = 0;
+        while index.memory_in_use() < LIMIT {
+            index.insert(30_000 + n, &one_long_value(n));
+            index.tidy(tidy_steps);
+            n += 1;
+            let used = index.memory_usage();
+            assert!(used <= 3 * LIMIT + (4 << 20), "{tidy_steps} {n}: {used}");
+        }
+        index.tidy_up();
+        let in_use = index.memory_in_use();
+        assert!(in_use < LIMIT * 11 / 10, "{tidy_steps}: {in_use}");
+    }
+}
+
+#[test]
+fn 上限まで入れた購読をすべて外したあと_片付けを進めながら_同じ購読を同じ数だけ入れ直せる() {
     const LIMIT: usize = 1 << 20;
     const STEPS: usize = 500;
     type Insert = fn(&mut SubIndex<usize>, usize, &[Filter]);
@@ -820,7 +868,7 @@ fn 上限まで入れた購読をすべて外しても_同じ購読を同じ数�
             let mut index = SubIndex::new();
             let mut fill = |first_key: usize| {
                 let mut count = 0;
-                while index.memory_in_use() < LIMIT {
+                while has_room_after_tidying(&mut index, LIMIT, STEPS) {
                     insert(
                         &mut index,
                         first_key + count,
@@ -865,7 +913,7 @@ fn event_for_all(subs: usize) -> Event {
 }
 
 #[test]
-fn 大きい購読を外すと_片付けが終わる前から一致せず_使用中の量も減る() {
+fn 大きい購読を外すと_片付けが終わる前から一致せず_片付けが終われば使用中の量も戻る() {
     const SUBS: usize = 8;
     let mut index = index_of_large_subs(SUBS - 1);
     let before = index.memory_in_use();
@@ -881,8 +929,10 @@ fn 大きい購読を外すと_片付けが終わる前から一致せず_使用
         assert_eq!(index.matched(&ev), left);
         assert!(!index.contains(&(SUBS - 1)));
         assert_eq!((index.len(), index.filter_count()), (SUBS - 1, SUBS - 1));
+        let estimate = index.memory_of_live_subs();
+        assert!(estimate < before * 11 / 10, "{before} -> {estimate}");
         let in_use = index.memory_in_use();
-        assert!(in_use < before * 11 / 10, "{before} -> {in_use}");
+        assert!(in_use <= usage, "{usage} -> {in_use}");
         index.check();
         if !index.tidy(500) {
             break;
@@ -1326,7 +1376,7 @@ impl Compared {
         let load = self.load_with_started();
         let (used, most) = (index.memory_usage(), load.most_in_any_order(index.pace));
         prop_assert!(used <= most, "{} > {}", used, most);
-        let (in_use, guide) = (index.memory_in_use(), load.guide() + SMALL_FIXED_COST);
+        let (in_use, guide) = (index.memory_of_live_subs(), load.guide() + SMALL_FIXED_COST);
         prop_assert!(in_use <= guide, "{} > {}", in_use, guide);
         Ok(())
     }

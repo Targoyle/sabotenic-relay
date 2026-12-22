@@ -204,7 +204,11 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
     }
 
     pub fn memory_in_use(&self) -> usize {
-        let occupied = self.memory_usage() - self.parts().map(Part::free_bytes).sum::<usize>();
+        self.memory_usage() - self.parts().map(Part::free_bytes).sum::<usize>()
+    }
+
+    fn memory_of_live_subs(&self) -> usize {
+        let occupied = self.memory_in_use();
         let uncounted: usize = self.parts().map(Part::uncounted_weight).sum();
         if uncounted == 0 {
             return occupied;
@@ -308,7 +312,7 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
     fn steps_owed_per_value(&self) -> usize {
         let above_tolerated =
             (self.memory_usage()).saturating_sub(self.pace.tolerated_backlog_bytes);
-        let times_in_use = above_tolerated / self.memory_in_use();
+        let times_in_use = above_tolerated / self.memory_of_live_subs();
         if times_in_use < TOLERATED_TIMES_IN_USE {
             0
         } else {

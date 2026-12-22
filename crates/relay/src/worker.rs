@@ -27,6 +27,7 @@ const INBOX_MESSAGES_PER_TURN: usize = 64;
 const STEPS_PER_TURN: usize = 16;
 const UNSENT_BYTES_PER_TURN: usize = 256 * 1024;
 const TIDY_STEPS_PER_TURN: usize = 500;
+const TIDY_TURNS_BEFORE_REFUSAL: usize = 8;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -236,13 +237,24 @@ impl Worker {
 
     fn tidy_subs_for_a_turn(&self) -> bool {
         let mut subs = self.subs.borrow_mut();
+        if !subs.tidy(0) {
+            return false;
+        }
         let is_left = subs.tidy(TIDY_STEPS_PER_TURN);
         self.subs_memory.borrow_mut().set(subs.memory_in_use());
         is_left
     }
 
     pub fn has_room_for_subscriptions(&self) -> bool {
-        self.subscription_memory().used() < self.shared.config.max_subscription_memory()
+        let limit = self.shared.config.max_subscription_memory();
+        let mut turns = 0;
+        while self.subscription_memory().used() >= limit
+            && turns < TIDY_TURNS_BEFORE_REFUSAL
+            && self.tidy_subs_for_a_turn()
+        {
+            turns += 1;
+        }
+        self.subscription_memory().used() < limit
     }
 
     pub fn register(self: &Rc<Self>, source_load: SourceLoad) -> Registration {
