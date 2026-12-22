@@ -4,17 +4,25 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::client_address::Source;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKey {
     V4(u32),
     V6First64Bits(u64),
+    #[cfg(unix)]
+    UnixSocket,
 }
 
-impl From<IpAddr> for SourceKey {
-    fn from(address: IpAddr) -> Self {
-        match address.to_canonical() {
-            IpAddr::V4(address) => Self::V4(address.to_bits()),
-            IpAddr::V6(address) => Self::V6First64Bits((address.to_bits() >> 64) as u64),
+impl From<Source> for SourceKey {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Address(IpAddr::V4(address)) => Self::V4(address.to_bits()),
+            Source::Address(IpAddr::V6(address)) => {
+                Self::V6First64Bits((address.to_bits() >> 64) as u64)
+            }
+            #[cfg(unix)]
+            Source::UnixSocket => Self::UnixSocket,
         }
     }
 }
@@ -60,11 +68,11 @@ pub struct ConnectionPermit {
 }
 
 impl ConnectionPermit {
-    pub fn count_against(&mut self, address: IpAddr) -> bool {
+    pub fn count_against(&mut self, source: Source) -> bool {
         if self.admission.max_per_source == 0 || self.source.is_some() {
             return true;
         }
-        let key = SourceKey::from(address);
+        let key = SourceKey::from(source);
         let mut sources = self.admission.sources();
         let count = sources.entry(key).or_insert(0);
         if *count >= self.admission.max_per_source {
@@ -94,8 +102,8 @@ impl Drop for ConnectionPermit {
 mod tests {
     use super::*;
 
-    fn ip(text: &str) -> IpAddr {
-        text.parse().unwrap()
+    fn ip(text: &str) -> Source {
+        text.parse::<IpAddr>().unwrap().into()
     }
 
     #[test]

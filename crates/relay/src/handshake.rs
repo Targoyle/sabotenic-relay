@@ -1,8 +1,6 @@
-use std::net::IpAddr;
-
 use sabotenic_ws::{Request, ResponseError, parse_request, write_response, write_response_head};
 
-use crate::client_address::ClientAddressPolicy;
+use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::Config;
 use crate::info::relay_information;
 
@@ -64,8 +62,8 @@ impl HandshakeRules {
     pub fn answer(
         &self,
         head: &[u8],
-        peer: IpAddr,
-        admit: impl FnOnce(IpAddr) -> bool,
+        peer: Source,
+        admit: impl FnOnce(Source) -> bool,
         out: &mut Vec<u8>,
     ) -> Option<Answer> {
         let request = match parse_request(head, self.max_head_bytes) {
@@ -85,8 +83,8 @@ impl HandshakeRules {
     fn answer_request(
         &self,
         request: &Request<'_>,
-        peer: IpAddr,
-        admit: impl FnOnce(IpAddr) -> bool,
+        peer: Source,
+        admit: impl FnOnce(Source) -> bool,
         out: &mut Vec<u8>,
     ) -> Result<Answer, ResponseError> {
         let finished = |written: Result<(), ResponseError>| written.map(|()| Answer::Finished);
@@ -163,6 +161,8 @@ fn write_refusal(
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
+
     use super::*;
 
     const UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
@@ -171,7 +171,7 @@ mod tests {
     fn exchange(config: &Config, request: &str) -> (Option<Answer>, String) {
         let rules = HandshakeRules::new(config).unwrap();
         let mut out = Vec::new();
-        let peer = IpAddr::from([127, 0, 0, 1]);
+        let peer = IpAddr::from([127, 0, 0, 1]).into();
         let answer = rules.answer(request.as_bytes(), peer, |_| true, &mut out);
         (answer, String::from_utf8(out).unwrap())
     }
@@ -314,7 +314,7 @@ mod tests {
         let mut seen = None;
         let answer = rules.answer(
             request("X-Real-IP: 192.0.2.1\r\n").as_bytes(),
-            IpAddr::from([127, 0, 0, 1]),
+            IpAddr::from([127, 0, 0, 1]).into(),
             |source| {
                 seen = Some(source);
                 false
@@ -322,7 +322,7 @@ mod tests {
             &mut out,
         );
         assert_eq!(answer, Some(Answer::Finished));
-        assert_eq!(seen, Some(IpAddr::from([192, 0, 2, 1])));
+        assert_eq!(seen, Some(IpAddr::from([192, 0, 2, 1]).into()));
         assert!(out.starts_with(b"HTTP/1.1 429 "));
         assert_readable_from_browsers(std::str::from_utf8(&out).unwrap());
     }

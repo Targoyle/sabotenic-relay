@@ -505,6 +505,7 @@ mod tests {
     use crate::flow::EventBody;
     use crate::policy;
     use crate::query::{Slice, SliceEnd};
+    use crate::stream::Stream;
     use crate::test_support::{TemporaryDir, temporary_dir};
 
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -669,7 +670,8 @@ mod tests {
             }
             let id = worker.next_conn.get();
             let permit = worker.shared.admission.enter().unwrap();
-            spawn_local(serve(Rc::clone(worker), accepted, from.ip(), permit));
+            let (accepted, from) = (Stream::Tcp(accepted), from.ip().into());
+            spawn_local(serve(Rc::clone(worker), accepted, from, permit));
             let request = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
             stream.write_all(request).await.unwrap();
             let mut head = Vec::new();

@@ -69,7 +69,7 @@ fn 使われているアドレスでは起動しない() {
     let relay = TestRelay::start(|_| {});
     let dir = temporary_dir();
     let mut config = small_config(dir.path());
-    config.server.listen = relay.address();
+    config.server.listen = relay.listen_address().clone();
     let error = Relay::start(config).unwrap_err();
     assert!(matches!(error, StartError::Listen { .. }), "{error}");
 }

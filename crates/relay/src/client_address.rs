@@ -1,8 +1,32 @@
+use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, SocketAddr};
 
 use sabotenic_ws::{Request, SingleHeader};
 
 const LIST_HEADER: &str = "x-forwarded-for";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    Address(IpAddr),
+    #[cfg(unix)]
+    UnixSocket,
+}
+
+impl From<IpAddr> for Source {
+    fn from(address: IpAddr) -> Self {
+        Self::Address(address.to_canonical())
+    }
+}
+
+impl Display for Source {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Address(address) => address.fmt(f),
+            #[cfg(unix)]
+            Self::UnixSocket => f.write_str("unix"),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ClientAddressError {
@@ -28,21 +52,25 @@ impl ClientAddressPolicy {
         }
     }
 
-    pub fn trusted_header(&self, peer: IpAddr) -> Option<&str> {
-        self.header
-            .as_deref()
-            .filter(|_| self.trusted_proxies.contains(&peer.to_canonical()))
+    pub fn trusted_header(&self, peer: Source) -> Option<&str> {
+        let is_trusted = match peer {
+            Source::Address(address) => self.trusted_proxies.contains(&address),
+            #[cfg(unix)]
+            Source::UnixSocket => true,
+        };
+        self.header.as_deref().filter(|_| is_trusted)
     }
 
     pub fn resolve(
         &self,
-        peer: IpAddr,
+        peer: Source,
         request: &Request<'_>,
-    ) -> Result<IpAddr, ClientAddressError> {
+    ) -> Result<Source, ClientAddressError> {
         match self.trusted_header(peer) {
             Some(header) => parse_address(address_written_by_proxy(request, header)?)
+                .map(Source::from)
                 .ok_or(ClientAddressError::Unreadable),
-            None => Ok(peer.to_canonical()),
+            None => Ok(peer),
         }
     }
 }
@@ -68,7 +96,7 @@ fn parse_address(value: &[u8]) -> Option<IpAddr> {
         .parse::<IpAddr>()
         .ok()
         .or_else(|| Some(text.parse::<SocketAddr>().ok()?.ip()))?;
-    Some(address.to_canonical())
+    Some(address)
 }
 
 #[cfg(test)]
@@ -85,6 +113,15 @@ mod tests {
         lines: &[(&str, &str)],
     ) -> Result<String, ClientAddressError> {
         let policy = ClientAddressPolicy::new(header, &[PROXY.parse().unwrap()]);
+        let peer = peer.parse::<IpAddr>().unwrap();
+        resolve_by(&policy, peer.into(), lines)
+    }
+
+    fn resolve_by(
+        policy: &ClientAddressPolicy,
+        peer: Source,
+        lines: &[(&str, &str)],
+    ) -> Result<String, ClientAddressError> {
         let mut head = "GET / HTTP/1.1\r\nHost: relay.example\r\n".to_owned();
         for (name, value) in lines {
             head += &format!("{name}: {value}\r\n");
@@ -92,8 +129,30 @@ mod tests {
         head += "\r\n";
         let request = parse_request(head.as_bytes(), 8192).unwrap().unwrap();
         policy
-            .resolve(peer.parse().unwrap(), &request)
-            .map(|address| address.to_string())
+            .resolve(peer, &request)
+            .map(|source| source.to_string())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ドメインソケットの相手は_アドレスを照合せずに信用する() {
+        let resolve = |header: &str, lines: &[(&str, &str)]| {
+            resolve_by(
+                &ClientAddressPolicy::new(header, &[]),
+                Source::UnixSocket,
+                lines,
+            )
+        };
+        let one = ("X-Real-IP", "192.0.2.7");
+        assert_eq!(resolve("x-real-ip", &[one]).unwrap(), "192.0.2.7");
+        assert_eq!(resolve("", &[one]).unwrap(), "unix");
+        for (lines, error) in [
+            (vec![], ClientAddressError::Missing),
+            (vec![one, one], ClientAddressError::Ambiguous),
+            (vec![("X-Real-IP", "unix")], ClientAddressError::Unreadable),
+        ] {
+            assert_eq!(resolve("x-real-ip", &lines), Err(error));
+        }
     }
 
     #[test]

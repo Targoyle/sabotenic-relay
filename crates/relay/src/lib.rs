@@ -22,8 +22,11 @@ mod rate;
 mod relay;
 mod session;
 pub mod signal;
+mod stream;
 #[cfg(test)]
 mod test_support;
+#[cfg(unix)]
+mod unix_socket;
 mod worker;
 mod writer;
 
