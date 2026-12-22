@@ -63,6 +63,18 @@ async def test_expired_event_is_not_sent(relay_url, key):
         assert await query_once(client, {"authors": [key.pubkey], "limit": 10}) == []
 
 
+@pytest.mark.nip("40", level="SHOULD")
+async def test_expired_event_resent_gets_ok_false(relay_url, key):
+    expiration = now() + 3
+    event = _expiring(key, expiration)
+    async with await open_relay(relay_url) as client:
+        await publish_accepted(client, event)
+        await _wait_until(expiration)
+        ok = await client.publish(event)
+    assert not ok.accepted, ok.message
+    assert_reason_prefix(ok)
+
+
 @pytest.mark.nip("40", "45")
 @pytest.mark.unspecified
 async def test_expired_event_is_not_counted(relay_url, key):
