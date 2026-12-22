@@ -1,0 +1,200 @@
+import pytest
+
+from ..refrelay.filters import FilterError, matches, parse_filter
+from ..refrelay.store import KindClass, Store, classify, is_expired, parse_address
+
+ALICE = "a" * 64
+BOB = "b" * 64
+NOW = 1_000_000
+
+
+def unsigned_event(number, *, pubkey=ALICE, kind=1, created_at=100, tags=()):
+    return {
+        "id": f"{number:064x}",
+        "pubkey": pubkey,
+        "created_at": created_at,
+        "kind": kind,
+        "tags": [list(tag) for tag in tags],
+        "content": "",
+        "sig": "",
+    }
+
+
+def add(store, *events):
+    return [store.add(e, NOW) for e in events]
+
+
+def stored(store, **filter_):
+    return [int(e["id"], 16) for e in store.query([parse_filter(filter_)], NOW)]
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"),
+    [
+        (0, KindClass.REPLACEABLE),
+        (1, KindClass.REGULAR),
+        (3, KindClass.REPLACEABLE),
+        (4, KindClass.REGULAR),
+        (9999, KindClass.REGULAR),
+        (10000, KindClass.REPLACEABLE),
+        (19999, KindClass.REPLACEABLE),
+        (20000, KindClass.EPHEMERAL),
+        (29999, KindClass.EPHEMERAL),
+        (30000, KindClass.ADDRESSABLE),
+        (39999, KindClass.ADDRESSABLE),
+        (40000, KindClass.REGULAR),
+    ],
+)
+def test_classify(kind, expected):
+    assert classify(kind) is expected
+
+
+def test_query_order_limit_and_union():
+    store = Store()
+    add(
+        store,
+        unsigned_event(3, created_at=10),
+        unsigned_event(2, created_at=20),
+        unsigned_event(1, created_at=20),
+        unsigned_event(4, pubkey=BOB, created_at=30),
+    )
+    assert stored(store) == [4, 1, 2, 3]
+    assert stored(store, limit=2) == [4, 1]
+    assert stored(store, limit=0) == []
+    filters = [parse_filter({"authors": [ALICE], "limit": 1}), parse_filter({"ids": []})]
+    assert [int(e["id"], 16) for e in store.query(filters, NOW)] == [1]
+    assert store.count([parse_filter({"limit": 1}), parse_filter({"authors": [BOB]})], NOW) == 4
+
+
+@pytest.mark.parametrize("kind", [0, 10000, 30000])
+def test_replacement(kind):
+    store = Store()
+    first = unsigned_event(5, kind=kind, created_at=10)
+    assert add(store, first)[0].broadcast
+    older = add(store, unsigned_event(1, kind=kind, created_at=9))[0]
+    assert older.accepted and not older.broadcast
+    assert not add(store, unsigned_event(6, kind=kind, created_at=10))[0].broadcast
+    assert add(store, unsigned_event(4, kind=kind, created_at=10))[0].broadcast
+    assert stored(store) == [4]
+    add(store, unsigned_event(9, kind=kind, created_at=11))
+    assert stored(store) == [9]
+
+
+def test_addressable_uses_first_d_value():
+    store = Store()
+    add(
+        store,
+        unsigned_event(1, kind=30000, created_at=1, tags=[["d", "x"], ["d", "y"]]),
+        unsigned_event(2, kind=30000, created_at=2, tags=[["d", "y"]]),
+        unsigned_event(3, kind=30000, created_at=3),
+        unsigned_event(4, kind=30000, created_at=4, tags=[["d", ""]]),
+        unsigned_event(5, kind=30000, created_at=5, tags=[["d", "x"]]),
+    )
+    assert stored(store) == [5, 4, 2]
+
+
+def test_ephemeral_and_duplicate():
+    store = Store()
+    ephemeral, regular = unsigned_event(1, kind=20000), unsigned_event(2)
+    first, second = add(store, ephemeral, regular)
+    assert first.broadcast and second.broadcast
+    again = add(store, regular)[0]
+    assert again.accepted and again.message.startswith("duplicate:") and not again.broadcast
+    assert stored(store) == [2]
+
+
+def deletion(number, *targets, pubkey=ALICE, created_at=200):
+    tags = [["e", f"{t:064x}"] if isinstance(t, int) else ["a", t] for t in targets]
+    return unsigned_event(number, pubkey=pubkey, kind=5, created_at=created_at, tags=tags)
+
+
+def test_deletion_by_id():
+    store = Store()
+    add(store, unsigned_event(1), unsigned_event(2, pubkey=BOB), deletion(3, 1, 2, 4))
+    assert stored(store) == [3, 2]
+    assert not add(store, unsigned_event(1))[0].accepted
+    assert not add(store, unsigned_event(4))[0].accepted
+    assert add(store, unsigned_event(4, pubkey=BOB))[0].accepted
+    add(store, deletion(5, 3))
+    assert 3 in stored(store)
+
+
+def test_deletion_by_id_does_not_block_a_later_deletion_request():
+    store = Store()
+    add(store, deletion(1, 2))
+    assert add(store, deletion(2, 1))[0].accepted
+
+
+def test_deletion_by_address():
+    store = Store()
+    tags = [["d", "s"]]
+    add(store, unsigned_event(1, kind=30000, created_at=100, tags=tags))
+    add(store, deletion(2, f"30000:{ALICE}:s", created_at=200))
+    assert stored(store, kinds=[30000]) == []
+    assert not add(store, unsigned_event(3, kind=30000, created_at=200, tags=tags))[0].accepted
+    assert add(store, unsigned_event(4, kind=30000, created_at=201, tags=tags))[0].accepted
+    add(store, deletion(5, f"30000:{ALICE}:s", created_at=50))
+    assert stored(store, kinds=[30000]) == [4]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (f"30000:{ALICE}:a:b", (30000, ALICE, "a:b")),
+        (f"10000:{ALICE}:", (10000, ALICE, "")),
+        (f"10000:{ALICE}:x", None),
+        (f"1:{ALICE}:", None),
+        (f"30000:{ALICE}", None),
+        ("30000:abc:x", None),
+        (f"x:{ALICE}:", None),
+        (f"99999:{ALICE}:", None),
+    ],
+)
+def test_parse_address(value, expected):
+    assert parse_address(value) == expected
+
+
+def test_expiration():
+    expiring = unsigned_event(1, tags=[["expiration", str(NOW + 1)]])
+    assert not is_expired(expiring, NOW)
+    assert is_expired(expiring, NOW + 1)
+    assert not is_expired(unsigned_event(1, tags=[["expiration", "soon"]]), NOW)
+    store = Store()
+    add(store, expiring)
+    assert not add(store, unsigned_event(2, tags=[["expiration", str(NOW)]]))[0].accepted
+    assert store.query([parse_filter({})], NOW + 1) == []
+    assert store.count([parse_filter({})], NOW + 1) == 0
+
+
+def test_matches_tags_by_name_and_first_value():
+    target = unsigned_event(1, tags=[["t", "a", "b"], ["T", "c"], ["p"]])
+
+    def match(**tags):
+        return matches(parse_filter({f"#{k}": v for k, v in tags.items()}), target)
+
+    assert match(t=["a", "z"])
+    assert match(t=["a"], T=["c"])
+    assert not match(t=["b"])
+    assert not match(t=["c"])
+    assert not match(t=[])
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        [],
+        {"ids": "x"},
+        {"ids": ["A" * 64]},
+        {"kinds": [True]},
+        {"since": -1},
+        {"limit": 1.0},
+        {"#t": [None]},
+        {"#e": ["x"]},
+        {"#title": ["x"]},
+        {"#1": ["x"]},
+        {"search": "x"},
+    ],
+)
+def test_bad_filters(raw):
+    with pytest.raises(FilterError):
+        parse_filter(raw)

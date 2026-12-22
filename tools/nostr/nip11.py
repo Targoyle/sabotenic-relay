@@ -1,0 +1,44 @@
+import json
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from email.message import Message
+from typing import Any
+from urllib.parse import urlsplit, urlunsplit
+
+MIME = "application/nostr+json"
+
+
+@dataclass
+class HttpResponse:
+    status: int
+    headers: Message
+    body: bytes
+
+
+def http_url(relay_url: str) -> str:
+    parts = urlsplit(relay_url)
+    scheme = {"ws": "http", "wss": "https"}[parts.scheme]
+    return urlunsplit((scheme, parts.netloc, parts.path or "/", parts.query, ""))
+
+
+def http_get(url: str, headers: dict[str, str], timeout: float = 5.0) -> HttpResponse:
+    opener_without_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with opener_without_proxy.open(request, timeout=timeout) as response:
+            return HttpResponse(response.status, response.headers, response.read())
+    except urllib.error.HTTPError as error:
+        with error:
+            return HttpResponse(error.code, error.headers, error.read())
+
+
+def request_relay_info(relay_url: str, timeout: float = 5.0) -> HttpResponse:
+    return http_get(http_url(relay_url), {"Accept": MIME}, timeout)
+
+
+def fetch_relay_info(relay_url: str, timeout: float = 5.0) -> dict[str, Any]:
+    response = request_relay_info(relay_url, timeout)
+    if response.status != 200:
+        raise RuntimeError(f"NIP-11 の応答が {response.status}")
+    return json.loads(response.body)

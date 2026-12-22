@@ -3,8 +3,10 @@ name = "sabotenic-relay-tools"
 version = "0.1.0"
 description = "sabotenic-relay の開発用ツール（適合性の検査、負荷の生成、計測の集計）"
 requires-python = ">=3.12"
-license = "MIT"
-dependencies = []
+dependencies = [
+    "btclib-libsecp256k1>=0.7.1.3",
+    "websockets>=17.4",
+]
 
 [dependency-groups]
 dev = ["pytest", "ruff"]
@@ -17,6 +19,12 @@ cache-dir = ".uv-cache"
 
 [tool.pytest.ini_options]
 testpaths = ["tools"]
+pythonpath = ["."]
+addopts = ["--strict-markers"]
+markers = [
+    "nip(*numbers, level=None): テストの根拠の NIP と強さ（MUST、SHOULD、DEFINITION）",
+    "unspecified: NIP の本文から決まらない動作を調べる（-m \"not unspecified\" で外す）",
+]
 
 [tool.ruff]
 line-length = 100
