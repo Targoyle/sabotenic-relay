@@ -4,34 +4,55 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use crate::client_address::Source;
+use crate::config::Limits;
+use crate::load::SourceLoad;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKey {
     V4(u32),
     V6First64Bits(u64),
+    #[cfg(unix)]
+    UnixSocket,
 }
 
-impl From<IpAddr> for SourceKey {
-    fn from(address: IpAddr) -> Self {
-        match address.to_canonical() {
-            IpAddr::V4(address) => Self::V4(address.to_bits()),
-            IpAddr::V6(address) => Self::V6First64Bits((address.to_bits() >> 64) as u64),
+impl From<Source> for SourceKey {
+    fn from(source: Source) -> Self {
+        match source {
+            Source::Address(IpAddr::V4(address)) => Self::V4(address.to_bits()),
+            Source::Address(IpAddr::V6(address)) => {
+                Self::V6First64Bits((address.to_bits() >> 64) as u64)
+            }
+            #[cfg(unix)]
+            Source::UnixSocket => Self::UnixSocket,
         }
     }
+}
+
+#[derive(Debug)]
+struct SourceUse {
+    connections: usize,
+    load: SourceLoad,
 }
 
 #[derive(Debug)]
 pub struct Admission {
     max_total: usize,
     max_per_source: usize,
+    max_load_per_source: usize,
     total: AtomicUsize,
-    per_source: Mutex<HashMap<SourceKey, usize>>,
+    per_source: Mutex<HashMap<SourceKey, SourceUse>>,
 }
 
 impl Admission {
-    pub fn new(max_total: usize, max_per_source: usize) -> Arc<Self> {
+    pub fn new(limits: &Limits) -> Arc<Self> {
         Arc::new(Self {
-            max_total,
-            max_per_source,
+            max_total: limits.max_connections,
+            max_per_source: match limits.max_connections_per_ip {
+                0 => usize::MAX,
+                max => max,
+            },
+            max_load_per_source: limits.max_filter_values_per_ip,
             total: AtomicUsize::new(0),
             per_source: Mutex::new(HashMap::new()),
         })
@@ -46,7 +67,7 @@ impl Admission {
         (before < self.max_total).then_some(permit)
     }
 
-    fn sources(&self) -> MutexGuard<'_, HashMap<SourceKey, usize>> {
+    fn sources(&self) -> MutexGuard<'_, HashMap<SourceKey, SourceUse>> {
         self.per_source
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -56,34 +77,44 @@ impl Admission {
 #[derive(Debug)]
 pub struct ConnectionPermit {
     admission: Arc<Admission>,
-    source: Option<SourceKey>,
+    source: Option<(SourceKey, SourceLoad)>,
 }
 
 impl ConnectionPermit {
-    pub fn count_against(&mut self, address: IpAddr) -> bool {
-        if self.admission.max_per_source == 0 || self.source.is_some() {
+    pub fn count_against(&mut self, source: Source) -> bool {
+        if self.source.is_some() {
             return true;
         }
-        let key = SourceKey::from(address);
+        let key = SourceKey::from(source);
         let mut sources = self.admission.sources();
-        let count = sources.entry(key).or_insert(0);
-        if *count >= self.admission.max_per_source {
+        let source = sources.entry(key).or_insert_with(|| SourceUse {
+            connections: 0,
+            load: SourceLoad::with_limit(self.admission.max_load_per_source),
+        });
+        if source.connections >= self.admission.max_per_source {
             return false;
         }
-        *count += 1;
-        self.source = Some(key);
+        source.connections += 1;
+        self.source = Some((key, source.load.clone()));
         true
+    }
+
+    pub fn source_load(&self) -> SourceLoad {
+        match &self.source {
+            Some((_, load)) => load.clone(),
+            None => SourceLoad::with_limit(self.admission.max_load_per_source),
+        }
     }
 }
 
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
         self.admission.total.fetch_sub(1, Ordering::Relaxed);
-        if let Some(key) = self.source
+        if let Some((key, _)) = self.source
             && let Entry::Occupied(mut entry) = self.admission.sources().entry(key)
         {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
+            entry.get_mut().connections -= 1;
+            if entry.get().connections == 0 {
                 entry.remove();
             }
         }
@@ -93,14 +124,49 @@ impl Drop for ConnectionPermit {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::ConnectionLoad;
 
-    fn ip(text: &str) -> IpAddr {
-        text.parse().unwrap()
+    fn ip(text: &str) -> Source {
+        text.parse::<IpAddr>().unwrap().into()
+    }
+
+    fn admission(max_connections: usize, max_connections_per_ip: usize) -> Arc<Admission> {
+        Admission::new(&Limits {
+            max_connections,
+            max_connections_per_ip,
+            max_filter_values_per_ip: 10,
+            ..Limits::default()
+        })
+    }
+
+    #[test]
+    fn 同じ接続元の接続は_購読の量の枠を共有し_みな閉じれば数え直す() {
+        let admission = admission(100, 0);
+        let load_from = |address: &str| {
+            let mut permit = admission.enter().unwrap();
+            assert!(permit.count_against(ip(address)));
+            let load = ConnectionLoad::new(permit.source_load());
+            (load, permit)
+        };
+        let (mut first, first_permit) = load_from("2001:db8:1:2::1");
+        let (mut second, second_permit) = load_from("2001:db8:1:2::2");
+        let (mut other, _other_permit) = load_from("2001:db8:1:3::1");
+        assert!(first.try_add(10));
+        assert!(!second.try_add(1));
+        assert!(other.try_add(10));
+        drop((first, first_permit));
+        assert!(second.try_add(10));
+        let (mut third, third_permit) = load_from("2001:db8:1:2::3");
+        assert!(!third.try_add(1));
+        drop((second, second_permit));
+        assert!(third.try_add(10));
+        drop((third, third_permit));
+        assert_eq!(admission.sources().len(), 1);
     }
 
     #[test]
     fn 全体の上限を超えると断り_減れば受ける() {
-        let admission = Admission::new(2, 0);
+        let admission = admission(2, 0);
         let first = admission.enter().unwrap();
         let _second = admission.enter().unwrap();
         assert!(admission.enter().is_none());
@@ -110,7 +176,7 @@ mod tests {
 
     #[test]
     fn 接続元ごとの上限を超えると断り_減れば受ける() {
-        let admission = Admission::new(100, 2);
+        let admission = admission(100, 2);
         let mut permits: Vec<_> = (0..3).map(|_| admission.enter().unwrap()).collect();
         let accepted: Vec<bool> = permits
             .iter_mut()
@@ -125,7 +191,7 @@ mod tests {
 
     #[test]
     fn 同じ接続を二度数えない() {
-        let admission = Admission::new(100, 1);
+        let admission = admission(100, 1);
         let mut permit = admission.enter().unwrap();
         assert!(permit.count_against(ip("192.0.2.1")));
         assert!(permit.count_against(ip("192.0.2.1")));

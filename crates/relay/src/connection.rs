@@ -1,6 +1,5 @@
 use std::future::poll_fn;
 use std::io::{self, IoSlice};
-use std::net::IpAddr;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll};
@@ -9,15 +8,16 @@ use std::time::Duration;
 use bytes::BufMut;
 use sabotenic_ws::{CloseCode, Decoder, DecoderConfig, Message, Role};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
 use tokio::task::yield_now;
 use tokio::time::{Instant, Sleep, sleep_until, timeout};
 
 use crate::admission::ConnectionPermit;
 use crate::backlog::BacklogWatch;
+use crate::client_address::Source;
 use crate::handshake::Answer;
 use crate::outbox::Outbox;
 use crate::session::Phase;
+use crate::stream::Stream;
 use crate::worker::{Blocked, Conn, Worker};
 
 const MESSAGES_PER_TURN: usize = 32;
@@ -29,11 +29,11 @@ const LINGER_BYTES: usize = 256 * 1024;
 
 pub async fn serve(
     worker: Rc<Worker>,
-    mut stream: TcpStream,
-    peer: IpAddr,
+    mut stream: Stream,
+    peer: Source,
     mut permit: ConnectionPermit,
 ) {
-    let _ = stream.set_nodelay(true);
+    stream.send_small_writes_at_once();
     let limits = &worker.shared().limits;
     let handshake_timeout = Duration::from_secs(limits.handshake_timeout_secs);
     let greeting = timeout(
@@ -48,7 +48,7 @@ pub async fn serve(
         Err(_) => return tracing::debug!(%peer, "ハンドシェイクが時間内に終わらなかった"),
     };
 
-    let registration = worker.register();
+    let registration = worker.register(permit.source_load());
     tracing::debug!(%peer, conn = registration.conn.id, "接続を開いた");
     let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
     let ending = connection.run().await;
@@ -79,8 +79,8 @@ enum Greeting {
 
 async fn shake_hands(
     worker: &Worker,
-    stream: &mut TcpStream,
-    peer: IpAddr,
+    stream: &mut Stream,
+    peer: Source,
     permit: &mut ConnectionPermit,
 ) -> io::Result<Greeting> {
     let rules = &worker.shared().rules;
@@ -113,7 +113,7 @@ async fn shake_hands(
     })
 }
 
-pub async fn finish_writing(mut stream: TcpStream) {
+pub async fn finish_writing(mut stream: Stream) {
     if stream.shutdown().await.is_err() {
         return;
     }
@@ -187,7 +187,7 @@ struct UnfinishedMessage {
 struct Connection<'w> {
     worker: &'w Worker,
     conn: &'w Conn,
-    stream: TcpStream,
+    stream: Stream,
     decoder: Option<Decoder>,
     unprocessed: Unprocessed,
     timing: Timing,
@@ -201,7 +201,7 @@ struct Connection<'w> {
 }
 
 impl<'w> Connection<'w> {
-    fn new(worker: &'w Worker, conn: &'w Conn, stream: TcpStream, early_bytes: Vec<u8>) -> Self {
+    fn new(worker: &'w Worker, conn: &'w Conn, stream: Stream, early_bytes: Vec<u8>) -> Self {
         let limits = &worker.shared().limits;
         let timing = Timing {
             ping_interval: Duration::from_secs(limits.ping_interval_secs),
@@ -500,7 +500,7 @@ enum Received {
 }
 
 fn write_outbox(
-    stream: &mut TcpStream,
+    stream: &mut Stream,
     outbox: &mut Outbox,
     cx: &mut Context<'_>,
 ) -> io::Result<bool> {

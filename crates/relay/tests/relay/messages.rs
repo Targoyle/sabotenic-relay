@@ -1,3 +1,4 @@
+use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
 use serde_json::{Value, json};
 use tungstenite::Message;
@@ -84,6 +85,45 @@ fn 重複は署名を検証せずに受け_保存済みの_id_を名乗る別の
     unknown.sig = event.sig;
     let (accepted, reason) = client.publish(&unknown);
     assert!(!accepted && reason.starts_with("invalid: "), "{reason}");
+}
+
+#[test]
+fn 決めた難しさに足りないイベントは_保存しない_kind_も署名を見る前に断り_id_の誤りは先に断る() {
+    const DIFFICULTY: u32 = 8;
+    let relay = TestRelay::start(|config| config.limits.min_pow_difficulty = DIFFICULTY);
+    let mut client = relay.connect();
+    let mut reader = relay.connect();
+    reader.query("s", json!({"kinds": [1, 20001]}));
+    let mine = |kind: u16, is_wanted: &dyn Fn(&Event) -> bool| {
+        (0..)
+            .map(|nonce: u32| {
+                let tags = vec![vec![
+                    "nonce".to_owned(),
+                    nonce.to_string(),
+                    DIFFICULTY.to_string(),
+                ]];
+                SigningKey::from_seed(1).sign_event(now(), kind, tags, "")
+            })
+            .find(is_wanted)
+            .unwrap()
+    };
+    let has_worked = |event: &Event| event.id[0] == 0;
+    for kind in [1, 20001] {
+        let mut lazy = mine(kind, &|event| !has_worked(event));
+        let (accepted, reason) = client.publish(&lazy);
+        assert!(!accepted, "{reason}");
+        assert!(reason.starts_with("pow: difficulty "), "{reason}");
+        assert!(reason.ends_with(" is less than 8"), "{reason}");
+        lazy.sig = [0; 64];
+        assert!(client.publish(&lazy).1.starts_with("pow: "));
+        lazy.id = [0; 32];
+        assert!(client.publish(&lazy).1.starts_with("invalid: "));
+
+        let worked = mine(kind, &has_worked);
+        client.publish_accepted(&worked);
+        assert_eq!(reader.recv()[2]["id"], hex_id(&worked));
+    }
+    reader.expect_silence();
 }
 
 #[test]

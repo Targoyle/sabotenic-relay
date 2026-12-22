@@ -1,12 +1,14 @@
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_relay::Relay;
-use sabotenic_relay::config::Config;
+use sabotenic_relay::config::{Config, ListenAddress};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tungstenite::client::IntoClientRequest;
@@ -33,8 +35,15 @@ impl TestRelay {
         }
     }
 
-    pub fn address(&self) -> SocketAddr {
+    pub fn listen_address(&self) -> &ListenAddress {
         self.relay.as_ref().unwrap().local_addr()
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        match self.listen_address() {
+            ListenAddress::Tcp(address) => *address,
+            other => panic!("ポートで待ち受けているはず: {other}"),
+        }
     }
 
     pub fn stop(&mut self) {
@@ -56,18 +65,7 @@ impl TestRelay {
     }
 
     pub fn try_connect_with(&self, headers: &[(&'static str, &str)]) -> Result<Client, u16> {
-        let mut request = format!("ws://{}/", self.address())
-            .into_client_request()
-            .unwrap();
-        for (name, value) in headers {
-            request.headers_mut().append(*name, value.parse().unwrap());
-        }
-        match tungstenite::client(request, self.dial()) {
-            Ok((socket, _)) => Ok(Client { socket }),
-            Err(HandshakeError::Failure(Error::Http(response))) => Err(response.status().as_u16()),
-            Err(HandshakeError::Failure(_)) => Err(0),
-            Err(HandshakeError::Interrupted(_)) => panic!("ハンドシェイクが時間内に終わらない"),
-        }
+        Client::shake_hands(self.dial(), headers)
     }
 
     pub fn connect(&self) -> Client {
@@ -76,19 +74,52 @@ impl TestRelay {
     }
 
     pub fn http(&self, request: &str) -> String {
-        let mut stream = self.dial();
-        stream.write_all(request.as_bytes()).unwrap();
-        let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
-        response
+        exchange(self.dial(), request)
     }
 }
 
-pub struct Client {
-    pub socket: WebSocket<TcpStream>,
+pub fn exchange(mut stream: impl Read + Write, request: &str) -> String {
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
 }
 
-impl Client {
+pub trait Dialed: Read + Write {
+    fn wait_at_most(&self, timeout: Duration);
+}
+
+impl Dialed for TcpStream {
+    fn wait_at_most(&self, timeout: Duration) {
+        self.set_read_timeout(Some(timeout)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Dialed for UnixStream {
+    fn wait_at_most(&self, timeout: Duration) {
+        self.set_read_timeout(Some(timeout)).unwrap();
+    }
+}
+
+pub struct Client<S = TcpStream> {
+    pub socket: WebSocket<S>,
+}
+
+impl<S: Dialed> Client<S> {
+    pub fn shake_hands(stream: S, headers: &[(&'static str, &str)]) -> Result<Self, u16> {
+        let mut request = "ws://relay.example/".into_client_request().unwrap();
+        for (name, value) in headers {
+            request.headers_mut().append(*name, value.parse().unwrap());
+        }
+        match tungstenite::client(request, stream) {
+            Ok((socket, _)) => Ok(Self { socket }),
+            Err(HandshakeError::Failure(Error::Http(response))) => Err(response.status().as_u16()),
+            Err(HandshakeError::Failure(_)) => Err(0),
+            Err(HandshakeError::Interrupted(_)) => panic!("ハンドシェイクが時間内に終わらない"),
+        }
+    }
+
     pub fn send_text(&mut self, text: impl Into<String>) {
         self.socket.send(Message::text(text.into())).unwrap();
     }
@@ -134,15 +165,12 @@ impl Client {
     }
 
     pub fn expect_silence(&mut self) {
-        self.socket.get_ref().set_read_timeout(Some(QUIET)).unwrap();
+        self.socket.get_ref().wait_at_most(QUIET);
         match self.socket.read() {
             Err(error) if is_read_timeout(&error) => {}
             other => panic!("何も届かないはず: {other:?}"),
         }
-        self.socket
-            .get_ref()
-            .set_read_timeout(Some(PATIENCE))
-            .unwrap();
+        self.socket.get_ref().wait_at_most(PATIENCE);
     }
 
     pub fn wait_for_close(&mut self) -> Option<u16> {
@@ -170,7 +198,7 @@ pub fn temporary_dir() -> TempDir {
 
 pub fn small_config(dir: &Path) -> Config {
     let mut config = Config::default();
-    config.server.listen = SocketAddr::from(([127, 0, 0, 1], 0));
+    config.server.listen = SocketAddr::from(([127, 0, 0, 1], 0)).into();
     config.server.workers = 3;
     config.storage.path = dir.join("db");
     config.storage.map_size_mib = 16;

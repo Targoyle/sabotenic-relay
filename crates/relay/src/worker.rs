@@ -17,6 +17,7 @@ use crate::config::{Config, Limits};
 use crate::flow::{ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex};
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
+use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::QueryJob;
 use crate::session::{Session, Submission};
@@ -213,7 +214,7 @@ impl Worker {
         self.subscription_memory().used() < self.shared.config.max_subscription_memory()
     }
 
-    pub fn register(self: &Rc<Self>) -> Registration {
+    pub fn register(self: &Rc<Self>, source_load: SourceLoad) -> Registration {
         let id = self.next_conn.get();
         self.next_conn.set(id + 1);
         let session = Session::new(
@@ -221,6 +222,7 @@ impl Worker {
             Arc::clone(&self.shared.limits),
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
+            source_load,
         );
         let conn = Rc::new(Conn {
             id,
@@ -485,6 +487,7 @@ impl Drop for Registration {
 mod tests {
     use std::cmp::Reverse;
     use std::future::poll_fn;
+    use std::net::IpAddr;
     use std::pin::pin;
     use std::task::Poll;
 
@@ -505,6 +508,7 @@ mod tests {
     use crate::flow::EventBody;
     use crate::policy;
     use crate::query::{Slice, SliceEnd};
+    use crate::stream::Stream;
     use crate::test_support::{TemporaryDir, temporary_dir};
 
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -529,6 +533,7 @@ mod tests {
         config.storage.path = dir.path().join("db");
         config.limits.send_buffer_bytes = 4 * config.limits.max_message_bytes;
         config.limits.send_buffer_grace_secs = 3600;
+        config.limits.max_connections_per_ip = 0;
         adjust(&mut config);
         let store = Store::open(&config.storage.path, &StoreOptions::new(8 << 20)).unwrap();
         let (inbox_sender, inbox) = mpsc::channel(INBOX_MESSAGES);
@@ -539,7 +544,7 @@ mod tests {
             message_limits: policy::message_limits(&config.limits),
             rules: HandshakeRules::new(&config).unwrap(),
             store,
-            admission: Admission::new(config.limits.max_connections, 0),
+            admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
@@ -669,7 +674,8 @@ mod tests {
             }
             let id = worker.next_conn.get();
             let permit = worker.shared.admission.enter().unwrap();
-            spawn_local(serve(Rc::clone(worker), accepted, from.ip(), permit));
+            let (accepted, from) = (Stream::Tcp(accepted), from.ip().into());
+            spawn_local(serve(Rc::clone(worker), accepted, from, permit));
             let request = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
             stream.write_all(request).await.unwrap();
             let mut head = Vec::new();
@@ -1037,6 +1043,103 @@ mod tests {
                 stage.finish_next_query().await;
                 assert_eq!(peer.next_text().await, json!(["EOSE", id]));
             }
+        });
+    }
+
+    #[test]
+    fn 接続元の枠は_ワーカーをまたいで合計し_どの終わり方でも全部戻る() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.limits.max_filter_values_per_connection = 10_000;
+                config.limits.max_filter_values_per_ip = 10_000;
+            });
+            let (writer, queries) = (stage.worker.writer.clone(), stage.worker.queries.clone());
+            let shared = Arc::clone(&stage.worker.shared);
+            let other_worker = Rc::new(Worker::new(1, shared, writer, queries));
+            stage.serve_inbox_in_background();
+            let mut watcher = stage.worker.shared.admission.enter().unwrap();
+            assert!(watcher.count_against(IpAddr::from([127, 0, 0, 1]).into()));
+            let load = watcher.source_load();
+
+            let mut idle = Peer::join_worker(&other_worker).await;
+            idle.send(&json!(["REQ", "s", {"kinds": [1, 2], "limit": 0}]))
+                .await;
+            assert_eq!(idle.next_text().await[0], "EOSE");
+            assert_eq!(load.used(), 2);
+
+            let mut peer = Peer::join(&stage).await;
+            peer.send(&json!(["REQ", "a", pairs(64, 64)])).await;
+            peer.send(&json!(["COUNT", "b", pairs(64, 64)])).await;
+            stage
+                .until("実行中の分を数える", |_| {
+                    load.used() == 2 + 2 * 4096
+                })
+                .await;
+            for kind in ["REQ", "COUNT"] {
+                idle.send(&json!([kind, "t", pairs(64, 64)])).await;
+                let closed = idle.next_text().await;
+                assert_eq!((&closed[0], &closed[1]), (&json!("CLOSED"), &json!("t")));
+                let reason = closed[2].as_str().unwrap();
+                assert!(reason.starts_with("error: ") && reason.contains("your address"));
+            }
+            assert_eq!(load.used(), 2 + 2 * 4096);
+
+            stage.finish_next_query().await;
+            assert_eq!(peer.next_text().await, json!(["EOSE", "a"]));
+            assert_eq!(load.used(), 2 + 128 + 4096);
+            stage.finish_next_query().await;
+            assert_eq!(peer.next_text().await[0], "COUNT");
+            assert_eq!(load.used(), 2 + 128);
+            peer.send(&json!(["REQ", "a", {"kinds": [1], "limit": 0}]))
+                .await;
+            assert_eq!(peer.next_text().await[0], "EOSE");
+            assert_eq!(load.used(), 2 + 1);
+            peer.send(&json!(["CLOSE", "a"])).await;
+            stage.until("閉じた分が戻る", |_| load.used() == 2).await;
+
+            for ending in ["切断", "close", "打ち切り"] {
+                let mut leaving = Peer::join(&stage).await;
+                let subscription = json!(["REQ", "a", {"kinds": [1, 2, 3], "limit": 0}]);
+                leaving.send(&subscription).await;
+                leaving.send(&json!(["REQ", "b", pairs(64, 64)])).await;
+                leaving.send(&json!(["COUNT", "c", pairs(64, 64)])).await;
+                stage
+                    .until("実行中の分を数える", |_| {
+                        load.used() == 2 + 3 + 2 * 4096
+                    })
+                    .await;
+                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
+                let id = leaving.id;
+                match ending {
+                    "切断" => drop(leaving),
+                    "close" => {
+                        let mut frame = Vec::new();
+                        client::encode_close(&mut frame, None, MASK);
+                        leaving.stream.write_all(&frame).await.unwrap();
+                    }
+                    _ => {
+                        let conn = stage.conn(id).unwrap();
+                        conn.session.borrow_mut().abandon(&stage.worker);
+                        assert_eq!(load.used(), 2);
+                        conn.wake();
+                    }
+                }
+                stage.until(ending, |_| load.used() == 2).await;
+                let late = Slice {
+                    job: job.unwrap(),
+                    frames: Bytes::new(),
+                    end: SliceEnd::Done,
+                };
+                stage.worker.shared.inboxes[0]
+                    .try_send(Inbox::Slice(Box::new(late)))
+                    .unwrap();
+                stage
+                    .until("接続が片付く", |stage| stage.conn(id).is_none())
+                    .await;
+                assert_eq!(load.used(), 2, "{ending}");
+            }
+            drop(idle);
+            stage.until("すべて戻る", |_| load.used() == 0).await;
         });
     }
 

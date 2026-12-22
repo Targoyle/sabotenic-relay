@@ -12,18 +12,23 @@ mod flow;
 mod handshake;
 mod info;
 mod listen;
+mod load;
 mod memory;
 #[cfg(target_os = "linux")]
 mod open_files;
 mod outbox;
 mod policy;
+mod proof_of_work;
 mod query;
 mod rate;
 mod relay;
 mod session;
 pub mod signal;
+mod stream;
 #[cfg(test)]
 mod test_support;
+#[cfg(unix)]
+mod unix_socket;
 mod worker;
 mod writer;
 

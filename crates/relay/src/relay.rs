@@ -1,19 +1,18 @@
 use std::io;
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use sabotenic_store::{Durability as StoreDurability, Store, StoreError, StoreOptions};
 use tokio::runtime::{Builder, Runtime};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 
 use crate::admission::Admission;
-use crate::config::{Config, ConfigError, Durability};
+use crate::config::{Config, ConfigError, Durability, ListenAddress};
 use crate::flow::{EventBudget, Inbox};
 use crate::handshake::HandshakeRules;
-use crate::listen::bind_for_workers;
+use crate::listen::Listening;
 use crate::memory::MemoryTotal;
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
@@ -31,7 +30,7 @@ pub enum StartError {
     Store(#[from] StoreError),
     #[error("{address} で待ち受けられない: {source}")]
     Listen {
-        address: SocketAddr,
+        address: ListenAddress,
         source: io::Error,
     },
     #[error("リレーの情報を組み立てられない: {0}")]
@@ -48,11 +47,10 @@ pub struct StopError {
 
 #[derive(Debug)]
 pub struct Relay {
-    local_addr: SocketAddr,
+    local_addr: ListenAddress,
     inboxes: Vec<mpsc::Sender<Inbox>>,
     threads: Vec<JoinHandle<()>>,
-    #[cfg(not(target_os = "linux"))]
-    stop_accepting: Option<tokio::sync::oneshot::Sender<()>>,
+    stop_accepting: Option<oneshot::Sender<()>>,
 }
 
 impl Relay {
@@ -62,13 +60,14 @@ impl Relay {
         crate::open_files::raise_limit(&config);
         let workers = config.worker_count();
         let store = Store::open(&config.storage.path, &store_options(&config))?;
-        let address = config.server.listen;
-        let listen_error = |source| StartError::Listen { address, source };
-        #[cfg(target_os = "linux")]
-        let (local_addr, sources) = bind_for_workers(address, workers).map_err(listen_error)?;
-        #[cfg(not(target_os = "linux"))]
-        let (local_addr, sources, acceptor) =
-            bind_for_workers(address, workers).map_err(listen_error)?;
+        let Listening {
+            address: local_addr,
+            sources,
+            acceptor,
+        } = Listening::bind(&config.server, workers).map_err(|source| StartError::Listen {
+            address: config.server.listen.clone(),
+            source,
+        })?;
 
         let (inboxes, receivers): (Vec<_>, Vec<_>) =
             (0..workers).map(|_| mpsc::channel(INBOX_MESSAGES)).unzip();
@@ -76,7 +75,6 @@ impl Relay {
             local_addr,
             inboxes: inboxes.clone(),
             threads: Vec::new(),
-            #[cfg(not(target_os = "linux"))]
             stop_accepting: None,
         };
         let (writer_sender, incoming) = std::sync::mpsc::channel();
@@ -86,10 +84,7 @@ impl Relay {
             message_limits: policy::message_limits(&config.limits),
             rules: HandshakeRules::new(&config)?,
             store: store.clone(),
-            admission: Admission::new(
-                config.limits.max_connections,
-                config.limits.max_connections_per_ip,
-            ),
+            admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
@@ -142,9 +137,8 @@ impl Relay {
             })?;
         }
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            let (stop, stopped) = tokio::sync::oneshot::channel();
+        if let Some(acceptor) = acceptor {
+            let (stop, stopped) = oneshot::channel();
             relay.stop_accepting = Some(stop);
             let runtime = new_runtime()?;
             let admission = Arc::clone(&shared.admission);
@@ -156,8 +150,8 @@ impl Relay {
         Ok(relay)
     }
 
-    pub fn local_addr(&self) -> SocketAddr {
-        self.local_addr
+    pub fn local_addr(&self) -> &ListenAddress {
+        &self.local_addr
     }
 
     pub fn stop(mut self) -> Result<(), StopError> {
@@ -176,7 +170,6 @@ impl Relay {
     }
 
     fn stop_and_join(&mut self) -> Vec<String> {
-        #[cfg(not(target_os = "linux"))]
         if let Some(stop) = self.stop_accepting.take() {
             let _ = stop.send(());
         }

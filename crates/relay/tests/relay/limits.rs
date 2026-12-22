@@ -80,6 +80,53 @@ fn 購読の数とフィルターの値の総数に上限がある() {
     client.query("d", values(5));
 }
 
+#[test]
+fn フィルターの値の総数は_接続元ごとにも上限があり_接続が切れれば必ず戻る() {
+    let relay = TestRelay::start(|config| {
+        config.server.client_ip_header = "x-real-ip".to_owned();
+        config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
+        config.limits.max_filter_values = 10;
+        config.limits.max_filter_values_per_request = 10;
+        config.limits.max_filter_values_per_connection = 10;
+        config.limits.max_filter_values_per_ip = 25;
+    });
+    let connect = |address: &str| {
+        relay
+            .try_connect_with(&[("X-Real-IP", address)])
+            .unwrap_or_else(|status| panic!("つながらない（{status}）"))
+    };
+    let values = |count: u16| json!({"kinds": (0..count).collect::<Vec<_>>(), "limit": 0});
+    let mut staying = connect("192.0.2.1");
+    staying.query("a", values(5));
+    for round in 0..10 {
+        let mut leaving: Vec<_> = (0..2).map(|_| connect("192.0.2.1")).collect();
+        for client in &mut leaving {
+            wait_until("前の回の分が戻る", || {
+                client.send(json!(["REQ", "s", values(10)]));
+                client.recv()[0] == "EOSE"
+            });
+        }
+        for message in [
+            json!(["REQ", "b", values(1)]),
+            json!(["COUNT", "b", values(1)]),
+        ] {
+            staying.send(message);
+            let closed = staying.recv();
+            assert_eq!((&closed[0], &closed[1]), (&json!("CLOSED"), &json!("b")));
+            let reason = closed[2].as_str().unwrap();
+            assert!(
+                reason.starts_with("error: ") && reason.contains("at most 25"),
+                "{round}: {reason}"
+            );
+        }
+        connect("192.0.2.2").query("s", values(10));
+        let mut fewer = leaving.pop().unwrap();
+        fewer.query("s", values(9));
+        staying.query("b", values(1));
+        staying.send(json!(["CLOSE", "b"]));
+    }
+}
+
 fn author_kind_pairs(authors: usize, kinds: u16) -> Value {
     let authors: Vec<String> = (0..authors).map(|i| format!("{i:064x}")).collect();
     json!({"authors": authors, "kinds": (0..kinds).collect::<Vec<_>>()})
