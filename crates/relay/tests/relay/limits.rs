@@ -8,7 +8,9 @@ use tungstenite::Message;
 use tungstenite::protocol::frame::coding::{Data, OpCode};
 use tungstenite::protocol::frame::{Frame, FrameHeader};
 
-use crate::common::{TestRelay, event_message, hex_id, note, now, wait_until};
+use crate::common::{
+    Client, PATIENCE, TestRelay, event_message, hex_id, is_read_timeout, note, now, wait_until,
+};
 
 const POLICY_VIOLATION: u16 = 1008;
 
@@ -147,15 +149,41 @@ fn 容量が足りなくなったら保存を断り_削除の依頼は受け_消
 }
 
 #[test]
-fn 全体と接続元ごとの接続の数に上限があり_閉じれば空く() {
+fn 全体の接続の数に上限があり_超えたら_503_で断り_閉じれば空く() {
     let relay = TestRelay::start(|config| {
-        config.limits.max_connections = 3;
+        config.limits.max_connections = 2;
+        config.limits.max_connections_per_ip = 0;
+    });
+    let first = relay.connect();
+    let _second = relay.connect();
+    assert_refused_until_closed(&relay, first, 503);
+}
+
+#[test]
+fn 接続元ごとの接続の数に上限があり_超えたら_429_で断り_閉じれば空く() {
+    let relay = TestRelay::start(|config| {
+        config.limits.max_connections = 100;
         config.limits.max_connections_per_ip = 2;
     });
     let first = relay.connect();
     let _second = relay.connect();
-    assert!(relay.try_connect_with(&[]).is_err());
-    drop(first);
+    assert_refused_until_closed(&relay, first, 429);
+}
+
+fn assert_refused_until_closed(relay: &TestRelay, open: Client, status: u16) {
+    for _ in 0..10 {
+        assert_eq!(relay.try_connect_with(&[]).err(), Some(status));
+    }
+    let response = relay.http("GET / HTTP/1.1\r\nHost: relay.example\r\n\r\n");
+    assert!(
+        response.starts_with(&format!("HTTP/1.1 {status} ")),
+        "{response}"
+    );
+    for name in ["Origin", "Headers", "Methods"] {
+        let header = format!("\r\nAccess-Control-Allow-{name}: ");
+        assert!(response.contains(&header), "{response}");
+    }
+    drop(open);
     wait_until("閉じた接続の枠が空く", || {
         relay.try_connect_with(&[]).is_ok()
     });
@@ -233,18 +261,23 @@ fn 完成しないメッセージを送り続ける接続を時間で切る() {
         };
         Message::Frame(Frame::from_payload(header, "x".into()))
     };
-    client.socket.send(fragment(Data::Text)).unwrap();
+    let between_fragments = Some(Duration::from_millis(100));
+    let stream = client.socket.get_ref();
+    stream.set_read_timeout(between_fragments).unwrap();
     let started = Instant::now();
-    while started.elapsed() < Duration::from_secs(3) {
-        if client.socket.send(fragment(Data::Continue)).is_err() {
-            break;
+    client.socket.send(fragment(Data::Text)).unwrap();
+    let code = loop {
+        assert!(started.elapsed() < PATIENCE, "時間内に閉じない");
+        match client.socket.read() {
+            Ok(Message::Close(frame)) => break frame.map(|frame| u16::from(frame.code)),
+            Err(error) if is_read_timeout(&error) => {
+                client.socket.send(fragment(Data::Continue)).unwrap();
+            }
+            other => panic!("close のはず: {other:?}"),
         }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert!(matches!(
-        client.wait_for_close(),
-        Some(POLICY_VIOLATION) | None
-    ));
+    };
+    assert_eq!(code, Some(POLICY_VIOLATION));
+    assert!(started.elapsed() >= Duration::from_secs(1));
     relay.connect().publish_accepted(&note(1, now(), "x"));
 }
 

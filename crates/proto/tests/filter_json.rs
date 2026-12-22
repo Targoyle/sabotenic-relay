@@ -148,7 +148,7 @@ fn 項目の型と範囲() {
         assert!(parse(&format!("{{\"{key}\":18446744073709551615}}")).is_ok());
     }
     for value in ["\"x\"", "[1]", "[null]", "[[\"x\"]]", "null"] {
-        for name in [b'e', b't'] {
+        for name in *b"et" {
             ng(
                 format!("{{\"#{}\":{value}}}", char::from(name)),
                 FilterField::Tag(name),

@@ -11,6 +11,8 @@ mod flow;
 mod handshake;
 mod info;
 mod listen;
+#[cfg(target_os = "linux")]
+mod open_files;
 mod outbox;
 mod policy;
 mod query;

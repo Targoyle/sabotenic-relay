@@ -11,6 +11,7 @@ pub struct EventLimits {
     pub max_bytes: usize,
     pub max_tags: usize,
     pub max_tag_elements: usize,
+    pub max_total_tag_elements: usize,
 }
 
 impl Default for EventLimits {
@@ -19,6 +20,7 @@ impl Default for EventLimits {
             max_bytes: 128 * 1024,
             max_tags: 2_000,
             max_tag_elements: 256,
+            max_total_tag_elements: 16_000,
         }
     }
 }
@@ -74,6 +76,8 @@ pub enum EventError {
     TooManyTags { max: usize },
     #[error("event has a tag with more than {max} elements")]
     TooManyTagElements { max: usize },
+    #[error("event has more than {max} tag elements in total")]
+    TooManyTotalTagElements { max: usize },
 }
 
 impl Event {
@@ -280,13 +284,16 @@ impl<'de> Visitor<'de> for TagsSeed<'_> {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let max = self.limits.max_tags;
         let mut tags = Vec::new();
+        let mut elements_before = 0;
         while let Some(tag) = seq.next_element_seed(TagSeed {
             limits: self.limits,
             state: self.state,
+            elements_before,
         })? {
             if tags.len() >= max {
                 return Err(self.state.error.fail(EventError::TooManyTags { max }));
             }
+            elements_before += tag.len();
             tags.push(tag);
         }
         Ok(tags)
@@ -296,6 +303,7 @@ impl<'de> Visitor<'de> for TagsSeed<'_> {
 struct TagSeed<'a> {
     limits: &'a EventLimits,
     state: &'a State,
+    elements_before: usize,
 }
 
 impl<'de> DeserializeSeed<'de> for TagSeed<'_> {
@@ -315,6 +323,7 @@ impl<'de> Visitor<'de> for TagSeed<'_> {
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
         let max = self.limits.max_tag_elements;
+        let max_total = self.limits.max_total_tag_elements;
         let mut tag = Vec::new();
         while let Some(element) = seq.next_element::<String>()? {
             if tag.len() >= max {
@@ -322,6 +331,12 @@ impl<'de> Visitor<'de> for TagSeed<'_> {
                     .state
                     .error
                     .fail(EventError::TooManyTagElements { max }));
+            }
+            if self.elements_before + tag.len() >= max_total {
+                return Err(self
+                    .state
+                    .error
+                    .fail(EventError::TooManyTotalTagElements { max: max_total }));
             }
             tag.push(element);
         }

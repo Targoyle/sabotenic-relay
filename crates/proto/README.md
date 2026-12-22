@@ -164,10 +164,16 @@ NIP-01 が範囲を決めていない kind は、`Regular` として扱う。
 | `EventLimits::max_bytes` | イベントの JSON のバイト数 | 128 KiB |
 | `EventLimits::max_tags` | タグの数 | 2,000 |
 | `EventLimits::max_tag_elements` | タグ 1 つの要素の数（名前を含む） | 256 |
+| `EventLimits::max_total_tag_elements` | イベント 1 つの、タグの要素の総数（名前を含む） | 16,000 |
 | `FilterLimits::max_values` | 配列 1 つの要素の数 | 2,000 |
 
 - 大きさは、UTF-8 の確認より先に見る。
 - メッセージの中のイベントの大きさには、前後の空白を数えない。
+- タグの要素は、1 つごとに `String` を持つ。
+  64 ビットの環境では、文字の分のほかに 24 バイトと、確保の管理の分がかかる。
+  `max_tags` と `max_tag_elements` だけでは、短い要素を約 4 万個入れた 128 KiB のイベントが通り、見積もりで受け取ったバイト数の 10 倍ほどのメモリになるので、総数も制限する。
+  既定の 16,000 は、`max_tags` の既定の 2,000 個のタグに、要素が 8 つずつ入る数である。
+  `max_tags` を増やすときは、`max_total_tag_elements` も見直す。
 - `max_values` は `ids`、`authors`、`kinds`、`#e` などの配列のそれぞれに、重複を除く前の数で当てはめる。
 - `max_total_values` も、重複を除く前の数で当てはめる。
   `value_count` が返すのは、重複を除いたあとの数である。

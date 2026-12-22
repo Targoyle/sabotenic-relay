@@ -57,6 +57,8 @@ pub struct Relay {
 impl Relay {
     pub fn start(config: Config) -> Result<Self, StartError> {
         config.validate()?;
+        #[cfg(target_os = "linux")]
+        crate::open_files::raise_limit(&config);
         let workers = config.worker_count();
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let address = config.server.listen;

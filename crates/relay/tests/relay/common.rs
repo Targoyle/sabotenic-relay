@@ -136,8 +136,7 @@ impl Client {
     pub fn expect_silence(&mut self) {
         self.socket.get_ref().set_read_timeout(Some(QUIET)).unwrap();
         match self.socket.read() {
-            Err(Error::Io(error))
-                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(error) if is_read_timeout(&error) => {}
             other => panic!("何も届かないはず: {other:?}"),
         }
         self.socket
@@ -151,10 +150,18 @@ impl Client {
             match self.socket.read() {
                 Ok(Message::Close(frame)) => return frame.map(|frame| frame.code.into()),
                 Ok(_) => {}
+                Err(error) if is_read_timeout(&error) => panic!("時間内に閉じない"),
                 Err(_) => return None,
             }
         }
     }
+}
+
+pub fn is_read_timeout(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Io(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+    )
 }
 
 pub fn temporary_dir() -> TempDir {

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -6,10 +7,12 @@ use sabotenic_relay::{Relay, StartError};
 use serde_json::{Value, json};
 use tungstenite::Message;
 
-use crate::common::{TestRelay, event_message, hex_id, note, now, small_config, temporary_dir};
+use crate::common::{
+    Client, TestRelay, event_message, note, now, small_config, temporary_dir, wait_until,
+};
 
 #[test]
-fn 終了の合図のあと_受け取った分を書き終えて_ok_を返してから閉じる() {
+fn 終了の合図のあと_受け取った分を書き終えて_ok_を返してから閉じ_保存した分と一致する() {
     let mut relay = TestRelay::start(|_| {});
     let mut clients: Vec<_> = (0..4).map(|_| relay.connect()).collect();
     let events: Vec<Vec<_>> = (0..4)
@@ -20,19 +23,20 @@ fn 終了の合図のあと_受け取った分を書き終えて_ok_を返して
             client.send_text(event_message(event));
         }
     }
+    let mut acknowledged = BTreeSet::new();
+    for client in &mut clients {
+        acknowledged.insert(accepted_id(&client.recv()));
+    }
     let stopping = std::thread::spawn(move || {
         let started = Instant::now();
         relay.stop();
         (relay, started.elapsed())
     });
-    let mut acknowledged = Vec::new();
     for client in &mut clients {
         let code = loop {
             match client.socket.read() {
                 Ok(Message::Text(text)) => {
-                    let ok: Value = serde_json::from_str(&text).unwrap();
-                    assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(true)));
-                    acknowledged.push(ok[1].as_str().unwrap().to_owned());
+                    acknowledged.insert(accepted_id(&serde_json::from_str(&text).unwrap()));
                 }
                 Ok(Message::Close(frame)) => break frame.map(|frame| u16::from(frame.code)),
                 Ok(_) => {}
@@ -45,12 +49,19 @@ fn 終了の合図のあと_受け取った分を書き終えて_ok_を返して
     let (mut relay, elapsed) = stopping.join().unwrap();
     assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
     relay.restart();
-    let mut client = relay.connect();
-    client.send(json!(["COUNT", "c", {"ids": acknowledged}]));
-    assert_eq!(
-        client.recv(),
-        json!(["COUNT", "c", {"count": acknowledged.len()}])
-    );
+    let stored: BTreeSet<String> = relay
+        .connect()
+        .query("s", json!({"kinds": [1]}))
+        .iter()
+        .map(|event| event["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(acknowledged.len() >= 4, "{}", acknowledged.len());
+    assert_eq!(stored, acknowledged);
+}
+
+fn accepted_id(ok: &Value) -> String {
+    assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(true)), "{ok}");
+    ok[1].as_str().unwrap().to_owned()
 }
 
 #[test]
@@ -119,18 +130,150 @@ fn 一バイトずつ届くハンドシェイクと_続けて届いたフレー�
 }
 
 #[test]
-fn 一本の接続で開いた購読は_切れたあとに残らない() {
-    let relay = TestRelay::start(|_| {});
-    for _ in 0..50 {
-        let mut client = relay.connect();
-        client.query("s", json!({"kinds": [1]}));
+fn 一本の接続で開いた購読は_切れたあとに索引に残らない() {
+    let relay = TestRelay::start(|config| {
+        config.server.workers = 1;
+        config.limits.max_subscription_index_mib = 1;
+        config.limits.max_filter_values_per_connection = 100_000;
+    });
+    let mut leaving = relay.connect();
+    let fit = (0..20)
+        .take_while(|sub| opens_large_subscription(&mut leaving, *sub))
+        .count();
+    assert!((1..20).contains(&fit), "{fit}");
+
+    let mut staying = relay.connect();
+    assert!(!opens_large_subscription(&mut staying, 0));
+    drop(leaving);
+    wait_until("切れた接続の購読が索引から消える", || {
+        opens_large_subscription(&mut staying, 0)
+    });
+    for sub in 1..fit {
+        assert!(opens_large_subscription(&mut staying, sub), "{sub}/{fit}");
     }
-    let event = note(1, now(), "x");
-    let mut client = relay.connect();
-    client.query("s", json!({"kinds": [1]}));
-    client.send_text(event_message(&event));
-    let kinds = [client.recv(), client.recv()].map(|message| message[0].clone());
-    assert!(kinds.contains(&json!("OK")) && kinds.contains(&json!("EVENT")));
-    let stored = client.query("t", json!({"ids": [hex_id(&event)]}));
-    assert_eq!(stored.len(), 1);
+}
+
+fn opens_large_subscription(client: &mut Client, sub: usize) -> bool {
+    let authors: Vec<String> = (0..1500)
+        .map(|i| format!("{:064x}", sub * 10_000 + i))
+        .collect();
+    client.send(json!(["REQ", sub.to_string(), {"authors": authors, "limit": 0}]));
+    let reply = client.recv();
+    let is_open = reply[0] == "EOSE";
+    assert!(is_open || reply[0] == "CLOSED", "{reply}");
+    is_open
+}
+
+#[cfg(target_os = "linux")]
+mod open_files {
+    use std::io::{BufRead, BufReader, Lines};
+    use std::process::{Child, ChildStderr, Command, Stdio};
+
+    use tempfile::TempDir;
+    use tungstenite::Error;
+
+    use crate::common::temporary_dir;
+
+    const MAX_CONNECTIONS: usize = 60;
+    const TOO_FEW_FOR_ALL_CONNECTIONS: u64 = 40;
+    const SETTINGS: &str = r#"
+[server]
+listen = "127.0.0.1:0"
+workers = 3
+[storage]
+path = "db"
+map_size_mib = 16
+write_budget = 128
+[limits]
+max_connections = 60
+max_connections_per_ip = 0
+"#;
+
+    struct LimitedRelay {
+        process: Child,
+        address: String,
+        warnings: Vec<String>,
+        _log: Lines<BufReader<ChildStderr>>,
+        _dir: TempDir,
+    }
+
+    impl LimitedRelay {
+        fn start(soft: u64, hard: u64) -> Self {
+            let dir = temporary_dir();
+            std::fs::write(dir.path().join("relay.toml"), SETTINGS).unwrap();
+            let mut process = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"ulimit -S -n "$0" && ulimit -H -n "$1" && shift && exec "$@""#,
+                ])
+                .args([soft.to_string(), hard.to_string()])
+                .args([
+                    env!("CARGO_BIN_EXE_sabotenic-relay"),
+                    "--config",
+                    "relay.toml",
+                ])
+                .current_dir(dir.path())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut log = BufReader::new(process.stderr.take().unwrap()).lines();
+            let mut warnings = Vec::new();
+            let address = loop {
+                let line = log.next().expect("待ち受けを始めるはず").unwrap();
+                match field(&line, "address=") {
+                    Some(address) => break address.to_owned(),
+                    None => warnings.push(line),
+                }
+            };
+            Self {
+                process,
+                address,
+                warnings,
+                _log: log,
+                _dir: dir,
+            }
+        }
+
+        fn connect(&self) -> Result<impl Sized, u16> {
+            match tungstenite::connect(format!("ws://{}/", self.address)) {
+                Ok((socket, _)) => Ok(socket),
+                Err(Error::Http(response)) => Err(response.status().as_u16()),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    impl Drop for LimitedRelay {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+    }
+
+    #[test]
+    fn ファイル記述子が足りなければ必要な数を警告し_足りていれば接続の上限まで受けて_503_で断る() {
+        let short = LimitedRelay::start(TOO_FEW_FOR_ALL_CONNECTIONS, 64);
+        let [warning] = short.warnings.as_slice() else {
+            panic!("警告は 1 件のはず: {:#?}", short.warnings);
+        };
+        assert_eq!(field(warning, "limit="), Some("64"));
+        let needed = field(warning, "needed=").unwrap();
+        let needed = needed.parse().unwrap();
+
+        let enough = LimitedRelay::start(TOO_FEW_FOR_ALL_CONNECTIONS, needed);
+        assert!(enough.warnings.is_empty(), "{:#?}", enough.warnings);
+        let clients: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| enough.connect().unwrap())
+            .collect();
+        assert_eq!(enough.connect().err(), Some(503));
+        drop(clients);
+
+        let one_short = LimitedRelay::start(TOO_FEW_FOR_ALL_CONNECTIONS, needed - 1);
+        assert_eq!(one_short.warnings.len(), 1);
+    }
 }
