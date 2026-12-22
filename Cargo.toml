@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 sabotenic-proto = { path = "crates/proto" }
 sabotenic-store = { path = "crates/store" }
+sabotenic-subs = { path = "crates/subs" }
 sabotenic-ws = { path = "crates/ws" }
 
 # 暗号

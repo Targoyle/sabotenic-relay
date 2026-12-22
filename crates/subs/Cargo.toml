@@ -1,0 +1,13 @@
+[package]
+name = "sabotenic-subs"
+description = "購読の索引。届いたイベントに一致する購読を引く。入出力を持たない"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sabotenic-proto.workspace = true

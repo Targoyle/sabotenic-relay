@@ -23,5 +23,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sabotenic-subs"
+version = "0.1.0"
+dependencies = [
+ "sabotenic-proto",
+]
+
+[[package]]
 name = "sabotenic-ws"
 version = "0.1.0"
