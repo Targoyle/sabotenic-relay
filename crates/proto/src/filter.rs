@@ -1,3 +1,9 @@
+mod parse;
+
+pub use parse::{FilterError, FilterField, FilterLimits, ParsedFilter};
+
+pub(crate) use parse::{FilterSeed, FilterState};
+
 use crate::event::{EventView, Id, Pubkey};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

@@ -1,3 +1,12 @@
+mod parse;
+mod verify;
+mod write;
+
+pub use parse::{EventError, EventField, EventLimits};
+pub use verify::{VerifyError, verify_schnorr};
+
+pub(crate) use parse::salvage_id;
+
 pub type Id = [u8; 32];
 pub type Pubkey = [u8; 32];
 pub type Sig = [u8; 64];

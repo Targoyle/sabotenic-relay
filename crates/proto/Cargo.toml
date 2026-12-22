@@ -9,4 +9,27 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[lib]
+# criterion の引数を、lib のテストハーネスに渡さないため。
+bench = false
+
+[features]
+# 秘密鍵から署名つきのイベントを作る補助。テストと計測が使う。リレー本体では有効にしない。
+signing = []
+
 [dependencies]
+secp256k1.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+# 自分自身を dev-dependencies に入れて、テストと計測でだけ `signing` を有効にする。
+sabotenic-proto = { path = ".", features = ["signing"] }
+
+[[bench]]
+name = "proto"
+harness = false
