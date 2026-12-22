@@ -200,13 +200,13 @@ impl Worker {
     pub fn subscribe(&self, key: SubKey, filters: &[Filter]) {
         let mut subs = self.subs.borrow_mut();
         subs.insert(key, filters);
-        self.subs_memory.borrow_mut().set(subs.memory_usage());
+        self.subs_memory.borrow_mut().set(subs.memory_in_use());
     }
 
     pub fn unsubscribe(&self, key: SubKey) {
         let mut subs = self.subs.borrow_mut();
         subs.remove(&key);
-        self.subs_memory.borrow_mut().set(subs.memory_usage());
+        self.subs_memory.borrow_mut().set(subs.memory_in_use());
     }
 
     pub fn has_room_for_subscriptions(&self) -> bool {
@@ -1092,6 +1092,49 @@ mod tests {
                 .await;
             other.send(&subscription(0)).await;
             assert_eq!(other.next_text().await[0], "EOSE");
+        });
+    }
+
+    #[test]
+    fn 購読が外れたら_索引の置き場が縮む前でも_空いた分だけ新しい購読を受ける() {
+        run(async {
+            let stage = stage(|config| {
+                config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_filter_values_per_connection = 100_000;
+                config.limits.max_subscriptions = 1000;
+                config.limits.req_rate_per_sec = 0;
+                config.limits.req_burst = 0;
+            });
+            let limit = stage.worker.shared.config.max_subscription_memory();
+            let mut peer = Peer::join(&stage).await;
+            let subscription = |id: usize| {
+                let authors: Vec<String> = (0..500)
+                    .map(|i| format!("{:064x}", id * 1000 + i))
+                    .collect();
+                json!(["REQ", id.to_string(), {"authors": authors, "limit": 0}])
+            };
+
+            let mut opened = 0;
+            loop {
+                peer.send(&subscription(opened)).await;
+                let reply = peer.next_text().await;
+                if reply[0] == "CLOSED" {
+                    break;
+                }
+                assert_eq!(reply[0], "EOSE");
+                opened += 1;
+            }
+            assert!(opened > 4, "{opened}");
+            for id in 0..2 {
+                peer.send(&json!(["CLOSE", id.to_string()])).await;
+            }
+            for id in opened + 1..opened + 3 {
+                peer.send(&subscription(id)).await;
+                assert_eq!(peer.next_text().await[0], "EOSE");
+                assert!(stage.worker.subs.borrow().memory_usage() >= limit);
+            }
+            peer.send(&subscription(opened + 3)).await;
+            assert_eq!(peer.next_text().await[0], "CLOSED");
         });
     }
 

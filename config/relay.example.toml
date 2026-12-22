@@ -97,6 +97,8 @@ max_filter_values_per_request = 5000
 max_filter_values_per_connection = 20000
 # 購読の索引と、終わっていない問い合わせ（REQ と COUNT）が使うメモリの上限（MiB）。
 # すべてのワーカーの合計で数え、超えている間は、新しい REQ と COUNT を断る。
+# 索引は、今ある購読が使っている量で数える。確保している量は、空き場所の分だけこれより多い。
+# ふだんは 2 倍まで、多くの購読が出ていった直後は 3 倍ほどまでになる（crates/relay/README.md の「メモリの見積もり」）。
 max_subscription_memory_mib = 256
 # フィルターの limit の上限と、limit が無いときの値。
 max_limit = 500
