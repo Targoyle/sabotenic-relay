@@ -5,8 +5,9 @@ import os
 import sys
 from pathlib import Path
 
-from ..nostr.net import is_loopback_url
-from .run import FILTER_TYPES, Config, SetupError, run
+from ..nostr.net import UNIX_SOCKET_UNSUPPORTED, is_loopback_url, unix_sockets_supported
+from .run import run
+from .worker import FILTER_TYPES, Config, SetupError
 
 
 def _positive(text: str) -> int:
@@ -50,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     add("--drain-timeout", type=_not_negative, default=defaults.drain_timeout)
     add("--sign-processes", type=int, default=0, help="署名のプロセス数。0 は CPU の数")
     add("--compression", action="store_true", help="permessage-deflate を申し出る")
+    add("--processes", type=_positive, default=defaults.processes, help="負荷を分けるプロセスの数")
+    add("--unix-socket", help="Unix ドメインソケットのパス。--url はホスト名とパスに使う")
     add("--output", type=Path, help="結果の JSON を書くファイル。省くと標準出力")
     add("--allow-remote", action="store_true", help="ループバックでない相手への送信を許す")
     return parser
@@ -61,7 +64,10 @@ def main() -> int:
     output, allow_remote = args.pop("output"), args.pop("allow_remote")
     if not args["url"]:
         parser.error("--url か RELAY_URL で相手を指定する")
-    if not is_loopback_url(args["url"]) and not allow_remote:
+    if args["unix_socket"] is not None:
+        if not unix_sockets_supported():
+            parser.error(f"{UNIX_SOCKET_UNSUPPORTED}。--unix-socket を外して TCP でつなぐ")
+    elif not is_loopback_url(args["url"]) and not allow_remote:
         parser.error("相手がループバックではない。負荷をかけてよいリレーなら --allow-remote")
     try:
         report = asyncio.run(run(Config(**args)))

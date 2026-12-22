@@ -4,9 +4,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Self
 
-from websockets.asyncio.client import ClientConnection, connect
+from websockets.asyncio.client import ClientConnection, connect, unix_connect
 
 from .event import to_json
+from .net import UNIX_SOCKET_UNSUPPORTED, unix_sockets_supported
 
 Message = list[Any]
 Predicate = Callable[[Message], bool]
@@ -34,6 +35,14 @@ def is_for(message: Message, subscription_id: str, *types: str) -> bool:
     return len(message) >= 2 and message[0] in types and message[1] == subscription_id
 
 
+def open_websocket(url: str, unix_socket: str | None = None, **options: Any) -> connect:
+    if unix_socket is None:
+        return connect(url, **options)
+    if not unix_sockets_supported():
+        raise OSError(UNIX_SOCKET_UNSUPPORTED)
+    return unix_connect(unix_socket, url, **options)
+
+
 class RelayClient:
     def __init__(self, websocket: ClientConnection, timeout: float):
         self._websocket = websocket
@@ -48,9 +57,11 @@ class RelayClient:
         timeout: float = 5.0,
         compression: str | None = "deflate",
         max_size: int = 16 * 1024 * 1024,
+        unix_socket: str | None = None,
     ) -> "RelayClient":
-        websocket = await connect(
+        websocket = await open_websocket(
             url,
+            unix_socket,
             compression=compression,
             max_size=max_size,
             open_timeout=timeout,
