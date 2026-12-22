@@ -85,7 +85,6 @@ fn values_in(filter: &Filter) -> usize {
 impl Compiled {
     pub(crate) fn new(terms: &mut Terms, id: u32, sub: u32, filter: &Filter) -> Self {
         let mut kinds = Kinds::new(filter.kinds.as_deref());
-        let mut summary = kinds.summary();
         let mut authors = filter.authors.as_deref();
         let mut posted_tag = None;
 
@@ -100,36 +99,20 @@ impl Compiled {
             terms.intern_all(tag.values.iter().map(|value| Key::Tag(tag.name, value)))
         } else if let Some(values) = &filter.kinds {
             kinds = Kinds::Any;
-            summary = !0;
             terms.intern_all(values.iter().map(|&kind| Key::Kind(kind)))
         } else {
             terms.intern_all(std::iter::once(Key::Any))
         };
 
-        let mut place = |(term, slot): (u32, u32)| Place {
-            term,
-            pos: terms.post(
-                term,
-                Posting {
-                    kinds: summary,
-                    owner: Owner { filter: id, slot },
-                },
-            ),
-        };
-        let places = match *posted {
-            [term] => Places::One(place((term, 0))),
-            _ => Places::Many(posted.iter().copied().zip(0..).map(place).collect()),
-        };
-
-        let mut hold_all = |keys: &mut dyn Iterator<Item = Key>| {
+        let places = post_all(terms, &posted, id, kinds.summary());
+        let mut hold = |keys: &mut dyn Iterator<Item = Key>| {
             let ids = terms.intern_all(keys);
-            ids.iter().for_each(|&id| terms.hold(id));
-            ids
+            hold_all(terms, ids)
         };
-        let authors = authors.map(|authors| hold_all(&mut authors.iter().map(Key::Author)));
+        let authors = authors.map(|authors| hold(&mut authors.iter().map(Key::Author)));
         let tags: Box<[_]> = (filter.tags.iter().enumerate())
             .filter(|(index, _)| Some(*index) != posted_tag)
-            .map(|(_, tag)| hold_all(&mut tag.values.iter().map(|value| Key::Tag(tag.name, value))))
+            .map(|(_, tag)| hold(&mut tag.values.iter().map(|value| Key::Tag(tag.name, value))))
             .collect();
         let rest =
             (authors.is_some() || !tags.is_empty()).then(|| Box::new(Rest { authors, tags }));
@@ -138,6 +121,30 @@ impl Compiled {
             since: filter.since.unwrap_or(0),
             until: filter.until.unwrap_or(u64::MAX),
             kinds_to_check: kinds,
+            places,
+            rest,
+            sub,
+            next_in_sub: NIL,
+        }
+    }
+
+    pub(crate) fn copy_to(&self, to: &mut Terms, from: &Terms, id: u32, sub: u32) -> Self {
+        let posted = to.adopt_all(from, self.places.as_slice().iter().map(|place| place.term));
+        let places = post_all(to, &posted, id, self.kinds_to_check.summary());
+        let mut hold = |ids: &[u32]| {
+            let ids = to.adopt_all(from, ids.iter().copied());
+            hold_all(to, ids)
+        };
+        let rest = self.rest.as_ref().map(|rest| {
+            Box::new(Rest {
+                authors: rest.authors.as_deref().map(&mut hold),
+                tags: rest.tags.iter().map(|ids| hold(ids)).collect(),
+            })
+        });
+        Self {
+            since: self.since,
+            until: self.until,
+            kinds_to_check: self.kinds_to_check.clone(),
             places,
             rest,
             sub,
@@ -180,6 +187,28 @@ impl Compiled {
         let rest = self.rest.as_ref().map_or(0, |rest| rest.heap_bytes());
         self.kinds_to_check.heap_bytes() + places + rest
     }
+}
+
+fn post_all(terms: &mut Terms, posted: &[u32], filter: u32, kinds: u32) -> Places {
+    let mut place = |(term, slot): (u32, u32)| Place {
+        term,
+        pos: terms.post(
+            term,
+            Posting {
+                kinds,
+                owner: Owner { filter, slot },
+            },
+        ),
+    };
+    match *posted {
+        [term] => Places::One(place((term, 0))),
+        _ => Places::Many(posted.iter().copied().zip(0..).map(place).collect()),
+    }
+}
+
+fn hold_all(terms: &mut Terms, ids: Box<[u32]>) -> Box<[u32]> {
+    ids.iter().for_each(|&id| terms.hold(id));
+    ids
 }
 
 impl Rest {

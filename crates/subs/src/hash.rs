@@ -1,6 +1,6 @@
 use std::hash::{BuildHasher, DefaultHasher, Hash, RandomState};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct SecretSeeded {
     state: RandomState,
     #[cfg(test)]
