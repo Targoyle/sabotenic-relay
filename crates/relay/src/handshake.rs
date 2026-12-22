@@ -1,8 +1,6 @@
 use std::net::IpAddr;
 
-use sabotenic_ws::{
-    Request, RequestError, ResponseError, parse_request, write_response, write_response_head,
-};
+use sabotenic_ws::{Request, ResponseError, parse_request, write_response, write_response_head};
 
 use crate::client_address::ClientAddressPolicy;
 use crate::config::Config;
@@ -17,10 +15,22 @@ const CORS: [(&str, &str); 3] = [
     ("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS"),
 ];
 
-pub const REFUSAL_WHEN_FULL: &[u8] =
-    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-pub const REFUSAL_FOR_SOURCE: &[u8] =
-    b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+macro_rules! refusal_before_reading {
+    ($status:literal) => {
+        concat!(
+            "HTTP/1.1 ",
+            $status,
+            "\r\nAccess-Control-Allow-Origin: *",
+            "\r\nAccess-Control-Allow-Headers: *",
+            "\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS",
+            "\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        )
+        .as_bytes()
+    };
+}
+
+pub const REFUSAL_WHEN_FULL: &[u8] = refusal_before_reading!("503 Service Unavailable");
+pub const REFUSAL_FOR_SOURCE: &[u8] = refusal_before_reading!("429 Too Many Requests");
 
 #[derive(Debug)]
 pub struct HandshakeRules {
@@ -62,7 +72,9 @@ impl HandshakeRules {
             Ok(None) => return None,
             Ok(Some(request)) => request,
             Err(error) => {
-                refuse_unreadable(error, out);
+                if write_refusal(out, error.status(), error.headers()).is_err() {
+                    out.clear();
+                }
                 return Some(Answer::Finished);
             }
         };
@@ -82,15 +94,15 @@ impl HandshakeRules {
             Ok(source) => source,
             Err(error) => {
                 tracing::debug!(%peer, %error, "接続元が決まらない要求を断った");
-                return finished(write_response(out, 400, &[CLOSE], b""));
+                return finished(write_refusal(out, 400, &[CLOSE]));
             }
         };
         if request.path() != "/" {
-            return finished(write_response(out, 404, &[CLOSE], b""));
+            return finished(write_refusal(out, 404, &[CLOSE]));
         }
         if !admit(source) {
             tracing::debug!(%source, "接続元ごとの上限を超えた接続を断った");
-            return finished(write_response(out, 429, &[CLOSE], b""));
+            return finished(write_refusal(out, 429, &[CLOSE]));
         }
         match request.upgrade() {
             Ok(Some(upgrade)) => {
@@ -100,7 +112,7 @@ impl HandshakeRules {
                 })
             }
             Ok(None) => finished(self.answer_plain_http(request, out)),
-            Err(error) => finished(write_response(out, error.status(), error.headers(), b"")),
+            Err(error) => finished(write_refusal(out, error.status(), error.headers())),
         }
     }
 
@@ -109,15 +121,8 @@ impl HandshakeRules {
         request: &Request<'_>,
         out: &mut Vec<u8>,
     ) -> Result<(), ResponseError> {
-        let [origin, headers, methods] = CORS;
         let information = &self.information;
-        let document_headers = [
-            ("Content-Type", NOSTR_JSON),
-            origin,
-            headers,
-            methods,
-            CLOSE,
-        ];
+        let document_headers = with_cors(&[("Content-Type", NOSTR_JSON), CLOSE]);
         match request.method() {
             "GET" if request.accepts(NOSTR_JSON) => {
                 write_response(out, 200, &document_headers, information)
@@ -125,29 +130,35 @@ impl HandshakeRules {
             "HEAD" if request.accepts(NOSTR_JSON) => {
                 write_response_head(out, 200, &document_headers, information.len())
             }
-            "OPTIONS" => write_response(out, 204, &[origin, headers, methods, CLOSE], b""),
+            "OPTIONS" => write_response(out, 204, &with_cors(&[CLOSE]), b""),
             "GET" | "HEAD" => {
                 let body = b"This is a Nostr relay. Connect with a WebSocket client.\n";
-                let headers = [
+                let headers = with_cors(&[
                     PLAIN_TEXT,
                     ("Upgrade", "websocket"),
                     ("Connection", "Upgrade, close"),
-                ];
+                ]);
                 write_response_head(out, 426, &headers, body.len())?;
                 if request.method() == "GET" {
                     out.extend_from_slice(body);
                 }
                 Ok(())
             }
-            _ => write_response(out, 405, &[("Allow", "GET, HEAD, OPTIONS"), CLOSE], b""),
+            _ => write_refusal(out, 405, &[("Allow", "GET, HEAD, OPTIONS"), CLOSE]),
         }
     }
 }
 
-fn refuse_unreadable(error: RequestError, out: &mut Vec<u8>) {
-    if write_response(out, error.status(), error.headers(), b"").is_err() {
-        out.clear();
-    }
+fn with_cors<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
+    CORS.iter().chain(headers).copied().collect()
+}
+
+fn write_refusal(
+    out: &mut Vec<u8>,
+    status: u16,
+    headers: &[(&str, &str)],
+) -> Result<(), ResponseError> {
+    write_response(out, status, &with_cors(headers), b"")
 }
 
 #[cfg(test)]
@@ -168,7 +179,20 @@ mod tests {
     fn status(request: &str) -> String {
         let (answer, response) = exchange(&Config::default(), request);
         assert!(answer.is_some(), "{request}");
-        response.split(' ').nth(1).unwrap_or_default().to_owned()
+        let status = response.split(' ').nth(1).unwrap_or_default().to_owned();
+        if status != "101" {
+            assert_readable_from_browsers(&response);
+        }
+        status
+    }
+
+    fn assert_readable_from_browsers(response: &str) {
+        let (head, _) = response.split_once("\r\n\r\n").unwrap();
+        for (name, value) in CORS {
+            let line = format!("{name}: {value}");
+            let count = head.split("\r\n").filter(|found| *found == line).count();
+            assert_eq!(count, 1, "{line}: {head}");
+        }
     }
 
     #[test]
@@ -217,9 +241,7 @@ mod tests {
         assert_eq!(answer, Some(Answer::Finished));
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
         assert!(head.starts_with("HTTP/1.1 200 "));
-        for name in ["Origin", "Headers", "Methods"] {
-            assert!(head.contains(&format!("\r\nAccess-Control-Allow-{name}: ")));
-        }
+        assert_readable_from_browsers(&response);
         assert!(head.contains("\r\nContent-Type: application/nostr+json\r\n"));
         assert!(head.contains("\r\nConnection: close"));
         assert!(serde_json::from_str::<serde_json::Value>(body).is_ok());
@@ -243,6 +265,33 @@ mod tests {
     }
 
     #[test]
+    fn アップグレードの誤りと読めない要求を断る応答にも_cors_のヘッダーを付ける() {
+        let upgrade = |method: &str, version: &str, more: &str| {
+            status(&format!(
+                "{method} / HTTP/1.1\r\nHost: relay.example\r\nUpgrade: websocket\r\n\
+                 Connection: Upgrade\r\nSec-WebSocket-Version: {version}\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{more}\r\n"
+            ))
+        };
+        assert_eq!(upgrade("GET", "13", ""), "101");
+        assert_eq!(upgrade("GET", "12", ""), "426");
+        assert_eq!(upgrade("POST", "13", ""), "405");
+        assert_eq!(upgrade("GET", "13", "Content-Length: 5\r\n"), "400");
+        let padding = "x".repeat(Config::default().limits.max_http_head_bytes);
+        assert_eq!(upgrade("GET", "13", &format!("X: {padding}\r\n")), "431");
+        assert_eq!(status("GET / HTTP/3.0\r\n\r\n"), "505");
+    }
+
+    #[test]
+    fn 要求を読む前に断る応答は_読んだあとに断る応答と同じ形にする() {
+        for (status, before_reading) in [(503, REFUSAL_WHEN_FULL), (429, REFUSAL_FOR_SOURCE)] {
+            let mut after_reading = Vec::new();
+            write_refusal(&mut after_reading, status, &[CLOSE]).unwrap();
+            assert_eq!(before_reading, after_reading);
+        }
+    }
+
+    #[test]
     fn 接続元が決まらない要求と_上限を超えた接続元を断る() {
         let mut config = Config::default();
         config.server.client_ip_header = "x-real-ip".to_owned();
@@ -257,6 +306,7 @@ mod tests {
             let (answer, response) = exchange(&config, &request(&lines));
             assert_eq!(answer, Some(Answer::Finished));
             assert!(response.starts_with("HTTP/1.1 400 "), "{response}");
+            assert_readable_from_browsers(&response);
         }
 
         let rules = HandshakeRules::new(&config).unwrap();
@@ -274,5 +324,6 @@ mod tests {
         assert_eq!(answer, Some(Answer::Finished));
         assert_eq!(seen, Some(IpAddr::from([192, 0, 2, 1])));
         assert!(out.starts_with(b"HTTP/1.1 429 "));
+        assert_readable_from_browsers(std::str::from_utf8(&out).unwrap());
     }
 }
