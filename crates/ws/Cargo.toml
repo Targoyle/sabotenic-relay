@@ -4,6 +4,7 @@ description = "WebSocket（RFC 6455）の符号化と復号。入出力を持た
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 publish.workspace = true
 
 [lints]
