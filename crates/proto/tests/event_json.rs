@@ -315,6 +315,29 @@ fn 項目の型と範囲() {
 }
 
 #[test]
+fn 整数の項目と文法の両方が誤っていれば先にある方を報告する() {
+    use EventError::{InvalidField, InvalidJson};
+    for (json, error) in [
+        ("{\"kind\":1e400", InvalidField(EventField::Kind)),
+        ("{\"kind\":\"1\",,", InvalidField(EventField::Kind)),
+        (
+            "{\"created_at\":18446744073709551616]",
+            InvalidField(EventField::CreatedAt),
+        ),
+        ("{\"kind\":1]", InvalidJson),
+        ("{\"kind\":[1", InvalidJson),
+        ("{\"kind\":01}", InvalidJson),
+        ("{\"created_at\":-}", InvalidJson),
+    ] {
+        assert_eq!(
+            Event::from_json(json.as_bytes(), &EventLimits::default()),
+            Err(error),
+            "{json}"
+        );
+    }
+}
+
+#[test]
 fn 文法の誤り() {
     let json = valid();
     for bad in [

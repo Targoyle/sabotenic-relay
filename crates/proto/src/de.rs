@@ -61,25 +61,61 @@ pub(crate) fn parse_decimal(text: &str) -> Option<u64> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct UintSeed;
+pub(crate) enum UintSeed {
+    FromNumber,
+    FromText,
+}
+
+impl UintSeed {
+    pub(crate) fn read_with_fallback<T, E>(
+        read: impl Fn(Self) -> Result<T, E>,
+        depends_on_seed: impl FnOnce(&E) -> bool,
+    ) -> Result<T, E> {
+        read(Self::FromNumber).or_else(|error| {
+            if depends_on_seed(&error) {
+                read(Self::FromText)
+            } else {
+                Err(error)
+            }
+        })
+    }
+}
 
 impl<'de> DeserializeSeed<'de> for UintSeed {
     type Value = u64;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<u64, D::Error> {
-        let raw = <&RawValue>::deserialize(deserializer)?;
-        parse_decimal(raw.get()).ok_or_else(|| de::Error::custom("not a non-negative integer"))
+        match self {
+            Self::FromNumber => deserializer.deserialize_u64(self),
+            Self::FromText => {
+                let raw = <&RawValue>::deserialize(deserializer)?;
+                parse_decimal(raw.get())
+                    .ok_or_else(|| de::Error::custom("not a non-negative integer"))
+            }
+        }
+    }
+}
+
+impl Visitor<'_> for UintSeed {
+    type Value = u64;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a non-negative integer")
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<u64, E> {
+        Ok(value)
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct KindSeed;
+pub(crate) struct KindSeed(pub(crate) UintSeed);
 
 impl<'de> DeserializeSeed<'de> for KindSeed {
     type Value = u16;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<u16, D::Error> {
-        let value = UintSeed.deserialize(deserializer)?;
+        let value = self.0.deserialize(deserializer)?;
         u16::try_from(value).map_err(|_| de::Error::custom("kind out of range"))
     }
 }

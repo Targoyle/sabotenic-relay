@@ -158,6 +158,21 @@ fn 項目の型と範囲() {
 }
 
 #[test]
+fn 整数の項目と文法の両方が誤っていれば先にある方を報告する() {
+    use FilterError::{InvalidField, InvalidJson};
+    for (json, error) in [
+        ("{\"since\":1e400", InvalidField(FilterField::Since)),
+        ("{\"kinds\":[1,1e400,,", InvalidField(FilterField::Kinds)),
+        ("{\"limit\":null]", InvalidField(FilterField::Limit)),
+        ("{\"until\":1]", InvalidJson),
+        ("{\"kinds\":[[1", InvalidJson),
+        ("{\"since\":01}", InvalidJson),
+    ] {
+        assert_eq!(parse(json), Err(error), "{json}");
+    }
+}
+
+#[test]
 fn e_と_p_の値は_64_文字の小文字の_16_進数だけ() {
     let good = "ab".repeat(32);
     let bad = [

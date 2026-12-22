@@ -70,6 +70,14 @@ impl FilterError {
     pub(crate) fn is_unsupported(self) -> bool {
         matches!(self, Self::SearchNotSupported | Self::UnknownField)
     }
+
+    pub(crate) fn may_come_from_integer(self) -> bool {
+        use FilterField::{Kinds, Limit, Since, Until};
+        matches!(
+            self,
+            Self::InvalidJson | Self::InvalidField(Kinds | Since | Until | Limit)
+        )
+    }
 }
 
 impl Filter {
@@ -79,16 +87,22 @@ impl Filter {
     }
 
     pub fn from_json_str(json: &str, limits: &FilterLimits) -> Result<Self, FilterError> {
-        let state = FilterState::default();
-        let mut deserializer = serde_json::Deserializer::from_str(json);
-        FilterSeed {
-            limits,
-            max_total_values: usize::MAX,
-            state: &state,
-        }
-        .deserialize(&mut deserializer)
-        .and_then(|parsed| deserializer.end().map(|()| parsed))
-        .map_err(|error| state.classify(&error))
+        UintSeed::read_with_fallback(
+            |uint| {
+                let state = FilterState::default();
+                let mut deserializer = serde_json::Deserializer::from_str(json);
+                FilterSeed {
+                    limits,
+                    max_total_values: usize::MAX,
+                    uint,
+                    state: &state,
+                }
+                .deserialize(&mut deserializer)
+                .and_then(|parsed| deserializer.end().map(|()| parsed))
+                .map_err(|error| state.classify(&error))
+            },
+            |error| error.may_come_from_integer(),
+        )
     }
 }
 
@@ -153,6 +167,7 @@ impl Visitor<'_> for KeySeed {
 pub(crate) struct FilterSeed<'a> {
     pub(crate) limits: &'a FilterLimits,
     pub(crate) max_total_values: usize,
+    pub(crate) uint: UintSeed,
     pub(crate) state: &'a FilterState,
 }
 
@@ -203,11 +218,12 @@ impl<'de> Visitor<'de> for FilterSeed<'_> {
                     filter.authors = Some(map.next_value_seed(self.list(field, HexSeed))?);
                 }
                 FilterField::Kinds => {
-                    filter.kinds = Some(map.next_value_seed(self.list(field, KindSeed))?);
+                    filter.kinds =
+                        Some(map.next_value_seed(self.list(field, KindSeed(self.uint)))?);
                 }
-                FilterField::Since => filter.since = Some(map.next_value_seed(UintSeed)?),
-                FilterField::Until => filter.until = Some(map.next_value_seed(UintSeed)?),
-                FilterField::Limit => filter.limit = Some(map.next_value_seed(UintSeed)?),
+                FilterField::Since => filter.since = Some(map.next_value_seed(self.uint)?),
+                FilterField::Until => filter.until = Some(map.next_value_seed(self.uint)?),
+                FilterField::Limit => filter.limit = Some(map.next_value_seed(self.uint)?),
                 FilterField::Tag(name) => {
                     let element = TagValueSeed {
                         must_be_hex_32: matches!(name, b'e' | b'p'),
