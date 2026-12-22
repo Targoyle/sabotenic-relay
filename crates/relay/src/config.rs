@@ -1,0 +1,429 @@
+//! 設定。TOML のファイルから読む。
+//!
+//! 既定値はこのファイルにある。見本の `config/relay.example.toml` は、同じ値を説明つきで並べたもので、
+//! テストが一致を確認する。項目を足すときは、両方に足す。
+
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+/// 設定の全体。
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub server: Server,
+    pub storage: Storage,
+    pub limits: Limits,
+    pub info: Info,
+    pub log: Log,
+}
+
+/// 待ち受けとワーカー。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Server {
+    pub listen: SocketAddr,
+    /// 0 なら、使えるコアの数。
+    pub workers: usize,
+    pub pin_workers: bool,
+    /// 接続元のアドレスを読むヘッダーの名前（小文字）。空なら読まない。
+    ///
+    /// 読むのは、直接の接続元が `trusted_proxies` にあるときだけ。
+    /// 値がカンマ区切りなら、いちばん右（直前のプロキシが足したもの）を使う。
+    pub client_ip_header: String,
+    pub trusted_proxies: Vec<IpAddr>,
+}
+
+/// 保存。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Storage {
+    pub path: PathBuf,
+    pub map_size_mib: u64,
+    pub durability: Durability,
+    pub query_threads: usize,
+    pub max_readers: u32,
+    pub write_batch_max: usize,
+    pub expiration_sweep_secs: u64,
+    pub query_slice_records: usize,
+}
+
+/// 書き込みの同期の強さ。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Durability {
+    /// commit のたびに同期する。
+    #[default]
+    Full,
+    /// メタページの同期を遅らせる。障害のとき、最後のトランザクションを失うことがある。
+    NoMetaSync,
+    /// 同期しない。障害のとき、データベースが壊れることがある。
+    NoSync,
+}
+
+/// 上限。0 が「無制限」を表す項目は、見本のファイルにその旨を書いてある。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Limits {
+    pub max_connections: usize,
+    pub max_connections_per_ip: usize,
+    pub handshake_timeout_secs: u64,
+    pub ping_interval_secs: u64,
+    pub idle_timeout_secs: u64,
+    pub max_http_head_bytes: usize,
+    pub max_message_bytes: usize,
+    pub max_event_tags: usize,
+    pub max_subscriptions: usize,
+    pub max_subid_length: usize,
+    pub max_filters: usize,
+    pub max_filter_values: usize,
+    pub max_limit: u64,
+    pub default_limit: u64,
+    pub created_at_past_secs: u64,
+    pub created_at_future_secs: u64,
+    pub send_buffer_bytes: usize,
+    pub event_rate_per_sec: u32,
+    pub event_burst: u32,
+    pub req_rate_per_sec: u32,
+    pub req_burst: u32,
+}
+
+/// NIP-11 で返す情報。空の項目は返さない。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Info {
+    pub name: String,
+    pub description: String,
+    pub pubkey: String,
+    pub contact: String,
+    pub icon: String,
+    pub banner: String,
+}
+
+/// ログ。
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Log {
+    pub level: LogLevel,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Error,
+    Warn,
+    #[default]
+    Info,
+    Debug,
+    Trace,
+}
+
+impl Default for Server {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 7777)),
+            workers: 0,
+            pin_workers: false,
+            client_ip_header: String::new(),
+            trusted_proxies: Vec::new(),
+        }
+    }
+}
+
+impl Default for Storage {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::from("data/db"),
+            map_size_mib: 1024,
+            durability: Durability::Full,
+            query_threads: 2,
+            max_readers: 126,
+            write_batch_max: 256,
+            expiration_sweep_secs: 60,
+            query_slice_records: 512,
+        }
+    }
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_connections: 4096,
+            max_connections_per_ip: 32,
+            handshake_timeout_secs: 10,
+            ping_interval_secs: 60,
+            idle_timeout_secs: 180,
+            max_http_head_bytes: 8192,
+            max_message_bytes: 128 * 1024,
+            max_event_tags: 2000,
+            max_subscriptions: 20,
+            max_subid_length: 64,
+            max_filters: 10,
+            max_filter_values: 2000,
+            max_limit: 500,
+            default_limit: 500,
+            created_at_past_secs: 0,
+            created_at_future_secs: 900,
+            send_buffer_bytes: 2 * 1024 * 1024,
+            event_rate_per_sec: 10,
+            event_burst: 50,
+            req_rate_per_sec: 20,
+            req_burst: 100,
+        }
+    }
+}
+
+impl Default for Info {
+    fn default() -> Self {
+        Self {
+            name: "sabotenic-relay".to_owned(),
+            description: String::new(),
+            pubkey: String::new(),
+            contact: String::new(),
+            icon: String::new(),
+            banner: String::new(),
+        }
+    }
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            level: LogLevel::Info,
+        }
+    }
+}
+
+/// 設定を読めなかった理由。
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("設定のファイルを読めない（{path}）: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    #[error("設定の書式が正しくない: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("設定の値が正しくない: {0}")]
+    Invalid(String),
+}
+
+impl Config {
+    /// ファイルから読み、値を確認する。
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        Self::from_toml(&text)
+    }
+
+    /// TOML の文字列から読み、値を確認する。
+    pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        let config: Self = toml::from_str(text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 値の組み合わせを確認する。型で表せない条件だけをここで見る。
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |message: &str| Err(ConfigError::Invalid(message.to_owned()));
+        let s = &self.storage;
+        let l = &self.limits;
+
+        if self.server.workers > 1024 {
+            return invalid("server.workers は 1024 以下にする");
+        }
+        let header = &self.server.client_ip_header;
+        if header.len() > 64
+            || !header
+                .bytes()
+                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        {
+            return invalid(
+                "server.client_ip_header は空か、小文字のヘッダーの名前（英数字と - で 64 文字以下）にする",
+            );
+        }
+        if !self.server.client_ip_header.is_empty() && self.server.trusted_proxies.is_empty() {
+            return invalid(
+                "server.client_ip_header を使うときは server.trusted_proxies を空にしない",
+            );
+        }
+
+        if s.map_size_mib == 0 || s.map_size_mib > 16 * 1024 * 1024 {
+            return invalid("storage.map_size_mib は 1 以上 16777216 以下にする");
+        }
+        if s.query_threads == 0 || s.query_threads > 256 {
+            return invalid("storage.query_threads は 1 以上 256 以下にする");
+        }
+        if s.max_readers == 0 {
+            return invalid("storage.max_readers は 1 以上にする");
+        }
+        if s.write_batch_max == 0 {
+            return invalid("storage.write_batch_max は 1 以上にする");
+        }
+        if s.expiration_sweep_secs == 0 {
+            return invalid("storage.expiration_sweep_secs は 1 以上にする");
+        }
+        if s.query_slice_records == 0 {
+            return invalid("storage.query_slice_records は 1 以上にする");
+        }
+
+        if l.max_connections == 0 {
+            return invalid("limits.max_connections は 1 以上にする");
+        }
+        if l.handshake_timeout_secs == 0 {
+            return invalid("limits.handshake_timeout_secs は 1 以上にする");
+        }
+        if l.ping_interval_secs == 0 || l.idle_timeout_secs <= l.ping_interval_secs {
+            return invalid(
+                "limits.ping_interval_secs は 1 以上、limits.idle_timeout_secs はそれより大きくする",
+            );
+        }
+        if l.max_http_head_bytes < 512 {
+            return invalid("limits.max_http_head_bytes は 512 以上にする");
+        }
+        if l.max_message_bytes < 1024 {
+            return invalid("limits.max_message_bytes は 1024 以上にする");
+        }
+        if l.max_subscriptions == 0 || l.max_filters == 0 || l.max_filter_values == 0 {
+            return invalid(
+                "limits の max_subscriptions、max_filters、max_filter_values は 1 以上にする",
+            );
+        }
+        if l.max_subid_length == 0 || l.max_subid_length > 64 {
+            return invalid("limits.max_subid_length は 1 以上 64 以下にする（NIP-01）");
+        }
+        if l.max_limit == 0 || l.default_limit == 0 || l.default_limit > l.max_limit {
+            return invalid(
+                "limits.max_limit は 1 以上、limits.default_limit は 1 以上 max_limit 以下にする",
+            );
+        }
+        if l.send_buffer_bytes < l.max_message_bytes {
+            return invalid("limits.send_buffer_bytes は limits.max_message_bytes 以上にする");
+        }
+        if (l.event_rate_per_sec == 0) != (l.event_burst == 0) {
+            return invalid(
+                "limits.event_rate_per_sec と limits.event_burst は、両方 0 か、両方 1 以上にする",
+            );
+        }
+        if (l.req_rate_per_sec == 0) != (l.req_burst == 0) {
+            return invalid(
+                "limits.req_rate_per_sec と limits.req_burst は、両方 0 か、両方 1 以上にする",
+            );
+        }
+
+        let pubkey = &self.info.pubkey;
+        let is_hex64 = pubkey.len() == 64
+            && pubkey
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if !pubkey.is_empty() && !is_hex64 {
+            return invalid("info.pubkey は空か、64 文字の小文字の 16 進数にする");
+        }
+        Ok(())
+    }
+
+    /// ワーカーの数。設定が 0 なら、使えるコアの数。
+    pub fn worker_count(&self) -> usize {
+        match self.server.workers {
+            0 => std::thread::available_parallelism().map_or(1, usize::from),
+            n => n,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
+
+    #[test]
+    fn 見本のファイルは既定値と一致する() {
+        let example = Config::from_toml(EXAMPLE).expect("見本のファイルを読める");
+        assert_eq!(example, Config::default());
+    }
+
+    #[test]
+    fn 見本のファイルは全部の項目を並べている() {
+        // 見本から項目を 1 つ消しても既定値が入るので、上のテストでは抜けに気づけない。
+        // 既定値をすべて変えた設定と、見本を読んだ設定を比較し、同じ値が残っていないことで確認する代わりに、
+        // ここでは見本にある項目の数を数える。項目を足したら、この数も増やす。
+        let table: toml::Table = EXAMPLE.parse().expect("見本のファイルを読める");
+        let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
+        assert_eq!(count("server"), 5);
+        assert_eq!(count("storage"), 8);
+        assert_eq!(count("limits"), 21);
+        assert_eq!(count("info"), 6);
+        assert_eq!(count("log"), 1);
+    }
+
+    #[test]
+    fn 空の設定は既定値になる() {
+        assert_eq!(
+            Config::from_toml("").expect("空でも読める"),
+            Config::default()
+        );
+    }
+
+    #[test]
+    fn 既定値は確認を通る() {
+        Config::default().validate().expect("既定値は正しい");
+    }
+
+    #[test]
+    fn 知らない項目はエラーになる() {
+        assert!(matches!(
+            Config::from_toml("[server]\nlistn = \"127.0.0.1:1\"\n"),
+            Err(ConfigError::Parse(_))
+        ));
+        assert!(matches!(
+            Config::from_toml("[sever]\n"),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn 値の組み合わせを確認する() {
+        let bad = [
+            "[limits]\nmax_subid_length = 65\n",
+            "[limits]\nmax_limit = 10\ndefault_limit = 11\n",
+            "[limits]\nping_interval_secs = 60\nidle_timeout_secs = 60\n",
+            "[limits]\nevent_rate_per_sec = 0\n",
+            "[limits]\nsend_buffer_bytes = 1024\n",
+            "[storage]\nmap_size_mib = 0\n",
+            "[storage]\nquery_threads = 0\n",
+            "[server]\nclient_ip_header = \"x-real-ip\"\n",
+            "[server]\nclient_ip_header = \"X-Real-IP\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
+            "[server]\nclient_ip_header = \"x real ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
+            "[info]\npubkey = \"ABC\"\n",
+        ];
+        for text in bad {
+            assert!(
+                matches!(Config::from_toml(text), Err(ConfigError::Invalid(_))),
+                "エラーになるはず: {text:?}"
+            );
+        }
+
+        let good = [
+            "[limits]\nevent_rate_per_sec = 0\nevent_burst = 0\n",
+            "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\", \"::1\"]\n",
+            "[server]\nclient_ip_header = \"cf-connecting-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
+            "[storage]\ndurability = \"no-meta-sync\"\n",
+            "[log]\nlevel = \"debug\"\n",
+        ];
+        for text in good {
+            Config::from_toml(text).unwrap_or_else(|e| panic!("読めるはず: {text:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn ワーカーの数は_0_ならコアの数() {
+        let mut config = Config::default();
+        assert!(config.worker_count() >= 1);
+        config.server.workers = 3;
+        assert_eq!(config.worker_count(), 3);
+    }
+}

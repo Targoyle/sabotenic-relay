@@ -12,4 +12,9 @@ workspace = true
 [dependencies]
 sabotenic-proto.workspace = true
 sabotenic-store.workspace = true
+sabotenic-subs.workspace = true
 sabotenic-ws.workspace = true
+
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true
