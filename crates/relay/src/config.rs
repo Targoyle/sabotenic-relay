@@ -1,14 +1,8 @@
-//! 設定。TOML のファイルから読む。
-//!
-//! 既定値はこのファイルにある。見本の `config/relay.example.toml` は、同じ値を説明つきで並べたもので、
-//! テストが一致を確認する。項目を足すときは、両方に足す。
-
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// 設定の全体。
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -19,23 +13,16 @@ pub struct Config {
     pub log: Log,
 }
 
-/// 待ち受けとワーカー。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Server {
     pub listen: SocketAddr,
-    /// 0 なら、使えるコアの数。
     pub workers: usize,
     pub pin_workers: bool,
-    /// 接続元のアドレスを読むヘッダーの名前（小文字）。空なら読まない。
-    ///
-    /// 読むのは、直接の接続元が `trusted_proxies` にあるときだけ。
-    /// 値がカンマ区切りなら、いちばん右（直前のプロキシが足したもの）を使う。
     pub client_ip_header: String,
     pub trusted_proxies: Vec<IpAddr>,
 }
 
-/// 保存。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
@@ -49,20 +36,15 @@ pub struct Storage {
     pub query_slice_records: usize,
 }
 
-/// 書き込みの同期の強さ。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Durability {
-    /// commit のたびに同期する。
     #[default]
     Full,
-    /// メタページの同期を遅らせる。障害のとき、最後のトランザクションを失うことがある。
     NoMetaSync,
-    /// 同期しない。障害のとき、データベースが壊れることがある。
     NoSync,
 }
 
-/// 上限。0 が「無制限」を表す項目は、見本のファイルにその旨を書いてある。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Limits {
@@ -89,7 +71,6 @@ pub struct Limits {
     pub req_burst: u32,
 }
 
-/// NIP-11 で返す情報。空の項目は返さない。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Info {
@@ -101,7 +82,6 @@ pub struct Info {
     pub banner: String,
 }
 
-/// ログ。
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Log {
@@ -195,7 +175,6 @@ impl Default for Log {
     }
 }
 
-/// 設定を読めなかった理由。
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("設定のファイルを読めない（{path}）: {source}")]
@@ -210,7 +189,6 @@ pub enum ConfigError {
 }
 
 impl Config {
-    /// ファイルから読み、値を確認する。
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
             path: path.to_owned(),
@@ -219,14 +197,12 @@ impl Config {
         Self::from_toml(&text)
     }
 
-    /// TOML の文字列から読み、値を確認する。
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
         let config: Self = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
     }
 
-    /// 値の組み合わせを確認する。型で表せない条件だけをここで見る。
     pub fn validate(&self) -> Result<(), ConfigError> {
         let invalid = |message: &str| Err(ConfigError::Invalid(message.to_owned()));
         let s = &self.storage;
@@ -325,7 +301,6 @@ impl Config {
         Ok(())
     }
 
-    /// ワーカーの数。設定が 0 なら、使えるコアの数。
     pub fn worker_count(&self) -> usize {
         match self.server.workers {
             0 => std::thread::available_parallelism().map_or(1, usize::from),
@@ -348,9 +323,6 @@ mod tests {
 
     #[test]
     fn 見本のファイルは全部の項目を並べている() {
-        // 見本から項目を 1 つ消しても既定値が入るので、上のテストでは抜けに気づけない。
-        // 既定値をすべて変えた設定と、見本を読んだ設定を比較し、同じ値が残っていないことで確認する代わりに、
-        // ここでは見本にある項目の数を数える。項目を足したら、この数も増やす。
         let table: toml::Table = EXAMPLE.parse().expect("見本のファイルを読める");
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 5);

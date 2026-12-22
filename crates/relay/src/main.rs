@@ -1,8 +1,3 @@
-//! sabotenic-relay の実行ファイル。
-//!
-//! 今は設定を読んで確認するところまで。本体は、プロトコル、WebSocket、保存、購読の索引の
-//! 4 つのクレートがそろってから実装する。設計は `docs/architecture.md`。
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 

@@ -1,22 +1,13 @@
-//! kind の分類（NIP-01）。
-
-/// 削除の依頼（NIP-09）。
 pub const KIND_DELETION: u16 = 5;
 
-/// リレーが kind ごとに変える保存の扱い。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KindClass {
-    /// すべて保存する。
     Regular,
-    /// 公開鍵と kind の組ごとに、最新の 1 件だけを保存する。
     Replaceable,
-    /// 保存しない。購読中の接続へ配信するだけ。
     Ephemeral,
-    /// 公開鍵、kind、`d` タグの値の組ごとに、最新の 1 件だけを保存する。
     Addressable,
 }
 
-/// kind を分類する。NIP-01 が範囲を決めていない kind は [`KindClass::Regular`] として扱う。
 pub const fn classify(kind: u16) -> KindClass {
     match kind {
         0 | 3 | 10000..=19999 => KindClass::Replaceable,

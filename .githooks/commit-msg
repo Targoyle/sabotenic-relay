@@ -1,6 +1,4 @@
 #!/bin/sh
-# 公開してはいけない文字列が commit メッセージに入るのを止める。
-# 一覧と書式は pre-commit と同じ（denylist.local.txt）。
 
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
 list="$(dirname "$common")/denylist.local.txt"

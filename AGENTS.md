@@ -49,7 +49,10 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
   外からの入力で panic する経路を作らない（添字、`unwrap`、整数のあふれ、際限のない確保）。
 - [MUST] `sabotenic-proto`、`sabotenic-ws`、`sabotenic-subs` には、入出力もランタイムも入れない（`docs/architecture.md` の「クレートの分担」）。
 - [MUST] 設計を変えるときは `docs/architecture.md` を同じ commit で更新する。
-- [MUST] `unsafe` を書くときは、成り立たせている前提を、その場のコメントに書く。使わないクレートには `#![forbid(unsafe_code)]` を付ける。
+- [MUST] コードとスクリプトにコメントを書かない。行コメント、ブロックコメント、文書コメント（`///`、`//!`）、Python の docstring、lint を黙らせるための指示のコメントを含む。
+  説明は、名前、型、テストの名前で表す。足りない分は、クレートの `README.md` か `docs/` に書く。
+  設定とマニフェスト（TOML、`.gitignore` など）のコメントは対象外。残ったコメントは、`cargo test` と `uv run pytest` が検出する。
+- [MUST] `unsafe` を書くときは、成り立たせている前提を、そのクレートの `README.md` の「unsafe の前提」に、場所と組にして書く。使わないクレートには `#![forbid(unsafe_code)]` を付ける。
 - [SHOULD] 高速化は計測と組にして入れる。変更の前と後の数値を `docs/benchmarks.md` に記録する。
 - [SHOULD] 解析や符号化には、仕様の例に加えて、性質にもとづくテスト（proptest）を書く。
 - [MUST] ライセンスは MIT（`LICENSE`）。依存を足す前に、MIT のソフトウェアに組み込んで配布できるライセンスかを確認する。
@@ -66,6 +69,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 | `crates/store/` | 保存と問い合わせ（`sabotenic-store`）。LMDB                             |
 | `crates/subs/`  | 購読の索引（`sabotenic-subs`）。届いたイベントに一致する購読を引く      |
 | `crates/relay/` | リレー本体の実行ファイル（`sabotenic-relay`）                           |
+| `crates/devcheck/` | リポジトリの決まりを確認するテスト（`sabotenic-devcheck`）。コメントの検出 |
 | `tools/`        | 開発用の Python スクリプト（uv）                                        |
 | `config/`       | 設定の見本（`*.example.toml`）                                          |
 | `.githooks/`    | commit の前に、公開してはいけない文字列を止める検査                     |
@@ -76,6 +80,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 
 - `docs/architecture.md`：設計の正本。資源の見立て、スレッドの構成、処理の流れ、保存の形、対応する NIP、段階
 - `docs/setup.md`：環境の作り方、commit 前の検査の有効化、プロジェクトの外に残るキャッシュ
+- `crates/<名前>/README.md`：そのクレートの公開 API の使い方、設計の判断、`unsafe` の前提
 
 ## 認証情報
 

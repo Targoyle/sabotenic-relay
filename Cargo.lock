@@ -43,6 +43,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sabotenic-devcheck"
+version = "0.1.0"
+
+[[package]]
 name = "sabotenic-proto"
 version = "0.1.0"
 
