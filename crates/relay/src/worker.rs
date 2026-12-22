@@ -26,6 +26,7 @@ const READ_BUFFER_BYTES: usize = 64 * 1024;
 const INBOX_MESSAGES_PER_TURN: usize = 64;
 const STEPS_PER_TURN: usize = 16;
 const UNSENT_BYTES_PER_TURN: usize = 256 * 1024;
+const TIDY_STEPS_PER_TURN: usize = 500;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
@@ -93,6 +94,7 @@ pub struct Worker {
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
     subs: RefCell<SubIndex<SubKey>>,
     subs_memory: RefCell<MemoryShare>,
+    subs_are_untidy: Notify,
     next_conn: Cell<ConnId>,
     is_stopping: Cell<bool>,
     last_conn_left: Notify,
@@ -121,6 +123,10 @@ pub async fn run_worker(seat: Seat) {
     } = seat;
     let worker = Rc::new(Worker::new(index, shared, writer, queries));
     let accepting = spawn_local(source.run(Rc::clone(&worker)));
+    let tidying = spawn_local({
+        let worker = Rc::clone(&worker);
+        async move { worker.keep_subs_tidy().await }
+    });
 
     let mut messages = Vec::with_capacity(INBOX_MESSAGES_PER_TURN);
     while !worker.is_stopping() && worker.serve_inbox(&mut inbox, &mut messages).await {}
@@ -140,6 +146,7 @@ pub async fn run_worker(seat: Seat) {
             tracing::warn!(left, "閉じ終わらない接続を切った");
         }
     }
+    tidying.abort();
 }
 
 impl Worker {
@@ -158,6 +165,7 @@ impl Worker {
             read_buffer: RefCell::new(vec![0; READ_BUFFER_BYTES].into_boxed_slice()),
             conns: RefCell::new(HashMap::new()),
             subs: RefCell::new(SubIndex::new()),
+            subs_are_untidy: Notify::new(),
             next_conn: Cell::new(0),
             is_stopping: Cell::new(false),
             last_conn_left: Notify::new(),
@@ -201,13 +209,36 @@ impl Worker {
     pub fn subscribe(&self, key: SubKey, filters: &[Filter]) {
         let mut subs = self.subs.borrow_mut();
         subs.insert(key, filters);
-        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        self.note_changed_subs(&mut subs);
     }
 
     pub fn unsubscribe(&self, key: SubKey) {
         let mut subs = self.subs.borrow_mut();
         subs.remove(&key);
+        self.note_changed_subs(&mut subs);
+    }
+
+    fn note_changed_subs(&self, subs: &mut SubIndex<SubKey>) {
         self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        if subs.tidy(0) {
+            self.subs_are_untidy.notify_one();
+        }
+    }
+
+    async fn keep_subs_tidy(&self) {
+        loop {
+            self.subs_are_untidy.notified().await;
+            while self.tidy_subs_for_a_turn() {
+                yield_now().await;
+            }
+        }
+    }
+
+    fn tidy_subs_for_a_turn(&self) -> bool {
+        let mut subs = self.subs.borrow_mut();
+        let is_left = subs.tidy(TIDY_STEPS_PER_TURN);
+        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        is_left
     }
 
     pub fn has_room_for_subscriptions(&self) -> bool {
@@ -578,6 +609,11 @@ mod tests {
                 let mut messages = Vec::new();
                 while worker.serve_inbox(&mut inbox, &mut messages).await {}
             });
+        }
+
+        fn keep_subs_tidy_in_background(&self) {
+            let worker = Rc::clone(&self.worker);
+            spawn_local(async move { worker.keep_subs_tidy().await });
         }
 
         fn hand_out(&self, event: Event) {
@@ -1238,6 +1274,46 @@ mod tests {
             }
             peer.send(&subscription(opened + 3)).await;
             assert_eq!(peer.next_text().await[0], "CLOSED");
+        });
+    }
+
+    #[test]
+    fn 値の多い接続が切れたら_ほかの操作が無くても_索引の片付けを終えて置き場を返す() {
+        run(async {
+            let stage = stage(|config| {
+                config.limits.max_filter_values_per_connection = 100_000;
+                config.limits.max_subscriptions = 100;
+                config.limits.req_rate_per_sec = 0;
+                config.limits.req_burst = 0;
+            });
+            stage.keep_subs_tidy_in_background();
+            let mut peer = Peer::join(&stage).await;
+            for id in 0..40 {
+                let authors: Vec<String> = (0..1000)
+                    .map(|i| format!("{:064x}", id * 10_000 + i))
+                    .collect();
+                let req = json!(["REQ", id.to_string(), {"authors": authors, "limit": 0}]);
+                peer.send(&req).await;
+                assert_eq!(peer.next_text().await[0], "EOSE");
+            }
+            let allocated = stage.worker.subs.borrow().memory_usage();
+            let counted = stage.worker.subscription_memory().used();
+            assert!(counted > 40_000 * 32, "{counted}");
+
+            drop(peer);
+            stage
+                .until("索引の片付けが終わる", |stage| {
+                    let mut subs = stage.worker.subs.borrow_mut();
+                    subs.is_empty() && !subs.tidy(0)
+                })
+                .await;
+
+            let left = stage.worker.subs.borrow().memory_usage();
+            assert!(left < allocated / 100, "{left} / {allocated}");
+            assert_eq!(
+                stage.worker.subscription_memory().used(),
+                stage.worker.subs.borrow().memory_in_use()
+            );
         });
     }
 

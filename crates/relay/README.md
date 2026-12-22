@@ -313,7 +313,7 @@ ID の索引を 1 回引くだけで、同じイベントが何度も届くと�
 ```text
 max_connections × (max_message_bytes + 64 KiB + 待たせるイベント)
   + max_send_memory_mib
-  + max_subscription_memory_mib × 3
+  + max_subscription_memory_mib × 3 + workers × 4 MiB
   + write_queue_bytes
 ```
 
@@ -349,6 +349,8 @@ max_connections × (max_message_bytes + 64 KiB + 待たせるイベント)
   式で 3 倍にしているのは、索引が確保する量が、数えている量（今ある購読が使っている量）より多いためである。
   置き場は余裕を持って伸ばすので、ふだんは 2 倍まで、多くの購読が出ていって詰め直している途中は 3 倍ほどまでになる
   （`crates/subs/README.md` の「索引の全体の上限」）。
+  ワーカー 1 つにつき 4 MiB を足すのは、外した購読の片付けを、たまった量がそこに届くまでは急がないためである。
+  片付けは、ワーカーが手の空いたときに少しずつ進める（1 回に 500 の手間。0.2 ms 前後）。
   問い合わせは、実行を待っている間も、区切りの間も、次の合計で見積もる。
 
   | 中身                                       | 大きさ                                       |
