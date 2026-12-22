@@ -107,5 +107,5 @@ impl RelayMessage<'_> {
 }
 
 fn write_text(text: &str, out: &mut Vec<u8>) {
-    write_string(text, Controls::Escaped, out);
+    let _ = write_string(text, Controls::Escaped, out);
 }

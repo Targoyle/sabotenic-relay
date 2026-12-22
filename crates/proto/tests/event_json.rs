@@ -439,6 +439,27 @@ fn 検証は_id_と署名を別々に見る() {
 }
 
 #[test]
+fn 検証に通ったときだけ_json_を書き足す() {
+    let good = SigningKey::from_seed(1).sign_event(1, 1, vec![], "a\u{1}b");
+    let mut out = b"x".to_vec();
+    assert_eq!(good.verify_and_write_json(&mut out), Ok(()));
+    assert_eq!(out, format!("x{}", write(&good)).into_bytes());
+
+    let mut wrong_id = good.clone();
+    wrong_id.created_at += 1;
+    let mut wrong_sig = good.clone();
+    wrong_sig.sig[63] ^= 1;
+    for (event, error) in [
+        (wrong_id, VerifyError::IdMismatch),
+        (wrong_sig, VerifyError::InvalidSignature),
+    ] {
+        let mut out = b"x".to_vec();
+        assert_eq!(event.verify_and_write_json(&mut out), Err(error));
+        assert_eq!(out, b"x");
+    }
+}
+
+#[test]
 fn エラーの文は入力を含まない() {
     let secret = "SECRET-TEXT";
     let json = with(EventField::Kind, Some(&format!("\"{secret}\"")));

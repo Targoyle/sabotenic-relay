@@ -81,6 +81,12 @@ fn bench_event(c: &mut Criterion) {
         group.bench_function("compute_id", |b| {
             b.iter(|| black_box(&event).compute_id(&mut buffer));
         });
+        group.bench_function("write_json_and_compute_id", |b| {
+            b.iter(|| {
+                buffer.clear();
+                black_box(&event).write_json_and_compute_id(&mut buffer)
+            });
+        });
         group.finish();
     }
 
@@ -216,18 +222,25 @@ fn bench_message(c: &mut Criterion) {
     group.finish();
 
     let message = format!(r#"["EVENT",{note_text}]"#);
+    let parse_event = || match ClientMessage::parse(black_box(message.as_bytes()), &limits) {
+        Ok(ClientMessage::Event(event)) => event,
+        _ => unreachable!(),
+    };
     c.bench_function("ingest/note", |b| {
         b.iter_batched_ref(
             || (Vec::new(), Vec::new()),
             |(scratch, out)| {
-                let Ok(ClientMessage::Event(event)) =
-                    ClientMessage::parse(black_box(message.as_bytes()), &limits)
-                else {
-                    unreachable!("正しいメッセージ");
-                };
+                let event = parse_event();
                 event.verify(scratch).unwrap();
                 event.write_json(out);
             },
+            BatchSize::SmallInput,
+        );
+    });
+    c.bench_function("ingest/note_shared", |b| {
+        b.iter_batched_ref(
+            Vec::new,
+            |out| parse_event().verify_and_write_json(out).unwrap(),
             BatchSize::SmallInput,
         );
     });

@@ -24,34 +24,80 @@ const ESCAPES: [u8; 256] = {
     table
 };
 
-pub(crate) fn write_string(text: &str, controls: Controls, out: &mut Vec<u8>) {
-    let bytes = text.as_bytes();
-    out.reserve(bytes.len() + 2);
-    out.push(b'"');
-    let mut rest = bytes;
-    while let Some(at) = rest
+const fn repeat(byte: u8) -> u64 {
+    u64::from_le_bytes([byte; 8])
+}
+
+const fn high_bits_of_bytes_below(word: u64, limit: u8) -> u64 {
+    word.wrapping_sub(repeat(limit)) & !word & repeat(0x80)
+}
+
+const fn high_bits_of_bytes_equal(word: u64, byte: u8) -> u64 {
+    high_bits_of_bytes_below(word ^ repeat(byte), 1)
+}
+
+fn plain_prefix_len(bytes: &[u8]) -> usize {
+    let (words, tail) = bytes.as_chunks::<8>();
+    for (i, word) in words.iter().enumerate() {
+        let word = u64::from_le_bytes(*word);
+        let special = high_bits_of_bytes_below(word, 0x20)
+            | high_bits_of_bytes_equal(word, b'"')
+            | high_bits_of_bytes_equal(word, b'\\');
+        if special != 0 {
+            return i * 8 + special.trailing_zeros() as usize / 8;
+        }
+    }
+    let in_tail = tail
         .iter()
         .position(|byte| ESCAPES[usize::from(*byte)] != PLAIN)
-    {
-        let (plain, tail) = rest.split_at(at);
+        .unwrap_or(tail.len());
+    words.len() * 8 + in_tail
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormDependence {
+    SameInBothForms,
+    DiffersByForm,
+}
+
+impl FormDependence {
+    pub(crate) fn or(self, other: Self) -> Self {
+        match self {
+            Self::SameInBothForms => other,
+            Self::DiffersByForm => Self::DiffersByForm,
+        }
+    }
+}
+
+pub(crate) fn write_string(text: &str, controls: Controls, out: &mut Vec<u8>) -> FormDependence {
+    let mut dependence = FormDependence::SameInBothForms;
+    let mut rest = text.as_bytes();
+    out.reserve(rest.len() + 2);
+    out.push(b'"');
+    loop {
+        let (plain, tail) = rest.split_at(plain_prefix_len(rest));
         out.extend_from_slice(plain);
         let Some((&byte, tail)) = tail.split_first() else {
             break;
         };
         match ESCAPES[usize::from(byte)] {
-            CONTROL => match controls {
-                Controls::Verbatim => out.push(byte),
-                Controls::Escaped => {
-                    out.extend_from_slice(b"\\u00");
-                    crate::hex::write(&[byte], out);
+            CONTROL => {
+                dependence = FormDependence::DiffersByForm;
+                match controls {
+                    Controls::Verbatim => out.push(byte),
+                    Controls::Escaped => {
+                        out.extend_from_slice(b"\\u00");
+                        crate::hex::write(&[byte], out);
+                    }
                 }
-            },
+            }
             short => out.extend_from_slice(&[b'\\', short]),
         }
         rest = tail;
     }
-    out.extend_from_slice(rest);
     out.push(b'"');
+    dependence
 }
 
 pub(crate) fn write_uint(mut value: u64, out: &mut Vec<u8>) {
@@ -80,8 +126,37 @@ mod tests {
 
     fn string(text: &str, controls: Controls) -> Vec<u8> {
         let mut out = Vec::new();
-        write_string(text, controls, &mut out);
+        let _ = write_string(text, controls, &mut out);
         out
+    }
+
+    #[test]
+    fn エスケープが要る文字をどの位置でも見つける() {
+        for byte in 0..=0x7fu8 {
+            let special = byte < 0x20 || byte == b'"' || byte == b'\\';
+            for len in 0..40 {
+                for at in 0..len {
+                    let mut bytes = vec![0xff; len];
+                    bytes[at] = byte;
+                    let expected = if special { at } else { len };
+                    assert_eq!(plain_prefix_len(&bytes), expected, "{byte:#x} {len} {at}");
+                }
+            }
+        }
+        assert_eq!(plain_prefix_len(b"0123456\"\"\x01"), 7);
+        assert_eq!(plain_prefix_len(b"!!!!!!!!!\x1f!"), 9);
+    }
+
+    #[test]
+    fn 形によって変わるのは二文字のエスケープが無い制御文字だけ() {
+        let dependence = |text: &str| write_string(text, Controls::Escaped, &mut Vec::new());
+        assert_eq!(
+            dependence("a\n\"\\\r\t\u{8}\u{c}\u{7f}あ"),
+            FormDependence::SameInBothForms
+        );
+        for text in ["\0", "abc\u{1f}", "\n\u{b}\n"] {
+            assert_eq!(dependence(text), FormDependence::DiffersByForm);
+        }
     }
 
     #[test]

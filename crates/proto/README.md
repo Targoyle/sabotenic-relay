@@ -32,6 +32,9 @@ Nostr のプロトコルの型と処理。
    両方をまとめて行うなら `Event::verify` を使う。
 4. `Event::write_json` で、保存と配信に使う JSON を作る。
 
+3 と 4 は、`Event::verify_and_write_json` でまとめて行える。
+検証に通ったときだけ JSON を書き足し、通らなければ `out` を元のまま残す。
+
 `verify_signature` は `Event::id` に対する署名だけを見る。
 ID が中身と合っているかは見ないので、`verify_id` と必ず組にして使う。
 
@@ -59,6 +62,17 @@ NIP-42 の条件（kind、`challenge`、`relay`）も、呼び出し側が確認
   こちらは必ず正しい JSON になる。
 
 内部では、この違いを `json::Controls` の `Verbatim` と `Escaped` で表す。
+
+### 2 つの形を一度に作る
+
+`Event::write_json_and_compute_id` は、JSON を書き足しながら、中身から計算した ID を返す。
+2 文字のエスケープが無い制御文字を含まないイベントでは、タグと本文のバイト列が 2 つの形で同じになる。
+そのときは、書いた JSON の一部をそのままハッシュに通し、同じ文字列を 2 回直列化しない。
+含むイベントでは、ID の計算の形を別に作る。
+内部では、この区別を `json::FormDependence` で表す。
+
+返る ID は `Event::id` と照合していない。
+照合まで行うなら `verify_and_write_json` を使う。
 
 ## バッファ
 
@@ -180,6 +194,7 @@ sabotenic-proto = { workspace = true, features = ["signing"] }
   読んでいる項目とエラーの分類を `de::Slot` に書いて、解析の外へ持ち出す。
 - `EVENT` の要素はイベント 1 つだけなので、最後の `]` までをイベントの JSON とみなす。
   こうすると、イベントの大きさが、解析する前に分かる。
+- エスケープが要る文字は、8 バイトずつ 64 ビットの整数として調べて探す（`json::plain_prefix_len`）。
 - フィルターの配列は、使わない領域が半分を超えたら縮める。
   購読のあいだ残り続けるためである。
 

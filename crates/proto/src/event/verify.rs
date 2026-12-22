@@ -37,6 +37,19 @@ impl Event {
         self.verify_id(scratch)?;
         self.verify_signature()
     }
+
+    pub fn verify_and_write_json(&self, out: &mut Vec<u8>) -> Result<(), VerifyError> {
+        let start = out.len();
+        let result = if self.write_json_and_compute_id(out) == self.id {
+            self.verify_signature()
+        } else {
+            Err(VerifyError::IdMismatch)
+        };
+        if result.is_err() {
+            out.truncate(start);
+        }
+        result
+    }
 }
 
 pub fn verify_schnorr(message: &[u8], pubkey: &Pubkey, sig: &Sig) -> Result<(), VerifyError> {

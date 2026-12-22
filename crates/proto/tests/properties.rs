@@ -9,6 +9,7 @@ use sabotenic_proto::{
 use serde::Serialize;
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter, Serializer};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 fn text(max: usize) -> impl Strategy<Value = String> {
     let special = prop::sample::select(vec![
@@ -305,6 +306,19 @@ proptest! {
         let mut out = Vec::new();
         event.write_id_preimage(&mut out);
         prop_assert_eq!(out, reference_preimage(&event));
+    }
+
+    #[test]
+    fn json_と_id_を一度に作っても別々に作ったものと同じ(
+        event in event(),
+        before in vec(any::<u8>(), 0..8),
+    ) {
+        let mut out = before.clone();
+        let id = event.write_json_and_compute_id(&mut out);
+        let expected: [u8; 32] = Sha256::digest(reference_preimage(&event)).into();
+        prop_assert_eq!(id, expected);
+        prop_assert_eq!(event.compute_id(&mut Vec::new()), expected);
+        prop_assert_eq!(out, [before, write(&event)].concat());
     }
 
     #[test]

@@ -28,12 +28,15 @@ pub fn decode<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
 }
 
 pub fn write(bytes: &[u8], out: &mut Vec<u8>) {
-    out.reserve(bytes.len() * 2);
-    for byte in bytes {
-        out.extend_from_slice(&[
+    let start = out.len();
+    out.resize(start + bytes.len() * 2, 0);
+    let (_, digits) = out.split_at_mut(start);
+    let (pairs, _) = digits.as_chunks_mut::<2>();
+    for (pair, byte) in pairs.iter_mut().zip(bytes) {
+        *pair = [
             DIGITS[usize::from(byte >> 4)],
             DIGITS[usize::from(byte & 0x0f)],
-        ]);
+        ];
     }
 }
 
