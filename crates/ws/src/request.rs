@@ -30,6 +30,8 @@ pub enum RequestError {
     UnsupportedVersion,
     #[error("HTTP のリクエストとして読めない")]
     Malformed,
+    #[error("Host が 1 つに決まらない")]
+    Host,
 }
 
 impl RequestError {
@@ -37,7 +39,7 @@ impl RequestError {
         match self {
             Self::HeadTooLarge | Self::TooManyHeaders => 431,
             Self::UnsupportedVersion => 505,
-            Self::Malformed => 400,
+            Self::Malformed | Self::Host => 400,
         }
     }
 
@@ -66,8 +68,8 @@ pub enum UpgradeError {
     MissingUpgrade,
     #[error("Connection に upgrade が無い")]
     MissingConnection,
-    #[error("Host が 1 つに決まらない")]
-    Host,
+    #[error("アップグレードの要求に本文がある")]
+    Body,
     #[error("対応していない WebSocket のバージョン")]
     Version,
     #[error("Sec-WebSocket-Key が正しくない")]
@@ -83,7 +85,7 @@ impl UpgradeError {
             Self::MissingUpgrade | Self::Version => 426,
             Self::HttpVersion
             | Self::MissingConnection
-            | Self::Host
+            | Self::Body
             | Self::Key
             | Self::Extensions => 400,
         }
@@ -122,14 +124,26 @@ pub fn parse_request(
         return Err(RequestError::Malformed);
     };
     let header_count = parsed.headers.len();
-    Ok(Some(Request {
+    let request = Request {
         method,
         target,
         minor_version,
         head_len,
         headers,
         header_count,
-    }))
+    };
+    match request.unique_header("host") {
+        SingleHeader::One(_) => Ok(Some(request)),
+        SingleHeader::Missing if minor_version == 0 => Ok(Some(request)),
+        SingleHeader::Missing | SingleHeader::Duplicate => Err(RequestError::Host),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SingleHeader<'b> {
+    Missing,
+    One(&'b [u8]),
+    Duplicate,
 }
 
 #[derive(Clone, Debug)]
@@ -199,10 +213,13 @@ impl<'b> Request<'b> {
         self.header_values(name).next()
     }
 
-    pub fn unique_header(&self, name: &str) -> Option<&'b [u8]> {
+    pub fn unique_header(&self, name: &str) -> SingleHeader<'b> {
         let mut values = self.header_values(name);
-        let value = values.next()?;
-        values.next().is_none().then_some(value)
+        match (values.next(), values.next()) {
+            (None, _) => SingleHeader::Missing,
+            (Some(value), None) => SingleHeader::One(value),
+            (Some(_), Some(_)) => SingleHeader::Duplicate,
+        }
     }
 
     pub fn host(&self) -> Option<&'b [u8]> {
@@ -232,15 +249,22 @@ impl<'b> Request<'b> {
         self.header_values("x-forwarded-for")
     }
 
+    pub fn last_x_forwarded_for(&self) -> SingleHeader<'b> {
+        self.x_forwarded_for()
+            .last()
+            .and_then(|line| line.rsplit(|&b| b == b',').next())
+            .map_or(SingleHeader::Missing, |item| SingleHeader::One(trim(item)))
+    }
+
     pub fn forwarded(&self) -> impl Iterator<Item = &'b [u8]> + '_ {
         self.header_values("forwarded")
     }
 
-    pub fn x_real_ip(&self) -> Option<&'b [u8]> {
+    pub fn x_real_ip(&self) -> SingleHeader<'b> {
         self.unique_header("x-real-ip")
     }
 
-    pub fn cf_connecting_ip(&self) -> Option<&'b [u8]> {
+    pub fn cf_connecting_ip(&self) -> SingleHeader<'b> {
         self.unique_header("cf-connecting-ip")
     }
 
@@ -267,6 +291,11 @@ impl<'b> Request<'b> {
             .any(|item| item.eq_ignore_ascii_case(wanted.as_bytes()))
     }
 
+    fn announces_body(&self) -> bool {
+        self.header("transfer-encoding").is_some()
+            || self.header_values("content-length").any(|len| len != b"0")
+    }
+
     pub fn upgrade(&self) -> Result<Option<Upgrade>, UpgradeError> {
         let wants_websocket = self.list_contains("upgrade", "websocket");
         if !wants_websocket && self.header("sec-websocket-key").is_none() {
@@ -284,16 +313,16 @@ impl<'b> Request<'b> {
         if !self.list_contains("connection", "upgrade") {
             return Err(UpgradeError::MissingConnection);
         }
-        if self.unique_header("host").is_none() {
-            return Err(UpgradeError::Host);
+        if self.announces_body() {
+            return Err(UpgradeError::Body);
         }
-        if self.unique_header("sec-websocket-version") != Some(b"13") {
+        if self.unique_header("sec-websocket-version") != SingleHeader::One(b"13") {
             return Err(UpgradeError::Version);
         }
-        let key = self
-            .unique_header("sec-websocket-key")
-            .filter(|key| is_valid_key(key))
-            .ok_or(UpgradeError::Key)?;
+        let key = match self.unique_header("sec-websocket-key") {
+            SingleHeader::One(key) if is_valid_key(key) => key,
+            _ => return Err(UpgradeError::Key),
+        };
         if !self
             .header_values("sec-websocket-extensions")
             .all(deflate::is_well_formed)

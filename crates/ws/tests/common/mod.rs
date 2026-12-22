@@ -1,4 +1,6 @@
-use sabotenic_ws::{CloseCode, Decoder, DecoderConfig, Message, ProtocolError};
+use sabotenic_ws::{
+    CloseCode, Decoder, DecoderConfig, MAX_CONTROL_PAYLOAD, Message, ProtocolError,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Owned {
@@ -32,11 +34,21 @@ pub fn feed(
 ) -> Result<(), ProtocolError> {
     let mut chunk = chunk.to_vec();
     let mut input = chunk.as_mut_slice();
-    while let Some(message) = decoder.decode(&mut input)? {
-        messages.push(message.into());
-    }
-    assert!(input.is_empty(), "None を返したなら、読み切っている");
-    Ok(())
+    let result = loop {
+        match decoder.decode(&mut input) {
+            Ok(Some(message)) => messages.push(message.into()),
+            Ok(None) => break Ok(()),
+            Err(error) => {
+                assert_eq!(decoder.heap_bytes(), 0, "エラーのときは、その場で解放する");
+                break Err(error);
+            }
+        }
+    };
+    assert!(
+        input.is_empty(),
+        "メッセージ以外を返したなら、読み切っている"
+    );
+    result
 }
 
 pub fn decode_in_chunks(
@@ -54,6 +66,9 @@ pub fn decode_in_chunks(
         if let Err(error) = feed(&mut decoder, chunk, &mut messages) {
             return (messages, Some(error));
         }
+        assert!(decoder.heap_bytes() <= config.max_message_bytes + MAX_CONTROL_PAYLOAD);
+        assert!(!decoder.is_idle() || decoder.heap_bytes() == 0);
+        assert_eq!(decoder.is_idle(), decoder.unfinished_message().is_none());
     }
     (messages, None)
 }

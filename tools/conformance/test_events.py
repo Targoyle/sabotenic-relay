@@ -1,7 +1,15 @@
+import hashlib
+
 import pytest
 
 from ..nostr import schnorr
-from ..nostr.event import compute_id, make_event, sign_fields_unchecked
+from ..nostr.event import (
+    compute_id,
+    make_event,
+    serialize,
+    sign_fields_unchecked,
+    sign_with_id,
+)
 from .helpers import (
     REASON_WITH_PREFIX,
     assert_connection_usable,
@@ -12,7 +20,10 @@ from .helpers import (
     publish_accepted,
     query_once,
     recent_past_timestamp,
+    reply_to_broken_event,
 )
+
+CONTROL_CHARACTERS = "a\x00b\x01c\x1fd\x7f"
 
 
 @pytest.mark.nip("01", level="MUST")
@@ -52,14 +63,54 @@ async def test_id_with_escaped_and_verbatim_characters(relay_url, key, content):
 
 @pytest.mark.nip("01", level="MUST")
 async def test_id_with_control_characters_is_verbatim(relay_url, key):
-    event = make_event(key, content="a\x00b\x01c\x1fd\x7f")
+    event = make_event(key, content=CONTROL_CHARACTERS)
     async with await open_relay(relay_url) as client:
         await publish_accepted(client, event)
         assert await query_once(client, {"ids": [event["id"]]}) == [event]
 
 
+def _signed_over_other_form(key, content, *, escape_delete=False):
+    created_at = recent_past_timestamp()
+    tags = [["t", content]]
+    preimage = serialize(key.pubkey, created_at, 1, tags, content, escape_other_controls=True)
+    if escape_delete:
+        preimage = preimage.replace(b"\x7f", b"\\u007f")
+    fields = {"created_at": created_at, "kind": 1, "tags": tags, "content": content}
+    return sign_with_id(hashlib.sha256(preimage).hexdigest(), {"pubkey": key.pubkey, **fields}, key)
+
+
+@pytest.mark.nip("01")
+@pytest.mark.unspecified
+async def test_id_with_control_characters_escaped_is_accepted(relay_url, key):
+    event = _signed_over_other_form(key, CONTROL_CHARACTERS)
+    async with await open_relay(relay_url) as client:
+        await publish_accepted(client, event)
+        assert await query_once(client, {"ids": [event["id"]]}) == [event]
+
+
+@pytest.mark.nip("01")
+@pytest.mark.unspecified
+@pytest.mark.parametrize(
+    "content", ["a\x7fb", "a\x01b\x7f"], ids=["delete-only", "with-other-control"]
+)
+async def test_id_with_delete_character_escaped_is_rejected(relay_url, key, content):
+    event = _signed_over_other_form(key, content, escape_delete=True)
+    async with await open_relay(relay_url) as client:
+        ok = await client.publish(event)
+        assert not ok.accepted
+        assert_reason_prefix(ok)
+        assert await query_once(client, {"ids": [event["id"]]}) == []
+
+
 @pytest.mark.nip("01", level="DEFINITION")
-@pytest.mark.parametrize("kind", [1, 40000, 65535])
+@pytest.mark.parametrize(
+    "kind",
+    [
+        1,
+        pytest.param(40000, marks=pytest.mark.unspecified),
+        pytest.param(65535, marks=pytest.mark.unspecified),
+    ],
+)
 async def test_kind_range_is_accepted(relay_url, key, kind):
     async with await open_relay(relay_url) as client:
         await publish_accepted(client, make_event(key, kind=kind))
@@ -129,6 +180,18 @@ async def test_duplicate_event(relay_url, key):
 
 @pytest.mark.nip("01")
 @pytest.mark.unspecified
+async def test_stored_id_with_other_content_gets_ok_false(relay_url, key):
+    event = make_event(key, content="original")
+    async with await open_relay(relay_url) as client:
+        await publish_accepted(client, event)
+        ok = await client.publish({**event, "content": "changed"})
+        assert not ok.accepted, ok.message
+        assert_reason_prefix(ok)
+        assert await query_once(client, {"ids": [event["id"]]}) == [event]
+
+
+@pytest.mark.nip("01")
+@pytest.mark.unspecified
 @pytest.mark.parametrize("field", ["id", "pubkey", "sig"])
 async def test_uppercase_hex_is_rejected(relay_url, key, field):
     event = make_event(key)
@@ -138,7 +201,7 @@ async def test_uppercase_hex_is_rejected(relay_url, key, field):
         broken["sig"] = schnorr.sign(bytes.fromhex(broken["id"]), key.secret).hex()
     async with await open_relay(relay_url) as client:
         await client.send(["EVENT", broken])
-        reply = await client.recv(lambda m: m[0] in ("OK", "NOTICE"))
+        reply = await reply_to_broken_event(client, broken["id"])
         assert is_refusal(reply, broken["id"]), reply
         await assert_connection_usable(client)
 
@@ -167,9 +230,9 @@ def _replaced(name, value):
     return lambda key: {**make_event(key), name: value}
 
 
-MALFORMED = [
+MALFORMED_WITH_READABLE_ID = [
     pytest.param(_without(name), id=f"no-{name}")
-    for name in ("id", "pubkey", "created_at", "kind", "tags", "content", "sig")
+    for name in ("pubkey", "created_at", "kind", "tags", "content", "sig")
 ] + [
     pytest.param(lambda k: _signed(k, kind=65536), id="kind-65536"),
     pytest.param(lambda k: _signed(k, kind=-1), id="kind-negative"),
@@ -184,23 +247,36 @@ MALFORMED = [
     pytest.param(_replaced("tags", [["e", 1]]), id="tag-value-number"),
     pytest.param(_replaced("tags", [["e", None]]), id="tag-value-null"),
     pytest.param(_replaced("sig", "00"), id="sig-short"),
+]
+
+MALFORMED_WITHOUT_READABLE_ID = [
+    pytest.param(_without("id"), id="no-id"),
     pytest.param(_replaced("id", "zz" * 32), id="id-not-hex"),
 ]
 
 
-@pytest.mark.nip("01")
-@pytest.mark.unspecified
-@pytest.mark.parametrize("build", MALFORMED)
-async def test_malformed_event_is_refused(relay_url, key, build):
-    event = build(key)
+async def _assert_refused(relay_url, key, event):
     async with await open_relay(relay_url) as client:
         await client.send(["EVENT", event])
-        reply = await client.recv(lambda m: m[0] in ("OK", "NOTICE"))
+        reply = await reply_to_broken_event(client, event.get("id"))
         assert is_refusal(reply, event.get("id")), reply
         if reply[0] == "OK":
             assert REASON_WITH_PREFIX.fullmatch(reply[3]), reply
         await assert_connection_usable(client)
         assert await query_once(client, {"authors": [key.pubkey]}) == []
+
+
+@pytest.mark.nip("01", level="MUST")
+@pytest.mark.parametrize("build", MALFORMED_WITH_READABLE_ID)
+async def test_broken_event_with_readable_id_gets_ok_false(relay_url, key, build):
+    await _assert_refused(relay_url, key, build(key))
+
+
+@pytest.mark.nip("01")
+@pytest.mark.unspecified
+@pytest.mark.parametrize("build", MALFORMED_WITHOUT_READABLE_ID)
+async def test_broken_event_without_readable_id_is_refused(relay_url, key, build):
+    await _assert_refused(relay_url, key, build(key))
 
 
 @pytest.mark.nip("01")

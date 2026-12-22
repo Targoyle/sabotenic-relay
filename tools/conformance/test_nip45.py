@@ -71,7 +71,8 @@ async def test_count_ignores_limit(relay_url, key):
         assert await _count(client, {"authors": [key.pubkey], "limit": 1}) == 3
 
 
-@pytest.mark.nip("09", "45", level="SHOULD")
+@pytest.mark.nip("09", "45")
+@pytest.mark.unspecified
 async def test_count_excludes_replaced_and_deleted(relay_url, key):
     note = _note(key)
     old = make_event(key, kind=10000, content="old", created_at=recent_past_timestamp())

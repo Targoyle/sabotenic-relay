@@ -4,7 +4,7 @@ use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{
     ClientMessage, ClientMessageError, ErrorReply, Event, EventError, EventField, EventLimits,
     Filter, FilterError, FilterField, InvalidSubscriptionId, MessageErrorKind, MessageLimits,
-    RelayMessage, Request, SubscriptionId, hex,
+    RelayMessage, Request, RequestKind, SubscriptionId, hex,
 };
 
 fn parse(message: &str) -> Result<ClientMessage, ClientMessageError> {
@@ -34,6 +34,16 @@ fn json(event: &Event) -> String {
 fn sub(id: &str) -> SubscriptionId {
     SubscriptionId::new(id).unwrap()
 }
+
+fn closed(request: RequestKind, subscription_id: &str) -> ErrorReply {
+    ErrorReply::Closed {
+        request,
+        subscription_id: subscription_id.into(),
+    }
+}
+
+const REQUEST_LABELS: [(&str, RequestKind); 2] =
+    [("REQ", RequestKind::Req), ("COUNT", RequestKind::Count)];
 
 fn write(message: RelayMessage<'_>) -> String {
     let mut out = Vec::new();
@@ -68,7 +78,6 @@ fn req_と_count_と_close_を読む() {
             },
             Filter::default(),
         ],
-        has_search: false,
     };
     assert_eq!(
         parse(r#"["REQ","s1",{"kinds":[1]},{}]"#),
@@ -76,14 +85,7 @@ fn req_と_count_と_close_を読む() {
     );
     assert_eq!(
         parse(r#" [ "COUNT" , "s1" , { "kinds" : [ 1 ] } , { } ] "#),
-        Ok(ClientMessage::Count(request.clone()))
-    );
-    assert_eq!(
-        parse(r#"["REQ","s1",{"kinds":[1],"search":"x"},{}]"#),
-        Ok(ClientMessage::Req(Request {
-            has_search: true,
-            ..request
-        }))
+        Ok(ClientMessage::Count(request))
     );
     assert_eq!(
         parse(r#"["CLOSE","s\u0031"]"#),
@@ -111,8 +113,24 @@ fn 購読_id_の長さ() {
         &"a".repeat(100_000),
     ] {
         assert_eq!(SubscriptionId::new(ng), Err(InvalidSubscriptionId));
+    }
+    let map = HashMap::from([(sub("s1"), 1)]);
+    assert_eq!(map.get("s1"), Some(&1));
+}
+
+#[test]
+fn 購読_id_が文字列なら不正でも_closed_で返す() {
+    for ng in ["", &"a".repeat(65), &"あ".repeat(65), &"a".repeat(100_000)] {
+        for (label, request) in REQUEST_LABELS {
+            for rest in ["", ",{}", ",1", ",{\"limit\":-1}"] {
+                assert_eq!(
+                    error(&format!("[\"{label}\",\"{ng}\"{rest}]")),
+                    (MessageErrorKind::InvalidSubscriptionId, closed(request, ng))
+                );
+            }
+        }
         assert_eq!(
-            error(&format!("[\"REQ\",\"{ng}\",{{}}]")),
+            error(&format!("[\"CLOSE\",\"{ng}\"]")),
             (MessageErrorKind::InvalidSubscriptionId, ErrorReply::Notice)
         );
     }
@@ -124,8 +142,6 @@ fn 購読_id_の長さ() {
             );
         }
     }
-    let map = HashMap::from([(sub("s1"), 1)]);
-    assert_eq!(map.get("s1"), Some(&1));
 }
 
 #[test]
@@ -217,11 +233,10 @@ fn event_が壊れていても_id_が読めれば_ok_で返す() {
 }
 
 #[test]
-fn req_が壊れていても購読_id_が読めれば_closed_で返す() {
+fn req_と_count_が壊れていても購読_id_が読めれば_closed_で返す() {
     use MessageErrorKind::{InvalidJson, MissingElement};
-    let closed = ErrorReply::Closed(sub("s1"));
     let filter = MessageErrorKind::Filter;
-    for label in ["REQ", "COUNT"] {
+    for (label, request) in REQUEST_LABELS {
         for (rest, kind) in [
             ("", MissingElement),
             (",1", filter(FilterError::NotAnObject)),
@@ -232,18 +247,124 @@ fn req_が壊れていても購読_id_が読めれば_closed_で返す() {
                 filter(FilterError::InvalidField(FilterField::Ids)),
             ),
             (
+                ",{},{\"#p\":[\"x\"]}",
+                filter(FilterError::InvalidField(FilterField::Tag(b'p'))),
+            ),
+            (
                 ",{\"since\":1,\"since\":2}",
                 filter(FilterError::DuplicateField(FilterField::Since)),
+            ),
+            (
+                ",{\"since\":1e400}",
+                filter(FilterError::InvalidField(FilterField::Since)),
+            ),
+            (",{},{\"#emoji\":[]}", filter(FilterError::UnknownField)),
+            (
+                ",{\"search\":\"x\"}",
+                filter(FilterError::SearchNotSupported),
             ),
             (",{", InvalidJson),
             (",", InvalidJson),
         ] {
             assert_eq!(
                 error(&format!("[\"{label}\",\"s1\"{rest}]")),
-                (kind, closed.clone()),
+                (kind, closed(request, "s1")),
                 "{rest}"
             );
         }
+    }
+}
+
+#[test]
+fn id_が二回あるイベントには最初の_id_で返す() {
+    let (first, second) = ("ab".repeat(32), "cd".repeat(32));
+    assert_eq!(
+        error(&format!(
+            "[\"EVENT\",{{\"id\":\"{first}\",\"kind\":1,\"id\":\"{second}\"}}]"
+        )),
+        (
+            MessageErrorKind::Event(EventError::DuplicateField(EventField::Id)),
+            ErrorReply::Ok([0xab; 32])
+        )
+    );
+}
+
+#[test]
+fn 深い入れ子で_スタックを使い切らない() {
+    let limits = MessageLimits {
+        max_bytes: 10_000_000,
+        event: EventLimits {
+            max_bytes: 10_000_000,
+            ..EventLimits::default()
+        },
+        ..MessageLimits::default()
+    };
+    let depth = 1_000_000;
+    let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let id = "ab".repeat(32);
+    for (message, kind, reply) in [
+        (
+            format!("[\"REQ\",\"s1\",{deep}]"),
+            MessageErrorKind::Filter(FilterError::NotAnObject),
+            closed(RequestKind::Req, "s1"),
+        ),
+        (
+            format!("[\"COUNT\",\"s1\",{{\"limit\":{deep}}}]"),
+            MessageErrorKind::Filter(FilterError::InvalidField(FilterField::Limit)),
+            closed(RequestKind::Count, "s1"),
+        ),
+        (
+            format!("[\"REQ\",{deep}]"),
+            MessageErrorKind::InvalidSubscriptionId,
+            ErrorReply::Notice,
+        ),
+        (
+            format!("[\"CLOSE\",\"s1\",{deep}]"),
+            MessageErrorKind::ExtraElement,
+            ErrorReply::Notice,
+        ),
+        (
+            format!("[\"EVENT\",{{\"kind\":0.5,\"x\":{deep},\"id\":\"{id}\"}}]"),
+            MessageErrorKind::Event(EventError::InvalidField(EventField::Kind)),
+            ErrorReply::Ok([0xab; 32]),
+        ),
+        (
+            format!("[\"EVENT\",{{\"x\":{}", "[".repeat(depth)),
+            MessageErrorKind::InvalidJson,
+            ErrorReply::Notice,
+        ),
+    ] {
+        let error = ClientMessage::parse(message.as_bytes(), &limits).unwrap_err();
+        assert_eq!((error.kind, error.reply), (kind, reply));
+    }
+}
+
+#[test]
+fn 値の総数を数えて上限を当てはめる() {
+    let limits = MessageLimits {
+        max_total_values: 5,
+        ..MessageLimits::default()
+    };
+    let parse = |filters: &str| {
+        ClientMessage::parse(format!("[\"REQ\",\"s1\",{filters}]").as_bytes(), &limits)
+            .map_err(|e| (e.kind, e.reply))
+    };
+    let Ok(ClientMessage::Req(request)) = parse(r##"{"kinds":[1,2],"#t":["a"]},{"#t":["a","a"]}"##)
+    else {
+        panic!();
+    };
+    assert_eq!(request.value_count(), 4);
+    for over in [
+        r##"{"kinds":[1,2],"#t":["a"]},{"#t":["a","b","c"]}"##,
+        r#"{"kinds":[1,1,1,1,1,1]}"#,
+    ] {
+        assert_eq!(
+            parse(over),
+            Err((
+                MessageErrorKind::Filter(FilterError::TooManyTotalValues { max: 5 }),
+                closed(RequestKind::Req, "s1")
+            ))
+        );
     }
 }
 
@@ -293,15 +414,27 @@ fn 上限() {
         parse(r#"["REQ","s1",{},{},{}]"#, &limits),
         Err((
             MessageErrorKind::TooManyFilters { max: 2 },
-            ErrorReply::Closed(sub("s1"))
+            closed(RequestKind::Req, "s1")
         ))
     );
 }
 
 #[test]
-fn 壊れた_utf8_は受け付けない() {
-    let error = ClientMessage::parse(b"[\"CLOSE\",\"\xff\"]", &MessageLimits::default());
-    assert_eq!(error, Err(MessageErrorKind::InvalidUtf8.into()));
+fn 壊れた_utf8_は受け付けず大きさを先に見る() {
+    let bytes = b"[\"CLOSE\",\"\xff\"]";
+    let parse = |max_bytes| {
+        let limits = MessageLimits {
+            max_bytes,
+            ..MessageLimits::default()
+        };
+        ClientMessage::parse(bytes, &limits)
+    };
+    assert_eq!(
+        parse(bytes.len()),
+        Err(MessageErrorKind::InvalidUtf8.into())
+    );
+    let max = bytes.len() - 1;
+    assert_eq!(parse(max), Err(MessageErrorKind::TooLarge { max }.into()));
 }
 
 #[test]
@@ -324,6 +457,18 @@ fn 失敗への応答を組み立てる() {
         reply(r#"["REQ","a\"b",{"limit":-1}]"#),
         r#"["CLOSED","a\"b","invalid: filter has an invalid `limit`"]"#
     );
+    assert_eq!(
+        reply(r#"["COUNT","",{}]"#),
+        r#"["CLOSED","","invalid: subscription id must be a string of 1 to 64 characters"]"#
+    );
+    assert_eq!(
+        reply(r##"["REQ","s1",{"#emoji":["x"]}]"##),
+        r#"["CLOSED","s1","unsupported: filter contains unknown elements"]"#
+    );
+    assert_eq!(
+        reply(r#"["REQ","s1",{"search":"x"}]"#),
+        r#"["CLOSED","s1","unsupported: filter contains `search`"]"#
+    );
 }
 
 #[test]
@@ -343,6 +488,7 @@ fn リレーからのメッセージ() {
                 event_id: &id,
                 accepted: true,
                 message: "",
+                params: None,
             },
             format!(r#"["OK","{hex}",true,""]"#),
         ),
@@ -351,8 +497,26 @@ fn リレーからのメッセージ() {
                 event_id: &id,
                 accepted: false,
                 message: "blocked: \n\u{1}",
+                params: None,
             },
             format!(r#"["OK","{hex}",false,"blocked: \n\u0001"]"#),
+        ),
+        (
+            RelayMessage::Ok {
+                event_id: &id,
+                accepted: false,
+                message: "rate-limited: slow down",
+                params: Some("1000"),
+            },
+            format!(r#"["OK","{hex}",false,"rate-limited: slow down","1000"]"#),
+        ),
+        (
+            RelayMessage::Closed {
+                subscription_id: "s",
+                message: "rate-limited: slow down",
+                params: Some("2500"),
+            },
+            r#"["CLOSED","s","rate-limited: slow down","2500"]"#.to_owned(),
         ),
         (
             RelayMessage::Eose {
@@ -364,6 +528,7 @@ fn リレーからのメッセージ() {
             RelayMessage::Closed {
                 subscription_id: "s",
                 message: "error: x",
+                params: None,
             },
             r#"["CLOSED","s","error: x"]"#.to_owned(),
         ),
@@ -399,13 +564,23 @@ fn リレーからのメッセージ() {
 #[test]
 fn event_は分けて組み立てても同じ() {
     let json = json(&event());
-    let mut parts = Vec::new();
-    RelayMessage::write_event_prefix("s1", &mut parts);
-    parts.extend_from_slice(json.as_bytes());
-    parts.extend_from_slice(RelayMessage::EVENT_SUFFIX);
-    let whole = write(RelayMessage::Event {
-        subscription_id: "s1",
-        event_json: json.as_bytes(),
-    });
-    assert_eq!(whole.as_bytes(), parts);
+    for subscription_id in ["s1", "a\"b\\", "\0\n\u{1f}\u{7f}", "あ🌵", "],["] {
+        let mut parts = Vec::new();
+        RelayMessage::write_event_prefix(subscription_id, &mut parts);
+        parts.extend_from_slice(json.as_bytes());
+        parts.extend_from_slice(RelayMessage::EVENT_SUFFIX);
+        let whole = write(RelayMessage::Event {
+            subscription_id,
+            event_json: json.as_bytes(),
+        });
+        assert_eq!(whole.as_bytes(), parts);
+        let value: serde_json::Value = serde_json::from_str(&whole).unwrap();
+        assert_eq!(value[0], "EVENT");
+        assert_eq!(value[1], subscription_id);
+        assert_eq!(
+            value[2],
+            serde_json::from_str::<serde_json::Value>(&json).unwrap()
+        );
+        assert_eq!(value.as_array().unwrap().len(), 3);
+    }
 }

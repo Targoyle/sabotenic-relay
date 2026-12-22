@@ -53,6 +53,18 @@ def test_other_characters_are_verbatim():
     assert got.endswith(b',"' + content.encode() + b'"]')
 
 
+def test_escaped_form_matches_json_library():
+    content = '\x00\x01\x08\x0b\x0c\x1f\x7f\n"\\\r\té🌵'
+    tags = [["t", content]]
+    expected = json.dumps(
+        [0, GENERATOR_X_AS_PUBKEY, 1, 1, tags, content],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    got = serialize(GENERATOR_X_AS_PUBKEY, 1, 1, tags, content, escape_other_controls=True)
+    assert got == expected.encode()
+
+
 def test_matches_json_library_without_control_characters():
     tags = [["t", 'a"b\\c\n'], [], ["x", "日本語", ""]]
     content = 'line1\nline2\t"quoted" 🌵 \u2029'

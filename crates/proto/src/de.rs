@@ -1,7 +1,9 @@
 use std::cell::Cell;
 use std::fmt;
 
+use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, Visitor};
+use serde_json::value::RawValue;
 
 pub(crate) struct Slot<T>(Cell<Option<T>>);
 
@@ -53,6 +55,11 @@ impl<const N: usize> Visitor<'_> for HexSeed<N> {
     }
 }
 
+pub(crate) fn parse_decimal(text: &str) -> Option<u64> {
+    let all_digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    all_digits.then(|| text.parse().ok()).flatten()
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct UintSeed;
 
@@ -60,19 +67,8 @@ impl<'de> DeserializeSeed<'de> for UintSeed {
     type Value = u64;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<u64, D::Error> {
-        deserializer.deserialize_u64(self)
-    }
-}
-
-impl Visitor<'_> for UintSeed {
-    type Value = u64;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("a non-negative integer")
-    }
-
-    fn visit_u64<E: de::Error>(self, value: u64) -> Result<u64, E> {
-        Ok(value)
+        let raw = <&RawValue>::deserialize(deserializer)?;
+        parse_decimal(raw.get()).ok_or_else(|| de::Error::custom("not a non-negative integer"))
     }
 }
 

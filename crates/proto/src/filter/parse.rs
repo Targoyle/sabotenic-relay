@@ -1,10 +1,12 @@
+use std::cell::Cell;
 use std::fmt;
 
-use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::error::Category;
 
 use super::{Filter, TagFilter};
 use crate::de::{HexSeed, KindSeed, Slot, UintSeed};
+use crate::hex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterLimits {
@@ -56,25 +58,32 @@ pub enum FilterError {
     InvalidField(FilterField),
     #[error("filter has more than {max} values in `{field}`")]
     TooManyValues { field: FilterField, max: usize },
+    #[error("filters have more than {max} values in total")]
+    TooManyTotalValues { max: usize },
+    #[error("filter contains `search`")]
+    SearchNotSupported,
+    #[error("filter contains unknown elements")]
+    UnknownField,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ParsedFilter {
-    pub filter: Filter,
-    pub has_search: bool,
+impl FilterError {
+    pub(crate) fn is_unsupported(self) -> bool {
+        matches!(self, Self::SearchNotSupported | Self::UnknownField)
+    }
 }
 
 impl Filter {
-    pub fn from_json(json: &[u8], limits: &FilterLimits) -> Result<ParsedFilter, FilterError> {
+    pub fn from_json(json: &[u8], limits: &FilterLimits) -> Result<Self, FilterError> {
         let json = std::str::from_utf8(json).map_err(|_| FilterError::InvalidUtf8)?;
         Self::from_json_str(json, limits)
     }
 
-    pub fn from_json_str(json: &str, limits: &FilterLimits) -> Result<ParsedFilter, FilterError> {
+    pub fn from_json_str(json: &str, limits: &FilterLimits) -> Result<Self, FilterError> {
         let state = FilterState::default();
         let mut deserializer = serde_json::Deserializer::from_str(json);
         FilterSeed {
             limits,
+            max_total_values: usize::MAX,
             state: &state,
         }
         .deserialize(&mut deserializer)
@@ -87,6 +96,7 @@ impl Filter {
 pub(crate) struct FilterState {
     field: Slot<FilterField>,
     error: Slot<FilterError>,
+    total_values: Cell<usize>,
 }
 
 impl FilterState {
@@ -142,39 +152,35 @@ impl Visitor<'_> for KeySeed {
 
 pub(crate) struct FilterSeed<'a> {
     pub(crate) limits: &'a FilterLimits,
+    pub(crate) max_total_values: usize,
     pub(crate) state: &'a FilterState,
 }
 
 impl<'de> DeserializeSeed<'de> for FilterSeed<'_> {
-    type Value = ParsedFilter;
+    type Value = Filter;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<ParsedFilter, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Filter, D::Error> {
         self.state.field.clear();
         deserializer.deserialize_map(self)
     }
 }
 
 impl<'de> Visitor<'de> for FilterSeed<'_> {
-    type Value = ParsedFilter;
+    type Value = Filter;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a filter object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<ParsedFilter, A::Error> {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Filter, A::Error> {
         let state = self.state;
-        let mut has_search = false;
         let mut filter = Filter::default();
 
         while let Some(key) = map.next_key_seed(KeySeed)? {
             let field = match key {
                 Key::Field(field) => field,
-                Key::Search | Key::Unknown => {
-                    has_search |= matches!(key, Key::Search);
-                    state.field.clear();
-                    map.next_value::<IgnoredAny>()?;
-                    continue;
-                }
+                Key::Search => return Err(state.error.fail(FilterError::SearchNotSupported)),
+                Key::Unknown => return Err(state.error.fail(FilterError::UnknownField)),
             };
             state.field.set(field);
             let seen = match field {
@@ -203,12 +209,15 @@ impl<'de> Visitor<'de> for FilterSeed<'_> {
                 FilterField::Until => filter.until = Some(map.next_value_seed(UintSeed)?),
                 FilterField::Limit => filter.limit = Some(map.next_value_seed(UintSeed)?),
                 FilterField::Tag(name) => {
-                    let values = map.next_value_seed(self.list(field, BytesSeed))?;
+                    let element = TagValueSeed {
+                        must_be_hex_32: matches!(name, b'e' | b'p'),
+                    };
+                    let values = map.next_value_seed(self.list(field, element))?;
                     filter.tags.push(TagFilter { name, values });
                 }
             }
         }
-        Ok(ParsedFilter { filter, has_search })
+        Ok(filter)
     }
 }
 
@@ -218,6 +227,7 @@ impl<'a> FilterSeed<'a> {
             field,
             element,
             max: self.limits.max_values,
+            max_total: self.max_total_values,
             state: self.state,
         }
     }
@@ -227,6 +237,7 @@ struct ListSeed<'a, S> {
     field: FilterField,
     element: S,
     max: usize,
+    max_total: usize,
     state: &'a FilterState,
 }
 
@@ -260,6 +271,13 @@ where
                     max: self.max,
                 }));
             }
+            let total = self.state.total_values.get();
+            if total >= self.max_total {
+                return Err(self.state.error.fail(FilterError::TooManyTotalValues {
+                    max: self.max_total,
+                }));
+            }
+            self.state.total_values.set(total + 1);
             values.push(value);
         }
         values.sort_unstable();
@@ -272,9 +290,11 @@ where
 }
 
 #[derive(Clone, Copy)]
-struct BytesSeed;
+struct TagValueSeed {
+    must_be_hex_32: bool,
+}
 
-impl<'de> DeserializeSeed<'de> for BytesSeed {
+impl<'de> DeserializeSeed<'de> for TagValueSeed {
     type Value = Vec<u8>;
 
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Vec<u8>, D::Error> {
@@ -282,7 +302,7 @@ impl<'de> DeserializeSeed<'de> for BytesSeed {
     }
 }
 
-impl Visitor<'_> for BytesSeed {
+impl Visitor<'_> for TagValueSeed {
     type Value = Vec<u8>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -290,6 +310,9 @@ impl Visitor<'_> for BytesSeed {
     }
 
     fn visit_str<E: de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+        if self.must_be_hex_32 && hex::decode::<32>(text.as_bytes()).is_none() {
+            return Err(E::custom("not lowercase hex"));
+        }
         Ok(text.as_bytes().to_vec())
     }
 }

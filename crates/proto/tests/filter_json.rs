@@ -1,13 +1,11 @@
-use sabotenic_proto::{Filter, FilterError, FilterField, FilterLimits, ParsedFilter, TagFilter};
+use sabotenic_proto::{Event, Filter, FilterError, FilterField, FilterLimits, TagFilter};
 
-fn parse(json: &str) -> Result<ParsedFilter, FilterError> {
+fn parse(json: &str) -> Result<Filter, FilterError> {
     Filter::from_json(json.as_bytes(), &FilterLimits::default())
 }
 
 fn filter(json: &str) -> Filter {
-    let parsed = parse(json).unwrap();
-    assert!(!parsed.has_search);
-    parsed.filter
+    parse(json).unwrap()
 }
 
 fn tag(name: u8, values: &[&str]) -> TagFilter {
@@ -21,7 +19,7 @@ fn tag(name: u8, values: &[&str]) -> TagFilter {
 fn すべての項目を読む() {
     let (a, b) = ("aa".repeat(32), "bb".repeat(32));
     let json = format!(
-        r##"{{"ids":["{a}"],"authors":["{b}","{a}"],"kinds":[7,1],"since":1,"until":2,"limit":3,"#e":["x"],"#P":["あ",""]}}"##
+        r##"{{"ids":["{a}"],"authors":["{b}","{a}"],"kinds":[7,1],"since":1,"until":2,"limit":3,"#e":["{b}","{a}"],"#P":["あ",""]}}"##
     );
     assert_eq!(
         filter(&json),
@@ -29,7 +27,7 @@ fn すべての項目を読む() {
             ids: Some(vec![[0xaa; 32]]),
             authors: Some(vec![[0xaa; 32], [0xbb; 32]]),
             kinds: Some(vec![1, 7]),
-            tags: vec![tag(b'e', &["x"]), tag(b'P', &["", "あ"])],
+            tags: vec![tag(b'e', &[&a, &b]), tag(b'P', &["", "あ"])],
             since: Some(1),
             until: Some(2),
             limit: Some(3),
@@ -61,28 +59,37 @@ fn 重複を除く() {
 }
 
 #[test]
-fn 未知のキーは読み飛ばし_search_は伝える() {
-    let base = filter(r#"{"kinds":[1]}"#);
-    for extra in [
+fn 知らない条件は黙って読み飛ばさずに断る() {
+    for unknown in [
         r##""#emoji":["x"]"##,
         r##""#":1"##,
         r##""#1":["x"]"##,
         r##""#é":["x"]"##,
-        r#""e":["x"],"e":null"#,
-        r#""x":{"search":[1.5]}"#,
+        r##""&t":["x"]"##,
+        r#""kind":[1]"#,
+        r#""e":["x"]"#,
+        r#""":null"#,
     ] {
-        let json = format!(r#"{{{extra},"kinds":[1]}}"#);
-        assert_eq!(filter(&json), base, "{json}");
+        for json in [
+            format!("{{{unknown}}}"),
+            format!("{{{unknown},\"kinds\":[1]}}"),
+            format!("{{\"kinds\":[1],{unknown}}}"),
+        ] {
+            assert_eq!(parse(&json), Err(FilterError::UnknownField), "{json}");
+        }
     }
     for search in ["\"cactus\"", "\"\"", "null", "{}"] {
-        let parsed = parse(&format!(r#"{{"search":{search},"kinds":[1]}}"#)).unwrap();
-        assert!(parsed.has_search);
-        assert_eq!(parsed.filter, base);
+        assert_eq!(
+            parse(&format!("{{\"search\":{search},\"kinds\":[1]}}")),
+            Err(FilterError::SearchNotSupported)
+        );
     }
+    assert_eq!(filter(r#"{"k\u0069nds":[1]}"#), filter(r#"{"kinds":[1]}"#));
 }
 
 #[test]
 fn 項目の型と範囲() {
+    let digits = "9".repeat(400);
     let ng = |json: String, field| {
         assert_eq!(
             parse(&json),
@@ -107,7 +114,16 @@ fn 項目の型と範囲() {
         }
     }
     for value in [
-        "[65536]", "[-1]", "[1.0]", "[1e2]", "[\"1\"]", "[[1]]", "1", "null",
+        "[65536]",
+        "[-1]",
+        "[1.0]",
+        "[1e2]",
+        "[1e400]",
+        &format!("[{digits}]"),
+        "[\"1\"]",
+        "[[1]]",
+        "1",
+        "null",
     ] {
         ng(format!("{{\"kinds\":{value}}}"), FilterField::Kinds);
     }
@@ -121,6 +137,8 @@ fn 項目の型と範囲() {
             "1.5",
             "1e3",
             "18446744073709551616",
+            "1e400",
+            &digits,
             "\"1\"",
             "null",
             "[1]",
@@ -130,7 +148,48 @@ fn 項目の型と範囲() {
         assert!(parse(&format!("{{\"{key}\":18446744073709551615}}")).is_ok());
     }
     for value in ["\"x\"", "[1]", "[null]", "[[\"x\"]]", "null"] {
-        ng(format!("{{\"#e\":{value}}}"), FilterField::Tag(b'e'));
+        for name in [b'e', b't'] {
+            ng(
+                format!("{{\"#{}\":{value}}}", char::from(name)),
+                FilterField::Tag(name),
+            );
+        }
+    }
+}
+
+#[test]
+fn e_と_p_の値は_64_文字の小文字の_16_進数だけ() {
+    let good = "ab".repeat(32);
+    let bad = [
+        String::new(),
+        "x".into(),
+        "abcd".into(),
+        "a".repeat(63),
+        "a".repeat(65),
+        "A".repeat(64),
+        "g".repeat(64),
+        "あ".repeat(64),
+    ];
+    for name in ['e', 'p'] {
+        let expected = tag(name as u8, &[&good]);
+        assert_eq!(
+            filter(&format!("{{\"#{name}\":[\"{good}\"]}}")).tags,
+            [expected]
+        );
+        for bad in &bad {
+            assert_eq!(
+                parse(&format!("{{\"#{name}\":[\"{good}\",\"{bad}\"]}}")),
+                Err(FilterError::InvalidField(FilterField::Tag(name as u8)))
+            );
+        }
+    }
+    for name in ['E', 'P', 'a', 'q', 't'] {
+        for value in &bad {
+            assert_eq!(
+                filter(&format!("{{\"#{name}\":[\"{value}\"]}}")).tags,
+                [tag(name as u8, &[value])]
+            );
+        }
     }
 }
 
@@ -157,7 +216,7 @@ fn 同じ項目が二回あれば断る() {
 fn 要素の数の上限() {
     let limits = FilterLimits { max_values: 2 };
     let parse = |json: &str| Filter::from_json(json.as_bytes(), &limits).map(drop);
-    assert_eq!(parse(r##"{"kinds":[1,2],"#e":["a","b"]}"##), Ok(()));
+    assert_eq!(parse(r##"{"kinds":[1,2],"#t":["a","b"]}"##), Ok(()));
     assert_eq!(
         parse(r#"{"kinds":[1,2,3]}"#),
         Err(FilterError::TooManyValues {
@@ -165,8 +224,8 @@ fn 要素の数の上限() {
             max: 2
         })
     );
-    let error = parse(r##"{"#e":["a","a","a"]}"##).unwrap_err();
-    assert_eq!(error.to_string(), "filter has more than 2 values in `#e`");
+    let error = parse(r##"{"#t":["a","a","a"]}"##).unwrap_err();
+    assert_eq!(error.to_string(), "filter has more than 2 values in `#t`");
 }
 
 #[test]
@@ -178,7 +237,7 @@ fn 文法の誤り() {
         "{},",
         r#"{"kinds":[1,]}"#,
         r#"{"kinds":[01]}"#,
-        r#"{"x":}"#,
+        r#"{"kinds":}"#,
     ] {
         assert_eq!(parse(json), Err(FilterError::InvalidJson), "{json}");
     }
@@ -189,4 +248,79 @@ fn 文法の誤り() {
         Filter::from_json(b"{\"x\":\"\xff\"}", &FilterLimits::default()),
         Err(FilterError::InvalidUtf8)
     );
+}
+
+#[test]
+fn 値の総数は重複を除いたあとの数() {
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let json = format!(
+        r##"{{"ids":["{a}"],"authors":["{a}","{b}","{a}"],"kinds":[1,2,3,3],"#e":["{a}"],"#t":["x","y"],"since":1,"until":2,"limit":3}}"##
+    );
+    assert_eq!(filter(&json).value_count(), 1 + 2 + 3 + 1 + 2);
+    assert_eq!(filter("{}").value_count(), 0);
+    assert_eq!(filter(r#"{"ids":[],"limit":1}"#).value_count(), 0);
+}
+
+#[test]
+fn 深い入れ子で_スタックを使い切らない() {
+    let depth = 1_000_000;
+    let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    assert_eq!(parse(&deep), Err(FilterError::NotAnObject));
+    for (key, field) in [
+        ("ids", FilterField::Ids),
+        ("kinds", FilterField::Kinds),
+        ("since", FilterField::Since),
+        ("#t", FilterField::Tag(b't')),
+    ] {
+        assert_eq!(
+            parse(&format!("{{\"{key}\":{deep}}}")),
+            Err(FilterError::InvalidField(field))
+        );
+    }
+    assert_eq!(
+        parse(&format!("{{\"since\":{}", "[".repeat(depth))),
+        Err(FilterError::InvalidJson)
+    );
+    assert_eq!(
+        parse(&format!("{{\"x\":{deep}}}")),
+        Err(FilterError::UnknownField)
+    );
+}
+
+#[test]
+fn 値の多い_ids_と_authors_と_kinds_は順序によらず照合する() {
+    let event = |n: u8| Event {
+        id: [n; 32],
+        pubkey: [n; 32],
+        created_at: 0,
+        kind: n.into(),
+        tags: vec![],
+        content: String::new(),
+        sig: [0; 64],
+    };
+    let ascending: Vec<u8> = (0..100).map(|n| n * 2).collect();
+    let descending: Vec<u8> = ascending.iter().rev().copied().collect();
+    let interleaved: Vec<u8> = (0..100).map(|i| ascending[i * 37 % 100]).collect();
+    for order in [ascending, descending, interleaved] {
+        let ids: Vec<[u8; 32]> = order.iter().map(|&n| [n; 32]).collect();
+        for filter in [
+            Filter {
+                ids: Some(ids.clone()),
+                ..Filter::default()
+            },
+            Filter {
+                authors: Some(ids),
+                ..Filter::default()
+            },
+            Filter {
+                kinds: Some(order.iter().map(|&n| n.into()).collect()),
+                ..Filter::default()
+            },
+        ] {
+            for n in 0..=255 {
+                let expected = n < 200 && n % 2 == 0;
+                assert_eq!(filter.matches(&event(n)), expected, "{n}");
+            }
+        }
+    }
 }

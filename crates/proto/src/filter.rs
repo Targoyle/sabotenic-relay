@@ -1,6 +1,7 @@
+mod lookup;
 mod parse;
 
-pub use parse::{FilterError, FilterField, FilterLimits, ParsedFilter};
+pub use parse::{FilterError, FilterField, FilterLimits};
 
 pub(crate) use parse::{FilterSeed, FilterState};
 
@@ -26,17 +27,17 @@ pub struct TagFilter {
 impl Filter {
     pub fn matches<E: EventView + ?Sized>(&self, ev: &E) -> bool {
         if let Some(ids) = &self.ids
-            && !ids.contains(ev.id())
+            && !lookup::contains_one(ids, ev.id())
         {
             return false;
         }
         if let Some(authors) = &self.authors
-            && !authors.contains(ev.pubkey())
+            && !lookup::contains_one(authors, ev.pubkey())
         {
             return false;
         }
         if let Some(kinds) = &self.kinds
-            && !kinds.contains(&ev.kind())
+            && !lookup::contains_one(kinds, &ev.kind())
         {
             return false;
         }
@@ -47,10 +48,15 @@ impl Filter {
         if self.until.is_some_and(|until| created_at > until) {
             return false;
         }
-        self.tags.iter().all(|cond| {
-            ev.indexed_tags()
-                .any(|(name, value)| name == cond.name && cond.values.iter().any(|v| v == value))
-        })
+        lookup::all_conditions_met(&self.tags, ev)
+    }
+
+    pub fn value_count(&self) -> usize {
+        let count = |list: &Option<Vec<[u8; 32]>>| list.as_ref().map_or(0, Vec::len);
+        count(&self.ids)
+            + count(&self.authors)
+            + self.kinds.as_ref().map_or(0, Vec::len)
+            + self.tags.iter().map(|tag| tag.values.len()).sum::<usize>()
     }
 
     pub fn is_empty_set(&self) -> bool {
