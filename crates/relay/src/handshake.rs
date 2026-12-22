@@ -93,9 +93,6 @@ impl HandshakeRules {
             return finished(write_response(out, 429, &[CLOSE], b""));
         }
         match request.upgrade() {
-            Ok(Some(_)) if announces_body(request) => {
-                finished(write_response(out, 400, &[CLOSE], b""))
-            }
             Ok(Some(upgrade)) => {
                 upgrade.write_response(out, &[])?;
                 Ok(Answer::Upgraded {
@@ -151,13 +148,6 @@ fn refuse_unreadable(error: RequestError, out: &mut Vec<u8>) {
     if write_response(out, error.status(), error.headers(), b"").is_err() {
         out.clear();
     }
-}
-
-fn announces_body(request: &Request<'_>) -> bool {
-    request.header("transfer-encoding").is_some()
-        || request
-            .header_values("content-length")
-            .any(|length| length != b"0")
 }
 
 #[cfg(test)]

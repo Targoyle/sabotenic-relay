@@ -119,7 +119,7 @@ fn 断った_req_は同じ_id_の購読を終わらせ_断った_count_は終わ
     client.query("c", json!({"kinds": [1]}));
     for (message, prefix) in [
         (json!(["REQ", "a", {"limit": -1}]), "invalid: "),
-        (json!(["REQ", "b", {"#e": ["abc"]}]), "invalid: "),
+        (json!(["REQ", "b", {"#emoji": ["x"]}]), "unsupported: "),
         (json!(["COUNT", "c", {"limit": -1}]), "invalid: "),
         (json!(["COUNT", "c", {"search": "x"}]), "unsupported: "),
     ] {
@@ -133,6 +133,20 @@ fn 断った_req_は同じ_id_の購読を終わらせ_断った_count_は終わ
     relay.connect().publish_accepted(&event);
     assert_eq!(client.recv()[1], "c");
     client.expect_silence();
+}
+
+#[test]
+fn 不正な購読_id_の要求にも_closed_で答える() {
+    let relay = TestRelay::start(|config| config.limits.max_subid_length = 8);
+    let mut client = relay.connect();
+    for id in ["", "123456789", &"長".repeat(100)] {
+        for request in ["REQ", "COUNT"] {
+            client.send(json!([request, id, {}]));
+            let closed = client.recv();
+            assert_eq!((&closed[0], &closed[1]), (&json!("CLOSED"), &json!(id)));
+            assert!(closed[2].as_str().unwrap().starts_with("invalid: "));
+        }
+    }
 }
 
 #[test]

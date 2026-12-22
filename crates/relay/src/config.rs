@@ -67,6 +67,7 @@ pub struct Limits {
     pub max_subid_length: usize,
     pub max_filters: usize,
     pub max_filter_values: usize,
+    pub max_filter_values_per_request: usize,
     pub max_filter_values_per_connection: usize,
     pub max_limit: u64,
     pub default_limit: u64,
@@ -152,6 +153,7 @@ impl Default for Limits {
             max_subid_length: 64,
             max_filters: 10,
             max_filter_values: 2000,
+            max_filter_values_per_request: 5000,
             max_filter_values_per_connection: 20_000,
             max_limit: 500,
             default_limit: 500,
@@ -308,9 +310,11 @@ impl Config {
                 "limits の max_subscriptions、max_filters、max_filter_values は 1 以上にする",
             );
         }
-        if l.max_filter_values_per_connection < l.max_filter_values {
+        if l.max_filter_values_per_request < l.max_filter_values
+            || l.max_filter_values_per_connection < l.max_filter_values_per_request
+        {
             return invalid(
-                "limits.max_filter_values_per_connection は limits.max_filter_values 以上にする",
+                "limits の max_filter_values、max_filter_values_per_request、max_filter_values_per_connection は、この順に大きくするか、同じにする",
             );
         }
         if l.max_subid_length == 0 || l.max_subid_length > 64 {
@@ -372,7 +376,7 @@ mod tests {
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 5);
         assert_eq!(count("storage"), 10);
-        assert_eq!(count("limits"), 23);
+        assert_eq!(count("limits"), 24);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
     }
@@ -417,7 +421,8 @@ mod tests {
             "[storage]\nwrite_queue_bytes = 131071\n",
             "[limits]\nmessage_timeout_secs = 0\n",
             "[limits]\nidle_timeout_secs = 9223372036854775807\n",
-            "[limits]\nmax_filter_values_per_connection = 1999\n",
+            "[limits]\nmax_filter_values_per_request = 1999\n",
+            "[limits]\nmax_filter_values_per_connection = 4999\n",
             "[server]\nclient_ip_header = \"x-real-ip\"\n",
             "[server]\nclient_ip_header = \"X-Real-IP\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
             "[server]\nclient_ip_header = \"x real ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",

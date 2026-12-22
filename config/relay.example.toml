@@ -54,6 +54,7 @@ handshake_timeout_secs = 10
 ping_interval_secs = 60
 idle_timeout_secs = 180
 # WebSocket のメッセージが届き始めてから、全体がそろうまでの猶予（秒）。
+# 遅い回線でも max_message_bytes の大きさのメッセージを送り切れる長さにする。
 message_timeout_secs = 60
 # HTTP のリクエストの先頭の大きさの上限（バイト）。
 max_http_head_bytes = 8192
@@ -69,6 +70,8 @@ max_subid_length = 64
 max_filters = 10
 # フィルターの配列（ids、authors、kinds、タグの値）1 つの要素の数の上限。
 max_filter_values = 2000
+# REQ か COUNT 1 つに入れられるフィルターの値の総数。
+max_filter_values_per_request = 5000
 # 接続 1 本が同時に使えるフィルターの値の総数。開いている購読と、数えている途中の COUNT の合計で数える。
 max_filter_values_per_connection = 20000
 # フィルターの limit の上限と、limit が無いときの値。

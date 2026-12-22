@@ -2,12 +2,12 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use tungstenite::Message;
 use tungstenite::protocol::frame::coding::{Data, OpCode};
 use tungstenite::protocol::frame::{Frame, FrameHeader};
 
-use crate::common::{TestRelay, note, now, wait_until};
+use crate::common::{TestRelay, event_message, note, now, wait_until};
 
 const POLICY_VIOLATION: u16 = 1008;
 
@@ -27,13 +27,22 @@ fn 頻度の上限を超えた投稿と購読を断る() {
     assert!(results[0].0 && results[1].0 && !results[2].0);
     assert!(results[2].1.starts_with("rate-limited: "), "{results:?}");
 
+    client.send_text(event_message(&note(1, base - 3, "n")));
+    assert_is_wait_in_millis(&client.recv()[4]);
+
     client.query("s", json!({"kinds": [1], "limit": 0}));
     client.send(json!(["REQ", "s", {"kinds": [1]}]));
     let closed = client.recv();
     assert_eq!((&closed[0], &closed[1]), (&json!("CLOSED"), &json!("s")));
     assert!(closed[2].as_str().unwrap().starts_with("rate-limited: "));
+    assert_is_wait_in_millis(&closed[3]);
     relay.connect().publish_accepted(&note(2, now(), "x"));
     client.expect_silence();
+}
+
+fn assert_is_wait_in_millis(param: &Value) {
+    let wait: u64 = param.as_str().unwrap().parse().unwrap();
+    assert!((1..=1000).contains(&wait), "{param}");
 }
 
 #[test]
@@ -41,6 +50,7 @@ fn 購読の数とフィルターの値の総数に上限がある() {
     let relay = TestRelay::start(|config| {
         config.limits.max_subscriptions = 3;
         config.limits.max_filter_values = 5;
+        config.limits.max_filter_values_per_request = 6;
         config.limits.max_filter_values_per_connection = 10;
     });
     let mut client = relay.connect();
@@ -50,6 +60,8 @@ fn 購読の数とフィルターの値の総数に上限がある() {
     client.send(json!(["REQ", "c", values(2)]));
     assert_eq!(client.recv()[0], "CLOSED");
     client.send(json!(["COUNT", "c", values(2)]));
+    assert_eq!(client.recv()[0], "CLOSED");
+    client.send(json!(["REQ", "c", values(4), values(3)]));
     assert_eq!(client.recv()[0], "CLOSED");
     client.query("a", values(5));
     client.query("c", values(1));

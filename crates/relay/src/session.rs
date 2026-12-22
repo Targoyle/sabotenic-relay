@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use sabotenic_proto::{
-    ClientMessage, Event, Filter, KindClass, RelayMessage, Request, SubscriptionId, classify,
+    ClientMessage, Event, KindClass, RelayMessage, Request, SubscriptionId, classify,
 };
 use sabotenic_store::WriteOutcome;
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
@@ -15,7 +15,7 @@ use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, WriteResult};
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
-use crate::rate::{RateLimit, TokenBucket};
+use crate::rate::{RateLimit, TokenBucket, WaitMillis};
 use crate::worker::{SubKey, Worker};
 
 const RECEIPT_BYTES_ESTIMATE: usize = 256;
@@ -125,12 +125,12 @@ impl Session {
             Ok(ClientMessage::Event(event)) => return self.on_event(worker, event),
             Ok(ClientMessage::Req(request)) => self.on_req(worker, request),
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
-            Ok(ClientMessage::Close(id)) => self.end_subscription(worker, &id),
+            Ok(ClientMessage::Close(id)) => self.end_subscription(worker, id.as_str()),
             Ok(ClientMessage::Auth(event)) => {
                 self.reply_ok(&event, false, "error: authentication is not supported");
             }
             Err(error) => {
-                if let Some(id) = policy::subscription_ended_by(&error, text) {
+                if let Some(id) = policy::subscription_ended_by(&error) {
                     self.end_subscription(worker, id);
                 }
                 self.outbox.push_text(|out| error.write_reply(out));
@@ -158,8 +158,13 @@ impl Session {
     }
 
     fn on_event(&mut self, worker: &Worker, event: Event) -> Option<Submission> {
-        if !self.event_rate.take(Instant::now()) {
-            self.reply_ok(&event, false, "rate-limited: too many events");
+        if let Err(WaitMillis(wait)) = self.event_rate.take(Instant::now()) {
+            self.outbox.push_message(RelayMessage::Ok {
+                event_id: &event.id,
+                accepted: false,
+                message: "rate-limited: too many events",
+                params: Some(&wait.to_string()),
+            });
             return None;
         }
         if let Some(reason) = policy::refuse_event(&self.limits, &event, unix_now()) {
@@ -167,7 +172,7 @@ impl Session {
             return None;
         }
         let mut json = Vec::new();
-        if let Err(error) = policy::write_json_if_id_matches(&event, &mut json) {
+        if let Err(error) = event.verify_id_and_write_json(&mut json) {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
@@ -183,7 +188,7 @@ impl Session {
                 return None;
             }
         }
-        if let Err(error) = policy::verify_signature_after_id(&event) {
+        if let Err(error) = event.verify_signature_of_claimed_id() {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
@@ -209,6 +214,7 @@ impl Session {
             event_id: &event.id,
             accepted,
             message,
+            params: None,
         });
     }
 
@@ -232,19 +238,18 @@ impl Session {
             event_id,
             accepted,
             message,
+            params: None,
         });
     }
 
     fn on_req(&mut self, worker: &Worker, request: Request) {
-        self.end_subscription(worker, &request.id);
-        let Request {
-            id, mut filters, ..
-        } = match self.admit_request(request) {
-            Ok(request) => request,
-            Err((id, reason)) => return self.reply_closed(&id, &reason),
-        };
+        self.end_subscription(worker, request.id.as_str());
+        let filter_values = request.value_count();
+        if !self.admits(&request, filter_values) {
+            return;
+        }
+        let Request { id, mut filters } = request;
         policy::clamp_limits(&self.limits, &mut filters);
-        let filter_values = policy::count_values(&filters);
         let mut event_prefix = Vec::new();
         RelayMessage::write_event_prefix(id.as_str(), &mut event_prefix);
         let event_prefix = event_prefix.into_boxed_slice();
@@ -277,11 +282,11 @@ impl Session {
     }
 
     fn on_count(&mut self, worker: &Worker, request: Request) {
-        let Request { id, filters, .. } = match self.admit_request(request) {
-            Ok(request) => request,
-            Err((id, reason)) => return self.reply_closed(&id, &reason),
-        };
-        let filter_values = policy::count_values(&filters);
+        let filter_values = request.value_count();
+        if !self.admits(&request, filter_values) {
+            return;
+        }
+        let Request { id, filters } = request;
         self.filter_values += filter_values;
         self.pending_counts += 1;
         self.waiting_jobs.push_back(QueryJob {
@@ -291,21 +296,24 @@ impl Session {
         });
     }
 
-    fn admit_request(&mut self, request: Request) -> Result<Request, (SubscriptionId, String)> {
-        let reason = if !self.req_rate.take(Instant::now()) {
-            Some("rate-limited: too many requests".to_owned())
-        } else if let Some(reason) = policy::refuse_request(&self.limits, &request) {
-            Some(reason)
-        } else {
-            self.refuse_for_open_work(&request.filters)
-        };
-        match reason {
-            Some(reason) => Err((request.id, reason)),
-            None => Ok(request),
+    fn admits(&mut self, request: &Request, filter_values: usize) -> bool {
+        if let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) {
+            self.outbox.push_message(RelayMessage::Closed {
+                subscription_id: request.id.as_str(),
+                message: "rate-limited: too many requests",
+                params: Some(&wait.to_string()),
+            });
+            return false;
         }
+        let refusal = policy::refuse_subscription_id(&self.limits, &request.id)
+            .or_else(|| self.refuse_for_open_work(filter_values));
+        if let Some(reason) = &refusal {
+            self.reply_closed(&request.id, reason);
+        }
+        refusal.is_none()
     }
 
-    fn refuse_for_open_work(&self, filters: &[Filter]) -> Option<String> {
+    fn refuse_for_open_work(&self, filter_values: usize) -> Option<String> {
         let max_open = self.limits.max_subscriptions;
         if self.subscriptions.iter().flatten().count() + self.pending_counts >= max_open {
             return Some(format!(
@@ -313,7 +321,7 @@ impl Session {
             ));
         }
         let max_values = self.limits.max_filter_values_per_connection;
-        if self.filter_values + policy::count_values(filters) > max_values {
+        if self.filter_values + filter_values > max_values {
             return Some(format!(
                 "error: too many filter values in open subscriptions (at most {max_values})"
             ));
@@ -325,6 +333,7 @@ impl Session {
         self.outbox.push_message(RelayMessage::Closed {
             subscription_id: id.as_str(),
             message: reason,
+            params: None,
         });
     }
 
@@ -345,11 +354,11 @@ impl Session {
         }
     }
 
-    fn end_subscription(&mut self, worker: &Worker, id: &SubscriptionId) {
+    fn end_subscription(&mut self, worker: &Worker, id: &str) {
         let found = self
             .subscriptions
             .iter()
-            .position(|place| place.as_ref().is_some_and(|open| open.id == *id));
+            .position(|place| place.as_ref().is_some_and(|open| open.id.as_str() == id));
         if let Some(slot) = found {
             self.end_slot(worker, slot);
         }

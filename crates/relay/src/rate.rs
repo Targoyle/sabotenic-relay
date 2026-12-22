@@ -8,6 +8,9 @@ pub struct RateLimit {
     pub burst: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaitMillis(pub u64);
+
 #[derive(Debug)]
 pub struct TokenBucket {
     limit: RateLimit,
@@ -24,17 +27,20 @@ impl TokenBucket {
         }
     }
 
-    pub fn take(&mut self, now: Instant) -> bool {
+    pub fn take(&mut self, now: Instant) -> Result<(), WaitMillis> {
         if self.limit.per_sec == 0 {
-            return true;
+            return Ok(());
         }
         self.refill(now);
         match self.milli_tokens.checked_sub(MILLI) {
             Some(rest) => {
                 self.milli_tokens = rest;
-                true
+                Ok(())
             }
-            None => false,
+            None => {
+                let missing = MILLI - self.milli_tokens;
+                Err(WaitMillis(missing.div_ceil(u64::from(self.limit.per_sec))))
+            }
         }
     }
 
@@ -66,12 +72,12 @@ mod tests {
         };
         let mut bucket = TokenBucket::new(limit, start);
         assert_eq!(
-            [(); 4].map(|()| bucket.take(start)),
+            [(); 4].map(|()| bucket.take(start).is_ok()),
             [true, true, true, false]
         );
-        assert!(!bucket.take(start + Duration::from_millis(99)));
-        assert!(bucket.take(start + Duration::from_millis(100)));
-        assert!(!bucket.take(start + Duration::from_millis(100)));
+        assert!(bucket.take(start + Duration::from_millis(99)).is_err());
+        assert!(bucket.take(start + Duration::from_millis(100)).is_ok());
+        assert!(bucket.take(start + Duration::from_millis(100)).is_err());
     }
 
     #[test]
@@ -83,7 +89,10 @@ mod tests {
         };
         let mut bucket = TokenBucket::new(limit, start);
         let later = start + Duration::from_secs(86_400 * 365);
-        assert_eq!([(); 3].map(|()| bucket.take(later)), [true, true, false]);
+        assert_eq!(
+            [(); 3].map(|()| bucket.take(later).is_ok()),
+            [true, true, false]
+        );
     }
 
     #[test]
@@ -94,12 +103,29 @@ mod tests {
             burst: 1,
         };
         let mut bucket = TokenBucket::new(limit, start);
-        assert!(bucket.take(start));
+        assert!(bucket.take(start).is_ok());
         let allowed = (1..=3_500_000_u64)
             .step_by(300)
-            .filter(|micros| bucket.take(start + Duration::from_micros(*micros)))
+            .filter(|micros| bucket.take(start + Duration::from_micros(*micros)).is_ok())
             .count();
         assert_eq!(allowed, 3);
+    }
+
+    #[test]
+    fn 断るときに返す時間だけ待てば_次は通る() {
+        let start = Instant::now();
+        for (per_sec, after) in [(1, 0), (3, 0), (7, 250), (10_000, 0)] {
+            let mut bucket = TokenBucket::new(RateLimit { per_sec, burst: 1 }, start);
+            assert_eq!(bucket.take(start), Ok(()));
+            let now = start + Duration::from_micros(after);
+            let Err(WaitMillis(wait)) = bucket.take(now) else {
+                panic!("断るはず");
+            };
+            assert!(wait > 0);
+            let almost = now + Duration::from_millis(wait - 1);
+            assert!(wait == 1 || bucket.take(almost).is_err());
+            assert_eq!(bucket.take(now + Duration::from_millis(wait)), Ok(()));
+        }
     }
 
     #[test]
@@ -110,6 +136,6 @@ mod tests {
             burst: 0,
         };
         let mut bucket = TokenBucket::new(limit, start);
-        assert!((0..10_000).all(|_| bucket.take(start)));
+        assert!((0..10_000).all(|_| bucket.take(start).is_ok()));
     }
 }

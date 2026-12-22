@@ -1,6 +1,6 @@
 use sabotenic_proto::{
     ClientMessageError, ErrorReply, Event, EventLimits, Filter, FilterLimits, MessageLimits,
-    Request, SubscriptionId, VerifyError, hex,
+    RequestKind, SubscriptionId,
 };
 
 use crate::config::Limits;
@@ -9,6 +9,7 @@ pub fn message_limits(limits: &Limits) -> MessageLimits {
     MessageLimits {
         max_bytes: limits.max_message_bytes,
         max_filters: limits.max_filters,
+        max_total_values: limits.max_filter_values_per_request,
         event: EventLimits {
             max_bytes: limits.max_message_bytes,
             max_tags: limits.max_event_tags,
@@ -35,43 +36,10 @@ pub fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<&'static
     None
 }
 
-pub fn write_json_if_id_matches(event: &Event, out: &mut Vec<u8>) -> Result<(), VerifyError> {
-    if event.write_json_and_compute_id(out) == event.id {
-        Ok(())
-    } else {
-        Err(VerifyError::IdMismatch)
-    }
-}
-
-pub fn verify_signature_after_id(event: &Event) -> Result<(), VerifyError> {
-    event.verify_signature()
-}
-
-pub fn refuse_request(limits: &Limits, request: &Request) -> Option<String> {
-    if request.id.as_str().chars().count() > limits.max_subid_length {
-        return Some(format!(
-            "invalid: subscription id is longer than {} characters",
-            limits.max_subid_length
-        ));
-    }
-    if request.has_search {
-        return Some("unsupported: search is not supported".to_owned());
-    }
-    let malformed = request
-        .filters
-        .iter()
-        .flat_map(|filter| &filter.tags)
-        .find(|tag| {
-            matches!(tag.name, b'e' | b'p')
-                && !tag
-                    .values
-                    .iter()
-                    .all(|value| hex::decode::<32>(value).is_some())
-        })?;
-    Some(format!(
-        "invalid: `#{}` values must be 64 lowercase hex characters",
-        char::from(malformed.name)
-    ))
+pub fn refuse_subscription_id(limits: &Limits, id: &SubscriptionId) -> Option<String> {
+    let max = limits.max_subid_length;
+    (id.as_str().chars().count() > max)
+        .then(|| format!("invalid: subscription id is longer than {max} characters"))
 }
 
 pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
@@ -81,44 +49,20 @@ pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
     }
 }
 
-pub fn count_values(filters: &[Filter]) -> usize {
-    filters
-        .iter()
-        .map(|filter| {
-            filter.ids.as_ref().map_or(0, Vec::len)
-                + filter.authors.as_ref().map_or(0, Vec::len)
-                + filter.kinds.as_ref().map_or(0, Vec::len)
-                + filter
-                    .tags
-                    .iter()
-                    .map(|tag| tag.values.len())
-                    .sum::<usize>()
-        })
-        .sum()
-}
-
-pub fn subscription_ended_by<'e>(
-    error: &'e ClientMessageError,
-    message: &str,
-) -> Option<&'e SubscriptionId> {
+pub fn subscription_ended_by(error: &ClientMessageError) -> Option<&str> {
     match &error.reply {
-        ErrorReply::Closed(id) if is_req(message) => Some(id),
+        ErrorReply::Closed {
+            request: RequestKind::Req,
+            subscription_id,
+        } => Some(subscription_id),
         _ => None,
     }
 }
 
-fn is_req(message: &str) -> bool {
-    const WHITESPACE: [char; 4] = [' ', '\t', '\n', '\r'];
-    message
-        .trim_start_matches(WHITESPACE)
-        .strip_prefix('[')
-        .is_some_and(|rest| rest.trim_start_matches(WHITESPACE).starts_with("\"REQ\""))
-}
-
 #[cfg(test)]
 mod tests {
-    use sabotenic_proto::ClientMessage;
     use sabotenic_proto::signing::SigningKey;
+    use sabotenic_proto::{ClientMessage, Request};
 
     use super::*;
 
@@ -163,39 +107,14 @@ mod tests {
     }
 
     #[test]
-    fn 中身と合わない_id_を断る() {
-        let mut event = event_at(NOW, vec![]);
-        let mut json = Vec::new();
-        assert_eq!(write_json_if_id_matches(&event, &mut json), Ok(()));
-        assert!(!json.is_empty());
-        event.content.push('x');
-        assert_eq!(
-            write_json_if_id_matches(&event, &mut Vec::new()),
-            Err(VerifyError::IdMismatch)
-        );
-    }
-
-    #[test]
-    fn 形式の違うタグの値と検索を断る() {
-        let limits = Limits::default();
-        let refused = |filter: &str| {
-            refuse_request(&limits, &request(&format!("[\"REQ\",\"a\",{filter}]"))).is_some()
-        };
-        assert!(refused(r##"{"#e":["abc"]}"##));
-        assert!(refused(&format!(r##"{{"#p":["{}"]}}"##, "A".repeat(64))));
-        assert!(refused(r#"{"search":"x"}"#));
-        assert!(!refused(&format!(r##"{{"#p":["{}"]}}"##, "a".repeat(64))));
-        assert!(!refused(r##"{"#t":["abc"],"#e":[]}"##));
-    }
-
-    #[test]
     fn 設定より長い購読_id_を断る() {
         let limits = Limits {
             max_subid_length: 3,
             ..Limits::default()
         };
-        assert!(refuse_request(&limits, &request(r#"["REQ","日本語",{}]"#)).is_none());
-        assert!(refuse_request(&limits, &request(r#"["REQ","abcd",{}]"#)).is_some());
+        let refused = |id| refuse_subscription_id(&limits, &SubscriptionId::new(id).unwrap());
+        assert!(refused("日本語").is_none());
+        assert!(refused("abcd").is_some());
     }
 
     #[test]
@@ -213,23 +132,14 @@ mod tests {
     }
 
     #[test]
-    fn 値の総数を数える() {
-        let filters = request(r##"["REQ","a",{"kinds":[1,2],"#t":["x","y","z"]},{"kinds":[1]}]"##);
-        assert_eq!(count_values(&filters.filters), 6);
-    }
-
-    #[test]
     fn 解析に失敗した_req_だけが_購読を終わらせる() {
         let ended = |message: &str| {
             let error = ClientMessage::parse_str(message, &message_limits(&Limits::default()))
                 .expect_err("解析に失敗するはず");
-            subscription_ended_by(&error, message).map(|id| id.as_str().to_owned())
+            subscription_ended_by(&error).map(str::to_owned)
         };
         assert_eq!(ended(r#"["REQ","s",{"limit":-1}]"#).as_deref(), Some("s"));
-        assert_eq!(
-            ended(" [ \"REQ\" , \"s\",{\"limit\":-1}]").as_deref(),
-            Some("s")
-        );
+        assert_eq!(ended(r#"["REQ","s",{"search":"x"}]"#).as_deref(), Some("s"));
         assert_eq!(ended(r#"["COUNT","s",{"limit":-1}]"#), None);
         assert_eq!(ended(r#"["CLOSE","s","x"]"#), None);
     }

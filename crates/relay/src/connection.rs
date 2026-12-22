@@ -158,16 +158,22 @@ struct Timing {
     message_timeout: Duration,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct UnfinishedMessage {
+    number: u32,
+    since: Instant,
+}
+
 struct Connection<'w> {
     worker: &'w Worker,
     conn: &'w Conn,
     stream: TcpStream,
-    decoder: Decoder,
+    decoder: Option<Decoder>,
     unprocessed: Unprocessed,
     timing: Timing,
     last_heard: Instant,
     next_ping: Instant,
-    message_started: Option<Instant>,
+    unfinished_message: Option<UnfinishedMessage>,
     close_deadline: Option<Instant>,
 }
 
@@ -184,11 +190,11 @@ impl<'w> Connection<'w> {
             worker,
             conn,
             stream,
-            decoder: Decoder::new(DecoderConfig {
+            decoder: Some(Decoder::new(DecoderConfig {
                 role: Role::Server,
                 max_message_bytes: limits.max_message_bytes,
                 accept_rsv1: false,
-            }),
+            })),
             unprocessed: Unprocessed {
                 bytes: early_bytes,
                 start: 0,
@@ -196,7 +202,7 @@ impl<'w> Connection<'w> {
             timing,
             last_heard: now,
             next_ping: now + timing.ping_interval,
-            message_started: None,
+            unfinished_message: None,
             close_deadline: None,
         }
     }
@@ -272,6 +278,8 @@ impl<'w> Connection<'w> {
             Phase::Open => None,
             Phase::Abandoned => Some(Ending::TooSlow),
             Phase::Closing => {
+                self.decoder = None;
+                self.unprocessed = Unprocessed::default();
                 let deadline = *self
                     .close_deadline
                     .get_or_insert_with(|| Instant::now() + CLOSE_FLUSH_TIMEOUT);
@@ -299,8 +307,8 @@ impl<'w> Connection<'w> {
         }
         let idle = self.last_heard + self.timing.idle_timeout;
         let earliest = self.next_ping.min(idle);
-        match self.message_started {
-            Some(started) => earliest.min(started + self.timing.message_timeout),
+        match self.unfinished_message {
+            Some(unfinished) => earliest.min(unfinished.since + self.timing.message_timeout),
             None => earliest,
         }
     }
@@ -319,11 +327,11 @@ impl<'w> Connection<'w> {
             );
             return;
         }
-        if let Some(started) = self.message_started
-            && now >= started + self.timing.message_timeout
+        if let Some(unfinished) = &mut self.unfinished_message
+            && now >= unfinished.since + self.timing.message_timeout
         {
             if is_paused {
-                self.message_started = Some(now);
+                unfinished.since = now;
             } else {
                 session.begin_close(
                     self.worker,
@@ -386,11 +394,13 @@ impl<'w> Connection<'w> {
     }
 
     fn process(&mut self, mut input: &mut [u8], messages_left: &mut usize) -> (Received, usize) {
-        let mut completed_message = false;
+        let Some(decoder) = &mut self.decoder else {
+            return (Received::Processed, 0);
+        };
         let mut session = self.conn.session.borrow_mut();
         let mut received = Received::Processed;
         while input.is_empty() || (*messages_left > 0 && session.has_room_for_replies()) {
-            let message = match self.decoder.decode(&mut input) {
+            let message = match decoder.decode(&mut input) {
                 Ok(Some(message)) => message,
                 Ok(None) => break,
                 Err(error) => {
@@ -401,7 +411,6 @@ impl<'w> Connection<'w> {
             *messages_left = messages_left.saturating_sub(1);
             match message {
                 Message::Text(text) => {
-                    completed_message = true;
                     let submission = session.on_text(self.worker, text);
                     if let Some(submission) = submission
                         && let Err(blocked) = self.worker.try_submit(self.conn.id, submission)
@@ -411,7 +420,6 @@ impl<'w> Connection<'w> {
                     }
                 }
                 Message::Binary(_) | Message::Compressed { .. } => {
-                    completed_message = true;
                     session.on_unsupported_data();
                 }
                 Message::Ping(payload) => session.on_ping(payload),
@@ -422,22 +430,18 @@ impl<'w> Connection<'w> {
                 }
             }
         }
-        let is_open = session.phase() == Phase::Open;
-        drop(session);
-        if !is_open {
+        if session.phase() != Phase::Open {
             return (received, 0);
         }
-        self.track_message(completed_message);
+        self.unfinished_message = decoder.unfinished_message().map(|number| {
+            self.unfinished_message
+                .filter(|known| known.number == number)
+                .unwrap_or(UnfinishedMessage {
+                    number,
+                    since: self.last_heard,
+                })
+        });
         (received, input.len())
-    }
-
-    fn track_message(&mut self, completed_message: bool) {
-        if completed_message || self.decoder.is_idle() {
-            self.message_started = None;
-        }
-        if !self.decoder.is_idle() && self.message_started.is_none() {
-            self.message_started = Some(self.last_heard);
-        }
     }
 }
 

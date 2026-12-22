@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 
-use sabotenic_ws::Request;
+use sabotenic_ws::{Request, SingleHeader};
 
 const LIST_HEADER: &str = "x-forwarded-for";
 
@@ -51,18 +51,15 @@ fn address_written_by_proxy<'b>(
     request: &Request<'b>,
     header: &str,
 ) -> Result<&'b [u8], ClientAddressError> {
-    let mut lines = request.header_values(header);
-    let first = lines.next().ok_or(ClientAddressError::Missing)?;
-    let line = match lines.last() {
-        None => first,
-        Some(last) if header == LIST_HEADER => last,
-        Some(_) => return Err(ClientAddressError::Ambiguous),
+    let value = match header {
+        LIST_HEADER => request.last_x_forwarded_for(),
+        _ => request.unique_header(header),
     };
-    Ok(line
-        .rsplit(|&byte| byte == b',')
-        .next()
-        .unwrap_or(line)
-        .trim_ascii())
+    match value {
+        SingleHeader::One(value) => Ok(value),
+        SingleHeader::Missing => Err(ClientAddressError::Missing),
+        SingleHeader::Duplicate => Err(ClientAddressError::Ambiguous),
+    }
 }
 
 fn parse_address(value: &[u8]) -> Option<IpAddr> {
