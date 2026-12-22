@@ -17,6 +17,7 @@ mod memory;
 mod open_files;
 mod outbox;
 mod policy;
+mod proof_of_work;
 mod query;
 mod rate;
 mod relay;

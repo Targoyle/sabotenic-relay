@@ -15,6 +15,7 @@ use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, WriteResult};
 use crate::memory::MemoryTotal;
 use crate::outbox::Outbox;
 use crate::policy::{self, Weight};
+use crate::proof_of_work::refuse_too_little_work;
 use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
 use crate::rate::{RateLimit, TokenBucket, WaitMillis};
 use crate::worker::{SubKey, Worker};
@@ -223,6 +224,10 @@ impl Session {
         let mut json = Vec::with_capacity(message_len);
         if let Err(error) = event.verify_id_and_write_json(&mut json) {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
+            return None;
+        }
+        if let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, &event) {
+            self.reply_ok(&event, false, &reason);
             return None;
         }
         match worker.store().contains(&event.id) {

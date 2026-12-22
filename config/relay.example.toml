@@ -112,6 +112,10 @@ default_limit = 500
 # created_at を受け付ける範囲（秒）。今より過去にどれだけ、未来にどれだけ。0 は無制限。
 created_at_past_secs = 0
 created_at_future_secs = 900
+# 受け付けるイベントの Proof of Work の下限（NIP-13）。ID の先頭に並ぶ 0 のビットの数で決める。0 なら確認しない。
+# `nonce` タグの 3 つ目の要素（目標の難しさ）が、これより小さいイベントも断る。
+# 1 増やすごとに、投稿する側の計算の量が 2 倍になる。
+min_pow_difficulty = 0
 # 接続 1 本が、読まれていない配信をためられる大きさ（バイト）。max_message_bytes の 4 倍以上にする。
 # 超えたままの状態が send_buffer_grace_secs（秒）続いたら、読むのが遅い接続として切る。
 # send_buffer_bytes の 4 倍を超えたら、猶予を待たずに切る。

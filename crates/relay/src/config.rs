@@ -15,6 +15,7 @@ const BYTES_PER_WRITE_UNIT: usize = 4096;
 const WRITE_ROUNDS_KEPT_FREE: usize = 4;
 const WRITER_READERS: usize = 1;
 const MAX_WRITE_QUEUE_BYTES: usize = 1024 * 1024 * 1024;
+const ID_BITS: u32 = 256;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
 const UNIX_SOCKET_PREFIX: &str = "unix:";
 const OWNER_CAN_CONNECT: u32 = 0o600;
@@ -159,6 +160,7 @@ pub struct Limits {
     pub default_limit: u64,
     pub created_at_past_secs: u64,
     pub created_at_future_secs: u64,
+    pub min_pow_difficulty: u32,
     pub send_buffer_bytes: usize,
     pub send_buffer_grace_secs: u64,
     pub max_send_memory_mib: usize,
@@ -252,6 +254,7 @@ impl Default for Limits {
             default_limit: 500,
             created_at_past_secs: 0,
             created_at_future_secs: 900,
+            min_pow_difficulty: 0,
             send_buffer_bytes: 2 * 1024 * 1024,
             send_buffer_grace_secs: 5,
             max_send_memory_mib: 256,
@@ -442,6 +445,11 @@ impl Config {
                 "limits.max_limit は 1 以上、limits.default_limit は 1 以上 max_limit 以下にする",
             );
         }
+        if l.min_pow_difficulty > ID_BITS {
+            return Err(ConfigError::Invalid(format!(
+                "limits.min_pow_difficulty は {ID_BITS} 以下にする"
+            )));
+        }
         let least_send_buffer = l
             .max_message_bytes
             .saturating_mul(LARGEST_MESSAGES_IN_SEND_BUFFER);
@@ -570,7 +578,7 @@ mod tests {
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 6);
         assert_eq!(count("storage"), 13);
-        assert_eq!(count("limits"), 27);
+        assert_eq!(count("limits"), 28);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
     }
@@ -607,6 +615,7 @@ mod tests {
             "[limits]\nmax_limit = 10\ndefault_limit = 11\n",
             "[limits]\nping_interval_secs = 60\nidle_timeout_secs = 60\n",
             "[limits]\nevent_rate_per_sec = 0\n",
+            "[limits]\nmin_pow_difficulty = 257\n",
             "[limits]\nsend_buffer_bytes = 1024\n",
             "[limits]\nsend_buffer_bytes = 524287\n",
             "[limits]\nsend_buffer_grace_secs = 0\n",

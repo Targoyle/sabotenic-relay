@@ -1,8 +1,9 @@
 use serde::Serialize;
 
-use crate::config::Config;
+use crate::config::{Config, Limits};
 
-const SUPPORTED_NIPS: &[u16] = &[1, 9, 11, 40, 45];
+const PROOF_OF_WORK: u16 = 13;
+const NIPS_ALWAYS_IN_EFFECT: [u16; 5] = [1, 9, 11, 40, 45];
 
 #[derive(Serialize)]
 struct RelayInformation<'a> {
@@ -18,7 +19,7 @@ struct RelayInformation<'a> {
     pubkey: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     contact: &'a str,
-    supported_nips: &'static [u16],
+    supported_nips: Vec<u16>,
     version: &'static str,
     limitation: Limitation,
 }
@@ -31,6 +32,7 @@ struct Limitation {
     default_limit: u64,
     max_subid_length: usize,
     max_event_tags: usize,
+    min_pow_difficulty: u32,
     auth_required: bool,
     payment_required: bool,
     restricted_writes: bool,
@@ -44,6 +46,17 @@ fn is_unlimited(limit: &u64) -> bool {
     *limit == 0
 }
 
+fn requires_work(limits: &Limits) -> bool {
+    limits.min_pow_difficulty > 0
+}
+
+fn supported_nips(limits: &Limits) -> Vec<u16> {
+    let mut nips = NIPS_ALWAYS_IN_EFFECT.to_vec();
+    nips.extend(requires_work(limits).then_some(PROOF_OF_WORK));
+    nips.sort_unstable();
+    nips
+}
+
 pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> {
     let info = &config.info;
     let limits = &config.limits;
@@ -54,7 +67,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
         icon: &info.icon,
         pubkey: &info.pubkey,
         contact: &info.contact,
-        supported_nips: SUPPORTED_NIPS,
+        supported_nips: supported_nips(limits),
         version: env!("CARGO_PKG_VERSION"),
         limitation: Limitation {
             max_message_length: limits.max_message_bytes,
@@ -63,9 +76,10 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
             default_limit: limits.default_limit,
             max_subid_length: limits.max_subid_length,
             max_event_tags: limits.max_event_tags,
+            min_pow_difficulty: limits.min_pow_difficulty,
             auth_required: false,
             payment_required: false,
-            restricted_writes: false,
+            restricted_writes: requires_work(limits),
             created_at_lower_limit: limits.created_at_past_secs,
             created_at_upper_limit: limits.created_at_future_secs,
         },
@@ -109,5 +123,20 @@ mod tests {
             document["supported_nips"],
             serde_json::json!([1, 9, 11, 40, 45])
         );
+        assert_eq!(document["limitation"]["min_pow_difficulty"], 0);
+        assert_eq!(document["limitation"]["restricted_writes"], false);
+    }
+
+    #[test]
+    fn 下限を決めたときだけ_proof_of_work_に対応していると示す() {
+        let mut config = Config::default();
+        config.limits.min_pow_difficulty = 20;
+        let document = document(&config);
+        assert_eq!(
+            document["supported_nips"],
+            serde_json::json!([1, 9, 11, 13, 40, 45])
+        );
+        assert_eq!(document["limitation"]["min_pow_difficulty"], 20);
+        assert_eq!(document["limitation"]["restricted_writes"], true);
     }
 }
