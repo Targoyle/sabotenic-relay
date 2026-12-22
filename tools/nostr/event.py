@@ -26,23 +26,40 @@ _ESCAPES_REQUIRED_BY_NIP01 = str.maketrans(
         "\f": "\\f",
     }
 )
-
-
-def _quote(text: str) -> str:
-    return f'"{text.translate(_ESCAPES_REQUIRED_BY_NIP01)}"'
+_ESCAPES_OF_COMMON_JSON_WRITERS = {
+    code: f"\\u{code:04x}" for code in range(0x20)
+} | _ESCAPES_REQUIRED_BY_NIP01
 
 
 def serialize(
-    pubkey: str, created_at: int, kind: int, tags: list[list[str]], content: str
+    pubkey: str,
+    created_at: int,
+    kind: int,
+    tags: list[list[str]],
+    content: str,
+    *,
+    escape_other_controls: bool = False,
 ) -> bytes:
-    tags_json = ",".join("[" + ",".join(_quote(value) for value in tag) + "]" for tag in tags)
-    text = f"[0,{_quote(pubkey)},{created_at:d},{kind:d},[{tags_json}],{_quote(content)}]"
+    escapes = (
+        _ESCAPES_OF_COMMON_JSON_WRITERS if escape_other_controls else _ESCAPES_REQUIRED_BY_NIP01
+    )
+
+    def quote(text: str) -> str:
+        return f'"{text.translate(escapes)}"'
+
+    tags_json = ",".join("[" + ",".join(quote(value) for value in tag) + "]" for tag in tags)
+    text = f"[0,{quote(pubkey)},{created_at:d},{kind:d},[{tags_json}],{quote(content)}]"
     return text.encode("utf-8")
 
 
-def compute_id(event: dict[str, Any]) -> str:
+def compute_id(event: dict[str, Any], *, escape_other_controls: bool = False) -> str:
     data = serialize(
-        event["pubkey"], event["created_at"], event["kind"], event["tags"], event["content"]
+        event["pubkey"],
+        event["created_at"],
+        event["kind"],
+        event["tags"],
+        event["content"],
+        escape_other_controls=escape_other_controls,
     )
     return hashlib.sha256(data).hexdigest()
 
@@ -67,7 +84,10 @@ class Key:
 
 def sign_fields_unchecked(fields: dict[str, Any], key: Key) -> dict[str, Any]:
     event = {"pubkey": key.pubkey, **fields}
-    event_id = compute_id(event)
+    return sign_with_id(compute_id(event), event, key)
+
+
+def sign_with_id(event_id: str, event: dict[str, Any], key: Key) -> dict[str, Any]:
     signature = schnorr.sign(bytes.fromhex(event_id), key.secret)
     return {"id": event_id, **event, "sig": signature.hex()}
 
