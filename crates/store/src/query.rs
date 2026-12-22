@@ -268,7 +268,10 @@ enum End {
     At { created_at: u64, id: Id },
 }
 
-type Cursor<'t> = RoRange<'t, Bytes, Bytes>;
+struct Cursor<'t> {
+    entries: RoRange<'t, Bytes, Bytes>,
+    prefix_len: usize,
+}
 
 impl Scan {
     fn new(mut filter: Filter) -> Self {
@@ -418,9 +421,6 @@ impl Scan {
         after: Option<Tail>,
         damaged: &mut bool,
     ) -> Result<Option<Head>> {
-        let Some(prefix) = self.prefix(source) else {
-            return Ok(None);
-        };
         let kinds = match self.plan.sources {
             Sources::TagValues { .. } => self.filter.kinds.as_deref(),
             _ => None,
@@ -432,6 +432,9 @@ impl Scan {
         let cursor = match &mut cursors[source] {
             Some(cursor) => cursor,
             closed => {
+                let Some(prefix) = self.prefix(source) else {
+                    return Ok(None);
+                };
                 let start = prefix.key(after.unwrap_or(Tail::newest(self.filter.until)));
                 let end = prefix.key(Tail::oldest(self.filter.since));
                 let range = (
@@ -442,11 +445,14 @@ impl Scan {
                     Bound::Included(end.as_slice()),
                 );
                 let index = ctx.dbs.index(self.plan.sources.index());
-                closed.insert(index.range(ctx.txn, &range)?)
+                closed.insert(Cursor {
+                    entries: index.range(ctx.txn, &range)?,
+                    prefix_len: prefix.len(),
+                })
             }
         };
 
-        for entry in cursor.by_ref() {
+        for entry in cursor.entries.by_ref() {
             let (key, value) = entry?;
             let skip = match kinds {
                 Some(kinds) => value
@@ -456,7 +462,7 @@ impl Scan {
                     .map(|kind| kinds.binary_search(&kind).is_err()),
                 None => Some(false),
             };
-            match (Tail::parse(key, prefix.len()), skip) {
+            match (Tail::parse(key, cursor.prefix_len), skip) {
                 (Some(tail), Some(skip)) => return Ok(Some(Head { tail, source, skip })),
                 _ => *damaged = true,
             }
