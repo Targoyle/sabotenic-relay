@@ -1,6 +1,6 @@
 use sabotenic_ws::{
-    DEFAULT_MAX_HEAD_BYTES, MAX_HEADERS, Request, RequestError, Upgrade, UpgradeError,
-    parse_request, write_response,
+    DEFAULT_MAX_HEAD_BYTES, MAX_HEADERS, Request, RequestError, SingleHeader, Upgrade,
+    UpgradeError, parse_request, write_response,
 };
 
 const VALID: &[(&str, &str)] = &[
@@ -22,6 +22,10 @@ fn head(request_line: &str, headers: &[(&str, &str)]) -> Vec<u8> {
     }
     out += "\r\n";
     out.into_bytes()
+}
+
+fn head_with_host(request_line: &str, headers: &[(&str, &str)]) -> Vec<u8> {
+    head(request_line, &[&[("Host", "a")], headers].concat())
 }
 
 fn parse(bytes: &[u8]) -> Request<'_> {
@@ -108,7 +112,7 @@ fn plain_http_requests_are_not_upgrades() {
     assert_eq!(request.user_agent(), Some(&b"ua"[..]));
     assert_eq!(request.accept().count(), 1);
 
-    let bytes = head(request_line, &[("Accept", "*/*")]);
+    let bytes = head_with_host(request_line, &[("Accept", "*/*")]);
     assert!(!parse(&bytes).accepts("application/nostr+json"));
 }
 
@@ -124,7 +128,7 @@ fn request_targets() {
         ("http://host?b", "/", Some("b")),
         ("*", "*", None),
     ] {
-        let bytes = head(&format!("OPTIONS {target} HTTP/1.1"), &[]);
+        let bytes = head_with_host(&format!("OPTIONS {target} HTTP/1.1"), &[]);
         let request = parse(&bytes);
         assert_eq!(request.target(), target);
         assert_eq!((request.path(), request.query()), (path, query), "{target}");
@@ -133,7 +137,7 @@ fn request_targets() {
 
 #[test]
 fn addresses_from_the_front_are_raw_values() {
-    let bytes = head(
+    let bytes = head_with_host(
         "GET / HTTP/1.1",
         &[
             ("X-Forwarded-For", "198.51.100.1, 198.51.100.2"),
@@ -152,24 +156,34 @@ fn addresses_from_the_front_are_raw_values() {
         forwarded_for,
         [&b"198.51.100.1, 198.51.100.2"[..], b"198.51.100.3"]
     );
-    assert_eq!(request.x_real_ip(), Some(&b"198.51.100.4"[..]));
-    assert_eq!(request.cf_connecting_ip(), Some(&b"2001:db8::1"[..]));
+    assert_eq!(request.x_real_ip(), SingleHeader::One(b"198.51.100.4"));
+    assert_eq!(
+        request.cf_connecting_ip(),
+        SingleHeader::One(b"2001:db8::1")
+    );
     assert_eq!(request.forwarded().count(), 1);
     assert_eq!(
         request.unique_header("true-client-ip"),
-        Some(&b"198.51.100.6"[..])
+        SingleHeader::One(b"198.51.100.6")
     );
     assert_eq!(request.header("x-twice"), Some(&b"1"[..]));
-    assert_eq!(request.unique_header("x-twice"), None);
+    assert_eq!(request.unique_header("x-twice"), SingleHeader::Duplicate);
+    assert_eq!(request.unique_header("x-absent"), SingleHeader::Missing);
     let twice: Vec<_> = request.header_values("X-TWICE").collect();
     assert_eq!(twice, [b"1", b"2"]);
     assert_eq!(request.header("x-absent"), None);
-    assert_eq!(request.headers().count(), 8);
+    assert_eq!(request.headers().count(), 9);
 }
 
 #[test]
-fn duplicated_client_address_is_not_trusted() {
-    let bytes = head(
+fn missing_and_duplicated_client_addresses_are_told_apart() {
+    let bytes = head_with_host("GET / HTTP/1.1", &[]);
+    let request = parse(&bytes);
+    assert_eq!(request.cf_connecting_ip(), SingleHeader::Missing);
+    assert_eq!(request.x_real_ip(), SingleHeader::Missing);
+    assert_eq!(request.last_x_forwarded_for(), SingleHeader::Missing);
+
+    let bytes = head_with_host(
         "GET / HTTP/1.1",
         &[
             ("CF-Connecting-IP", "198.51.100.1"),
@@ -179,8 +193,122 @@ fn duplicated_client_address_is_not_trusted() {
         ],
     );
     let request = parse(&bytes);
-    assert_eq!(request.cf_connecting_ip(), None);
-    assert_eq!(request.x_real_ip(), None);
+    assert_eq!(request.cf_connecting_ip(), SingleHeader::Duplicate);
+    assert_eq!(request.x_real_ip(), SingleHeader::Duplicate);
+}
+
+#[test]
+fn the_last_x_forwarded_for_line_decides_and_its_rightmost_value_wins() {
+    for (lines, expected) in [
+        (vec!["198.51.100.1"], &b"198.51.100.1"[..]),
+        (vec!["spoofed, 198.51.100.1 "], b"198.51.100.1"),
+        (vec!["spoofed", "198.51.100.1"], b"198.51.100.1"),
+        (
+            vec!["spoofed, spoofed", "spoofed,198.51.100.1"],
+            b"198.51.100.1",
+        ),
+        (vec!["spoofed,"], b""),
+        (vec!["spoofed", ""], b""),
+    ] {
+        let headers: Headers = lines
+            .iter()
+            .map(|&line| ("X-Forwarded-For", line))
+            .collect();
+        let bytes = head_with_host("GET / HTTP/1.1", &headers);
+        assert_eq!(
+            parse(&bytes).last_x_forwarded_for(),
+            SingleHeader::One(expected),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn every_http_1_1_request_needs_exactly_one_host() {
+    let host = |value| ("Host", value);
+    for (version, headers, accepted) in [
+        ("1.1", vec![host("a")], true),
+        ("1.1", vec![host("")], true),
+        ("1.1", vec![], false),
+        ("1.1", vec![host("a"), ("host", "a")], false),
+        ("1.0", vec![host("a")], true),
+        ("1.0", vec![], true),
+        ("1.0", vec![host("a"), host("b")], false),
+    ] {
+        let bytes = head(&format!("GET / HTTP/{version}"), &headers);
+        let result = parse_request(&bytes, DEFAULT_MAX_HEAD_BYTES);
+        if accepted {
+            assert!(matches!(result, Ok(Some(_))), "{version} {headers:?}");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error, RequestError::Host, "{version} {headers:?}");
+            assert_eq!(error.status(), 400);
+        }
+    }
+}
+
+#[test]
+fn upgrades_that_announce_a_body_are_rejected() {
+    for (name, value, accepted) in [
+        ("Content-Length", "0", true),
+        ("Content-Length", "20", false),
+        ("content-length", "00", false),
+        ("Content-Length", "", false),
+        ("Content-Length", "0, 5", false),
+        ("Content-Length", "+0", false),
+        ("Transfer-Encoding", "chunked", false),
+        ("transfer-encoding", "identity", false),
+        ("Transfer-Encoding", "", false),
+    ] {
+        let headers = [VALID, &[(name, value)]].concat();
+        let result = upgrade("GET / HTTP/1.1", &headers);
+        if accepted {
+            assert!(matches!(result, Ok(Some(_))), "{name}: {value}");
+        } else {
+            assert_eq!(result, Err(UpgradeError::Body), "{name}: {value}");
+        }
+    }
+    let hidden_in_second_line =
+        [VALID, &[("Content-Length", "0"), ("Content-Length", "5")]].concat();
+    assert_eq!(
+        upgrade("GET / HTTP/1.1", &hidden_in_second_line),
+        Err(UpgradeError::Body)
+    );
+}
+
+#[test]
+fn bare_line_feeds_and_leading_blank_lines_are_accepted() {
+    for bytes in [
+        &b"GET / HTTP/1.1\nHost: a\n\n"[..],
+        b"GET / HTTP/1.1\r\nHost: a\n\r\n",
+        b"\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        b"\n\r\n\nGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    ] {
+        let followed = [bytes, b"next"].concat();
+        let request = parse(&followed);
+        assert_eq!(request.path(), "/");
+        assert_eq!(request.host(), Some(&b"a"[..]));
+        assert_eq!(request.head_len(), bytes.len());
+    }
+    let only_blank_lines = [b'\n'; 100];
+    assert_eq!(
+        parse_request(&only_blank_lines, 100).unwrap_err(),
+        RequestError::HeadTooLarge
+    );
+}
+
+#[test]
+fn bare_carriage_returns_are_rejected() {
+    for bytes in [
+        &b"GET / HTTP/1.1\rHost: a\r\r"[..],
+        b"GET / HTTP/1.1\r\nHost: a\rX: b\r\n\r\n",
+        b"\rGET / HTTP/1.1\r\nHost: a\r\n\r\n",
+    ] {
+        assert_eq!(
+            parse_request(bytes, DEFAULT_MAX_HEAD_BYTES).unwrap_err(),
+            RequestError::Malformed
+        );
+    }
 }
 
 #[test]
@@ -199,8 +327,7 @@ fn each_missing_condition_has_its_own_error() {
             400,
         ),
         (get, replaced("Connection", None), E::MissingConnection, 400),
-        (get, replaced("Host", None), E::Host, 400),
-        (get, with(("host", "other")), E::Host, 400),
+        (get, with(("Content-Length", "20")), E::Body, 400),
         (
             get,
             replaced("Sec-WebSocket-Version", Some("8")),
@@ -265,7 +392,7 @@ fn key_must_be_sixteen_bytes_of_base64() {
 
 #[test]
 fn deflate_offers_span_several_headers() {
-    let bytes = head(
+    let bytes = head_with_host(
         "GET / HTTP/1.1",
         &[
             ("Sec-WebSocket-Extensions", "x-other"),
@@ -293,7 +420,7 @@ fn incomplete_heads_need_more_bytes() {
 
 #[test]
 fn head_size_is_limited() {
-    let bytes = head("GET / HTTP/1.1", &[("A", "b")]);
+    let bytes = head_with_host("GET / HTTP/1.1", &[("A", "b")]);
     assert!(matches!(parse_request(&bytes, bytes.len()), Ok(Some(_))));
     assert_eq!(
         parse_request(&bytes, bytes.len() - 1).unwrap_err(),
@@ -314,12 +441,12 @@ fn head_size_is_limited() {
 #[test]
 fn malformed_heads_are_rejected() {
     use RequestError as E;
-    let many = vec![("A", "b"); MAX_HEADERS];
+    let host_and_others = |others| head_with_host("GET / HTTP/1.1", &vec![("A", "b"); others]);
     assert_eq!(
-        parse(&head("GET / HTTP/1.1", &many)).headers().count(),
+        parse(&host_and_others(MAX_HEADERS - 1)).headers().count(),
         MAX_HEADERS
     );
-    let too_many = head("GET / HTTP/1.1", &[&many[..], &[("A", "b")]].concat());
+    let too_many = host_and_others(MAX_HEADERS);
     let cases: [(&[u8], E, u16); 7] = [
         (&too_many, E::TooManyHeaders, 431),
         (b"GET / HTTP/2.0\r\n\r\n", E::UnsupportedVersion, 505),

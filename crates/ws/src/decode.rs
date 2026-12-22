@@ -43,7 +43,9 @@ pub enum Message<'a> {
 pub struct Decoder {
     message_then_control: Vec<u8>,
     message_len: usize,
+    delivered_text: String,
     message: Option<DataKind>,
+    finished_messages: u32,
     phase: Phase,
     partial_header: [u8; MAX_HEADER],
     partial_header_len: u8,
@@ -85,7 +87,7 @@ enum Phase {
 
 enum Payload<'i> {
     InInput(&'i mut [u8]),
-    InBuffer,
+    InBuffer { start: usize },
 }
 
 impl Default for Decoder {
@@ -99,7 +101,9 @@ impl Decoder {
         Self {
             message_then_control: Vec::new(),
             message_len: 0,
+            delivered_text: String::new(),
             message: None,
+            finished_messages: 0,
             phase: Phase::Header,
             partial_header: [0; MAX_HEADER],
             partial_header_len: 0,
@@ -132,49 +136,16 @@ impl Decoder {
             Ok(None) => return Ok(None),
             Err(error) => {
                 *input = &mut [];
-                self.phase = Phase::Failed(error);
-                self.message_then_control = Vec::new();
-                return Err(error);
+                return Err(self.fail(error));
             }
         };
         self.release_on_next_call = true;
-
-        let payload: &'d [u8] = match (payload, kind) {
-            (Payload::InInput(payload), _) => payload,
-            (Payload::InBuffer, FrameKind::Data(_)) => self
-                .message_then_control
-                .get(..self.message_len)
-                .unwrap_or_default(),
-            (Payload::InBuffer, _) => self
-                .message_then_control
-                .get(self.message_len..)
-                .unwrap_or_default(),
-        };
-        let message = match kind {
-            FrameKind::Data(DataKind {
-                text,
-                compressed: true,
-            }) => Ok(Message::Compressed {
-                text,
-                data: payload,
-            }),
-            FrameKind::Data(DataKind { text: true, .. }) => std::str::from_utf8(payload)
-                .map(Message::Text)
-                .map_err(|_| ProtocolError::InvalidUtf8),
-            FrameKind::Data(DataKind { text: false, .. }) => Ok(Message::Binary(payload)),
-            FrameKind::Ping => Ok(Message::Ping(payload)),
-            FrameKind::Pong => Ok(Message::Pong(payload)),
-            FrameKind::Close => close::parse(payload).map(Message::Close),
-        };
-        let final_phase = match message {
-            Ok(Message::Close(_)) => Some(Phase::Closed),
-            Ok(_) => None,
-            Err(error) => Some(Phase::Failed(error)),
-        };
-        if let Some(phase) = final_phase {
+        if self.message.is_none() {
+            self.finished_messages = self.finished_messages.wrapping_add(1);
+        }
+        let message = self.deliver(kind, payload);
+        if matches!(message, Err(_) | Ok(Message::Close(_))) {
             *input = &mut [];
-            self.phase = phase;
-            self.message = None;
         }
         message.map(Some)
     }
@@ -183,8 +154,95 @@ impl Decoder {
         self.phase == Phase::Header && self.partial_header_len == 0 && self.message.is_none()
     }
 
+    pub fn unfinished_message(&self) -> Option<u32> {
+        (!self.is_idle()).then_some(self.finished_messages)
+    }
+
     pub fn heap_bytes(&self) -> usize {
-        self.message_then_control.capacity()
+        self.message_then_control
+            .capacity()
+            .saturating_add(self.delivered_text.capacity())
+    }
+
+    fn deliver<'d>(
+        &'d mut self,
+        kind: FrameKind,
+        payload: Payload<'d>,
+    ) -> Result<Message<'d>, ProtocolError> {
+        match kind {
+            FrameKind::Data(DataKind {
+                text,
+                compressed: true,
+            }) => Ok(Message::Compressed {
+                text,
+                data: self.resolve(payload),
+            }),
+            FrameKind::Data(DataKind { text: true, .. }) => self.deliver_text(payload),
+            FrameKind::Data(DataKind { text: false, .. }) => {
+                Ok(Message::Binary(self.resolve(payload)))
+            }
+            FrameKind::Ping => Ok(Message::Ping(self.resolve(payload))),
+            FrameKind::Pong => Ok(Message::Pong(self.resolve(payload))),
+            FrameKind::Close => self.deliver_close(payload),
+        }
+    }
+
+    fn resolve<'d>(&'d self, payload: Payload<'d>) -> &'d [u8] {
+        match payload {
+            Payload::InInput(payload) => payload,
+            Payload::InBuffer { start } => {
+                self.message_then_control.get(start..).unwrap_or_default()
+            }
+        }
+    }
+
+    fn deliver_text<'d>(&'d mut self, payload: Payload<'d>) -> Result<Message<'d>, ProtocolError> {
+        match payload {
+            Payload::InInput(payload) => match std::str::from_utf8(payload) {
+                Ok(text) => Ok(Message::Text(text)),
+                Err(_) => Err(self.fail(ProtocolError::InvalidUtf8)),
+            },
+            Payload::InBuffer { .. } => {
+                match String::from_utf8(std::mem::take(&mut self.message_then_control)) {
+                    Ok(text) => {
+                        self.delivered_text = text;
+                        Ok(Message::Text(&self.delivered_text))
+                    }
+                    Err(_) => Err(self.fail(ProtocolError::InvalidUtf8)),
+                }
+            }
+        }
+    }
+
+    fn deliver_close<'d>(&'d mut self, payload: Payload<'d>) -> Result<Message<'d>, ProtocolError> {
+        let payload = match payload {
+            Payload::InInput(payload) => {
+                self.enter_final_phase(Phase::Closed);
+                return match close::parse(payload) {
+                    Ok(close) => Ok(Message::Close(close)),
+                    Err(error) => Err(self.fail(error)),
+                };
+            }
+            Payload::InBuffer { start } => self.message_then_control.split_off(start),
+        };
+        self.enter_final_phase(Phase::Closed);
+        if let Err(error) = close::parse(&payload) {
+            return Err(self.fail(error));
+        }
+        self.message_then_control = payload;
+        close::parse(&self.message_then_control).map(Message::Close)
+    }
+
+    fn fail(&mut self, error: ProtocolError) -> ProtocolError {
+        self.enter_final_phase(Phase::Failed(error));
+        error
+    }
+
+    fn enter_final_phase(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.message = None;
+        self.message_len = 0;
+        self.message_then_control = Vec::new();
     }
 
     fn release_delivered(&mut self) {
@@ -192,6 +250,7 @@ impl Decoder {
             return;
         }
         self.release_on_next_call = false;
+        self.delivered_text = String::new();
         if self.message.is_some() {
             self.message_then_control.truncate(self.message_len);
         } else {
@@ -212,7 +271,7 @@ impl Decoder {
                     None => return Ok(None),
                 },
             };
-            let stored_before_this_message = match frame.kind {
+            let start = match frame.kind {
                 FrameKind::Data(kind) => {
                     self.message = Some(kind);
                     0
@@ -238,11 +297,11 @@ impl Decoder {
             if matches!(frame.kind, FrameKind::Data(_)) {
                 self.message = None;
             }
-            if self.message_then_control.len() == stored_before_this_message {
+            if self.message_then_control.len() == start {
                 return Ok(Some((frame.kind, Payload::InInput(chunk))));
             }
             self.store(chunk, &frame);
-            return Ok(Some((frame.kind, Payload::InBuffer)));
+            return Ok(Some((frame.kind, Payload::InBuffer { start })));
         }
     }
 
@@ -412,7 +471,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn decoder_struct_stays_within_80_bytes() {
-        assert!(size_of::<Decoder>() <= 80, "{}", size_of::<Decoder>());
+    fn decoder_struct_stays_within_104_bytes() {
+        assert!(size_of::<Decoder>() <= 104, "{}", size_of::<Decoder>());
     }
 }

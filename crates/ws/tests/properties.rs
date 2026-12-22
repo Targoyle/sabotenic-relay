@@ -5,8 +5,8 @@ use common::{Owned, decode_in_chunks};
 use proptest::collection::vec;
 use proptest::prelude::*;
 use sabotenic_ws::{
-    CloseCode, DecoderConfig, FrameHeader, MaskKey, OpCode, Request, RequestError, Role, client,
-    parse_request,
+    CloseCode, DecoderConfig, FrameHeader, MaskKey, OpCode, ProtocolError, Request, RequestError,
+    Role, client, parse_request,
 };
 
 const LIMIT: usize = 100_000;
@@ -76,7 +76,13 @@ fn plan() -> impl Strategy<Value = Plan> {
         })
 }
 
-fn encode_plan(plan: &Plan, receiver: Role, out: &mut Vec<u8>, expected: &mut Vec<Owned>) {
+fn encode_plan_until_limit(
+    plan: &Plan,
+    receiver: Role,
+    limit: usize,
+    out: &mut Vec<u8>,
+    expected: &mut Vec<Owned>,
+) -> Result<(), ProtocolError> {
     let mask = (receiver == Role::Server).then_some(plan.key);
     let (first, payload) = match &plan.message {
         Owned::Text(text) => (OpCode::Text, text.as_bytes()),
@@ -111,9 +117,13 @@ fn encode_plan(plan: &Plan, receiver: Role, out: &mut Vec<u8>, expected: &mut Ve
             mask,
         }
         .write_frame(out, &payload[start..end]);
+        if end > limit {
+            return Err(ProtocolError::MessageTooLarge);
+        }
         start = end;
     }
     expected.push(plan.message.clone());
+    Ok(())
 }
 
 proptest! {
@@ -130,7 +140,7 @@ proptest! {
         let mut bytes = Vec::new();
         let mut expected = Vec::new();
         for plan in &plans {
-            encode_plan(plan, role, &mut bytes, &mut expected);
+            encode_plan_until_limit(plan, role, LIMIT, &mut bytes, &mut expected).unwrap();
         }
         let close = close.map(|(code, reason)| (CloseCode::new(code).unwrap(), reason));
         let borrowed = close.as_ref().map(|(code, reason)| (*code, reason.as_str()));
@@ -143,6 +153,31 @@ proptest! {
             decode_in_chunks(config(role, false), &bytes, &sizes),
             (expected, None)
         );
+    }
+
+    #[test]
+    fn small_size_limits_stop_at_the_same_point_for_any_chunking(
+        role in role(),
+        limit in 0..300usize,
+        plans in vec(plan(), 1..6),
+        sizes in vec(1..400usize, 1..6),
+    ) {
+        let mut bytes = Vec::new();
+        let mut messages = Vec::new();
+        let error = plans
+            .iter()
+            .try_for_each(|plan| {
+                encode_plan_until_limit(plan, role, limit, &mut bytes, &mut messages)
+            })
+            .err();
+        let config = DecoderConfig {
+            max_message_bytes: limit,
+            ..config(role, false)
+        };
+        let expected = (messages, error);
+        prop_assert_eq!(&expected, &decode_in_chunks(config, &bytes, &[]));
+        prop_assert_eq!(&expected, &decode_in_chunks(config, &bytes, &[1]));
+        prop_assert_eq!(&expected, &decode_in_chunks(config, &bytes, &sizes));
     }
 
     #[test]
@@ -168,7 +203,7 @@ proptest! {
     ) {
         let mut bytes = Vec::new();
         for plan in &plans {
-            encode_plan(plan, role, &mut bytes, &mut Vec::new());
+            encode_plan_until_limit(plan, role, LIMIT, &mut bytes, &mut Vec::new()).unwrap();
         }
         for (index, value) in &edits {
             let index = index.index(bytes.len());
@@ -184,7 +219,8 @@ proptest! {
     fn arbitrary_heads_do_not_panic(
         bytes in prop_oneof![
             vec(any::<u8>(), 0..300),
-            "(GET|POST) [ -~]{0,30} HTTP/1\\.[01]\r\n([ -~]{0,40}\r\n){0,6}\r\n"
+            "(\r\n|\n){0,2}(GET|POST) [ -~]{0,30} HTTP/1\\.[01](\r\n|\n)(Host: a\r\n){0,2}\
+             ([ -~]{0,40}(\r\n|\n)){0,6}(\r\n|\n)"
                 .prop_map(String::into_bytes),
             "GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\nConnection: upgrade\r\n\
              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: [A-Za-z0-9+/=]{20,26}\r\n\
@@ -209,7 +245,7 @@ fn touch(request: &Request<'_>) {
     let _ = (request.path(), request.query(), request.upgrade());
     let _ = request.accepts("application/nostr+json");
     let _ = request.subprotocols().count() + request.deflate_offers().count();
-    let _ = (request.x_real_ip(), request.cf_connecting_ip());
+    let _ = (request.x_real_ip(), request.last_x_forwarded_for());
 }
 
 fn summary(result: Result<Option<Request<'_>>, RequestError>) -> Result<usize, RequestError> {
