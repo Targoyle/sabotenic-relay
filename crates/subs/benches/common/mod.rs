@@ -91,6 +91,45 @@ pub fn thread(rng: &mut Rng) -> Filter {
     single_tag(b'e', &root, &[1, 6, 7, 1111, 9735])
 }
 
+pub fn short_tags(rng: &mut Rng, len: u64) -> Filter {
+    Filter {
+        tags: vec![TagFilter {
+            name: b't',
+            values: (0..len)
+                .map(|_| format!("{:06x}", rng.below(1 << 24)).into_bytes())
+                .collect(),
+        }],
+        ..Default::default()
+    }
+}
+
+pub fn numbered_tag(numbers: impl Iterator<Item = u64>) -> TagFilter {
+    TagFilter {
+        name: b't',
+        values: numbers.map(|n| format!("v{n}").into_bytes()).collect(),
+    }
+}
+
+pub fn numbered_event(author: Pubkey, numbers: impl Iterator<Item = u64>) -> Event {
+    Event {
+        tags: numbers
+            .map(|n| vec!["t".to_string(), format!("v{n}")])
+            .collect(),
+        ..event(author, 1, &[])
+    }
+}
+
+pub fn values_in(filter: &Filter) -> usize {
+    filter.ids.as_ref().map_or(0, Vec::len)
+        + filter.authors.as_ref().map_or(0, Vec::len)
+        + filter.kinds.as_ref().map_or(0, Vec::len)
+        + filter
+            .tags
+            .iter()
+            .map(|tag| tag.values.len())
+            .sum::<usize>()
+}
+
 pub fn by_ids(rng: &mut Rng) -> Filter {
     let len = 1 + rng.below(5);
     Filter {
