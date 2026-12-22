@@ -8,7 +8,7 @@ use common::*;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
-use sabotenic_proto::{Event, EventView, Filter, Id, KindClass, Pubkey, TagFilter, classify};
+use sabotenic_proto::{Event, EventView, Filter, Id, KindClass, Pubkey, classify};
 use sabotenic_store::{Count, Progress, Query, WriteOutcome};
 
 #[derive(Default)]
@@ -124,14 +124,26 @@ impl Model {
 const KINDS: [u16; 11] = [0, 1, 1, 5, 5, 7, 10002, 20001, 30023, 30023, 30024];
 const TIMES: [u64; 8] = [0, 100, 101, 102, 103, 104, 500, u64::MAX];
 
+const INDISTINCT_AUTHOR: Pubkey = [2; 32];
+
 fn authors() -> impl Strategy<Value = Pubkey> {
-    let mut same_first_half = [1; 32];
-    same_first_half[15] = 9;
+    let mut similar = [1; 32];
+    similar[15] = 9;
+    let mut same_in_index = INDISTINCT_AUTHOR;
+    same_in_index[16] = 9;
     prop_oneof![
-        3 => Just([1; 32]),
-        1 => Just([2; 32]),
-        1 => Just(same_first_half),
+        6 => Just([1; 32]),
+        1 => Just(INDISTINCT_AUTHOR),
+        1 => Just(same_in_index),
+        2 => Just(similar),
     ]
+}
+
+fn count_is_exact(filters: &[Filter]) -> bool {
+    let is_distinct = |author: &Pubkey| author[..16] != INDISTINCT_AUTHOR[..16];
+    filters
+        .iter()
+        .all(|f| f.authors.iter().flatten().all(is_distinct))
 }
 
 fn values() -> impl Strategy<Value = String> {
@@ -237,16 +249,17 @@ fn build_tag(tag: &RawTag, ids: &[Id], addresses: &[Option<String>]) -> Vec<Stri
 
 #[derive(Debug, Clone)]
 enum Op {
-    Write(Vec<Index>),
-    Sweep(usize),
+    Write(Vec<Index>, usize),
+    CleanUp(usize),
     Tick,
 }
 
 fn ops() -> impl Strategy<Value = Vec<Op>> {
     vec(
         prop_oneof![
-            6 => vec(any::<Index>(), 1..12).prop_map(Op::Write),
-            1 => (0..4usize).prop_map(Op::Sweep),
+            6 => (vec(any::<Index>(), 1..12), select(vec![0, 5, 20, 60, BUDGET]))
+                .prop_map(|(batch, budget)| Op::Write(batch, budget)),
+            2 => (0..30usize).prop_map(Op::CleanUp),
             1 => Just(Op::Tick),
         ],
         1..12,
@@ -282,27 +295,24 @@ fn raw_filters() -> impl Strategy<Value = Vec<RawFilter>> {
 
 fn build_filter(raw: RawFilter, events: &[Event]) -> Filter {
     let (ids, authors, kinds, tags, (since, until, limit)) = raw;
-    Filter {
+    let value_of = |value| match value {
+        Ok(text) => String::into_bytes(text),
+        Err(n) => hex(&Index::get(&n, events).id).into_bytes(),
+    };
+    let mut filter = Filter {
         ids: ids.map(|ids| ids.iter().map(|n| n.get(events).id).collect()),
         authors,
         kinds,
-        tags: tags
-            .into_iter()
-            .map(|(name, values)| TagFilter {
-                name,
-                values: values
-                    .into_iter()
-                    .map(|value| match value {
-                        Ok(text) => text.into_bytes(),
-                        Err(n) => hex(&n.get(events).id).into_bytes(),
-                    })
-                    .collect(),
-            })
-            .collect(),
         since,
         until,
         limit,
+        ..Default::default()
+    };
+    for (name, values) in tags {
+        let values = values.into_iter().map(value_of);
+        filter.tags.push(tag_condition(name, values));
     }
+    filter
 }
 
 fn config(cases: u32) -> ProptestConfig {
@@ -330,20 +340,25 @@ proptest! {
         let mut now = NOW;
         for op in ops {
             match op {
-                Op::Write(batch) => {
+                Op::Write(batch, budget) => {
                     let batch: Vec<Event> =
                         batch.iter().map(|n| n.get(&events).clone()).collect();
                     let expected: Vec<_> = batch.iter().map(|ev| model.write(ev, now)).collect();
-                    prop_assert_eq!(write_all(&t.store, &batch, now), expected);
+                    prop_assert_eq!(write_in_steps(&t.store, &batch, now, budget), expected);
                 }
-                Op::Sweep(max) => {
-                    let swept = t.store.sweep_expired(now, max).unwrap();
-                    prop_assert!(swept <= max);
+                Op::CleanUp(budget) => {
+                    let cleaned = t.store.clean_up(now, budget).unwrap();
+                    prop_assert!(cleaned.removed as usize <= budget.max(1));
+                    prop_assert_eq!(cleaned.damaged, 0);
                 }
                 Op::Tick => now += 5,
             }
         }
         t.verify();
+        for ev in events.iter().filter(|ev| alive(ev, now)) {
+            let is_stored = model.events.iter().any(|stored| stored.id == ev.id);
+            prop_assert_eq!(t.store.contains(&ev.id).unwrap(), is_stored);
+        }
 
         for raw in filters {
             let filters: Vec<Filter> =
@@ -359,13 +374,18 @@ proptest! {
 
                 let mut count = Count::new(filters.clone(), now);
                 while t.store.count_step(&mut count, budget).unwrap() == Progress::More {}
-                prop_assert_eq!(count.total(), model.count(&filters, now));
+                if count_is_exact(&filters) {
+                    prop_assert_eq!(count.total(), model.count(&filters, now));
+                }
             }
         }
 
-        while t.store.sweep_expired(2_000, 3).unwrap() > 0 {}
+        clean_all(&t.store, 2_000, 3);
         t.verify();
-        prop_assert_eq!(t.store.stats().unwrap().events, model.count(&[Filter::default()], 2_000));
+        let stats = t.store.stats().unwrap();
+        prop_assert_eq!(stats.events, model.count(&[Filter::default()], 2_000));
+        prop_assert_eq!(stats.removing, 0);
+        prop_assert_eq!(t.entries("events"), stats.events);
     }
 }
 
@@ -376,34 +396,22 @@ proptest! {
     fn 途中で書き換えても壊れない(
         events in events(),
         initial in vec(any::<Index>(), 1..40),
-        between in vec(vec(any::<Index>(), 0..4), 1..30),
+        between in vec((vec(any::<Index>(), 0..4), 0..20usize), 1..30),
         raw in raw_filters(),
         budget in 1..6usize,
     ) {
         let t = TestStore::new();
-        let mut model = Model::default();
-        let mut always: Option<HashSet<Id>> = None;
-        let mut write = |batch: &[Index], always: &mut Option<HashSet<Id>>| {
-            let batch: Vec<Event> = batch.iter().map(|n| n.get(&events).clone()).collect();
-            for ev in &batch {
-                model.write(ev, NOW);
-                if let Some(always) = always {
-                    always.retain(|id| model.events.iter().any(|ev| ev.id == *id));
-                }
-            }
-            write_all(&t.store, &batch, NOW);
-            always.get_or_insert_with(|| model.events.iter().map(|ev| ev.id).collect());
-        };
-        write(&initial, &mut always);
-        let filters: Vec<Filter> = raw
-            .into_iter()
-            .map(|raw| Filter { limit: None, ..build_filter(raw, &events) })
-            .collect();
+        let mut world = World::default();
+        world.write(&t, &events, &initial, BUDGET);
+        world.start();
+        let filters: Vec<Filter> =
+            raw.into_iter().map(|raw| build_filter(raw, &events)).collect();
 
         let mut query = Query::new(filters.clone(), NOW);
+        let mut count = Count::new(filters.clone(), NOW);
         let mut got: Vec<Event> = Vec::new();
         let mut between = between.iter();
-        while !query.is_done() {
+        while !query.is_done() || !count.is_done() {
             t.store
                 .query_step(&mut query, budget, |rec| {
                     let ev = events.iter().find(|ev| ev.id == *rec.id()).unwrap();
@@ -412,12 +420,13 @@ proptest! {
                     ControlFlow::Continue(())
                 })
                 .unwrap();
-            if let Some(batch) = between.next() {
-                write(batch, &mut always);
+            t.store.count_step(&mut count, budget).unwrap();
+            if let Some((batch, write_budget)) = between.next() {
+                world.write(&t, &events, batch, *write_budget);
+                t.store.clean_up(NOW, *write_budget).unwrap();
             }
         }
 
-        let always = always.unwrap_or_default();
         let ids: HashSet<Id> = got.iter().map(|ev| ev.id).collect();
         prop_assert_eq!(ids.len(), got.len(), "同じイベントを 2 回返した");
         for ev in &got {
@@ -425,10 +434,59 @@ proptest! {
         }
         if let [filter] = filters.as_slice() {
             prop_assert!(got.is_sorted_by_key(order), "{:?}", filter);
+            prop_assert!(filter.limit.is_none_or(|limit| got.len() as u64 <= limit));
         }
-        for ev in events.iter().filter(|ev| always.contains(&ev.id)) {
-            prop_assert_eq!(ids.contains(&ev.id), filters.iter().any(|f| f.matches(ev)));
+        for ev in events.iter().filter(|ev| world.always.contains(&ev.id)) {
+            let is_within = |filter: &Filter| {
+                let earlier = events.iter().filter(|other| {
+                    world.ever.contains(&other.id)
+                        && filter.matches(*other)
+                        && order(other) < order(ev)
+                });
+                filter.matches(ev) && filter.limit.is_none_or(|n| (earlier.count() as u64) < n)
+            };
+            if filters.iter().any(is_within) {
+                prop_assert!(ids.contains(&ev.id), "残り続けたイベントが無い");
+            }
+        }
+        if count_is_exact(&filters) {
+            let matching = |ids: &HashSet<Id>| {
+                let is_match = |ev: &&Event| filters.iter().any(|f| f.matches(*ev));
+                let found = events.iter().filter(|ev| ids.contains(&ev.id)).filter(is_match);
+                found.count() as u64
+            };
+            prop_assert!(count.total() >= matching(&world.always));
+            prop_assert!(count.total() <= matching(&world.ever));
         }
         t.verify();
+    }
+}
+
+#[derive(Default)]
+struct World {
+    model: Model,
+    always: HashSet<Id>,
+    ever: HashSet<Id>,
+}
+
+impl World {
+    fn write(&mut self, t: &TestStore, events: &[Event], batch: &[Index], budget: usize) {
+        let batch: Vec<Event> = batch.iter().map(|n| n.get(events).clone()).collect();
+        for ev in &batch {
+            self.model.write(ev, NOW);
+            let stored = self.stored();
+            self.always.retain(|id| stored.contains(id));
+            self.ever.extend(stored);
+        }
+        write_in_steps(&t.store, &batch, NOW, budget);
+    }
+
+    fn start(&mut self) {
+        self.always = self.stored();
+        self.ever = self.stored();
+    }
+
+    fn stored(&self) -> HashSet<Id> {
+        self.model.events.iter().map(|ev| ev.id).collect()
     }
 }

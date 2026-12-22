@@ -4,10 +4,10 @@ use sabotenic_proto::{Event, EventView, Filter, Id, Pubkey};
 use crate::keys::{SHORT_LEN, Short};
 use crate::{Result, StoreError};
 
-const FORMAT: u8 = 1;
+const FORMAT: u8 = 2;
 const FLAG_EXPIRATION: u8 = 1 << 0;
 const FLAG_ADDRESS: u8 = 1 << 1;
-const FIXED_LEN: usize = 80;
+const FIXED_LEN: usize = 84;
 const LONG_VALUE: u8 = u8::MAX;
 const MAX_RECORD_LEN: usize = u32::MAX as usize;
 
@@ -19,6 +19,7 @@ pub struct Record<'a> {
     kind: u16,
     expiration: Option<u64>,
     address: Option<&'a Short>,
+    tag_count: usize,
     tags: &'a [u8],
     json: &'a [u8],
 }
@@ -51,6 +52,7 @@ impl<'a> Record<'a> {
         Some(Self {
             id: fixed[16..48].try_into().ok()?,
             pubkey: fixed[48..80].try_into().ok()?,
+            tag_count: usize::try_from(BigEndian::read_u32(&fixed[80..84])).ok()?,
             created_at: BigEndian::read_u64(&fixed[8..16]),
             kind: BigEndian::read_u16(&fixed[2..4]),
             expiration,
@@ -76,12 +78,20 @@ impl<'a> Record<'a> {
         self.address
     }
 
+    pub(crate) fn tag_count(&self) -> usize {
+        self.tag_count
+    }
+
     pub(crate) fn check_tags(&self) -> Result<()> {
+        const BROKEN: StoreError = StoreError::Corrupt("記録のタグの形が合わない");
         let mut rest = self.tags;
+        let mut count = 0;
         while !rest.is_empty() {
-            let tag =
-                split_first_tag(rest).ok_or(StoreError::Corrupt("記録のタグの形が合わない"))?;
-            rest = tag.rest;
+            rest = split_first_tag(rest).ok_or(BROKEN)?.rest;
+            count += 1;
+        }
+        if count != self.tag_count {
+            return Err(BROKEN);
         }
         Ok(())
     }
@@ -161,6 +171,7 @@ pub(crate) fn encode(
     out.extend_from_slice(&ev.created_at.to_be_bytes());
     out.extend_from_slice(&ev.id);
     out.extend_from_slice(&ev.pubkey);
+    out.extend_from_slice(&[0; 4]);
     if let Some(expiration) = expiration {
         out.extend_from_slice(&expiration.to_be_bytes());
     }
@@ -169,7 +180,9 @@ pub(crate) fn encode(
     }
 
     let tags_start = out.len();
+    let mut tag_count = 0u32;
     for (name, value) in ev.indexed_tags() {
+        tag_count = tag_count.checked_add(1).ok_or(StoreError::TooLarge)?;
         out.push(name);
         match u8::try_from(value.len()) {
             Ok(len) if len != LONG_VALUE => out.push(len),
@@ -183,6 +196,7 @@ pub(crate) fn encode(
     }
     let tags_len = u32::try_from(out.len() - tags_start).map_err(|_| StoreError::TooLarge)?;
     BigEndian::write_u32(&mut out[4..8], tags_len);
+    BigEndian::write_u32(&mut out[80..84], tag_count);
 
     if json.len() > MAX_RECORD_LEN.saturating_sub(out.len()) {
         return Err(StoreError::TooLarge);
@@ -247,6 +261,7 @@ mod tests {
         assert!(rec.address().is_some());
         assert_eq!(rec.json(), b"{json}");
         assert!(rec.indexed_tags().eq(ev.indexed_tags()));
+        assert_eq!(rec.tag_count(), ev.indexed_tags().count());
     }
 
     #[test]
