@@ -259,6 +259,11 @@ impl Config {
                 "server.client_ip_header を使うときは server.trusted_proxies を空にしない",
             );
         }
+        if self.server.client_ip_header.is_empty() && !self.server.trusted_proxies.is_empty() {
+            return invalid(
+                "server.trusted_proxies を使うときは server.client_ip_header を空にしない",
+            );
+        }
 
         if s.map_size_mib == 0 || s.map_size_mib > 16 * 1024 * 1024 {
             return invalid("storage.map_size_mib は 1 以上 16777216 以下にする");
@@ -401,6 +406,19 @@ impl Config {
         Ok(())
     }
 
+    pub fn warnings(&self) -> Vec<&'static str> {
+        let server = &self.server;
+        let counts_the_proxy_as_everyone = server.listen.ip().to_canonical().is_loopback()
+            && server.client_ip_header.is_empty()
+            && self.limits.max_connections_per_ip != 0;
+        counts_the_proxy_as_everyone
+            .then_some(
+                "ループバックで待ち受けていて、server.client_ip_header が空になっている。同じ機械のプロキシやトンネルを通すと、全員が 1 つの接続元として数えられ、limits.max_connections_per_ip が全体の上限になる",
+            )
+            .into_iter()
+            .collect()
+    }
+
     pub fn max_send_memory(&self) -> usize {
         self.limits.max_send_memory_mib.saturating_mul(MIB)
     }
@@ -488,6 +506,7 @@ mod tests {
             "[limits]\nsend_buffer_grace_secs = 0\n",
             "[limits]\nmax_send_memory_mib = 23\n",
             "[limits]\nmax_send_memory_mib = 1048577\n",
+            "[server]\ntrusted_proxies = [\"127.0.0.1\"]\n",
             "[storage]\nmap_size_mib = 0\n",
             "[storage]\nquery_threads = 0\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 6\n",
@@ -529,6 +548,22 @@ mod tests {
         for text in good {
             Config::from_toml(text).unwrap_or_else(|e| panic!("読めるはず: {text:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn 前段の後ろで全員が同じ接続元になりうる設定に注意する() {
+        let warned = |text: &str| {
+            let config = Config::from_toml(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            !config.warnings().is_empty()
+        };
+        assert!(warned(""));
+        assert!(warned("[server]\nlisten = \"[::1]:7777\"\n"));
+        assert!(warned("[server]\nlisten = \"[::ffff:127.0.0.1]:7777\"\n"));
+        assert!(!warned("[server]\nlisten = \"0.0.0.0:7777\"\n"));
+        assert!(!warned("[limits]\nmax_connections_per_ip = 0\n"));
+        assert!(!warned(
+            "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
+        ));
     }
 
     #[test]

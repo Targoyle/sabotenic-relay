@@ -17,7 +17,7 @@ write_budget = 128
 "#;
 
 #[test]
-fn sigterm_で正常に終わり_既定のログには接続のことを出さない() {
+fn 設定の注意を出して起動し_sigterm_で正常に終わり_既定のログには接続のことを出さない() {
     let dir = temporary_dir();
     std::fs::write(dir.path().join("relay.toml"), SETTINGS).unwrap();
     let mut relay = Command::new(env!("CARGO_BIN_EXE_sabotenic-relay"))
@@ -27,6 +27,8 @@ fn sigterm_で正常に終わり_既定のログには接続のことを出さ�
         .spawn()
         .unwrap();
     let mut log = BufReader::new(relay.stderr.take().unwrap()).lines();
+    let warning = log.next().unwrap().unwrap();
+    assert!(warning.contains("max_connections_per_ip"), "{warning}");
     let started = log.next().unwrap().unwrap();
     let address = started
         .split_whitespace()

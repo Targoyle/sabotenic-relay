@@ -15,7 +15,7 @@ cargo run --release -p sabotenic-relay -- --config config/relay.local.toml
 | オプション            | 意味                                       |
 | --------------------- | ------------------------------------------ |
 | `--config <ファイル>` | 設定のファイル（TOML）。無ければ既定値で動く |
-| `--check-config`      | 設定を読んで確認し、起動せずに終わる       |
+| `--check-config`      | 設定を読んで確認し、起動せずに終わる。注意する点があれば表示する |
 | `--version`、`--help` | バージョンと説明を表示する                 |
 
 設定の項目と既定値は `config/relay.example.toml` にある。
@@ -230,6 +230,10 @@ max_connections × (max_message_bytes + 64 KiB + 待たせるイベント)
   そのため Linux では、先に `SO_REUSEPORT` なしで開いてみて、使われていれば起動をやめる。
 - Windows では `SO_REUSEADDR` を付けない。
   Windows では、ほかのプロセスが使っているアドレスを奪う意味になるためである。
+- 同じ機械のプロキシやトンネルの後ろに置くときは、`server.client_ip_header` と `server.trusted_proxies` を必ず書く。
+  書かないと、全員が 127.0.0.1 からの接続と数えられ、`limits.max_connections_per_ip` が全体の上限になる。
+  片方だけを書いた設定はエラーになる。
+  ループバックで待ち受けていてどちらも空のときは、起動時に警告を出す。
 
 ## テスト
 
