@@ -163,3 +163,117 @@ fn opens_large_subscription(client: &mut Client, sub: usize) -> bool {
     assert!(is_open || reply[0] == "CLOSED", "{reply}");
     is_open
 }
+
+#[cfg(target_os = "linux")]
+mod open_files {
+    use std::io::{BufRead, BufReader, Lines};
+    use std::process::{Child, ChildStderr, Command, Stdio};
+
+    use tempfile::TempDir;
+    use tungstenite::Error;
+
+    use crate::common::temporary_dir;
+
+    const MAX_CONNECTIONS: usize = 60;
+    const TOO_FEW_FOR_ALL_CONNECTIONS: u64 = 40;
+    const SETTINGS: &str = r#"
+[server]
+listen = "127.0.0.1:0"
+workers = 3
+[storage]
+path = "db"
+map_size_mib = 16
+write_budget = 128
+[limits]
+max_connections = 60
+max_connections_per_ip = 0
+"#;
+
+    struct LimitedRelay {
+        process: Child,
+        address: String,
+        warnings: Vec<String>,
+        _log: Lines<BufReader<ChildStderr>>,
+        _dir: TempDir,
+    }
+
+    impl LimitedRelay {
+        fn start(soft: u64, hard: u64) -> Self {
+            let dir = temporary_dir();
+            std::fs::write(dir.path().join("relay.toml"), SETTINGS).unwrap();
+            let mut process = Command::new("sh")
+                .args([
+                    "-c",
+                    r#"ulimit -S -n "$0" && ulimit -H -n "$1" && shift && exec "$@""#,
+                ])
+                .args([soft.to_string(), hard.to_string()])
+                .args([
+                    env!("CARGO_BIN_EXE_sabotenic-relay"),
+                    "--config",
+                    "relay.toml",
+                ])
+                .current_dir(dir.path())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut log = BufReader::new(process.stderr.take().unwrap()).lines();
+            let mut warnings = Vec::new();
+            let address = loop {
+                let line = log.next().expect("待ち受けを始めるはず").unwrap();
+                match field(&line, "address=") {
+                    Some(address) => break address.to_owned(),
+                    None => warnings.push(line),
+                }
+            };
+            Self {
+                process,
+                address,
+                warnings,
+                _log: log,
+                _dir: dir,
+            }
+        }
+
+        fn connect(&self) -> Result<impl Sized, u16> {
+            match tungstenite::connect(format!("ws://{}/", self.address)) {
+                Ok((socket, _)) => Ok(socket),
+                Err(Error::Http(response)) => Err(response.status().as_u16()),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    }
+
+    impl Drop for LimitedRelay {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+        }
+    }
+
+    fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+        line.split_whitespace()
+            .find_map(|word| word.strip_prefix(name))
+    }
+
+    #[test]
+    fn ファイル記述子が足りなければ必要な数を警告し_足りていれば接続の上限まで受けて_503_で断る() {
+        let short = LimitedRelay::start(TOO_FEW_FOR_ALL_CONNECTIONS, 64);
+        let [warning] = short.warnings.as_slice() else {
+            panic!("警告は 1 件のはず: {:#?}", short.warnings);
+        };
+        assert_eq!(field(warning, "limit="), Some("64"));
+        let needed = field(warning, "needed=").unwrap();
+        let needed = needed.parse().unwrap();
+
+        let enough = LimitedRelay::start(TOO_FEW_FOR_ALL_CONNECTIONS, needed);
+        assert!(enough.warnings.is_empty(), "{:#?}", enough.warnings);
+        let clients: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| enough.connect().unwrap())
+            .collect();
+        assert_eq!(enough.connect().err(), Some(503));
+        drop(clients);
+
+        let one_short = LimitedRelay::start(TOO_FEW_FOR_ALL_CONNECTIONS, needed - 1);
+        assert_eq!(one_short.warnings.len(), 1);
+    }
+}

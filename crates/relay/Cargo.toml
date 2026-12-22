@@ -28,8 +28,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# ワーカーをコアに固定する（sched_setaffinity）。unsafe を書かずに呼べる。
-rustix = { version = "1", features = ["thread"] }
+# ワーカーをコアに固定し（thread）、ファイル記述子の上限を引き上げる（process）。unsafe を書かずに呼べる。
+rustix = { version = "1", features = ["process", "thread"] }
 
 [dev-dependencies]
 sabotenic-proto = { workspace = true, features = ["signing"] }
