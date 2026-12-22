@@ -10,3 +10,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
+httparse.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+# 相互運用のテストで、相手側の実装として使う。
+tungstenite = "0.30"
+
+[[bench]]
+name = "frames"
+harness = false
