@@ -3,8 +3,9 @@ mod common;
 
 use common::{Owned, decode_in_chunks, feed};
 use sabotenic_ws::{
-    CloseCode, Decoder, DecoderConfig, FrameHeader, Message, OpCode, ProtocolError, Role, client,
-    encode_binary, encode_close, encode_ping, encode_pong, encode_text,
+    CloseCode, Decoder, DecoderConfig, FrameHeader, MAX_CONTROL_PAYLOAD, Message, OpCode,
+    ProtocolError, Role, client, encode_binary, encode_close, encode_ping, encode_pong,
+    encode_text,
 };
 
 const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d];
@@ -518,6 +519,141 @@ fn memory_follows_what_has_arrived() {
     let small = frame(OpCode::Text, true, &[b'a'; 500]);
     feed(&mut decoder, &small[..100], &mut messages).unwrap();
     assert_eq!(decoder.heap_bytes(), 500);
+}
+
+#[test]
+fn fragments_and_interrupting_pings_stay_within_the_memory_limit() {
+    let limit = 20_000;
+    let config = DecoderConfig {
+        max_message_bytes: limit,
+        ..SERVER
+    };
+    let fragments = 40;
+    let mut bytes = Vec::new();
+    for index in 0..fragments {
+        let opcode = if index == 0 {
+            OpCode::Binary
+        } else {
+            OpCode::Continuation
+        };
+        let last = index + 1 == fragments;
+        bytes.extend(frame(opcode, last, &vec![7; limit / fragments]));
+        if !last {
+            bytes.extend(frame(OpCode::Ping, true, &[9; MAX_CONTROL_PAYLOAD]));
+        }
+    }
+    for size in [1, 50, 333, 1500, 7000] {
+        let mut decoder = Decoder::new(config);
+        let mut messages = Vec::new();
+        let mut arrived = 0;
+        for chunk in bytes.chunks(size) {
+            feed(&mut decoder, chunk, &mut messages).unwrap();
+            arrived += chunk.len();
+            let for_the_message = (arrived * 2).max(4096).min(limit);
+            assert!(decoder.heap_bytes() <= for_the_message + MAX_CONTROL_PAYLOAD);
+        }
+        assert_eq!(messages.len(), fragments);
+        assert_eq!(messages.last(), Some(&Owned::Binary(vec![7; limit])));
+        assert_eq!(decoder.heap_bytes(), 0);
+    }
+}
+
+#[test]
+fn a_split_ping_adds_at_most_its_own_payload_to_a_full_message() {
+    let limit = 10_000;
+    let mut decoder = Decoder::new(DecoderConfig {
+        max_message_bytes: limit,
+        ..SERVER
+    });
+    let mut messages = Vec::new();
+    let full = frame(OpCode::Binary, false, &vec![7; limit]);
+    feed(&mut decoder, &full, &mut messages).unwrap();
+    assert_eq!(decoder.heap_bytes(), limit);
+    let ping = frame(OpCode::Ping, true, &[9; MAX_CONTROL_PAYLOAD]);
+    feed(&mut decoder, &ping[..100], &mut messages).unwrap();
+    assert_eq!(decoder.heap_bytes(), limit + MAX_CONTROL_PAYLOAD);
+    feed(&mut decoder, &ping[100..], &mut messages).unwrap();
+    assert_eq!(messages, [Owned::Ping(vec![9; MAX_CONTROL_PAYLOAD])]);
+}
+
+#[test]
+fn invalid_text_is_released_before_the_error_is_returned() {
+    let mut decoder = Decoder::new(SERVER);
+    let mut invalid = vec![b'a'; 100_000];
+    invalid.push(0xff);
+    let bytes = frame(OpCode::Text, true, &invalid);
+    let (first, second) = bytes.split_at(90_000);
+    feed(&mut decoder, first, &mut Vec::new()).unwrap();
+    assert!(decoder.heap_bytes() >= 80_000);
+    let mut second = second.to_vec();
+    assert_eq!(
+        decoder.decode(&mut second.as_mut_slice()),
+        Err(ProtocolError::InvalidUtf8)
+    );
+    assert_eq!(decoder.heap_bytes(), 0);
+}
+
+#[test]
+fn an_unfinished_message_is_released_when_close_is_returned() {
+    let reason = "a".repeat(100);
+    let mut close = Vec::new();
+    client::encode_close(&mut close, Some((CloseCode::NORMAL, &reason)), KEY);
+    for (split_at, held_for_close) in [(0, 0), (50, MAX_CONTROL_PAYLOAD)] {
+        let mut decoder = Decoder::new(SERVER);
+        let mut messages = Vec::new();
+        let unfinished = frame(OpCode::Text, false, &[b'a'; 100_000]);
+        feed(&mut decoder, &unfinished, &mut messages).unwrap();
+        feed(&mut decoder, &close[..split_at], &mut messages).unwrap();
+        assert!(decoder.heap_bytes() >= 100_000);
+
+        let mut rest = close[split_at..].to_vec();
+        let mut input = rest.as_mut_slice();
+        let Ok(Some(Message::Close(Some(received)))) = decoder.decode(&mut input) else {
+            panic!("close が出てくるはず");
+        };
+        assert_eq!(received.reason, reason);
+        assert!(decoder.heap_bytes() <= held_for_close);
+    }
+}
+
+#[test]
+fn an_unfinished_message_keeps_its_number_until_it_is_finished() {
+    let mut decoder = Decoder::new(SERVER);
+    let mut messages = Vec::new();
+    let mut after = |bytes: &[u8]| {
+        feed(&mut decoder, bytes, &mut messages).unwrap();
+        decoder.unfinished_message()
+    };
+    assert_eq!(after(b""), None);
+    assert_eq!(after(&frame(OpCode::Text, true, b"whole")), None);
+
+    let first = after(&frame(OpCode::Text, false, b"a"));
+    assert!(first.is_some());
+    for drip in [
+        frame(OpCode::Continuation, false, b""),
+        frame(OpCode::Pong, true, b"not progress"),
+        frame(OpCode::Continuation, false, b"b"),
+        frame(OpCode::Ping, true, b""),
+    ] {
+        assert_eq!(after(&drip[..1]), first);
+        assert_eq!(after(&drip[1..]), first);
+    }
+
+    let finish_and_start = [
+        frame(OpCode::Continuation, true, b""),
+        frame(OpCode::Text, false, b"c"),
+    ]
+    .concat();
+    let second = after(&finish_and_start);
+    assert!(second.is_some());
+    assert_ne!(second, first);
+    assert_eq!(after(&frame(OpCode::Continuation, true, b"")), None);
+
+    let ping = frame(OpCode::Ping, true, b"");
+    let third = after(&ping[..3]);
+    let fourth = after(&[&ping[3..], &ping[..3]].concat());
+    assert!(third.is_some() && fourth.is_some());
+    assert_ne!(third, fourth);
 }
 
 #[test]

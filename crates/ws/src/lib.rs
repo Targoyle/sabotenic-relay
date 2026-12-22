@@ -20,7 +20,7 @@ pub use encode::{
 pub use error::{ControlTooLong, ProtocolError};
 pub use mask::{MaskKey, apply_mask};
 pub use request::{
-    DEFAULT_MAX_HEAD_BYTES, MAX_HEADERS, Request, RequestError, Upgrade, UpgradeError, accept_key,
-    parse_request,
+    DEFAULT_MAX_HEAD_BYTES, MAX_HEADERS, Request, RequestError, SingleHeader, Upgrade,
+    UpgradeError, accept_key, parse_request,
 };
 pub use response::{ResponseError, write_response, write_response_head};
