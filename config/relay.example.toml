@@ -16,6 +16,8 @@ pin_workers = false
 # 読むのは、直接の接続元が `trusted_proxies` にあるときだけ。
 # "x-forwarded-for" は、いちばん右の値（直前のプロキシが足したもの）を使う。ほかのヘッダーは、値が 1 つだけのときに使う。
 # 値が 1 つに決まらない要求は断る。
+# 2 つは組で使う。片方だけを書くとエラーになる。
+# 同じ機械のプロキシやトンネルの後ろに置いて、ここを空のままにすると、全員が 1 つの接続元として数えられる。
 client_ip_header = ""
 trusted_proxies = []
 
@@ -91,9 +93,17 @@ default_limit = 500
 # created_at を受け付ける範囲（秒）。今より過去にどれだけ、未来にどれだけ。0 は無制限。
 created_at_past_secs = 0
 created_at_future_secs = 900
-# 接続 1 本の送信待ちの大きさの上限（バイト）。超えたら、読むのが遅い接続として閉じる。
+# 接続 1 本が、読まれていない配信をためられる大きさ（バイト）。max_message_bytes の 4 倍以上にする。
+# 超えたままの状態が send_buffer_grace_secs（秒）続いたら、読むのが遅い接続として切る。
+# send_buffer_bytes の 4 倍を超えたら、猶予を待たずに切る。
 send_buffer_bytes = 2097152
+send_buffer_grace_secs = 5
+# 送信待ちのメモリの上限（MiB）。すべての接続の合計で数え、接続の間で共有する本文は 1 回だけ数える。
+# 超えている間は、送信待ちの大きい接続から、猶予を待たずに切る。
+# send_buffer_bytes の 4 倍と storage.write_queue_bytes の合計以上にする。
+max_send_memory_mib = 256
 # 接続 1 本あたりの、EVENT と REQ の頻度の上限（1 秒あたりの件数と、まとめて許す件数）。0 は無制限。
+# COUNT、AUTH、解析できないメッセージは、REQ の件数に入れる。CLOSE は数えない。
 event_rate_per_sec = 10
 event_burst = 50
 req_rate_per_sec = 20

@@ -73,6 +73,9 @@ fn main() -> ExitCode {
 
     if args.check_config {
         println!("設定は正しい（ワーカー {} 本）", config.worker_count());
+        for warning in config.warnings() {
+            println!("注意: {warning}");
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -88,6 +91,9 @@ fn main() -> ExitCode {
 
 fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let workers = config.worker_count();
+    for warning in config.warnings() {
+        tracing::warn!("{warning}");
+    }
     let relay = Relay::start(config)?;
     tracing::info!(address = %relay.local_addr(), workers, "待ち受けを始めた");
     wait_for_stop_request()?;

@@ -10,11 +10,13 @@ use sabotenic_store::Store;
 use sabotenic_subs::SubIndex;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::task::{spawn_local, yield_now};
-use tokio::time::sleep;
+use tokio::time::{Instant, sleep};
 
 use crate::admission::Admission;
 use crate::config::{Config, Limits};
-use crate::flow::{ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex};
+use crate::flow::{
+    ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, SendMemory, WorkerIndex,
+};
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::query::QueryJob;
@@ -22,7 +24,9 @@ use crate::session::{Session, Submission};
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 const INBOX_MESSAGES_PER_TURN: usize = 64;
-const EVENTS_DELIVERED_PER_TURN: usize = 16;
+const STEPS_PER_TURN: usize = 16;
+const UNSENT_BYTES_PER_TURN: usize = 256 * 1024;
+const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
@@ -73,6 +77,12 @@ pub struct Seat {
     pub queries: mpsc::Sender<QueryJob>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct Turn {
+    steps: usize,
+    most_unsent_bytes: usize,
+}
+
 pub struct Worker {
     index: WorkerIndex,
     shared: Arc<Shared>,
@@ -84,6 +94,8 @@ pub struct Worker {
     next_conn: Cell<ConnId>,
     is_stopping: Cell<bool>,
     last_conn_left: Notify,
+    turn: Cell<Turn>,
+    warned_of_memory_at: Cell<Option<Instant>>,
 }
 
 pub struct UndeliveredBroadcast {
@@ -105,18 +117,7 @@ pub async fn run_worker(seat: Seat) {
         writer,
         queries,
     } = seat;
-    let worker = Rc::new(Worker {
-        index,
-        shared,
-        writer,
-        queries,
-        read_buffer: RefCell::new(vec![0; READ_BUFFER_BYTES].into_boxed_slice()),
-        conns: RefCell::new(HashMap::new()),
-        subs: RefCell::new(SubIndex::new()),
-        next_conn: Cell::new(0),
-        is_stopping: Cell::new(false),
-        last_conn_left: Notify::new(),
-    });
+    let worker = Rc::new(Worker::new(index, shared, writer, queries));
     let accepting = spawn_local(source.run(Rc::clone(&worker)));
 
     let mut messages = Vec::with_capacity(INBOX_MESSAGES_PER_TURN);
@@ -140,6 +141,28 @@ pub async fn run_worker(seat: Seat) {
 }
 
 impl Worker {
+    fn new(
+        index: WorkerIndex,
+        shared: Arc<Shared>,
+        writer: std::sync::mpsc::Sender<IncomingEvent>,
+        queries: mpsc::Sender<QueryJob>,
+    ) -> Self {
+        Self {
+            index,
+            shared,
+            writer,
+            queries,
+            read_buffer: RefCell::new(vec![0; READ_BUFFER_BYTES].into_boxed_slice()),
+            conns: RefCell::new(HashMap::new()),
+            subs: RefCell::new(SubIndex::new()),
+            next_conn: Cell::new(0),
+            is_stopping: Cell::new(false),
+            last_conn_left: Notify::new(),
+            turn: Cell::default(),
+            warned_of_memory_at: Cell::new(None),
+        }
+    }
+
     pub fn index(&self) -> WorkerIndex {
         self.index
     }
@@ -150,6 +173,10 @@ impl Worker {
 
     pub fn store(&self) -> &Store {
         &self.shared.store
+    }
+
+    pub fn send_memory(&self) -> &SendMemory {
+        self.shared.event_budget.send_memory()
     }
 
     pub fn message_limits(&self) -> &MessageLimits {
@@ -183,6 +210,7 @@ impl Worker {
             id,
             Arc::clone(&self.shared.limits),
             self.shared.config.storage.query_slice_bytes,
+            self.send_memory(),
         );
         let conn = Rc::new(Conn {
             id,
@@ -206,6 +234,9 @@ impl Worker {
         }
         for message in messages.drain(..) {
             self.on_inbox(message).await;
+            self.count_step();
+            self.cut_the_slowest_if_send_memory_is_short();
+            self.give_way_if_due().await;
         }
         true
     }
@@ -215,8 +246,7 @@ impl Worker {
             Inbox::Written { receipts, delivery } => {
                 for receipt in &receipts {
                     if let Some(conn) = self.find(receipt.conn) {
-                        conn.session.borrow_mut().on_receipt(receipt);
-                        conn.wake();
+                        self.push_to(&conn, |session| session.on_receipt(receipt));
                     }
                 }
                 if let Some(delivery) = delivery {
@@ -226,8 +256,7 @@ impl Worker {
             Inbox::Deliver(delivery) => self.deliver(&delivery).await,
             Inbox::Slice(slice) => {
                 if let Some(conn) = self.find(slice.job.conn) {
-                    conn.session.borrow_mut().on_slice(self, *slice);
-                    conn.wake();
+                    self.push_to(&conn, |session| session.on_slice(self, *slice));
                 }
             }
             Inbox::Shutdown => {
@@ -245,29 +274,83 @@ impl Worker {
 
     async fn deliver(&self, delivery: &Delivery) {
         let mut matched = Vec::new();
-        for (turn, events) in delivery
-            .events
-            .chunks(EVENTS_DELIVERED_PER_TURN)
-            .enumerate()
-        {
-            if turn > 0 {
-                yield_now().await;
+        for live in &delivery.events {
+            self.give_way_if_due().await;
+            self.deliver_one(live, &mut matched);
+            self.count_step();
+        }
+    }
+
+    fn deliver_one(&self, live: &LiveEvent, matched: &mut Vec<SubKey>) {
+        matched.clear();
+        self.subs.borrow_mut().find_matches(&live.event, matched);
+        let conns = self.conns.borrow();
+        for key in matched.iter() {
+            if let Some(conn) = conns.get(&key.conn) {
+                self.push_to(conn, |session| session.deliver(self, key.slot, &live.body));
             }
-            for live in events {
-                matched.clear();
-                self.subs
-                    .borrow_mut()
-                    .find_matches(&live.event, &mut matched);
-                let conns = self.conns.borrow();
-                for key in &matched {
-                    if let Some(conn) = conns.get(&key.conn) {
-                        conn.session
-                            .borrow_mut()
-                            .deliver(self, key.slot, &live.body);
-                        conn.wake();
-                    }
-                }
-            }
+        }
+    }
+
+    fn push_to(&self, conn: &Conn, push: impl FnOnce(&mut Session)) {
+        let mut session = conn.session.borrow_mut();
+        push(&mut session);
+        let mut turn = self.turn.get();
+        turn.most_unsent_bytes = turn
+            .most_unsent_bytes
+            .max(session.outbox().pushed_since_last_write());
+        self.turn.set(turn);
+        conn.wake();
+    }
+
+    fn count_step(&self) {
+        let mut turn = self.turn.get();
+        turn.steps += 1;
+        self.turn.set(turn);
+    }
+
+    async fn give_way_if_due(&self) {
+        let turn = self.turn.get();
+        if turn.steps >= STEPS_PER_TURN || turn.most_unsent_bytes >= UNSENT_BYTES_PER_TURN {
+            self.turn.set(Turn::default());
+            yield_now().await;
+        }
+    }
+
+    fn cut_the_slowest_if_send_memory_is_short(&self) {
+        let used = self.send_memory().used();
+        let limit = self.shared.config.max_send_memory();
+        if used <= limit {
+            return;
+        }
+        self.warn_of_memory(used);
+        let fair_share = limit / self.shared.limits.max_connections.max(1);
+        let slowest = self
+            .conns
+            .borrow()
+            .values()
+            .map(|conn| (conn.session.borrow().memory_held_by_slow_reading(), conn))
+            .filter(|(held, _)| *held > fair_share)
+            .max_by_key(|(held, _)| *held)
+            .map(|(_, conn)| Rc::clone(conn));
+        if let Some(conn) = slowest {
+            conn.session.borrow_mut().abandon(self);
+            conn.wake();
+        }
+    }
+
+    fn warn_of_memory(&self, used: usize) {
+        let now = Instant::now();
+        let is_recent = self
+            .warned_of_memory_at
+            .get()
+            .is_some_and(|at| now < at + MEMORY_WARNING_INTERVAL);
+        if !is_recent {
+            self.warned_of_memory_at.set(Some(now));
+            tracing::warn!(
+                used,
+                "送信待ちのメモリが上限を超えたので、読むのが遅い接続から切る"
+            );
         }
     }
 
@@ -385,5 +468,515 @@ impl Drop for Registration {
         if conns.is_empty() {
             self.worker.last_conn_left.notify_one();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Reverse;
+    use std::future::poll_fn;
+    use std::pin::pin;
+    use std::task::Poll;
+
+    use sabotenic_proto::signing::SigningKey;
+    use sabotenic_proto::{Event, hex};
+    use sabotenic_store::StoreOptions;
+    use sabotenic_ws::{Decoder, DecoderConfig, Message, Role, client};
+    use serde_json::{Value, json};
+    use socket2::SockRef;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::task::LocalSet;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::connection::serve;
+    use crate::flow::EventBody;
+    use crate::policy;
+    use crate::test_support::{TemporaryDir, temporary_dir};
+
+    const PATIENCE: Duration = Duration::from_secs(20);
+    const INBOX_MESSAGES: usize = 256;
+    const SOCKET_BUFFER_BYTES: usize = 8 * 1024;
+    const LARGE: usize = 100_000;
+    const MASK: [u8; 4] = [1, 2, 3, 4];
+
+    struct Stage {
+        worker: Rc<Worker>,
+        inbox: mpsc::Receiver<Inbox>,
+        writer: std::sync::mpsc::Receiver<IncomingEvent>,
+        queries: mpsc::Receiver<QueryJob>,
+        budget_of_others: EventBudget,
+        _dir: TemporaryDir,
+    }
+
+    fn stage(adjust: impl FnOnce(&mut Config)) -> Stage {
+        let dir = temporary_dir();
+        let mut config = Config::default();
+        config.server.workers = 1;
+        config.storage.path = dir.path().join("db");
+        config.limits.send_buffer_bytes = 4 * config.limits.max_message_bytes;
+        config.limits.send_buffer_grace_secs = 3600;
+        adjust(&mut config);
+        let store = Store::open(&config.storage.path, &StoreOptions::new(8 << 20)).unwrap();
+        let (inbox_sender, inbox) = mpsc::channel(INBOX_MESSAGES);
+        let (writer_sender, writer) = std::sync::mpsc::channel();
+        let (query_sender, queries) = mpsc::channel(1);
+        let shared = Arc::new(Shared {
+            limits: Arc::new(config.limits.clone()),
+            message_limits: policy::message_limits(&config.limits),
+            rules: HandshakeRules::new(&config).unwrap(),
+            store,
+            admission: Admission::new(config.limits.max_connections, 0),
+            event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            index_bytes_per_worker: config.index_bytes_per_worker(),
+            inboxes: vec![inbox_sender],
+            config,
+        });
+        Stage {
+            worker: Rc::new(Worker::new(0, shared, writer_sender, query_sender)),
+            inbox,
+            writer,
+            queries,
+            budget_of_others: EventBudget::new(1 << 30),
+            _dir: dir,
+        }
+    }
+
+    fn run(test: impl Future<Output = ()>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        LocalSet::new().block_on(&runtime, test);
+    }
+
+    impl Stage {
+        fn serve_inbox_in_background(&mut self) {
+            let (_, unused) = mpsc::channel(1);
+            let mut inbox = std::mem::replace(&mut self.inbox, unused);
+            let worker = Rc::clone(&self.worker);
+            spawn_local(async move {
+                let mut messages = Vec::new();
+                while worker.serve_inbox(&mut inbox, &mut messages).await {}
+            });
+        }
+
+        fn hand_out(&self, event: Event) {
+            let mut json = Vec::new();
+            event.write_json(&mut json);
+            let body = EventBody::from_json(json, self.worker.send_memory());
+            let live = LiveEvent { event, body };
+            let budget = self.budget_of_others.try_reserve(&live).unwrap();
+            let delivery = Delivery::new(vec![live], budget);
+            self.worker.shared.inboxes[0]
+                .try_send(Inbox::Deliver(delivery))
+                .unwrap();
+        }
+
+        fn conn(&self, id: ConnId) -> Option<Rc<Conn>> {
+            self.worker.find(id)
+        }
+
+        fn left_unsent(&self, id: ConnId) -> usize {
+            self.conn(id).map_or(0, |conn| {
+                conn.session.borrow().outbox().left_by_last_write()
+            })
+        }
+
+        async fn pile_up(&self, id: ConnId, kind: u16, bytes: usize) -> usize {
+            let mut sent = 0;
+            while self.left_unsent(id) <= bytes {
+                self.hand_out(event(kind, sent, 20_000));
+                sent += 1;
+                sleep(Duration::from_millis(2)).await;
+                assert!(sent < 1000 && self.conn(id).is_some());
+            }
+            usize::try_from(sent).unwrap()
+        }
+
+        async fn until(&self, what: &str, mut is_true: impl FnMut(&Self) -> bool) {
+            let deadline = Instant::now() + PATIENCE;
+            while !is_true(self) {
+                assert!(Instant::now() < deadline, "時間内に成り立たない: {what}");
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    fn event(kind: u16, created_at: u64, content_len: usize) -> Event {
+        let content = "x".repeat(content_len);
+        SigningKey::from_seed(1).sign_event(created_at, kind, vec![], content)
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        Text(Value),
+        Ping,
+        Closed,
+    }
+
+    struct Peer {
+        id: ConnId,
+        stream: TcpStream,
+        decoder: Decoder,
+        unread: Vec<u8>,
+    }
+
+    impl Peer {
+        async fn join(stage: &Stage) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+            let (mut stream, (accepted, from)) = (stream.unwrap(), accepted.unwrap());
+            for socket in [SockRef::from(&stream), SockRef::from(&accepted)] {
+                socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES).unwrap();
+                socket.set_send_buffer_size(SOCKET_BUFFER_BYTES).unwrap();
+            }
+            let id = stage.worker.next_conn.get();
+            let permit = stage.worker.shared.admission.enter().unwrap();
+            spawn_local(serve(Rc::clone(&stage.worker), accepted, from.ip(), permit));
+            let request = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+            stream.write_all(request).await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(stream.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"HTTP/1.1 101 "));
+            Self {
+                id,
+                stream,
+                decoder: Decoder::new(DecoderConfig {
+                    role: Role::Client,
+                    ..DecoderConfig::default()
+                }),
+                unread: Vec::new(),
+            }
+        }
+
+        async fn subscribed_to(stage: &Stage, kind: u16) -> Self {
+            let mut peer = Self::join(stage).await;
+            peer.send(&json!(["REQ", "s", {"kinds": [kind], "limit": 0}]))
+                .await;
+            assert_eq!(peer.next().await, Seen::Text(json!(["EOSE", "s"])));
+            peer
+        }
+
+        async fn send(&mut self, message: &Value) {
+            let mut frame = Vec::new();
+            client::encode_text(&mut frame, &message.to_string(), MASK);
+            self.stream.write_all(&frame).await.unwrap();
+        }
+
+        async fn next(&mut self) -> Seen {
+            loop {
+                let before = self.unread.len();
+                let mut input = &mut self.unread[..];
+                let message = self.decoder.decode(&mut input).unwrap().map(|message| {
+                    Some(match message {
+                        Message::Text(text) => Seen::Text(serde_json::from_str(text).unwrap()),
+                        Message::Ping(_) => Seen::Ping,
+                        other => panic!("テキストか ping のはず: {other:?}"),
+                    })
+                });
+                let rest = input.len();
+                self.unread.drain(..before - rest);
+                if let Some(Some(seen)) = message {
+                    return seen;
+                }
+                let read = timeout(PATIENCE, self.stream.read_buf(&mut self.unread));
+                match read.await.expect("時間内に何か届くはず") {
+                    Ok(0) | Err(_) => return Seen::Closed,
+                    Ok(_) => {}
+                }
+            }
+        }
+
+        async fn next_text(&mut self) -> Value {
+            loop {
+                match self.next().await {
+                    Seen::Text(text) => return text,
+                    Seen::Ping => {}
+                    Seen::Closed => panic!("切れないはず"),
+                }
+            }
+        }
+
+        async fn expect_event(&mut self, event: &Event) {
+            let message = self.next_text().await;
+            assert_eq!(message[0], "EVENT");
+            assert_eq!(message[2]["id"], hex::encode(&event.id));
+        }
+
+        async fn expect_pings(&mut self, mut count: usize) {
+            while count > 0 {
+                assert_eq!(self.next().await, Seen::Ping);
+                count -= 1;
+            }
+        }
+    }
+
+    #[test]
+    fn 読まない接続は猶予のあとに切れ_猶予のうちに読み始めた接続は残る() {
+        const GRACE: Duration = Duration::from_secs(2);
+        run(async {
+            let mut stage = stage(|config| {
+                config.limits.send_buffer_grace_secs = GRACE.as_secs();
+            });
+            stage.serve_inbox_in_background();
+            let limit = stage.worker.shared.limits.send_buffer_bytes;
+            let silent = Peer::subscribed_to(&stage, 1).await;
+            let mut late = Peer::subscribed_to(&stage, 2).await;
+            let first_over = Instant::now();
+            stage.pile_up(silent.id, 1, limit).await;
+            let last_under = Instant::now();
+            let sent = stage.pile_up(late.id, 2, limit).await;
+
+            sleep(GRACE / 4).await;
+            assert!(stage.conn(silent.id).is_some());
+            for _ in 0..sent {
+                assert_eq!(late.next_text().await[0], "EVENT");
+            }
+            stage
+                .until("読まない接続が切れる", |stage| {
+                    stage.conn(silent.id).is_none()
+                })
+                .await;
+            assert!(first_over.elapsed() >= GRACE);
+            let waited = last_under.elapsed();
+            assert!(waited < GRACE * 3, "{waited:?}");
+
+            sleep(GRACE).await;
+            let last = event(2, 1_000_000, 10);
+            stage.hand_out(last.clone());
+            late.expect_event(&last).await;
+        });
+    }
+
+    #[test]
+    fn 送信待ちの全体が上限を超えたら_つかんでいるメモリの大きい接続から一本ずつ切る() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.limits.max_send_memory_mib = 4;
+                config.limits.max_connections = 40;
+            });
+            stage.serve_inbox_in_background();
+            let mut peers = Vec::new();
+            for (kind, bytes) in [(1, 200_000), (2, 400_000), (3, 40_000), (4, 300_000)] {
+                let peer = Peer::subscribed_to(&stage, kind).await;
+                stage.pile_up(peer.id, kind, bytes).await;
+                peers.push((bytes, peer));
+            }
+            let alive = |stage: &Stage| -> Vec<usize> {
+                peers
+                    .iter()
+                    .filter(|(_, peer)| stage.conn(peer.id).is_some())
+                    .map(|(bytes, _)| *bytes)
+                    .collect()
+            };
+            assert_eq!(alive(&stage).len(), 4);
+
+            let mut used_elsewhere = stage.worker.send_memory().share();
+            used_elsewhere.set(4 << 20);
+            let mut expected = vec![200_000, 400_000, 40_000, 300_000];
+            let mut by_size = expected.clone();
+            by_size.sort_by_key(|bytes| Reverse(*bytes));
+            for cut in &by_size[..3] {
+                stage.hand_out(event(9, 0, 10));
+                sleep(Duration::from_millis(50)).await;
+                expected.retain(|bytes| bytes != cut);
+                assert_eq!(alive(&stage), expected);
+            }
+            for _ in 0..5 {
+                stage.hand_out(event(9, 0, 10));
+            }
+            sleep(Duration::from_millis(50)).await;
+            assert_eq!(alive(&stage), [40_000]);
+        });
+    }
+
+    #[test]
+    fn 受信箱の処理は_積んだ量か件数がたまるたびに接続へ順番を譲る() {
+        for (content_len, most_events) in [(LARGE, 3), (10, STEPS_PER_TURN)] {
+            run(async {
+                let mut stage = stage(|_| {});
+                let listener = Peer::join(&stage).await;
+                let conn = stage.conn(listener.id).unwrap();
+                conn.session
+                    .borrow_mut()
+                    .on_text(&stage.worker, r#"["REQ","s",{"kinds":[1],"limit":0}]"#);
+                sleep(Duration::from_millis(20)).await;
+                for i in 0..100 {
+                    stage.hand_out(event(1, i, content_len));
+                }
+                let mut messages = Vec::new();
+                let mut serving = pin!(stage.worker.serve_inbox(&mut stage.inbox, &mut messages));
+                let first = poll_fn(|cx| Poll::Ready(serving.as_mut().poll(cx))).await;
+                assert!(first.is_pending());
+                let pushed = conn.session.borrow().outbox().pushed_since_last_write();
+                let one = content_len + 300;
+                assert!(pushed > one, "{pushed}");
+                assert!(pushed <= most_events * (one + 100), "{pushed}");
+            });
+        }
+    }
+
+    #[test]
+    fn 応答を読まない接続からは_応答が_64_kib_たまったところで読むのを止める() {
+        run(async {
+            let stage = stage(|config| {
+                config.limits.req_rate_per_sec = 0;
+                config.limits.req_burst = 0;
+            });
+            let mut peer = Peer::join(&stage).await;
+            let mut frame = Vec::new();
+            client::encode_text(&mut frame, "x", MASK);
+            let mut sent = 0;
+            while timeout(Duration::from_millis(500), peer.stream.write_all(&frame))
+                .await
+                .is_ok()
+            {
+                sent += 1;
+                assert!(sent < 1_000_000);
+            }
+            let conn = stage.conn(peer.id).unwrap();
+            let waiting = conn.session.borrow().outbox().reply_bytes();
+            assert!((60 * 1024..66 * 1024).contains(&waiting), "{waiting}");
+            for _ in 0..sent {
+                assert_eq!(peer.next_text().await[0], "NOTICE");
+            }
+        });
+    }
+
+    #[test]
+    fn 遅い回線で受け取り続けている接続は_ping_に答えられなくても無通信とみなさない() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.limits.ping_interval_secs = 1;
+                config.limits.idle_timeout_secs = 2;
+            });
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::subscribed_to(&stage, 1).await;
+            let sent = stage.pile_up(peer.id, 1, 400_000).await;
+            for _ in 0..sent {
+                assert_eq!(peer.next_text().await[0], "EVENT");
+                sleep(Duration::from_millis(200)).await;
+            }
+            stage
+                .until(
+                    "何も受け取らず何も送らなければ切れる",
+                    |stage| stage.conn(peer.id).is_none(),
+                )
+                .await;
+        });
+    }
+
+    #[test]
+    fn イベントの枠が埋まっていても_配信と_ping_が届き_空けば書き込みへ進む() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.storage.write_queue_bytes = 1024;
+                config.limits.ping_interval_secs = 1;
+                config.limits.idle_timeout_secs = 2;
+            });
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::subscribed_to(&stage, 1).await;
+            let big = event(1, 1, 1000);
+            let taken = {
+                let body = EventBody::from_json(Vec::new(), &SendMemory::default());
+                let live = LiveEvent {
+                    event: big.clone(),
+                    body,
+                };
+                stage.worker.shared.event_budget.try_reserve(&live).unwrap()
+            };
+            let mine = event(5000, 2, 10);
+            let mut json = Vec::new();
+            mine.write_json(&mut json);
+            let json: Value = serde_json::from_slice(&json).unwrap();
+            peer.send(&json!(["EVENT", json])).await;
+
+            for i in 0..3 {
+                peer.expect_pings(1).await;
+                let fresh = event(1, 10 + i, 10);
+                stage.hand_out(fresh.clone());
+                peer.expect_event(&fresh).await;
+            }
+            assert!(stage.writer.try_recv().is_err());
+            drop(taken);
+            let mut arrived = None;
+            stage
+                .until("ライターへ届く", |stage| {
+                    arrived = stage.writer.try_recv().ok();
+                    arrived.is_some()
+                })
+                .await;
+            assert_eq!(arrived.unwrap().live.event.id, mine.id);
+        });
+    }
+
+    #[test]
+    fn 問い合わせの_queue_が埋まっていても_配信と_ping_が届き_空けば問い合わせへ進む() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.limits.ping_interval_secs = 1;
+                config.limits.idle_timeout_secs = 2;
+            });
+            stage.serve_inbox_in_background();
+            let mut first = Peer::join(&stage).await;
+            first.send(&json!(["REQ", "q", {"kinds": [7]}])).await;
+            stage
+                .until("queue が埋まる", |stage| stage.queries.len() == 1)
+                .await;
+
+            let mut peer = Peer::subscribed_to(&stage, 1).await;
+            peer.send(&json!(["REQ", "q", {"kinds": [7]}])).await;
+            for i in 0..3 {
+                peer.expect_pings(1).await;
+                let fresh = event(1, 10 + i, 10);
+                stage.hand_out(fresh.clone());
+                peer.expect_event(&fresh).await;
+            }
+            for expected in [first.id, peer.id] {
+                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
+                assert_eq!(job.unwrap().conn, expected);
+            }
+        });
+    }
+
+    #[test]
+    fn 枠を待機中に相手が切れても_受け取ったイベントは捨てない() {
+        run(async {
+            let mut stage = stage(|config| {
+                config.storage.write_queue_bytes = 1024;
+                config.limits.ping_interval_secs = 1;
+            });
+            stage.serve_inbox_in_background();
+            let listener = Peer::subscribed_to(&stage, 20_000).await;
+            let mut sender = Peer::join(&stage).await;
+            let ephemeral = event(20_000, 2, 10);
+            let mut json = Vec::new();
+            ephemeral.write_json(&mut json);
+            let live = LiveEvent {
+                event: ephemeral.clone(),
+                body: EventBody::from_json(json.clone(), &SendMemory::default()),
+            };
+            let taken = stage.worker.shared.event_budget.try_reserve(&live).unwrap();
+            let json: Value = serde_json::from_slice(&json).unwrap();
+            sender.send(&json!(["EVENT", json])).await;
+            assert_eq!(sender.next_text().await[2], true);
+            let sender_id = sender.id;
+            drop(sender);
+            sleep(Duration::from_secs(4)).await;
+            assert!(stage.conn(sender_id).is_some());
+            drop(taken);
+            let mut listener = listener;
+            listener.expect_event(&ephemeral).await;
+            stage
+                .until("切れた接続が片付く", |stage| {
+                    stage.conn(sender_id).is_none()
+                })
+                .await;
+        });
     }
 }

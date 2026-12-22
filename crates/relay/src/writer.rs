@@ -231,7 +231,7 @@ mod tests {
             event.write_json(&mut json);
             let live = LiveEvent {
                 event,
-                body: EventBody::from_json(json),
+                body: EventBody::from_json(json, self.budget.send_memory()),
             };
             let incoming = IncomingEvent {
                 worker,

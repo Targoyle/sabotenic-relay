@@ -5,3 +5,4 @@ mod limits;
 mod messages;
 #[cfg(unix)]
 mod process;
+mod rates;

@@ -12,13 +12,14 @@ use tokio::time::Instant;
 
 use crate::clock::unix_now;
 use crate::config::Limits;
-use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, WriteResult};
+use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, SendMemory, WriteResult};
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
 use crate::rate::{RateLimit, TokenBucket, WaitMillis};
 use crate::worker::{SubKey, Worker};
 
+const MAX_UNREAD_REPLY_BYTES: usize = 64 * 1024;
 const RECEIPT_BYTES_ESTIMATE: usize = 256;
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
 
@@ -63,7 +64,12 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn new(conn: ConnId, limits: Arc<Limits>, query_slice_bytes: usize) -> Self {
+    pub fn new(
+        conn: ConnId,
+        limits: Arc<Limits>,
+        query_slice_bytes: usize,
+        send_memory: &SendMemory,
+    ) -> Self {
         let now = Instant::now();
         let event_rate = RateLimit {
             per_sec: limits.event_rate_per_sec,
@@ -77,7 +83,7 @@ impl Session {
             conn,
             limits,
             query_slice_bytes,
-            outbox: Outbox::default(),
+            outbox: Outbox::new(send_memory),
             subscriptions: Vec::new(),
             next_serial: 0,
             waiting_jobs: VecDeque::new(),
@@ -96,8 +102,19 @@ impl Session {
         self.phase
     }
 
+    pub fn outbox(&self) -> &Outbox {
+        &self.outbox
+    }
+
     pub fn outbox_mut(&mut self) -> &mut Outbox {
         &mut self.outbox
+    }
+
+    pub fn memory_held_by_slow_reading(&self) -> usize {
+        match self.outbox.memory_left_by_last_write() {
+            0 => 0,
+            left => left + self.held_bytes,
+        }
     }
 
     pub fn is_waiting_for_receipts(&self) -> bool {
@@ -108,7 +125,7 @@ impl Session {
         let expected = self
             .receipts_expected
             .saturating_mul(RECEIPT_BYTES_ESTIMATE);
-        self.outbox.live_bytes().saturating_add(expected) < self.limits.send_buffer_bytes / 2
+        self.outbox.reply_bytes().saturating_add(expected) < MAX_UNREAD_REPLY_BYTES
     }
 
     pub fn take_job_if_ready(&mut self) -> Option<QueryJob> {
@@ -122,27 +139,43 @@ impl Session {
 
     pub fn on_text(&mut self, worker: &Worker, text: &str) -> Option<Submission> {
         match ClientMessage::parse_str(text, worker.message_limits()) {
-            Ok(ClientMessage::Event(event)) => return self.on_event(worker, event),
+            Ok(ClientMessage::Event(event)) => return self.on_event(worker, event, text.len()),
             Ok(ClientMessage::Req(request)) => self.on_req(worker, request),
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
             Ok(ClientMessage::Close(id)) => self.end_subscription(worker, id.as_str()),
             Ok(ClientMessage::Auth(event)) => {
-                self.reply_ok(&event, false, "error: authentication is not supported");
+                if self.passes_request_rate() {
+                    self.reply_ok(&event, false, "error: authentication is not supported");
+                }
             }
             Err(error) => {
-                if let Some(id) = policy::subscription_ended_by(&error) {
-                    self.end_subscription(worker, id);
+                if self.passes_request_rate() {
+                    if let Some(id) = policy::subscription_ended_by(&error) {
+                        self.end_subscription(worker, id);
+                    }
+                    self.outbox.push_text(|out| error.write_reply(out));
                 }
-                self.outbox.push_text(|out| error.write_reply(out));
             }
         }
         None
     }
 
     pub fn on_unsupported_data(&mut self) {
-        self.outbox.push_message(RelayMessage::Notice {
-            message: "invalid: only text messages are supported",
-        });
+        if self.passes_request_rate() {
+            self.reply_notice("invalid: only text messages are supported");
+        }
+    }
+
+    fn passes_request_rate(&mut self) -> bool {
+        let is_within_rate = self.req_rate.take(Instant::now()).is_ok();
+        if !is_within_rate {
+            self.reply_notice("rate-limited: too many requests");
+        }
+        is_within_rate
+    }
+
+    fn reply_notice(&mut self, message: &str) {
+        self.outbox.push_message(RelayMessage::Notice { message });
     }
 
     pub fn on_ping(&mut self, payload: &[u8]) {
@@ -157,7 +190,12 @@ impl Session {
         });
     }
 
-    fn on_event(&mut self, worker: &Worker, event: Event) -> Option<Submission> {
+    fn on_event(
+        &mut self,
+        worker: &Worker,
+        event: Event,
+        message_len: usize,
+    ) -> Option<Submission> {
         if let Err(WaitMillis(wait)) = self.event_rate.take(Instant::now()) {
             self.outbox.push_message(RelayMessage::Ok {
                 event_id: &event.id,
@@ -171,7 +209,7 @@ impl Session {
             self.reply_ok(&event, false, reason);
             return None;
         }
-        let mut json = Vec::new();
+        let mut json = Vec::with_capacity(message_len);
         if let Err(error) = event.verify_id_and_write_json(&mut json) {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
@@ -193,7 +231,7 @@ impl Session {
             return None;
         }
 
-        let body = EventBody::from_json(json);
+        let body = EventBody::from_json(json, worker.send_memory());
         if classify(event.kind) == KindClass::Ephemeral {
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
@@ -403,11 +441,9 @@ impl Session {
                     );
                 }
             }
-            None => {
-                self.outbox
-                    .push_shared_text(&subscription.event_prefix, shared);
-                self.abandon_if_too_slow(worker);
-            }
+            None => self
+                .outbox
+                .push_shared_text(&subscription.event_prefix, shared),
         }
     }
 
@@ -430,10 +466,7 @@ impl Session {
                 self.outbox.push_query_frames(frames);
                 match end {
                     SliceEnd::More => self.waiting_jobs.push_back(job),
-                    SliceEnd::Done => {
-                        self.finish_stored_events(slot);
-                        self.abandon_if_too_slow(worker);
-                    }
+                    SliceEnd::Done => self.finish_stored_events(slot),
                     SliceEnd::Failed => {
                         self.close_slot(worker, slot, "error: could not read the stored events");
                     }
@@ -471,12 +504,10 @@ impl Session {
         }
     }
 
-    fn abandon_if_too_slow(&mut self, worker: &Worker) {
-        if self.outbox.live_bytes() > self.limits.send_buffer_bytes {
-            self.end_everything(worker);
-            self.outbox.clear();
-            self.phase = Phase::Abandoned;
-        }
+    pub fn abandon(&mut self, worker: &Worker) {
+        self.end_everything(worker);
+        self.outbox.clear();
+        self.phase = Phase::Abandoned;
     }
 
     pub fn begin_close(&mut self, worker: &Worker, code: Option<CloseCode>, reason: &str) {
