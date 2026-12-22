@@ -1,0 +1,471 @@
+use std::future::poll_fn;
+use std::io::{self, IoSlice};
+use std::net::IpAddr;
+use std::pin::{Pin, pin};
+use std::rc::Rc;
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use bytes::BufMut;
+use sabotenic_ws::{CloseCode, Decoder, DecoderConfig, Message, Role};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+use tokio::task::yield_now;
+use tokio::time::{Instant, Sleep, sleep_until, timeout};
+
+use crate::admission::ConnectionPermit;
+use crate::handshake::Answer;
+use crate::outbox::Outbox;
+use crate::query::QueryJob;
+use crate::session::Phase;
+use crate::worker::{Blocked, Conn, Worker};
+
+const MESSAGES_PER_TURN: usize = 32;
+const SLICES_PER_WRITE: usize = 64;
+const HEAD_READ_BYTES: usize = 1024;
+const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const LINGER_TIMEOUT: Duration = Duration::from_secs(1);
+const LINGER_BYTES: usize = 256 * 1024;
+
+pub async fn serve(
+    worker: Rc<Worker>,
+    mut stream: TcpStream,
+    peer: IpAddr,
+    mut permit: ConnectionPermit,
+) {
+    let _ = stream.set_nodelay(true);
+    let limits = &worker.shared().limits;
+    let handshake_timeout = Duration::from_secs(limits.handshake_timeout_secs);
+    let greeting = timeout(
+        handshake_timeout,
+        shake_hands(&worker, &mut stream, peer, &mut permit),
+    )
+    .await;
+    let early_bytes = match greeting {
+        Ok(Ok(Greeting::Opened { early_bytes })) => early_bytes,
+        Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
+        Ok(Err(error)) => return tracing::debug!(%peer, %error, "ハンドシェイクの途中で切れた"),
+        Err(_) => return tracing::debug!(%peer, "ハンドシェイクが時間内に終わらなかった"),
+    };
+
+    let registration = worker.register();
+    tracing::debug!(%peer, conn = registration.conn.id, "接続を開いた");
+    let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
+    let ending = connection.run().await;
+    let stream = connection.stream;
+    tracing::debug!(%peer, conn = registration.conn.id, ?ending, "接続を閉じた");
+    registration.end_subscriptions();
+    if ending == Ending::Closed {
+        finish_writing(stream).await;
+    }
+}
+
+enum Greeting {
+    Opened { early_bytes: Vec<u8> },
+    Answered,
+}
+
+async fn shake_hands(
+    worker: &Worker,
+    stream: &mut TcpStream,
+    peer: IpAddr,
+    permit: &mut ConnectionPermit,
+) -> io::Result<Greeting> {
+    let rules = &worker.shared().rules;
+    let mut head = Vec::new();
+    let mut out = Vec::new();
+    let answer = loop {
+        let room = rules.max_head_bytes().saturating_sub(head.len());
+        head.reserve(room.min(HEAD_READ_BYTES));
+        let read_from = head.len();
+        if stream.read_buf(&mut (&mut head).limit(room)).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let ended_a_line = head
+            .get(read_from..)
+            .is_some_and(|added| added.contains(&b'\n'));
+        if !ended_a_line && head.len() < rules.max_head_bytes() {
+            continue;
+        }
+        let admit = |source| permit.count_against(source);
+        if let Some(answer) = rules.answer(&head, peer, admit, &mut out) {
+            break answer;
+        }
+    };
+    stream.write_all(&out).await?;
+    Ok(match answer {
+        Answer::Finished => Greeting::Answered,
+        Answer::Upgraded { head_len } => Greeting::Opened {
+            early_bytes: head.split_off(head_len.min(head.len())),
+        },
+    })
+}
+
+async fn finish_writing(mut stream: TcpStream) {
+    if stream.shutdown().await.is_err() {
+        return;
+    }
+    let _ = timeout(LINGER_TIMEOUT, async {
+        let mut discarded = 0;
+        let mut buffer = [0; 1024];
+        while discarded < LINGER_BYTES {
+            match stream.read(&mut buffer).await {
+                Ok(0) | Err(_) => break,
+                Ok(len) => discarded += len,
+            }
+        }
+    })
+    .await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ending {
+    Closed,
+    PeerLeft,
+    Broken,
+    TooSlow,
+    CloseTimedOut,
+}
+
+enum Step {
+    GiveWay,
+    WaitForSubmission(Blocked),
+    WaitForQueryQueue(QueryJob),
+    End(Ending),
+}
+
+#[derive(Default)]
+struct Unprocessed {
+    bytes: Vec<u8>,
+    start: usize,
+}
+
+impl Unprocessed {
+    fn is_empty(&self) -> bool {
+        self.start >= self.bytes.len()
+    }
+
+    fn keep(&mut self, rest: &[u8]) {
+        self.bytes = rest.to_vec();
+        self.start = 0;
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Timing {
+    ping_interval: Duration,
+    idle_timeout: Duration,
+    message_timeout: Duration,
+}
+
+struct Connection<'w> {
+    worker: &'w Worker,
+    conn: &'w Conn,
+    stream: TcpStream,
+    decoder: Decoder,
+    unprocessed: Unprocessed,
+    timing: Timing,
+    last_heard: Instant,
+    next_ping: Instant,
+    message_started: Option<Instant>,
+    close_deadline: Option<Instant>,
+}
+
+impl<'w> Connection<'w> {
+    fn new(worker: &'w Worker, conn: &'w Conn, stream: TcpStream, early_bytes: Vec<u8>) -> Self {
+        let limits = &worker.shared().limits;
+        let timing = Timing {
+            ping_interval: Duration::from_secs(limits.ping_interval_secs),
+            idle_timeout: Duration::from_secs(limits.idle_timeout_secs),
+            message_timeout: Duration::from_secs(limits.message_timeout_secs),
+        };
+        let now = Instant::now();
+        Self {
+            worker,
+            conn,
+            stream,
+            decoder: Decoder::new(DecoderConfig {
+                role: Role::Server,
+                max_message_bytes: limits.max_message_bytes,
+                accept_rsv1: false,
+            }),
+            unprocessed: Unprocessed {
+                bytes: early_bytes,
+                start: 0,
+            },
+            timing,
+            last_heard: now,
+            next_ping: now + timing.ping_interval,
+            message_started: None,
+            close_deadline: None,
+        }
+    }
+
+    async fn run(&mut self) -> Ending {
+        let mut timer = pin!(sleep_until(self.next_deadline()));
+        loop {
+            match poll_fn(|cx| self.poll_step(cx, timer.as_mut())).await {
+                Step::GiveWay => yield_now().await,
+                Step::WaitForSubmission(blocked) => {
+                    self.worker.submit_blocked(self.conn.id, blocked).await;
+                }
+                Step::WaitForQueryQueue(job) => self.worker.query_when_free(job).await,
+                Step::End(ending) => return ending,
+            }
+        }
+    }
+
+    fn poll_step(&mut self, cx: &mut Context<'_>, mut timer: Pin<&mut Sleep>) -> Poll<Step> {
+        self.conn.wake_with(cx.waker());
+        let mut messages_left = MESSAGES_PER_TURN;
+        loop {
+            self.say_goodbye_when_stopping();
+            if self.poll_write(cx).is_err() {
+                return Poll::Ready(Step::End(Ending::Broken));
+            }
+            if let Some(ending) = self.ending() {
+                return Poll::Ready(Step::End(ending));
+            }
+            let job = self.conn.session.borrow_mut().take_job_if_ready();
+            if let Some(refused) = job.and_then(|job| self.worker.try_query(job)) {
+                return Poll::Ready(Step::WaitForQueryQueue(refused));
+            }
+
+            if self.may_read() {
+                if messages_left == 0 {
+                    return Poll::Ready(Step::GiveWay);
+                }
+                match self.poll_read(cx, &mut messages_left) {
+                    Poll::Ready(Received::Processed) => continue,
+                    Poll::Ready(Received::Blocked(blocked)) => {
+                        return Poll::Ready(Step::WaitForSubmission(blocked));
+                    }
+                    Poll::Ready(Received::End(ending)) => {
+                        return Poll::Ready(Step::End(ending));
+                    }
+                    Poll::Pending => {}
+                }
+            }
+
+            let deadline = self.next_deadline();
+            if deadline < timer.deadline() {
+                timer.as_mut().reset(deadline);
+            }
+            if timer.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.on_timer(Instant::now());
+            timer.as_mut().reset(self.next_deadline());
+        }
+    }
+
+    fn say_goodbye_when_stopping(&self) {
+        let mut session = self.conn.session.borrow_mut();
+        if self.worker.is_stopping() && !session.is_waiting_for_receipts() {
+            session.begin_close(self.worker, Some(CloseCode::GOING_AWAY), "shutting down");
+        }
+    }
+
+    fn ending(&mut self) -> Option<Ending> {
+        let mut session = self.conn.session.borrow_mut();
+        match session.phase() {
+            Phase::Open => None,
+            Phase::Abandoned => Some(Ending::TooSlow),
+            Phase::Closing => {
+                let deadline = *self
+                    .close_deadline
+                    .get_or_insert_with(|| Instant::now() + CLOSE_FLUSH_TIMEOUT);
+                if session.outbox_mut().is_empty() {
+                    Some(Ending::Closed)
+                } else if Instant::now() >= deadline {
+                    Some(Ending::CloseTimedOut)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn may_read(&self) -> bool {
+        let session = self.conn.session.borrow();
+        session.phase() == Phase::Open
+            && !self.worker.is_stopping()
+            && session.has_room_for_replies()
+    }
+
+    fn next_deadline(&self) -> Instant {
+        if let Some(deadline) = self.close_deadline {
+            return deadline;
+        }
+        let idle = self.last_heard + self.timing.idle_timeout;
+        let earliest = self.next_ping.min(idle);
+        match self.message_started {
+            Some(started) => earliest.min(started + self.timing.message_timeout),
+            None => earliest,
+        }
+    }
+
+    fn on_timer(&mut self, now: Instant) {
+        if self.close_deadline.is_some() {
+            return;
+        }
+        let is_paused = !self.may_read();
+        let mut session = self.conn.session.borrow_mut();
+        if now >= self.last_heard + self.timing.idle_timeout {
+            session.begin_close(
+                self.worker,
+                Some(CloseCode::POLICY_VIOLATION),
+                "nothing was received for too long",
+            );
+            return;
+        }
+        if let Some(started) = self.message_started
+            && now >= started + self.timing.message_timeout
+        {
+            if is_paused {
+                self.message_started = Some(now);
+            } else {
+                session.begin_close(
+                    self.worker,
+                    Some(CloseCode::POLICY_VIOLATION),
+                    "a message took too long to arrive",
+                );
+                return;
+            }
+        }
+        if now >= self.next_ping {
+            session.send_ping();
+            self.next_ping = now + self.timing.ping_interval;
+        }
+    }
+
+    fn poll_write(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        let was_paused = !self.may_read();
+        let mut session = self.conn.session.borrow_mut();
+        let written = write_outbox(&mut self.stream, session.outbox_mut(), cx)?;
+        if written && was_paused {
+            self.last_heard = Instant::now();
+        }
+        Ok(())
+    }
+
+    fn poll_read(&mut self, cx: &mut Context<'_>, messages_left: &mut usize) -> Poll<Received> {
+        if !self.unprocessed.is_empty() {
+            let mut unprocessed = std::mem::take(&mut self.unprocessed);
+            let input = unprocessed
+                .bytes
+                .get_mut(unprocessed.start..)
+                .unwrap_or_default();
+            let (received, rest) = self.process(input, messages_left);
+            if rest > 0 {
+                unprocessed.start = unprocessed.bytes.len() - rest;
+                self.unprocessed = unprocessed;
+            }
+            return Poll::Ready(received);
+        }
+
+        let mut buffer = self.worker.read_buffer().borrow_mut();
+        let mut read = ReadBuf::new(&mut buffer);
+        match Pin::new(&mut self.stream).poll_read(cx, &mut read) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(_)) => return Poll::Ready(Received::End(Ending::Broken)),
+            Poll::Ready(Ok(())) if read.filled().is_empty() => {
+                return Poll::Ready(Received::End(Ending::PeerLeft));
+            }
+            Poll::Ready(Ok(())) => {}
+        }
+        self.last_heard = Instant::now();
+        let input = read.filled_mut();
+        let (received, rest) = self.process(input, messages_left);
+        if rest > 0
+            && let Some(rest) = read.filled().get(read.filled().len() - rest..)
+        {
+            self.unprocessed.keep(rest);
+        }
+        Poll::Ready(received)
+    }
+
+    fn process(&mut self, mut input: &mut [u8], messages_left: &mut usize) -> (Received, usize) {
+        let mut completed_message = false;
+        let mut session = self.conn.session.borrow_mut();
+        let mut received = Received::Processed;
+        while input.is_empty() || (*messages_left > 0 && session.has_room_for_replies()) {
+            let message = match self.decoder.decode(&mut input) {
+                Ok(Some(message)) => message,
+                Ok(None) => break,
+                Err(error) => {
+                    session.begin_close(self.worker, Some(error.close_code()), "");
+                    break;
+                }
+            };
+            *messages_left = messages_left.saturating_sub(1);
+            match message {
+                Message::Text(text) => {
+                    completed_message = true;
+                    let submission = session.on_text(self.worker, text);
+                    if let Some(submission) = submission
+                        && let Err(blocked) = self.worker.try_submit(self.conn.id, submission)
+                    {
+                        received = Received::Blocked(blocked);
+                        break;
+                    }
+                }
+                Message::Binary(_) | Message::Compressed { .. } => {
+                    completed_message = true;
+                    session.on_unsupported_data();
+                }
+                Message::Ping(payload) => session.on_ping(payload),
+                Message::Pong(_) => {}
+                Message::Close(close) => {
+                    session.begin_close(self.worker, close.map(|close| close.code), "");
+                    break;
+                }
+            }
+        }
+        let is_open = session.phase() == Phase::Open;
+        drop(session);
+        if !is_open {
+            return (received, 0);
+        }
+        self.track_message(completed_message);
+        (received, input.len())
+    }
+
+    fn track_message(&mut self, completed_message: bool) {
+        if completed_message || self.decoder.is_idle() {
+            self.message_started = None;
+        }
+        if !self.decoder.is_idle() && self.message_started.is_none() {
+            self.message_started = Some(self.last_heard);
+        }
+    }
+}
+
+enum Received {
+    Processed,
+    Blocked(Blocked),
+    End(Ending),
+}
+
+fn write_outbox(
+    stream: &mut TcpStream,
+    outbox: &mut Outbox,
+    cx: &mut Context<'_>,
+) -> io::Result<bool> {
+    let mut wrote_any = false;
+    while !outbox.is_empty() {
+        let mut slices = [IoSlice::new(&[]); SLICES_PER_WRITE];
+        let filled = outbox.fill_slices(&mut slices);
+        let slices = slices.get(..filled).unwrap_or_default();
+        match Pin::new(&mut *stream).poll_write_vectored(cx, slices) {
+            Poll::Pending => break,
+            Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
+            Poll::Ready(Ok(written)) => {
+                outbox.advance(written);
+                wrote_any = true;
+            }
+            Poll::Ready(Err(error)) => return Err(error),
+        }
+    }
+    Ok(wrote_any)
+}

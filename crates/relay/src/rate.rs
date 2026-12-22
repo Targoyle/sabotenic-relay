@@ -1,0 +1,115 @@
+use tokio::time::Instant;
+
+const MILLI: u64 = 1000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct RateLimit {
+    pub per_sec: u32,
+    pub burst: u32,
+}
+
+#[derive(Debug)]
+pub struct TokenBucket {
+    limit: RateLimit,
+    milli_tokens: u64,
+    refilled_at: Instant,
+}
+
+impl TokenBucket {
+    pub fn new(limit: RateLimit, now: Instant) -> Self {
+        Self {
+            limit,
+            milli_tokens: u64::from(limit.burst) * MILLI,
+            refilled_at: now,
+        }
+    }
+
+    pub fn take(&mut self, now: Instant) -> bool {
+        if self.limit.per_sec == 0 {
+            return true;
+        }
+        self.refill(now);
+        match self.milli_tokens.checked_sub(MILLI) {
+            Some(rest) => {
+                self.milli_tokens = rest;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.refilled_at);
+        let millis = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        if millis == 0 {
+            return;
+        }
+        let gained = millis.saturating_mul(u64::from(self.limit.per_sec));
+        let full = u64::from(self.limit.burst) * MILLI;
+        self.milli_tokens = self.milli_tokens.saturating_add(gained).min(full);
+        self.refilled_at += std::time::Duration::from_millis(millis);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn まとめて許す件数を使い切ると_時間がたつまで断る() {
+        let start = Instant::now();
+        let limit = RateLimit {
+            per_sec: 10,
+            burst: 3,
+        };
+        let mut bucket = TokenBucket::new(limit, start);
+        assert_eq!(
+            [(); 4].map(|()| bucket.take(start)),
+            [true, true, true, false]
+        );
+        assert!(!bucket.take(start + Duration::from_millis(99)));
+        assert!(bucket.take(start + Duration::from_millis(100)));
+        assert!(!bucket.take(start + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn 長く休んでも_まとめて許す件数より増えない() {
+        let start = Instant::now();
+        let limit = RateLimit {
+            per_sec: 10,
+            burst: 2,
+        };
+        let mut bucket = TokenBucket::new(limit, start);
+        let later = start + Duration::from_secs(86_400 * 365);
+        assert_eq!([(); 3].map(|()| bucket.take(later)), [true, true, false]);
+    }
+
+    #[test]
+    fn 細かい間隔で断られ続けても_たまる速さは変わらない() {
+        let start = Instant::now();
+        let limit = RateLimit {
+            per_sec: 1,
+            burst: 1,
+        };
+        let mut bucket = TokenBucket::new(limit, start);
+        assert!(bucket.take(start));
+        let allowed = (1..=3_500_000_u64)
+            .step_by(300)
+            .filter(|micros| bucket.take(start + Duration::from_micros(*micros)))
+            .count();
+        assert_eq!(allowed, 3);
+    }
+
+    #[test]
+    fn 零は無制限() {
+        let start = Instant::now();
+        let limit = RateLimit {
+            per_sec: 0,
+            burst: 0,
+        };
+        let mut bucket = TokenBucket::new(limit, start);
+        assert!((0..10_000).all(|_| bucket.take(start)));
+    }
+}

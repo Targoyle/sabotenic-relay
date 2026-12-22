@@ -1,0 +1,209 @@
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::Path;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use sabotenic_proto::Event;
+use sabotenic_proto::signing::SigningKey;
+use sabotenic_relay::Relay;
+use sabotenic_relay::config::Config;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tungstenite::client::IntoClientRequest;
+use tungstenite::{Error, HandshakeError, Message, WebSocket};
+
+pub const PATIENCE: Duration = Duration::from_secs(20);
+const QUIET: Duration = Duration::from_millis(300);
+
+pub struct TestRelay {
+    relay: Option<Relay>,
+    config: Config,
+    _dir: TempDir,
+}
+
+impl TestRelay {
+    pub fn start(adjust: impl FnOnce(&mut Config)) -> Self {
+        let dir = temporary_dir();
+        let mut config = small_config(dir.path());
+        adjust(&mut config);
+        Self {
+            relay: Some(Relay::start(config.clone()).unwrap()),
+            config,
+            _dir: dir,
+        }
+    }
+
+    pub fn address(&self) -> SocketAddr {
+        self.relay.as_ref().unwrap().local_addr()
+    }
+
+    pub fn stop(&mut self) {
+        self.relay.take().unwrap().stop().unwrap();
+    }
+
+    pub fn restart(&mut self) {
+        if self.relay.is_some() {
+            self.stop();
+        }
+        self.relay = Some(Relay::start(self.config.clone()).unwrap());
+    }
+
+    pub fn dial(&self) -> TcpStream {
+        let stream = TcpStream::connect(self.address()).unwrap();
+        stream.set_read_timeout(Some(PATIENCE)).unwrap();
+        stream.set_write_timeout(Some(PATIENCE)).unwrap();
+        stream
+    }
+
+    pub fn try_connect_with(&self, headers: &[(&'static str, &str)]) -> Result<Client, u16> {
+        let mut request = format!("ws://{}/", self.address())
+            .into_client_request()
+            .unwrap();
+        for (name, value) in headers {
+            request.headers_mut().append(*name, value.parse().unwrap());
+        }
+        match tungstenite::client(request, self.dial()) {
+            Ok((socket, _)) => Ok(Client { socket }),
+            Err(HandshakeError::Failure(Error::Http(response))) => Err(response.status().as_u16()),
+            Err(HandshakeError::Failure(_)) => Err(0),
+            Err(HandshakeError::Interrupted(_)) => panic!("ハンドシェイクが時間内に終わらない"),
+        }
+    }
+
+    pub fn connect(&self) -> Client {
+        self.try_connect_with(&[])
+            .unwrap_or_else(|status| panic!("つながらない（{status}）"))
+    }
+
+    pub fn http(&self, request: &str) -> String {
+        let mut stream = self.dial();
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+}
+
+pub struct Client {
+    pub socket: WebSocket<TcpStream>,
+}
+
+impl Client {
+    pub fn send_text(&mut self, text: impl Into<String>) {
+        self.socket.send(Message::text(text.into())).unwrap();
+    }
+
+    pub fn send(&mut self, message: Value) {
+        self.send_text(message.to_string());
+    }
+
+    pub fn recv(&mut self) -> Value {
+        loop {
+            match self.socket.read().unwrap() {
+                Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Message::Ping(_) | Message::Pong(_) => {}
+                other => panic!("テキストのはず: {other:?}"),
+            }
+        }
+    }
+
+    pub fn publish(&mut self, event: &Event) -> (bool, String) {
+        self.send_text(event_message(event));
+        let ok = self.recv();
+        assert_eq!(ok[0], "OK", "{ok}");
+        assert_eq!(ok[1], hex_id(event), "{ok}");
+        (ok[2].as_bool().unwrap(), ok[3].as_str().unwrap().to_owned())
+    }
+
+    pub fn publish_accepted(&mut self, event: &Event) {
+        assert_eq!(self.publish(event), (true, String::new()));
+    }
+
+    pub fn query(&mut self, id: &str, filter: Value) -> Vec<Value> {
+        self.send(json!(["REQ", id, filter]));
+        let mut events = Vec::new();
+        loop {
+            let message = self.recv();
+            assert_eq!(message[1], id, "{message}");
+            match message[0].as_str().unwrap() {
+                "EVENT" => events.push(message[2].clone()),
+                "EOSE" => return events,
+                _ => panic!("EVENT か EOSE のはず: {message}"),
+            }
+        }
+    }
+
+    pub fn expect_silence(&mut self) {
+        self.socket.get_ref().set_read_timeout(Some(QUIET)).unwrap();
+        match self.socket.read() {
+            Err(Error::Io(error))
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            other => panic!("何も届かないはず: {other:?}"),
+        }
+        self.socket
+            .get_ref()
+            .set_read_timeout(Some(PATIENCE))
+            .unwrap();
+    }
+
+    pub fn wait_for_close(&mut self) -> Option<u16> {
+        loop {
+            match self.socket.read() {
+                Ok(Message::Close(frame)) => return frame.map(|frame| frame.code.into()),
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+pub fn temporary_dir() -> TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+pub fn small_config(dir: &Path) -> Config {
+    let mut config = Config::default();
+    config.server.listen = SocketAddr::from(([127, 0, 0, 1], 0));
+    config.server.workers = 3;
+    config.storage.path = dir.join("db");
+    config.storage.map_size_mib = 16;
+    config.limits.event_rate_per_sec = 0;
+    config.limits.event_burst = 0;
+    config.limits.req_rate_per_sec = 0;
+    config.limits.req_burst = 0;
+    config
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+}
+
+pub fn note(seed: u64, created_at: u64, content: impl Into<String>) -> Event {
+    SigningKey::from_seed(seed).sign_event(created_at, 1, vec![], content)
+}
+
+pub fn event_message(event: &Event) -> String {
+    let mut json = b"[\"EVENT\",".to_vec();
+    event.write_json(&mut json);
+    json.push(b']');
+    String::from_utf8(json).unwrap()
+}
+
+pub fn hex_id(event: &Event) -> String {
+    sabotenic_proto::hex::encode(&event.id)
+}
+
+pub fn author(event: &Event) -> String {
+    sabotenic_proto::hex::encode(&event.pubkey)
+}
+
+pub fn wait_until(what: &str, mut is_true: impl FnMut() -> bool) {
+    let deadline = Instant::now() + PATIENCE;
+    while !is_true() {
+        assert!(Instant::now() < deadline, "時間内に成り立たない: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}

@@ -1,0 +1,113 @@
+use serde::Serialize;
+
+use crate::config::Config;
+
+const SUPPORTED_NIPS: &[u16] = &[1, 9, 11, 40, 45];
+
+#[derive(Serialize)]
+struct RelayInformation<'a> {
+    #[serde(skip_serializing_if = "str::is_empty")]
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    description: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    banner: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    icon: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pubkey: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    contact: &'a str,
+    supported_nips: &'static [u16],
+    version: &'static str,
+    limitation: Limitation,
+}
+
+#[derive(Serialize)]
+struct Limitation {
+    max_message_length: usize,
+    max_subscriptions: usize,
+    max_limit: u64,
+    default_limit: u64,
+    max_subid_length: usize,
+    max_event_tags: usize,
+    auth_required: bool,
+    payment_required: bool,
+    restricted_writes: bool,
+    #[serde(skip_serializing_if = "is_unlimited")]
+    created_at_lower_limit: u64,
+    #[serde(skip_serializing_if = "is_unlimited")]
+    created_at_upper_limit: u64,
+}
+
+fn is_unlimited(limit: &u64) -> bool {
+    *limit == 0
+}
+
+pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> {
+    let info = &config.info;
+    let limits = &config.limits;
+    serde_json::to_vec(&RelayInformation {
+        name: &info.name,
+        description: &info.description,
+        banner: &info.banner,
+        icon: &info.icon,
+        pubkey: &info.pubkey,
+        contact: &info.contact,
+        supported_nips: SUPPORTED_NIPS,
+        version: env!("CARGO_PKG_VERSION"),
+        limitation: Limitation {
+            max_message_length: limits.max_message_bytes,
+            max_subscriptions: limits.max_subscriptions,
+            max_limit: limits.max_limit,
+            default_limit: limits.default_limit,
+            max_subid_length: limits.max_subid_length,
+            max_event_tags: limits.max_event_tags,
+            auth_required: false,
+            payment_required: false,
+            restricted_writes: false,
+            created_at_lower_limit: limits.created_at_past_secs,
+            created_at_upper_limit: limits.created_at_future_secs,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    fn document(config: &Config) -> Value {
+        serde_json::from_slice(&relay_information(config).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn 空の項目は返さない() {
+        let document = document(&Config::default());
+        assert_eq!(document["name"], "sabotenic-relay");
+        for name in ["description", "pubkey", "contact", "icon", "banner"] {
+            assert!(document.get(name).is_none(), "{name}");
+        }
+        assert!(
+            document["limitation"]
+                .get("created_at_lower_limit")
+                .is_none()
+        );
+        assert_eq!(document["limitation"]["created_at_upper_limit"], 900);
+    }
+
+    #[test]
+    fn 設定した項目と上限を返す() {
+        let mut config = Config::default();
+        config.info.contact = "mailto:admin@relay.example".to_owned();
+        config.limits.max_limit = 77;
+        let document = document(&config);
+        assert_eq!(document["contact"], "mailto:admin@relay.example");
+        assert_eq!(document["limitation"]["max_limit"], 77);
+        assert_eq!(
+            document["supported_nips"],
+            serde_json::json!([1, 9, 11, 40, 45])
+        );
+    }
+}

@@ -1,7 +1,12 @@
+#![forbid(unsafe_code)]
+
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sabotenic_relay::config::Config;
+use sabotenic_relay::Relay;
+use sabotenic_relay::config::{Config, LogLevel};
+use sabotenic_relay::signal::wait_for_stop_request;
 
 const USAGE: &str = "\
 使い方: sabotenic-relay [オプション]
@@ -71,6 +76,38 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    eprintln!("リレー本体はまだ実装していない（docs/architecture.md の段階 2）。");
-    ExitCode::from(1)
+    init_logging(config.log.level);
+    match run(config) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            tracing::error!(%error, "異常終了");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let workers = config.worker_count();
+    let relay = Relay::start(config)?;
+    tracing::info!(address = %relay.local_addr(), workers, "待ち受けを始めた");
+    wait_for_stop_request()?;
+    tracing::info!("終了の合図を受けた。書きかけを終えてから止まる");
+    relay.stop()?;
+    tracing::info!("止まった");
+    Ok(())
+}
+
+fn init_logging(level: LogLevel) {
+    let level = match level {
+        LogLevel::Error => tracing::Level::ERROR,
+        LogLevel::Warn => tracing::Level::WARN,
+        LogLevel::Info => tracing::Level::INFO,
+        LogLevel::Debug => tracing::Level::DEBUG,
+        LogLevel::Trace => tracing::Level::TRACE,
+    };
+    tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(std::io::stderr)
+        .with_ansi(std::io::stderr().is_terminal())
+        .init();
 }

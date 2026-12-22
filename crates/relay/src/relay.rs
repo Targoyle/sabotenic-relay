@@ -1,0 +1,232 @@
+use std::io;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use sabotenic_store::{Durability as StoreDurability, Store, StoreError, StoreOptions};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::mpsc;
+use tokio::task::LocalSet;
+
+use crate::admission::Admission;
+use crate::config::{Config, ConfigError, Durability};
+use crate::flow::{EventBudget, Inbox};
+use crate::handshake::HandshakeRules;
+use crate::listen::bind_for_workers;
+use crate::policy;
+use crate::query::{SliceLimits, run_query_thread};
+use crate::worker::{Seat, Shared, run_worker};
+use crate::writer::{Writer, WriterOptions};
+
+const INBOX_MESSAGES: usize = 256;
+const QUERY_QUEUE_JOBS: usize = 1024;
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error("データベースを開けない: {0}")]
+    Store(#[from] StoreError),
+    #[error("{address} で待ち受けられない: {source}")]
+    Listen {
+        address: SocketAddr,
+        source: io::Error,
+    },
+    #[error("リレーの情報を組み立てられない: {0}")]
+    Information(#[from] serde_json::Error),
+    #[error("スレッドを始められない: {0}")]
+    Thread(#[from] io::Error),
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("途中で止まったスレッドがある: {names:?}")]
+pub struct StopError {
+    names: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct Relay {
+    local_addr: SocketAddr,
+    inboxes: Vec<mpsc::Sender<Inbox>>,
+    threads: Vec<JoinHandle<()>>,
+    #[cfg(not(target_os = "linux"))]
+    stop_accepting: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl Relay {
+    pub fn start(config: Config) -> Result<Self, StartError> {
+        config.validate()?;
+        let workers = config.worker_count();
+        let store = Store::open(&config.storage.path, &store_options(&config)?)?;
+        let address = config.server.listen;
+        let listen_error = |source| StartError::Listen { address, source };
+        #[cfg(target_os = "linux")]
+        let (local_addr, sources) = bind_for_workers(address, workers).map_err(listen_error)?;
+        #[cfg(not(target_os = "linux"))]
+        let (local_addr, sources, acceptor) =
+            bind_for_workers(address, workers).map_err(listen_error)?;
+
+        let (inboxes, receivers): (Vec<_>, Vec<_>) =
+            (0..workers).map(|_| mpsc::channel(INBOX_MESSAGES)).unzip();
+        let mut relay = Self {
+            local_addr,
+            inboxes: inboxes.clone(),
+            threads: Vec::new(),
+            #[cfg(not(target_os = "linux"))]
+            stop_accepting: None,
+        };
+        let (writer_sender, incoming) = std::sync::mpsc::channel();
+        let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
+        let shared = Arc::new(Shared {
+            limits: Arc::new(config.limits.clone()),
+            message_limits: policy::message_limits(&config.limits),
+            rules: HandshakeRules::new(&config)?,
+            store: store.clone(),
+            admission: Admission::new(
+                config.limits.max_connections,
+                config.limits.max_connections_per_ip,
+            ),
+            event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            inboxes: inboxes.clone(),
+            config,
+        });
+        let config = &shared.config;
+
+        let writer = Writer::new(
+            store.clone(),
+            writer_options(config),
+            incoming,
+            inboxes.clone(),
+        );
+        relay.spawn("writer".to_owned(), move || writer.run())?;
+
+        let jobs = Arc::new(Mutex::new(jobs));
+        let slice_limits = SliceLimits {
+            records: config.storage.query_slice_records,
+            bytes: config.storage.query_slice_bytes,
+        };
+        for index in 0..config.storage.query_threads {
+            let (store, jobs, inboxes) = (store.clone(), Arc::clone(&jobs), inboxes.clone());
+            relay.spawn(format!("query-{index}"), move || {
+                run_query_thread(&store, slice_limits, &jobs, &inboxes);
+            })?;
+        }
+
+        warn_if_pinning_is_unavailable(config);
+        for (index, (inbox, source)) in receivers.into_iter().zip(sources).enumerate() {
+            let runtime = new_runtime()?;
+            let seat = Seat {
+                index,
+                shared: Arc::clone(&shared),
+                inbox,
+                source,
+                writer: writer_sender.clone(),
+                queries: queries.clone(),
+            };
+            relay.spawn(format!("worker-{index}"), move || {
+                #[cfg(target_os = "linux")]
+                if seat.shared.config.server.pin_workers {
+                    crate::affinity::pin_current_thread(index);
+                }
+                LocalSet::new().block_on(&runtime, run_worker(seat));
+            })?;
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let (stop, stopped) = tokio::sync::oneshot::channel();
+            relay.stop_accepting = Some(stop);
+            let runtime = new_runtime()?;
+            let admission = Arc::clone(&shared.admission);
+            let addresses = shared.rules.addresses.clone();
+            relay.spawn("acceptor".to_owned(), move || {
+                runtime.block_on(acceptor.run(admission, addresses, stopped));
+            })?;
+        }
+        Ok(relay)
+    }
+
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    pub fn stop(mut self) -> Result<(), StopError> {
+        let names = self.stop_and_join();
+        if names.is_empty() {
+            Ok(())
+        } else {
+            Err(StopError { names })
+        }
+    }
+
+    fn spawn(&mut self, name: String, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
+        self.threads
+            .push(std::thread::Builder::new().name(name).spawn(run)?);
+        Ok(())
+    }
+
+    fn stop_and_join(&mut self) -> Vec<String> {
+        #[cfg(not(target_os = "linux"))]
+        if let Some(stop) = self.stop_accepting.take() {
+            let _ = stop.send(());
+        }
+        for inbox in std::mem::take(&mut self.inboxes) {
+            let _ = inbox.blocking_send(Inbox::Shutdown);
+        }
+        let mut panicked = Vec::new();
+        for thread in std::mem::take(&mut self.threads) {
+            let name = thread.thread().name().unwrap_or_default().to_owned();
+            if thread.join().is_err() {
+                panicked.push(name);
+            }
+        }
+        panicked
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+fn new_runtime() -> io::Result<Runtime> {
+    Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+}
+
+fn store_options(config: &Config) -> Result<StoreOptions, ConfigError> {
+    let storage = &config.storage;
+    let map_size = storage
+        .map_size_mib
+        .checked_mul(MIB)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| ConfigError::Invalid("storage.map_size_mib が大きすぎる".to_owned()))?;
+    Ok(StoreOptions {
+        max_readers: storage.max_readers,
+        durability: match storage.durability {
+            Durability::Full => StoreDurability::Full,
+            Durability::NoMetaSync => StoreDurability::DeferMeta,
+            Durability::NoSync => StoreDurability::None,
+        },
+        ..StoreOptions::new(map_size)
+    })
+}
+
+fn writer_options(config: &Config) -> WriterOptions {
+    WriterOptions {
+        batch_max: config.storage.write_batch_max,
+        sweep_interval: Duration::from_secs(config.storage.expiration_sweep_secs),
+        commits_may_be_unsynced: config.storage.durability != Durability::Full,
+    }
+}
+
+fn warn_if_pinning_is_unavailable(config: &Config) {
+    if config.server.pin_workers && !cfg!(target_os = "linux") {
+        tracing::warn!("server.pin_workers は Linux でだけ効く");
+    }
+}

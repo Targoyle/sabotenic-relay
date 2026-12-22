@@ -1,1 +1,26 @@
+#![forbid(unsafe_code)]
+
+mod admission;
+#[cfg(target_os = "linux")]
+mod affinity;
+mod client_address;
+mod clock;
 pub mod config;
+mod connection;
+mod flow;
+mod handshake;
+mod info;
+mod listen;
+mod outbox;
+mod policy;
+mod query;
+mod rate;
+mod relay;
+mod session;
+pub mod signal;
+#[cfg(test)]
+mod test_support;
+mod worker;
+mod writer;
+
+pub use relay::{Relay, StartError, StopError};
