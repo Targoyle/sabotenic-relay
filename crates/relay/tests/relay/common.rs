@@ -167,6 +167,7 @@ pub fn small_config(dir: &Path) -> Config {
     config.server.workers = 3;
     config.storage.path = dir.join("db");
     config.storage.map_size_mib = 16;
+    config.storage.write_budget = 128;
     config.limits.event_rate_per_sec = 0;
     config.limits.event_burst = 0;
     config.limits.req_rate_per_sec = 0;

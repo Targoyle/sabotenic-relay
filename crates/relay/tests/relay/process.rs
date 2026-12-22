@@ -13,6 +13,7 @@ pin_workers = true
 [storage]
 path = "db"
 map_size_mib = 16
+write_budget = 128
 "#;
 
 #[test]

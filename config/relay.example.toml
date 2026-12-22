@@ -25,18 +25,26 @@ path = "data/db"
 # LMDB のマップの大きさ（MiB）。データベースはこれより大きくなれない。
 # Windows では、この大きさのファイルが先に確保される。
 map_size_mib = 1024
+# 削除と片付けのために空けておく大きさ（MiB）。残りがこれに近づいたら、新しいイベントの保存を断る。
+# 0 なら自動で決める（map_size_mib の 8 分の 1、512 まで）。
+reserved_size_mib = 0
+# まだ届いていないイベントへの削除の依頼を、記憶しておく数の上限。
+max_deletion_marks = 1000000
 # 書き込みの同期の強さ。"full"（毎回同期する）、"no-meta-sync"（メタページの同期を遅らせる）、"no-sync"（同期しない）。
 durability = "full"
 # 問い合わせスレッドの数。
 query_threads = 2
 # 同時に開ける読み取りトランザクションの数。ワーカーの数と query_threads の合計より大きくする。
 max_readers = 126
-# 1 回のトランザクションにまとめるイベントの数の上限。
-write_batch_max = 256
-# 期限切れのイベントを消す間隔（秒）。
+# 1 回のトランザクションにかける手間の上限。書き込みと片付けの両方に使う。
+# 索引の項目 1 つの追加か削除を 1、記録の大きさ 4 KiB を 1 と数える（crates/store/README.md の「budget」）。
+# 空けておく大きさ（reserved_size_mib）の、16 KiB につき 1 までにする。
+write_budget = 4096
+# 期限切れのイベントを片付ける間隔（秒）。
 expiration_sweep_secs = 60
-# 問い合わせを区切る単位。これだけの記録を調べたら、ほかの問い合わせに順番を譲る。
-query_slice_records = 512
+# 問い合わせの 1 区切りにかける手間の上限。これだけ進めたら、ほかの問い合わせに順番を譲る。
+# 索引の項目か記録を 1 つ調べる手間を 1 と数える（同じ節）。
+query_budget = 512
 # 1 回の区切りで返すイベントの大きさの目安（バイト）。これを超えたところで区切る。
 # 接続の送信待ちがこれより少なくなるまで、次の区切りを始めない。
 query_slice_bytes = 65536
@@ -73,7 +81,10 @@ max_filter_values = 2000
 # REQ か COUNT 1 つに入れられるフィルターの値の総数。
 max_filter_values_per_request = 5000
 # 接続 1 本が同時に使えるフィルターの値の総数。開いている購読と、数えている途中の COUNT の合計で数える。
+# 購読の索引は、値 1 つにつき最大で 160 バイトほどを使う。
 max_filter_values_per_connection = 20000
+# 購読の索引が使うメモリの上限（MiB）。すべてのワーカーの合計で、超えている間は新しい購読を断る。
+max_subscription_index_mib = 256
 # フィルターの limit の上限と、limit が無いときの値。
 max_limit = 500
 default_limit = 500

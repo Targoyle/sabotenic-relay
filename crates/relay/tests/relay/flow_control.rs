@@ -9,7 +9,7 @@ const MORE_THAN_SOCKET_BUFFERS: u64 = 300;
 
 fn small_buffers(config: &mut sabotenic_relay::config::Config) {
     config.storage.map_size_mib = 128;
-    config.storage.query_slice_records = 8;
+    config.storage.query_budget = 32;
     config.storage.query_slice_bytes = 4096;
     config.limits.send_buffer_bytes = config.limits.max_message_bytes;
 }
@@ -149,7 +149,7 @@ fn 書き込みの枠が小さくても_全員が_ok_を受け取る() {
 #[test]
 fn 多くの購読を同時に開いても_それぞれが全部を受け取る() {
     let relay = TestRelay::start(|config| {
-        config.storage.query_slice_records = 5;
+        config.storage.query_budget = 5;
         config.storage.query_slice_bytes = 2000;
     });
     let mut client = relay.connect();

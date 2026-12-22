@@ -21,7 +21,6 @@ use crate::writer::{Writer, WriterOptions};
 
 const INBOX_MESSAGES: usize = 256;
 const QUERY_QUEUE_JOBS: usize = 1024;
-const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -59,7 +58,7 @@ impl Relay {
     pub fn start(config: Config) -> Result<Self, StartError> {
         config.validate()?;
         let workers = config.worker_count();
-        let store = Store::open(&config.storage.path, &store_options(&config)?)?;
+        let store = Store::open(&config.storage.path, &store_options(&config))?;
         let address = config.server.listen;
         let listen_error = |source| StartError::Listen { address, source };
         #[cfg(target_os = "linux")]
@@ -89,6 +88,7 @@ impl Relay {
                 config.limits.max_connections_per_ip,
             ),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            index_bytes_per_worker: config.index_bytes_per_worker(),
             inboxes: inboxes.clone(),
             config,
         });
@@ -104,7 +104,7 @@ impl Relay {
 
         let jobs = Arc::new(Mutex::new(jobs));
         let slice_limits = SliceLimits {
-            records: config.storage.query_slice_records,
+            budget: config.storage.query_budget,
             bytes: config.storage.query_slice_bytes,
         };
         for index in 0..config.storage.query_threads {
@@ -199,28 +199,25 @@ fn new_runtime() -> io::Result<Runtime> {
         .build()
 }
 
-fn store_options(config: &Config) -> Result<StoreOptions, ConfigError> {
+fn store_options(config: &Config) -> StoreOptions {
     let storage = &config.storage;
-    let map_size = storage
-        .map_size_mib
-        .checked_mul(MIB)
-        .and_then(|bytes| usize::try_from(bytes).ok())
-        .ok_or_else(|| ConfigError::Invalid("storage.map_size_mib が大きすぎる".to_owned()))?;
-    Ok(StoreOptions {
+    StoreOptions {
+        reserved_size: config.reserved_size(),
+        max_deletion_marks: storage.max_deletion_marks,
         max_readers: storage.max_readers,
         durability: match storage.durability {
             Durability::Full => StoreDurability::Full,
             Durability::NoMetaSync => StoreDurability::DeferMeta,
             Durability::NoSync => StoreDurability::None,
         },
-        ..StoreOptions::new(map_size)
-    })
+        ..StoreOptions::new(config.map_size())
+    }
 }
 
 fn writer_options(config: &Config) -> WriterOptions {
     WriterOptions {
-        batch_max: config.storage.write_batch_max,
-        sweep_interval: Duration::from_secs(config.storage.expiration_sweep_secs),
+        budget: config.storage.write_budget,
+        clean_up_interval: Duration::from_secs(config.storage.expiration_sweep_secs),
         commits_may_be_unsynced: config.storage.durability != Durability::Full,
     }
 }

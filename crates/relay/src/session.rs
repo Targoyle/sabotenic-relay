@@ -6,6 +6,7 @@ use sabotenic_proto::{
     ClientMessage, Event, KindClass, RelayMessage, Request, SubscriptionId, classify,
 };
 use sabotenic_store::WriteOutcome;
+use sabotenic_subs::count_values;
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
@@ -33,7 +34,6 @@ struct Subscription {
     id: SubscriptionId,
     serial: u64,
     event_prefix: Box<[u8]>,
-    filter_values: usize,
     held_until_eose: Option<Vec<Bytes>>,
 }
 
@@ -231,6 +231,7 @@ impl Session {
                 ),
                 WriteOutcome::Deleted => (false, "blocked: this event was deleted by its author"),
                 WriteOutcome::Expired => (false, "invalid: event has expired"),
+                WriteOutcome::Full => (false, "error: the relay is out of storage space"),
             },
             WriteResult::Failed => (false, "error: could not store the event"),
         };
@@ -244,8 +245,7 @@ impl Session {
 
     fn on_req(&mut self, worker: &Worker, request: Request) {
         self.end_subscription(worker, request.id.as_str());
-        let filter_values = request.value_count();
-        if !self.admits(&request, filter_values) {
+        if !self.admits(&request, worker.has_room_for_subscriptions()) {
             return;
         }
         let Request { id, mut filters } = request;
@@ -257,14 +257,12 @@ impl Session {
         self.next_serial += 1;
 
         let slot = self.free_slot();
-        worker.subscribe(self.key(slot), &filters);
+        self.filter_values += worker.subscribe(self.key(slot), &filters);
         let stored = StoredQuery::new(serial, event_prefix.clone(), filters, unix_now());
-        self.filter_values += filter_values;
         let subscription = Subscription {
             id,
             serial,
             event_prefix,
-            filter_values,
             held_until_eose: Some(Vec::new()),
         };
         if let Some(place) = self.subscriptions.get_mut(slot) {
@@ -282,11 +280,11 @@ impl Session {
     }
 
     fn on_count(&mut self, worker: &Worker, request: Request) {
-        let filter_values = request.value_count();
-        if !self.admits(&request, filter_values) {
+        if !self.admits(&request, true) {
             return;
         }
         let Request { id, filters } = request;
+        let filter_values = count_values(&filters);
         self.filter_values += filter_values;
         self.pending_counts += 1;
         self.waiting_jobs.push_back(QueryJob {
@@ -296,7 +294,7 @@ impl Session {
         });
     }
 
-    fn admits(&mut self, request: &Request, filter_values: usize) -> bool {
+    fn admits(&mut self, request: &Request, has_index_room: bool) -> bool {
         if let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) {
             self.outbox.push_message(RelayMessage::Closed {
                 subscription_id: request.id.as_str(),
@@ -306,7 +304,10 @@ impl Session {
             return false;
         }
         let refusal = policy::refuse_subscription_id(&self.limits, &request.id)
-            .or_else(|| self.refuse_for_open_work(filter_values));
+            .or_else(|| self.refuse_for_open_work(count_values(&request.filters)))
+            .or_else(|| {
+                (!has_index_room).then(|| "error: the relay has too many subscriptions".to_owned())
+            });
         if let Some(reason) = &refusal {
             self.reply_closed(&request.id, reason);
         }
@@ -366,8 +367,7 @@ impl Session {
 
     fn end_slot(&mut self, worker: &Worker, slot: usize) -> Option<Subscription> {
         let ended = self.subscriptions.get_mut(slot)?.take()?;
-        worker.unsubscribe(self.key(slot));
-        self.filter_values -= ended.filter_values;
+        self.filter_values -= worker.unsubscribe(self.key(slot));
         self.held_bytes -= ended
             .held_until_eose
             .iter()

@@ -64,8 +64,8 @@ Ctrl-C と、Unix の SIGTERM、Windows の Ctrl-Break で終わる。
 | 削除済み                                     | `OK` の false、`blocked:`                         |
 | 期限切れ、時刻の範囲の外、ID か署名の誤り    | `OK` の false、`invalid:`                         |
 | 頻度の上限                                   | `OK` の false か `CLOSED`、`rate-limited:` と待つ時間（ミリ秒） |
-| 保存できない                                 | `OK` の false、`error:`                           |
-| 購読の数か、値の総数の上限                   | `CLOSED`、`error:`                                |
+| 保存できない、残りの容量が足りない           | `OK` の false、`error:`                           |
+| 購読の数、値の総数、索引のメモリの上限       | `CLOSED`、`error:`                                |
 | `AUTH`                                       | `OK` の false、`error:`                           |
 | バイナリのメッセージ                         | `NOTICE`。接続は閉じない                          |
 
@@ -102,8 +102,11 @@ HTTP の要求には、接続元（400）、パス（404）、接続元ごとの
 | ------------------------------------ | ------------------------------------------ | ---------------------------------------- |
 | 1 つの要求の値の総数                 | `limits.max_filter_values_per_request`     | `CLOSED`                                 |
 | 接続 1 本の値の総数                  | `limits.max_filter_values_per_connection`  | `CLOSED`                                 |
+| 購読の索引のメモリ（全体）           | `limits.max_subscription_index_mib`        | 新しい `REQ` を `CLOSED` で断る          |
 | 書き込みと配信を待つイベント         | `storage.write_queue_bytes`                | 送ってきた接続を待たせる                 |
-| 問い合わせの 1 区切り                | `storage.query_slice_records`、`query_slice_bytes` | 続きを queue の後ろに回す         |
+| 書き込みと片付けの 1 回              | `storage.write_budget`                     | 残りを次のトランザクションに回す         |
+| データベースの残り                   | `storage.reserved_size_mib`                | 新しいイベントの保存を断る               |
+| 問い合わせの 1 区切り                | `storage.query_budget`、`query_slice_bytes` | 続きを queue の後ろに回す               |
 | 接続 1 本の同時の問い合わせ          | 1 区切り（固定）                           | 前の区切りの結果を待つ                   |
 | `EOSE` を待つ間にためるイベント      | `limits.send_buffer_bytes` の半分          | その購読を `CLOSED` で閉じる             |
 | 読まれない応答                       | `limits.send_buffer_bytes` の半分          | 接続からの読み取りを止める               |
@@ -111,6 +114,14 @@ HTTP の要求には、接続元（400）、パス（404）、接続元ごとの
 | 完成しないメッセージ                 | `limits.message_timeout_secs`              | 1008 で閉じる                            |
 | 何も届かない接続                     | `limits.idle_timeout_secs`                 | 1008 で閉じる                            |
 
+- 接続 1 本の値の総数は、`sabotenic_subs::count_values` で数える。
+  索引が登録と解除のときに返す数と同じ数え方なので、合計がずれない。
+  1 つの要求の上限だけは、解析の途中で数えるので、重複を除く前の数になる。
+- 索引のメモリの上限は、ワーカーの数で割って、ワーカーごとに当てはめる。
+- ライターは、書き込みのあとに片付けるものが残っていれば、次の書き込みの前に片付けを 1 回はさむ。
+- 容量が足りないときも、削除の依頼は、空けておいた分の半分までを使って受ける。
+  1 件の依頼が要る大きさは、指す対象 1 つにつき 12 KiB と見積もられる。
+  `reserved_size_mib` を小さくすると、対象の多い依頼は断られることがある。
 - 問い合わせの結果は、送信待ちが `query_slice_bytes` より少なくなってから次の区切りを始めるので、配信の上限には数えない。
 - 読み取りを止めている間は、相手が受け取った分を、相手から届いたものとみなす。
   受け取りが進んでいる接続を、無通信として閉じないためである。
@@ -142,6 +153,7 @@ listen = "127.0.0.1:0"
 [storage]
 path = ".build/conformance/db"
 map_size_mib = 64
+write_budget = 512
 
 [limits]
 max_connections_per_ip = 0

@@ -1,8 +1,13 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use sabotenic_store::StoreOptions;
 use serde::Deserialize;
 
+const MIB: usize = 1024 * 1024;
+const MAX_INDEX_MIB: usize = 1024 * 1024;
+const BYTES_PER_WRITE_UNIT: usize = 4096;
+const WRITE_ROUNDS_KEPT_FREE: usize = 4;
 const WRITER_READERS: usize = 1;
 const MAX_WRITE_QUEUE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
@@ -31,13 +36,15 @@ pub struct Server {
 #[serde(default, deny_unknown_fields)]
 pub struct Storage {
     pub path: PathBuf,
-    pub map_size_mib: u64,
+    pub map_size_mib: usize,
+    pub reserved_size_mib: usize,
+    pub max_deletion_marks: u64,
     pub durability: Durability,
     pub query_threads: usize,
     pub max_readers: u32,
-    pub write_batch_max: usize,
+    pub write_budget: usize,
     pub expiration_sweep_secs: u64,
-    pub query_slice_records: usize,
+    pub query_budget: usize,
     pub query_slice_bytes: usize,
     pub write_queue_bytes: usize,
 }
@@ -69,6 +76,7 @@ pub struct Limits {
     pub max_filter_values: usize,
     pub max_filter_values_per_request: usize,
     pub max_filter_values_per_connection: usize,
+    pub max_subscription_index_mib: usize,
     pub max_limit: u64,
     pub default_limit: u64,
     pub created_at_past_secs: u64,
@@ -125,12 +133,14 @@ impl Default for Storage {
         Self {
             path: PathBuf::from("data/db"),
             map_size_mib: 1024,
+            reserved_size_mib: 0,
+            max_deletion_marks: 1_000_000,
             durability: Durability::Full,
             query_threads: 2,
             max_readers: 126,
-            write_batch_max: 256,
+            write_budget: 4096,
             expiration_sweep_secs: 60,
-            query_slice_records: 512,
+            query_budget: 512,
             query_slice_bytes: 64 * 1024,
             write_queue_bytes: 16 * 1024 * 1024,
         }
@@ -155,6 +165,7 @@ impl Default for Limits {
             max_filter_values: 2000,
             max_filter_values_per_request: 5000,
             max_filter_values_per_connection: 20_000,
+            max_subscription_index_mib: 256,
             max_limit: 500,
             default_limit: 500,
             created_at_past_secs: 0,
@@ -253,14 +264,21 @@ impl Config {
                 "storage.max_readers は、ワーカーの数と storage.query_threads の合計に {WRITER_READERS} を足した数（{readers_in_use}）以上にする"
             )));
         }
-        if s.write_batch_max == 0 {
-            return invalid("storage.write_batch_max は 1 以上にする");
+        if s.reserved_size_mib > s.map_size_mib / 2 {
+            return invalid("storage.reserved_size_mib は storage.map_size_mib の半分以下にする");
+        }
+        let max_write_budget =
+            self.reserved_size() / (WRITE_ROUNDS_KEPT_FREE * BYTES_PER_WRITE_UNIT);
+        if s.write_budget == 0 || s.write_budget > max_write_budget {
+            return Err(ConfigError::Invalid(format!(
+                "storage.write_budget は 1 以上 {max_write_budget} 以下にする（上限は、片付けのために空けておく大きさで決まる）"
+            )));
         }
         if s.expiration_sweep_secs == 0 {
             return invalid("storage.expiration_sweep_secs は 1 以上にする");
         }
-        if s.query_slice_records == 0 {
-            return invalid("storage.query_slice_records は 1 以上にする");
+        if s.query_budget == 0 {
+            return invalid("storage.query_budget は 1 以上にする");
         }
         if s.query_slice_bytes == 0 {
             return invalid("storage.query_slice_bytes は 1 以上にする");
@@ -317,6 +335,11 @@ impl Config {
                 "limits の max_filter_values、max_filter_values_per_request、max_filter_values_per_connection は、この順に大きくするか、同じにする",
             );
         }
+        if l.max_subscription_index_mib == 0 || l.max_subscription_index_mib > MAX_INDEX_MIB {
+            return Err(ConfigError::Invalid(format!(
+                "limits.max_subscription_index_mib は 1 以上 {MAX_INDEX_MIB} 以下にする"
+            )));
+        }
         if l.max_subid_length == 0 || l.max_subid_length > 64 {
             return invalid("limits.max_subid_length は 1 以上 64 以下にする（NIP-01）");
         }
@@ -350,6 +373,21 @@ impl Config {
         Ok(())
     }
 
+    pub fn map_size(&self) -> usize {
+        self.storage.map_size_mib.saturating_mul(MIB)
+    }
+
+    pub fn reserved_size(&self) -> usize {
+        match self.storage.reserved_size_mib {
+            0 => StoreOptions::new(self.map_size()).reserved_size,
+            mib => mib.saturating_mul(MIB),
+        }
+    }
+
+    pub fn index_bytes_per_worker(&self) -> usize {
+        self.limits.max_subscription_index_mib.saturating_mul(MIB) / self.worker_count()
+    }
+
     pub fn worker_count(&self) -> usize {
         match self.server.workers {
             0 => std::thread::available_parallelism().map_or(1, usize::from),
@@ -375,8 +413,8 @@ mod tests {
         let table: toml::Table = EXAMPLE.parse().expect("見本のファイルを読める");
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 5);
-        assert_eq!(count("storage"), 10);
-        assert_eq!(count("limits"), 24);
+        assert_eq!(count("storage"), 12);
+        assert_eq!(count("limits"), 25);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
     }
@@ -418,6 +456,13 @@ mod tests {
             "[storage]\nquery_threads = 0\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 6\n",
             "[storage]\nquery_slice_bytes = 0\n",
+            "[storage]\nwrite_budget = 0\n",
+            "[storage]\nwrite_budget = 8193\n",
+            "[storage]\nmap_size_mib = 64\n",
+            "[storage]\nreserved_size_mib = 32\n",
+            "[storage]\nreserved_size_mib = 513\n",
+            "[storage]\nquery_budget = 0\n",
+            "[limits]\nmax_subscription_index_mib = 0\n",
             "[storage]\nwrite_queue_bytes = 131071\n",
             "[limits]\nmessage_timeout_secs = 0\n",
             "[limits]\nidle_timeout_secs = 9223372036854775807\n",

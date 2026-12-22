@@ -2,12 +2,13 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
+use sabotenic_proto::signing::SigningKey;
 use serde_json::{Value, json};
 use tungstenite::Message;
 use tungstenite::protocol::frame::coding::{Data, OpCode};
 use tungstenite::protocol::frame::{Frame, FrameHeader};
 
-use crate::common::{TestRelay, event_message, note, now, wait_until};
+use crate::common::{TestRelay, event_message, hex_id, note, now, wait_until};
 
 const POLICY_VIOLATION: u16 = 1008;
 
@@ -74,6 +75,75 @@ fn 購読の数とフィルターの値の総数に上限がある() {
         assert_eq!(client.recv()[0], "COUNT");
     }
     client.query("d", values(5));
+}
+
+#[test]
+fn 購読の索引のメモリに上限があり_購読を終えれば空く() {
+    let relay = TestRelay::start(|config| {
+        config.server.workers = 1;
+        config.limits.max_subscription_index_mib = 1;
+        config.limits.max_filter_values_per_connection = 100_000;
+    });
+    let mut client = relay.connect();
+    let authors = |sub: usize| {
+        let authors: Vec<String> = (0..1500)
+            .map(|i| format!("{:064x}", sub * 10_000 + i))
+            .collect();
+        json!({"authors": authors, "limit": 0})
+    };
+    let opened = (0..20)
+        .take_while(|sub| {
+            client.send(json!(["REQ", sub.to_string(), authors(*sub)]));
+            let reply = client.recv();
+            let is_open = reply[0] == "EOSE";
+            assert!(is_open || reply[2].as_str().unwrap().starts_with("error: "));
+            is_open
+        })
+        .count();
+    assert!((1..20).contains(&opened), "{opened}");
+    client.send(json!(["COUNT", "c", {"kinds": [1]}]));
+    assert_eq!(client.recv()[0], "COUNT");
+    for sub in 0..opened {
+        client.send(json!(["CLOSE", sub.to_string()]));
+    }
+    client.query("again", authors(0));
+}
+
+#[test]
+fn 容量が足りなくなったら保存を断り_削除の依頼は受け_消えた分だけまた保存できる() {
+    let relay = TestRelay::start(|config| {
+        config.storage.map_size_mib = 4;
+        config.storage.write_budget = 32;
+    });
+    let key = SigningKey::from_seed(1);
+    let mut client = relay.connect();
+    let base = now() - 1000;
+    let mut stored = Vec::new();
+    let refusal = loop {
+        let event = note(1, base + stored.len() as u64, "x".repeat(50_000));
+        match client.publish(&event) {
+            (true, _) => stored.push(event),
+            (false, reason) => break reason,
+        }
+        assert!(stored.len() < 200);
+    };
+    assert!(refusal.starts_with("error: "), "{refusal}");
+    assert!(stored.len() > 10, "{}", stored.len());
+
+    for deleted in stored.chunks(10) {
+        let targets = deleted
+            .iter()
+            .map(|event| vec!["e".to_owned(), hex_id(event)])
+            .collect();
+        client.publish_accepted(&key.sign_event(now(), 5, targets, ""));
+    }
+    assert!(client.query("s", json!({"kinds": [1]})).is_empty());
+    let mut attempt = 0;
+    wait_until("片付いた分だけ保存できる", || {
+        attempt += 1;
+        let event = note(1, base - attempt, "y".repeat(50_000));
+        client.publish(&event).0
+    });
 }
 
 #[test]

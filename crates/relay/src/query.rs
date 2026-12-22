@@ -85,7 +85,7 @@ pub struct Slice {
 
 #[derive(Debug, Clone, Copy)]
 pub struct SliceLimits {
-    pub records: usize,
+    pub budget: usize,
     pub bytes: usize,
 }
 
@@ -115,7 +115,7 @@ fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
     let progress = match &mut job.work {
         Work::Stored(stored) => {
             let prefix = &stored.event_prefix;
-            store.query_step(&mut stored.query, limits.records, |record| {
+            store.query_step(&mut stored.query, limits.budget, |record| {
                 write_event_frame(prefix, record.json(), &mut frames);
                 if frames.len() < limits.bytes {
                     ControlFlow::Continue(())
@@ -124,7 +124,7 @@ fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
                 }
             })
         }
-        Work::Count(count) => store.count_step(&mut count.count, limits.records),
+        Work::Count(count) => store.count_step(&mut count.count, limits.budget),
     };
     let end = match progress {
         Ok(Progress::More) => SliceEnd::More,
@@ -176,9 +176,9 @@ mod tests {
                 (event, json)
             })
             .collect();
-        store
-            .write_batch(events.iter().map(|(event, json)| (event, &json[..])), 2000)
-            .unwrap();
+        let items = events.iter().map(|(event, json)| (event, &json[..]));
+        let written = store.write_batch(items, 2000, usize::MAX).unwrap();
+        assert_eq!(written.outcomes.len(), events.len());
         (store, dir)
     }
 
@@ -229,15 +229,15 @@ mod tests {
     }
 
     #[test]
-    fn 記録の数とバイト数のどちらでも区切る() {
+    fn 手間とバイト数のどちらでも区切る() {
         let (store, _dir) = filled_store();
         for limits in [
             SliceLimits {
-                records: 4,
+                budget: 4,
                 bytes: usize::MAX,
             },
             SliceLimits {
-                records: usize::MAX,
+                budget: usize::MAX,
                 bytes: 1000,
             },
         ] {
@@ -255,7 +255,7 @@ mod tests {
     fn 件数も区切って数える() {
         let (store, _dir) = filled_store();
         let limits = SliceLimits {
-            records: 7,
+            budget: 7,
             bytes: 1,
         };
         let id = SubscriptionId::new("c").unwrap();

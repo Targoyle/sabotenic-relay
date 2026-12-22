@@ -34,6 +34,7 @@ pub struct Shared {
     pub store: Store,
     pub admission: Arc<Admission>,
     pub event_budget: EventBudget,
+    pub index_bytes_per_worker: usize,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
 
@@ -163,12 +164,16 @@ impl Worker {
         &self.read_buffer
     }
 
-    pub fn subscribe(&self, key: SubKey, filters: &[Filter]) {
-        self.subs.borrow_mut().insert(key, filters);
+    pub fn subscribe(&self, key: SubKey, filters: &[Filter]) -> usize {
+        self.subs.borrow_mut().insert(key, filters).values
     }
 
-    pub fn unsubscribe(&self, key: SubKey) {
-        self.subs.borrow_mut().remove(&key);
+    pub fn has_room_for_subscriptions(&self) -> bool {
+        self.subs.borrow().memory_usage() < self.shared.index_bytes_per_worker
+    }
+
+    pub fn unsubscribe(&self, key: SubKey) -> usize {
+        self.subs.borrow_mut().remove(&key).unwrap_or(0)
     }
 
     pub fn register(self: &Rc<Self>) -> Registration {
