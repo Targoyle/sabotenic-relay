@@ -359,5 +359,5 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --connections 100 --rat
 3. 本文にもとづく分を先に通すときは、`-m "not unspecified"` を足す。
 4. 通ったら負荷をかける。`uv run python -m tools.loadgen --url ws://127.0.0.1:<ポート>`
 
-本体と結果を突き合わせるときは、参照用のリレーにも同じイベントとフィルターを送り、返る ID の集合と順序を比べる。
+本体と結果を突き合わせるときは、参照用のリレーにも同じイベントとフィルターを送り、返る ID の集合と順序を比較する。
 `tools/nostr/client.py` の `RelayClient` が使える。
