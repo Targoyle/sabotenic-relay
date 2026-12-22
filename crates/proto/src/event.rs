@@ -7,6 +7,8 @@ pub use verify::{VerifyError, verify_schnorr};
 
 pub(crate) use parse::salvage_id;
 
+use crate::de::parse_decimal;
+
 pub type Id = [u8; 32];
 pub type Pubkey = [u8; 32];
 pub type Sig = [u8; 64];
@@ -44,7 +46,7 @@ impl Event {
     }
 
     pub fn expiration(&self) -> Option<u64> {
-        self.tag_value("expiration")?.parse().ok()
+        parse_decimal(self.tag_value("expiration")?)
     }
 }
 
@@ -128,7 +130,19 @@ mod tests {
             event(&[&["expiration", "1700000100"]]).expiration(),
             Some(1_700_000_100)
         );
-        assert_eq!(event(&[&["expiration", "soon"]]).expiration(), None);
+        for text in [
+            "",
+            "soon",
+            "+1700000100",
+            "-1",
+            "1.5",
+            "1e9",
+            " 1",
+            "18446744073709551616",
+        ] {
+            assert_eq!(event(&[&["expiration", text]]).expiration(), None, "{text}");
+        }
+        assert_eq!(event(&[&["expiration"]]).expiration(), None);
         assert_eq!(event(&[]).expiration(), None);
     }
 }

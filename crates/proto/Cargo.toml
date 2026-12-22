@@ -21,7 +21,8 @@ signing = []
 [dependencies]
 secp256k1.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+# `raw_value`：整数の項目を、数に直す前の文字のまま確認するため。範囲の外の数を、文法の誤りと区別できる。
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
 

@@ -11,6 +11,7 @@ pub enum RelayMessage<'a> {
         event_id: &'a Id,
         accepted: bool,
         message: &'a str,
+        params: Option<&'a str>,
     },
     Eose {
         subscription_id: &'a str,
@@ -18,6 +19,7 @@ pub enum RelayMessage<'a> {
     Closed {
         subscription_id: &'a str,
         message: &'a str,
+        params: Option<&'a str>,
     },
     Notice {
         message: &'a str,
@@ -48,11 +50,13 @@ impl RelayMessage<'_> {
                 event_id,
                 accepted,
                 message,
+                params,
             } => {
                 out.extend_from_slice(b"[\"OK\",");
                 write_hex(event_id, out);
                 out.extend_from_slice(if accepted { b",true," } else { b",false," });
                 write_text(message, out);
+                write_params(params, out);
                 out.push(b']');
             }
             Self::Eose { subscription_id } => {
@@ -63,11 +67,13 @@ impl RelayMessage<'_> {
             Self::Closed {
                 subscription_id,
                 message,
+                params,
             } => {
                 out.extend_from_slice(b"[\"CLOSED\",");
                 write_text(subscription_id, out);
                 out.push(b',');
                 write_text(message, out);
+                write_params(params, out);
                 out.push(b']');
             }
             Self::Notice { message } => {
@@ -104,6 +110,13 @@ impl RelayMessage<'_> {
     }
 
     pub const EVENT_SUFFIX: &'static [u8] = b"]";
+}
+
+fn write_params(params: Option<&str>, out: &mut Vec<u8>) {
+    if let Some(params) = params {
+        out.push(b',');
+        write_text(params, out);
+    }
 }
 
 fn write_text(text: &str, out: &mut Vec<u8>) {

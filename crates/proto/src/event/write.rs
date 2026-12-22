@@ -7,24 +7,29 @@ use crate::json::{Controls, FormDependence, write_hex, write_string, write_uint}
 
 impl Event {
     pub fn write_id_preimage(&self, out: &mut Vec<u8>) {
-        self.write_id_preimage_head(out);
-        let _ = write_tags(&self.tags, Controls::Verbatim, out);
-        out.push(b',');
-        let _ = write_string(&self.content, Controls::Verbatim, out);
-        out.push(b']');
+        let _ = self.write_preimage(Controls::Verbatim, out);
     }
 
     pub fn write_json(&self, out: &mut Vec<u8>) {
         self.write_json_parts(out);
     }
 
-    pub fn write_json_and_compute_id(&self, out: &mut Vec<u8>) -> Id {
+    pub(super) fn write_preimage(&self, controls: Controls, out: &mut Vec<u8>) -> FormDependence {
+        self.write_preimage_head(out);
+        let tags_dependence = write_tags(&self.tags, controls, out);
+        out.push(b',');
+        let content_dependence = write_string(&self.content, controls, out);
+        out.push(b']');
+        tags_dependence.or(content_dependence)
+    }
+
+    pub(super) fn write_json_and_hash_escaped_form(
+        &self,
+        out: &mut Vec<u8>,
+    ) -> (Id, FormDependence) {
         let parts = self.write_json_parts(out);
-        if parts.dependence == FormDependence::DiffersByForm {
-            return self.compute_id(&mut Vec::new());
-        }
         let json_end = out.len();
-        self.write_id_preimage_head(out);
+        self.write_preimage_head(out);
         let id = Sha256::new()
             .chain_update(&out[json_end..])
             .chain_update(&out[parts.tags])
@@ -34,10 +39,10 @@ impl Event {
             .finalize()
             .into();
         out.truncate(json_end);
-        id
+        (id, parts.dependence)
     }
 
-    fn write_id_preimage_head(&self, out: &mut Vec<u8>) {
+    fn write_preimage_head(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(b"[0,");
         write_hex(&self.pubkey, out);
         out.push(b',');

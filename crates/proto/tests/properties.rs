@@ -3,8 +3,8 @@ use std::io;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use sabotenic_proto::{
-    ClientMessage, Event, EventError, EventLimits, Filter, FilterLimits, MessageLimits,
-    RelayMessage, SubscriptionId, TagFilter, hex,
+    ClientMessage, Event, EventError, EventLimits, Filter, FilterError, FilterLimits,
+    MessageLimits, RelayMessage, SubscriptionId, TagFilter, hex,
 };
 use serde::Serialize;
 use serde_json::ser::{CharEscape, CompactFormatter, Formatter, Serializer};
@@ -73,7 +73,13 @@ prop_compose! {
                 .into_iter()
                 .map(|(name, values)| TagFilter {
                     name: name.as_bytes()[0],
-                    values: values.into_iter().map(String::into_bytes).collect(),
+                    values: values
+                        .into_iter()
+                        .map(|value| match name.as_str() {
+                            "e" | "p" => hex::encode(&Sha256::digest(value)).into_bytes(),
+                            _ => value.into_bytes(),
+                        })
+                        .collect(),
                 })
                 .collect(),
         }
@@ -169,7 +175,7 @@ impl Formatter for VerbatimControls {
     }
 }
 
-fn reference_preimage(event: &Event) -> Vec<u8> {
+fn reference_preimage(event: &Event, formatter: impl Formatter) -> Vec<u8> {
     let mut out = Vec::new();
     json!([
         0,
@@ -179,7 +185,7 @@ fn reference_preimage(event: &Event) -> Vec<u8> {
         event.tags,
         event.content
     ])
-    .serialize(&mut Serializer::with_formatter(&mut out, VerbatimControls))
+    .serialize(&mut Serializer::with_formatter(&mut out, formatter))
     .unwrap();
     out
 }
@@ -208,6 +214,46 @@ fn reference_parse(json: &[u8]) -> Option<Event> {
         content: value.get("content")?.as_str()?.to_owned(),
         sig: bytes(value.get("sig")?)?,
     })
+}
+
+fn reference_filter(json: &[u8]) -> Option<Filter> {
+    fn list<T>(value: &Value, element: impl Fn(&Value) -> Option<T>) -> Option<Vec<T>> {
+        value.as_array()?.iter().map(element).collect()
+    }
+    let id = |value: &Value| {
+        let text = value.as_str()?;
+        let id = u128::from_str_radix(text.get(..32)?, 16)
+            .ok()?
+            .to_be_bytes();
+        let rest = u128::from_str_radix(text.get(32..)?, 16)
+            .ok()?
+            .to_be_bytes();
+        let bytes: [u8; 32] = [id, rest].concat().try_into().ok()?;
+        (hex::encode(&bytes) == text).then_some(bytes)
+    };
+    let value: Value = serde_json::from_slice(json).ok()?;
+    let mut filter = Filter::default();
+    for (key, value) in value.as_object()? {
+        match key.as_bytes() {
+            b"ids" => filter.ids = Some(list(value, id)?),
+            b"authors" => filter.authors = Some(list(value, id)?),
+            b"kinds" => filter.kinds = Some(list(value, |v| v.as_u64()?.try_into().ok())?),
+            b"since" => filter.since = Some(value.as_u64()?),
+            b"until" => filter.until = Some(value.as_u64()?),
+            b"limit" => filter.limit = Some(value.as_u64()?),
+            [b'#', name] if name.is_ascii_alphabetic() => filter.tags.push(TagFilter {
+                name: *name,
+                values: list(value, |v| {
+                    if matches!(name, b'e' | b'p') {
+                        id(v)?;
+                    }
+                    Some(v.as_str()?.as_bytes().to_vec())
+                })?,
+            }),
+            _ => return None,
+        }
+    }
+    Some(normalized(&filter))
 }
 
 fn write(event: &Event) -> Vec<u8> {
@@ -305,29 +351,68 @@ proptest! {
     fn id_の計算の形は参照実装と一致する(event in event()) {
         let mut out = Vec::new();
         event.write_id_preimage(&mut out);
-        prop_assert_eq!(out, reference_preimage(&event));
+        prop_assert_eq!(out, reference_preimage(&event, VerbatimControls));
     }
 
     #[test]
-    fn json_と_id_を一度に作っても別々に作ったものと同じ(
-        event in event(),
+    fn id_の照合はどの経路でも二つの形だけを受け付ける(
+        mut event in event(),
         before in vec(any::<u8>(), 0..8),
+        other in any::<[u8; 32]>(),
     ) {
-        let mut out = before.clone();
-        let id = event.write_json_and_compute_id(&mut out);
-        let expected: [u8; 32] = Sha256::digest(reference_preimage(&event)).into();
-        prop_assert_eq!(id, expected);
-        prop_assert_eq!(event.compute_id(&mut Vec::new()), expected);
-        prop_assert_eq!(out, [before, write(&event)].concat());
+        let verbatim: [u8; 32] =
+            Sha256::digest(reference_preimage(&event, VerbatimControls)).into();
+        let standard: [u8; 32] =
+            Sha256::digest(reference_preimage(&event, CompactFormatter)).into();
+        prop_assert_eq!(event.compute_id(&mut Vec::new()), verbatim);
+        for (id, accepted) in [(verbatim, true), (standard, true), (other, false)] {
+            event.id = id;
+            prop_assert_eq!(event.verify_id(&mut before.clone()).is_ok(), accepted);
+            let mut out = before.clone();
+            prop_assert_eq!(event.verify_id_and_write_json(&mut out).is_ok(), accepted);
+            let written = if accepted { write(&event) } else { Vec::new() };
+            prop_assert_eq!(out, [before.clone(), written].concat());
+        }
+    }
+
+    #[test]
+    fn 多くの値と条件とタグの照合は参照実装と一致する(
+        conditions in vec(("[a-h]", vec(0..60u8, 0..60)), 0..9),
+        tags in vec(("[a-h]", 0..60u8), 0..60),
+        sort in any::<bool>(),
+    ) {
+        let filter = Filter {
+            tags: conditions
+                .into_iter()
+                .map(|(name, values)| {
+                    let mut values: Vec<_> =
+                        values.iter().map(|v| v.to_string().into_bytes()).collect();
+                    if sort {
+                        values.sort_unstable();
+                    }
+                    TagFilter { name: name.as_bytes()[0], values }
+                })
+                .collect(),
+            ..Filter::default()
+        };
+        let event = Event {
+            id: [0; 32],
+            pubkey: [0; 32],
+            created_at: 0,
+            kind: 1,
+            tags: tags.into_iter().map(|(name, value)| vec![name, value.to_string()]).collect(),
+            content: String::new(),
+            sig: [0; 64],
+        };
+        prop_assert_eq!(filter.matches(&event), reference_matches(&filter, &event));
     }
 
     #[test]
     fn フィルターは_json_にして読むと元に戻る(filter in filter()) {
         let json = filter_value(&filter).to_string();
         let mut parsed = Filter::from_json(json.as_bytes(), &FilterLimits::default()).unwrap();
-        prop_assert!(!parsed.has_search);
-        parsed.filter.tags.sort_by_key(|tag| tag.name);
-        prop_assert_eq!(parsed.filter, normalized(&filter));
+        parsed.tags.sort_by_key(|tag| tag.name);
+        prop_assert_eq!(parsed, normalized(&filter));
     }
 
     #[test]
@@ -415,13 +500,13 @@ proptest! {
                 json!(["EVENT", sub, event_value]),
             ),
             (
-                RelayMessage::Ok { event_id: &event.id, accepted, message },
+                RelayMessage::Ok { event_id: &event.id, accepted, message, params: None },
                 json!(["OK", hex::encode(&event.id), accepted, message]),
             ),
             (RelayMessage::Eose { subscription_id: sub }, json!(["EOSE", sub])),
             (
-                RelayMessage::Closed { subscription_id: sub, message },
-                json!(["CLOSED", sub, message]),
+                RelayMessage::Closed { subscription_id: sub, message, params: Some(message) },
+                json!(["CLOSED", sub, message, message]),
             ),
             (RelayMessage::Notice { message }, json!(["NOTICE", message])),
             (
@@ -457,7 +542,15 @@ proptest! {
 
         parse_everything(&mutate([b"[\"EVENT\",", &json[..], b"]"].concat(), &edits));
         let filter = filter_value(&filter).to_string();
-        parse_everything(&mutate(filter.clone().into_bytes(), &edits));
+        let broken = mutate(filter.clone().into_bytes(), &edits);
+        parse_everything(&broken);
+        match Filter::from_json(&broken, &FilterLimits::default()) {
+            Err(FilterError::DuplicateField(_)) => {}
+            result => prop_assert_eq!(
+                result.ok().map(|filter| normalized(&filter)),
+                reference_filter(&broken)
+            ),
+        }
         parse_everything(&mutate(format!("[\"REQ\",\"s\",{filter}]").into_bytes(), &edits));
     }
 }

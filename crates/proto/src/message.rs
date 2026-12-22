@@ -3,6 +3,7 @@ mod relay;
 
 pub use client::{
     ClientMessage, ClientMessageError, ErrorReply, MessageErrorKind, MessageLimits, Request,
+    RequestKind,
 };
 pub use relay::RelayMessage;
 
@@ -33,6 +34,10 @@ impl SubscriptionId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn into_boxed_str(self) -> Box<str> {
+        self.0
     }
 }
 
