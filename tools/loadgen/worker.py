@@ -11,15 +11,22 @@ from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from ..nostr.client import open_websocket
 from ..nostr.event import to_json
+from .errors import SetupError
 from .events import Prepared, Spec
+from .pacing import reserve_slot
+from .queries import (
+    Pace,
+    Querier,
+    QueryFactory,
+    QueryStats,
+    Sampler,
+    numbers_of_connection,
+    total_queries,
+)
 
 FILTER_TYPES = ("authors", "kinds", "tags", "ids", "all", "mix")
 IDS_PER_FILTER = 10
 DRAIN_POLL_SECONDS = 0.05
-
-
-class SetupError(Exception):
-    pass
 
 
 @dataclass
@@ -42,6 +49,33 @@ class Config:
     compression: bool = False
     processes: int = 1
     unix_socket: str | None = None
+    created_at_spread: int = 0
+    fill: bool = False
+    dataset: str | None = None
+    queries: tuple[tuple[str, float], ...] | None = None
+    with_publish: bool = False
+    query_connections: int = 10
+    query_rate: float = 100.0
+    query_in_flight: int = 1
+    query_count: int = 0
+    query_sample: int = 100
+    query_seed: int = 0
+
+    @property
+    def publishing(self) -> bool:
+        return self.queries is None or self.with_publish
+
+    @property
+    def subscriber_connections(self) -> int:
+        return self.connections if self.publishing and not self.fill else 0
+
+    @property
+    def publisher_connections(self) -> int:
+        return self.publishers if self.publishing else 0
+
+    @property
+    def querier_connections(self) -> int:
+        return 0 if self.queries is None else self.query_connections
 
 
 @dataclass(frozen=True)
@@ -50,14 +84,22 @@ class Shard:
     count: int
 
     def subscribers(self, config: Config) -> range:
-        return range(self.index, config.connections, self.count)
+        return range(self.index, config.subscriber_connections, self.count)
 
     def publishers(self, config: Config) -> range:
-        return range(self.index, config.publishers, self.count)
+        return range(self.index, config.publisher_connections, self.count)
+
+    def queriers(self, config: Config) -> range:
+        return range(self.index, config.querier_connections, self.count)
 
 
 def split(config: Config) -> list[Shard]:
-    count = max(1, min(config.processes, max(config.connections, config.publishers)))
+    connections = max(
+        config.subscriber_connections,
+        config.publisher_connections,
+        config.querier_connections,
+    )
+    count = max(1, min(config.processes, connections))
     return [Shard(index, count) for index in range(count)]
 
 
@@ -142,6 +184,7 @@ class Measurement:
     last_send: float = 0.0
     last_ok: float = 0.0
     last_delivery: float = 0.0
+    queries: QueryStats = field(default_factory=QueryStats)
 
     def without_working_state(self) -> "Measurement":
         return replace(self, delivered=Counter(), seen=set())
@@ -165,10 +208,11 @@ def merge(parts: list[Measurement]) -> Measurement:
         total.last_send = max(total.last_send, part.last_send)
         total.last_ok = max(total.last_ok, part.last_ok)
         total.last_delivery = max(total.last_delivery, part.last_delivery)
+        total.queries.add(part.queries)
     return total
 
 
-async def _open(config: Config) -> ClientConnection:
+async def open_relay(config: Config) -> ClientConnection:
     try:
         return await open_websocket(
             config.url,
@@ -250,16 +294,6 @@ async def _read_publisher(
     m.errors["connection"] += 1
 
 
-async def _reserve_slot(window: asyncio.Semaphore, deadline: float) -> bool:
-    if not window.locked():
-        return await window.acquire()
-    try:
-        async with asyncio.timeout(max(0.001, deadline - time.perf_counter()) + 1):
-            return await window.acquire()
-    except TimeoutError:
-        return False
-
-
 async def _publish(
     websocket: ClientConnection,
     events: list[tuple[int, Prepared]],
@@ -273,7 +307,7 @@ async def _publish(
         scheduled = start + number / config.rate if config.rate else None
         if scheduled is not None:
             await asyncio.sleep(max(0.0, scheduled - time.perf_counter()))
-        if not await _reserve_slot(window, deadline):
+        if not await reserve_slot(window, deadline):
             return
         now = time.perf_counter()
         if scheduled is None and now >= deadline:
@@ -321,15 +355,21 @@ class Solo:
 
 
 async def measure(
-    config: Config, spec: Spec, events: list[Prepared], shard: Shard, coordinator: Coordinator
+    config: Config,
+    spec: Spec | None,
+    events: list[Prepared],
+    shard: Shard,
+    coordinator: Coordinator,
+    factory: QueryFactory | None = None,
 ) -> Measurement:
     m = Measurement()
+    sampler = Sampler(config.query_sample)
     numbers = {event.id: number for number, event in enumerate(events)}
     sockets: list[ClientConnection] = []
     readers: list[asyncio.Task] = []
     try:
         for connection in shard.subscribers(config):
-            websocket = await _open(config)
+            websocket = await open_relay(config)
             sockets.append(websocket)
             filters = {
                 f"load-{n}": build_filter(
@@ -342,20 +382,45 @@ async def measure(
 
         publishers = []
         for publisher in shard.publishers(config):
-            websocket = await _open(config)
+            websocket = await open_relay(config)
             sockets.append(websocket)
             window = asyncio.Semaphore(config.in_flight)
             readers.append(asyncio.create_task(_read_publisher(websocket, window, numbers, m)))
             own = [(n, events[n]) for n in numbers_of_publisher(config, publisher, len(events))]
             publishers.append((websocket, own, window))
 
+        queriers: list[tuple[int, Querier]] = []
+        for connection in shard.queriers(config):
+            websocket = await open_relay(config)
+            sockets.append(websocket)
+            querier = Querier(
+                websocket, factory, config.query_in_flight, m.queries, m.errors, sampler
+            )
+            readers.extend(querier.tasks)
+            queriers.append((connection, querier))
+
         m.started = await coordinator.start()
         await asyncio.sleep(max(0.0, m.started - time.perf_counter()))
+        total = total_queries(config.query_rate, config.duration, config.query_count)
+        pace = Pace(
+            rate=config.query_rate,
+            duration=config.duration,
+            counted=config.query_count > 0,
+            patience=config.drain_timeout,
+        )
         await asyncio.gather(
             *(
                 _publish(websocket, own, window, m.started, config, m)
                 for websocket, own, window in publishers
-            )
+            ),
+            *(
+                querier.run(
+                    numbers_of_connection(connection, config.query_connections, total),
+                    m.started,
+                    pace,
+                )
+                for connection, querier in queriers
+            ),
         )
         await coordinator.settle(
             m,
@@ -363,6 +428,7 @@ async def measure(
             lambda accepted: all(m.delivered[n] >= m.fanout.of(events[n]) for n in accepted),
         )
         m.finished = time.perf_counter()
+        m.queries.checked, m.queries.mismatched = sampler.verify()
     finally:
         for reader in readers:
             reader.cancel()

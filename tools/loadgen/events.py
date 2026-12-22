@@ -1,12 +1,20 @@
 import math
 import random
 import string
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from functools import cache
+from typing import Any
 
-from ..nostr.event import Key, make_event, to_json
+from ..nostr.event import Key, compute_id, make_event, to_json
 
 PARALLEL_SIGNING_THRESHOLD = 5000
+
+
+@cache
+def _key(run_id: str, index: int) -> Key:
+    return Key.from_label(f"sabotenic-loadgen-{run_id}-{index}")
 
 
 @dataclass(frozen=True)
@@ -17,9 +25,11 @@ class Spec:
     kinds: tuple[int, ...]
     content_bytes: int
     created_at: int
+    created_at_spread: int = 0
+    batch: str = ""
 
     def key(self, index: int) -> Key:
-        return Key.from_label(f"sabotenic-loadgen-{self.run_id}-{index}")
+        return _key(self.run_id, index)
 
     def tag(self, index: int) -> str:
         return f"load-{self.run_id}-{index}"
@@ -34,37 +44,45 @@ class Prepared:
     message: str
 
 
-def _build(spec: Spec, start: int, stop: int) -> list[Prepared]:
-    keys: dict[int, Key] = {}
+def _fields(spec: Spec, number: int) -> tuple[int, dict[str, Any]]:
+    name = f"{spec.run_id}-{spec.batch}" if spec.batch else spec.run_id
+    rng = random.Random(f"{name}-{number}")
+    author = rng.randrange(spec.authors)
+    kind = rng.choice(spec.kinds)
+    tag = spec.tag(rng.randrange(spec.tags))
+    head = f"{name} {number} "
+    filler = rng.choices(string.ascii_letters + " ", k=max(0, spec.content_bytes - len(head)))
+    age = rng.randrange(spec.created_at_spread + 1) if spec.created_at_spread else 0
+    return author, {
+        "kind": kind,
+        "content": head + "".join(filler),
+        "tags": [["t", tag]],
+        "created_at": max(0, spec.created_at - age),
+    }
+
+
+def event_id(spec: Spec, number: int) -> str:
+    author, fields = _fields(spec, number)
+    return compute_id({"pubkey": spec.key(author).pubkey, **fields})
+
+
+def build_events(spec: Spec, numbers: Sequence[int]) -> list[Prepared]:
     prepared = []
-    for number in range(start, stop):
-        rng = random.Random(f"{spec.run_id}-{number}")
-        author = rng.randrange(spec.authors)
-        if author not in keys:
-            keys[author] = spec.key(author)
-        kind = rng.choice(spec.kinds)
-        tag = spec.tag(rng.randrange(spec.tags))
-        head = f"{spec.run_id} {number} "
-        filler = rng.choices(string.ascii_letters + " ", k=max(0, spec.content_bytes - len(head)))
-        event = make_event(
-            keys[author],
-            kind=kind,
-            content=head + "".join(filler),
-            tags=[["t", tag]],
-            created_at=spec.created_at,
-        )
+    for number in numbers:
+        author, fields = _fields(spec, number)
+        event = make_event(spec.key(author), **fields)
         message = to_json(["EVENT", event])
-        prepared.append(Prepared(event["id"], event["pubkey"], kind, tag, message))
+        prepared.append(
+            Prepared(event["id"], event["pubkey"], event["kind"], event["tags"][0][1], message)
+        )
     return prepared
 
 
 def prepare(spec: Spec, count: int, processes: int) -> list[Prepared]:
     if processes <= 1 or count < PARALLEL_SIGNING_THRESHOLD:
-        return _build(spec, 0, count)
+        return build_events(spec, range(count))
     size = math.ceil(count / (processes * 4))
-    starts = range(0, count, size)
+    chunks_of_numbers = [range(s, min(s + size, count)) for s in range(0, count, size)]
     with ProcessPoolExecutor(max_workers=processes) as pool:
-        chunks = pool.map(
-            _build, [spec] * len(starts), starts, [min(s + size, count) for s in starts]
-        )
+        chunks = pool.map(build_events, [spec] * len(chunks_of_numbers), chunks_of_numbers)
         return [event for chunk in chunks for event in chunk]

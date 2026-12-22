@@ -3,10 +3,14 @@ import secrets
 import time
 from collections import Counter
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
+from .dataset import Dataset
 from .events import Prepared, Spec, prepare
-from .processes import measure_in_processes
+from .fill import build_fill_report, fill_shard, merge_fill
+from .processes import fill_in_processes, measure_in_processes
+from .queries import QueryFactory, build_query_report, total_queries
 from .stats import summarize_ms
 from .worker import Config, Measurement, SetupError, Solo, measure, merge, split
 
@@ -37,7 +41,11 @@ def build_report(
         "closed": total.errors["closed"],
         "connection": total.errors["connection"],
     }
-    return {
+    if config.queries is not None:
+        errors["query_unanswered"] = total.queries.unanswered
+        errors["query_mismatched"] = total.queries.mismatched
+        errors["query_over_limit"] = total.queries.over_limit
+    report = {
         "config": asdict(config),
         "processes": processes,
         "prepare_s": round(prepare_seconds, 3),
@@ -65,27 +73,93 @@ def build_report(
         "send_lag_ms": summarize_ms(total.send_lag),
         "errors": {"total": sum(errors.values()), **errors},
     }
+    if config.queries is not None:
+        report["queries"] = build_query_report(total.queries, start)
+    return report
 
 
-async def run(config: Config) -> dict[str, Any]:
-    spec = Spec(
+def _new_spec(config: Config) -> Spec:
+    return Spec(
         run_id=secrets.token_hex(6),
         authors=config.authors,
         tags=config.tags,
         kinds=config.kinds,
         content_bytes=config.content_bytes,
         created_at=int(time.time()),
+        created_at_spread=config.created_at_spread,
     )
+
+
+def _spec_of_new_events(config: Config, dataset: Dataset | None) -> Spec:
+    if dataset is None:
+        return _new_spec(config)
+    return Spec(
+        run_id=dataset.run_id,
+        authors=dataset.authors,
+        tags=dataset.tags,
+        kinds=config.kinds,
+        content_bytes=config.content_bytes,
+        created_at=int(time.time()),
+        created_at_spread=config.created_at_spread,
+        batch=secrets.token_hex(6),
+    )
+
+
+def _sign_processes(config: Config) -> int:
+    return config.sign_processes or os.cpu_count() or 1
+
+
+async def fill(config: Config) -> dict[str, Any]:
+    spec = _new_spec(config)
+    count = config.events
+    shards = split(config)
+    if len(shards) == 1:
+        parts = [await fill_shard(config, spec, count, shards[0], Solo(), _sign_processes(config))]
+    else:
+        parts = await fill_in_processes(config, spec, count, shards)
+    total = merge_fill(parts)
+    if not total.accepted:
+        raise SetupError(f"1 件も受け付けられなかった: {dict(total.rejected)}")
+    Dataset(
+        run_id=spec.run_id,
+        authors=spec.authors,
+        tags=spec.tags,
+        kinds=spec.kinds,
+        content_bytes=spec.content_bytes,
+        created_at=spec.created_at,
+        created_at_spread=spec.created_at_spread,
+        events=count,
+    ).save(Path(config.dataset))
+    return build_fill_report(config, count, len(shards), total)
+
+
+async def run(config: Config) -> dict[str, Any]:
+    if config.fill:
+        return await fill(config)
+    dataset = None if config.queries is None else Dataset.load(Path(config.dataset))
+    total_of_queries = total_queries(config.query_rate, config.duration, config.query_count)
+    no_queries = total_of_queries == 0 or (total_of_queries is None and not config.duration)
+    if dataset is not None and no_queries:
+        raise SetupError("問い合わせの件数が 0。query-rate と duration を確認する")
+    spec = _spec_of_new_events(config, dataset) if config.publishing else None
     count = int(config.rate * config.duration) if config.rate else config.events
-    if count < 1:
+    if spec is not None and count < 1:
         raise SetupError("送る件数が 0。rate と duration を確認する")
     prepare_started = time.perf_counter()
-    events = prepare(spec, count, config.sign_processes or os.cpu_count() or 1)
+    events = [] if spec is None else prepare(spec, count, _sign_processes(config))
+    factory = (
+        None
+        if dataset is None
+        else QueryFactory.from_dataset(dataset, config.queries, config.query_seed)
+    )
     prepare_seconds = time.perf_counter() - prepare_started
 
     shards = split(config)
     if len(shards) == 1:
-        parts = [await measure(config, spec, events, shards[0], Solo())]
+        parts = [await measure(config, spec, events, shards[0], Solo(), factory)]
     else:
-        parts = await measure_in_processes(config, spec, events, shards)
-    return build_report(config, events, len(shards), prepare_seconds, merge(parts))
+        parts = await measure_in_processes(config, spec, events, shards, factory)
+    report = build_report(config, events, len(shards), prepare_seconds, merge(parts))
+    if dataset is not None:
+        report["queries"]["dataset_events"] = dataset.events
+    return report

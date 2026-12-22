@@ -1,0 +1,634 @@
+import contextlib
+import json
+import os
+import subprocess
+import sys
+from collections import Counter
+
+import pytest
+from websockets.asyncio.server import serve
+
+from ..loadgen import fill as fill_module
+from ..loadgen.dataset import Dataset
+from ..loadgen.events import Spec, build_events, event_id
+from ..loadgen.fill import numbers_of_shard
+from ..loadgen.queries import (
+    DEFAULT_WEIGHTS,
+    QUERY_TYPES,
+    QueryFactory,
+    QueryStats,
+    Sampler,
+    build_query_report,
+    parse_weights,
+)
+from ..loadgen.run import run
+from ..loadgen.worker import Config, SetupError, split
+from ..nostr.event import Key, make_event, to_json
+from ..refrelay.filters import matches, parse_filter
+from ..refrelay.spawn import ROOT, spawn_refrelay
+
+CREATED_AT = 1_700_000_000
+SPREAD = 86_400
+
+
+def _dataset(**overrides):
+    values = {
+        "run_id": "test",
+        "authors": 700,
+        "tags": 5,
+        "kinds": (1, 6),
+        "content_bytes": 40,
+        "created_at": CREATED_AT,
+        "created_at_spread": SPREAD,
+        "events": 300,
+    }
+    return Dataset(**{**values, **overrides})
+
+
+@pytest.fixture(scope="module")
+def factory():
+    return QueryFactory.from_dataset(_dataset(), DEFAULT_WEIGHTS, seed=7)
+
+
+def _of_type(factory, name, count=2000):
+    return [query for query in map(factory.build, range(count)) if query.type == name]
+
+
+def test_weights_of_mix_and_of_chosen_types():
+    assert parse_weights("mix") == DEFAULT_WEIGHTS
+    assert parse_weights("tag") == (("tag", 1.0),)
+    assert parse_weights("author=3,ids") == (("author", 3.0), ("ids", 1.0))
+    assert [name for name, _ in DEFAULT_WEIGHTS] == list(QUERY_TYPES)
+
+
+@pytest.mark.parametrize(
+    "text", ["", "search", "tag,tag", "tag=0", "tag=-1", "tag=nan", "tag=inf", "tag=x", "mix,tag"]
+)
+def test_bad_weights_are_refused(text):
+    with pytest.raises(ValueError):
+        parse_weights(text)
+
+
+def test_the_same_seed_builds_the_same_queries(factory):
+    again = QueryFactory.from_dataset(_dataset(), DEFAULT_WEIGHTS, seed=7)
+    other = QueryFactory.from_dataset(_dataset(), DEFAULT_WEIGHTS, seed=8)
+    built = [factory.build(number) for number in range(200)]
+    assert [again.build(number) for number in range(200)] == built
+    assert [other.build(number) for number in range(200)] != built
+
+
+def test_query_types_follow_the_weights(factory):
+    counts = Counter(factory.build(number).type for number in range(20_000))
+    for name, weight in DEFAULT_WEIGHTS:
+        assert counts[name] / 20_000 == pytest.approx(weight / 100, abs=0.015)
+
+
+def test_each_query_is_a_valid_filter_of_its_shape(factory):
+    spec = _dataset().spec()
+    pubkeys = {spec.key(index).pubkey for index in range(700)}
+    for query in map(factory.build, range(500)):
+        parse_filter(query.filter)
+    for query in _of_type(factory, "author"):
+        assert set(query.filter) == {"authors", "limit"}
+        assert len(query.filter["authors"]) == 1 and query.filter["limit"] == query.limit == 20
+    sizes = set()
+    for query in _of_type(factory, "timeline"):
+        authors = query.filter["authors"]
+        assert 100 <= len(set(authors)) == len(authors) <= 500 and set(authors) <= pubkeys
+        assert len(query.filter["kinds"]) == 1 and query.filter["kinds"][0] in (1, 6)
+        assert query.limit == 100
+        sizes.add(len(authors))
+    assert len(sizes) > 50
+    for query in _of_type(factory, "tag"):
+        assert query.filter["#t"][0] in {spec.tag(index) for index in range(5)}
+        assert query.limit == 100
+    for query in _of_type(factory, "ids"):
+        assert set(query.filter) == {"ids"}
+        assert 10 <= len(set(query.filter["ids"])) == query.limit <= 100
+    for query in _of_type(factory, "range"):
+        since, until = query.filter["since"], query.filter["until"]
+        assert CREATED_AT - SPREAD <= since < until <= CREATED_AT
+        assert until - since == SPREAD // 100
+    misses = _of_type(factory, "miss")
+    assert {("authors" in query.filter) for query in misses} == {True, False}
+    for query in misses:
+        assert not set(query.filter.get("authors", ())) & pubkeys
+        assert not set(query.filter.get("ids", ())) & set(factory.ids)
+
+
+def test_a_small_dataset_limits_the_number_of_authors_and_ids():
+    small = QueryFactory.from_dataset(_dataset(authors=3, events=4), DEFAULT_WEIGHTS, seed=0)
+    assert all(len(q.filter["authors"]) == 3 for q in _of_type(small, "timeline", 200))
+    assert all(len(q.filter["ids"]) == 4 for q in _of_type(small, "ids", 200))
+
+
+def test_ids_of_the_dataset_are_those_of_the_signed_events(factory):
+    spec = _dataset().spec()
+    built = [event.id for event in build_events(spec, range(300))]
+    assert [event_id(spec, number) for number in range(300)] == built
+    assert sorted(factory.ids) == sorted(built)
+
+
+def test_events_without_spread_are_unchanged():
+    spec = Spec("run", authors=3, tags=3, kinds=(1, 7), content_bytes=40, created_at=CREATED_AT)
+    assert [event.id for event in build_events(spec, range(3))] == [
+        "a0c451672377cb5e477c2dedeb194504def6b16aa600a13fbf3e1a5b3731b114",
+        "260c7446b656aaf7b5bd59c6a33e075cbbbe58d330a6d62a4952c75c3afbb63c",
+        "93eb5fabe59973c02aa1f20d204e0d7f89df301a940208e978181c174e7f5dfa",
+    ]
+
+
+def test_spread_moves_created_at_into_the_past_and_keeps_the_other_fields():
+    together = _dataset(created_at_spread=0).spec()
+    spread = _dataset().spec()
+    events = [
+        [json.loads(event.message)[1] for event in build_events(spec, range(200))]
+        for spec in (together, spread)
+    ]
+    assert {event["created_at"] for event in events[0]} == {CREATED_AT}
+    ages = [CREATED_AT - event["created_at"] for event in events[1]]
+    assert 0 <= min(ages) < SPREAD // 10 and SPREAD * 9 // 10 < max(ages) <= SPREAD
+    for before, after in zip(*events, strict=True):
+        for name in ("pubkey", "kind", "tags", "content"):
+            assert before[name] == after[name]
+
+
+def test_events_added_during_queries_do_not_repeat_the_dataset():
+    spec = _dataset().spec()
+    more = Spec(**{**vars(spec), "batch": "later"})
+    first, second = build_events(spec, range(20)), build_events(more, range(20))
+    assert not {event.id for event in first} & {event.id for event in second}
+    assert {event.pubkey for event in second} <= {spec.key(i).pubkey for i in range(700)}
+
+
+def test_dataset_survives_a_round_trip(tmp_path):
+    path = tmp_path / "nested" / "dataset.json"
+    _dataset().save(path)
+    assert Dataset.load(path) == _dataset()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"format": 2},
+        {"run_id": 1},
+        {"authors": 0},
+        {"events": "300"},
+        {"kinds": []},
+        {"kinds": [70000]},
+        {"tags": None},
+        {"created_at": -1},
+    ],
+)
+def test_a_bad_dataset_is_refused(tmp_path, change):
+    path = tmp_path / "dataset.json"
+    _dataset().save(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**raw, **change}), encoding="utf-8")
+    with pytest.raises(SetupError):
+        Dataset.load(path)
+
+
+@pytest.mark.parametrize("text", [None, "", "[]", "{}", '{"format": 1}'])
+def test_an_unreadable_dataset_is_refused(tmp_path, text):
+    path = tmp_path / "dataset.json"
+    if text is not None:
+        path.write_text(text, encoding="utf-8")
+    with pytest.raises(SetupError):
+        Dataset.load(path)
+
+
+def test_samples_are_taken_at_the_interval_and_up_to_the_capacity():
+    every_third = Sampler(3)
+    capped = Sampler(1, capacity=4)
+    off = Sampler(0)
+    for number in range(10):
+        for sampler in (every_third, capped, off):
+            sampler.offer({}, str(number).encode())
+    assert [data for _, data in every_third.samples] == [b"0", b"3", b"6", b"9"]
+    assert [data for _, data in capped.samples] == [b"0", b"1", b"2", b"3"]
+    assert off.samples == []
+
+
+def test_samples_are_checked_against_their_filter():
+    key = Key.from_label("sabotenic-test-sampler")
+    event = make_event(key, kind=1, tags=[["t", "a"]], created_at=CREATED_AT)
+    message = to_json(["EVENT", "q0", event]).encode()
+    sampler = Sampler(1)
+    sampler.offer({"authors": [key.pubkey], "#t": ["a"]}, message)
+    sampler.offer({"ids": [event["id"]]}, message)
+    sampler.offer({"kinds": [2]}, message)
+    sampler.offer({"#t": ["b"]}, message)
+    sampler.offer({"since": CREATED_AT + 1}, message)
+    sampler.offer({"kinds": [1]}, b'["EVENT","q0"]')
+    sampler.offer({"kinds": [1]}, b"not json")
+    assert sampler.verify() == (7, 5)
+
+
+def test_results_of_processes_are_merged_from_all_values():
+    fast, slow = QueryStats(), QueryStats()
+    for stats, latency, count in ((fast, 0.001, 9), (slow, 0.101, 1)):
+        of_type = stats.of_type("tag")
+        of_type.sent = of_type.eose = count
+        of_type.events = count * 2
+        of_type.eose_latency = [latency] * count
+        stats.closed_reasons["error: x"] = 1
+        stats.last_response = 10.0 + latency
+    merged = QueryStats()
+    merged.add(fast)
+    merged.add(slow)
+    report = build_query_report(merged, 0.1)
+    assert report["sent"] == report["eose"] == 10 and report["events"] == 20
+    assert report["latency_ms"]["eose"]["p50"] == 1.0
+    assert report["latency_ms"]["eose"]["p99"] == 101.0
+    assert report["types"]["tag"]["latency_ms"]["eose"]["mean"] == 11.0
+    assert report["closed_reasons"] == {"error: x": 2}
+    assert report["per_second"]["queries"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("publishers", "processes", "count"), [(2, 1, 11), (5, 3, 23), (8, 3, 2000), (3, 8, 2)]
+)
+def test_each_event_to_fill_belongs_to_one_process(publishers, processes, count):
+    config = Config(url="", publishers=publishers, processes=processes, fill=True)
+    shards = split(config)
+    assert len(shards) == min(processes, publishers)
+    handed_out = [list(numbers_of_shard(config, shard, count)) for shard in shards]
+    assert sorted(number for part in handed_out for number in part) == list(range(count))
+    for shard, part in zip(shards, handed_out, strict=True):
+        assert {number % publishers for number in part} <= set(shard.publishers(config))
+
+
+def test_shards_count_only_the_connections_that_are_used():
+    queries_only = Config(
+        url="", queries=DEFAULT_WEIGHTS, query_connections=3, connections=100, processes=8
+    )
+    shards = split(queries_only)
+    assert len(shards) == 3
+    assert all(not s.subscribers(queries_only) and not s.publishers(queries_only) for s in shards)
+    assert sorted(n for s in shards for n in s.queriers(queries_only)) == [0, 1, 2]
+    both = Config(
+        url="", queries=DEFAULT_WEIGHTS, query_connections=3, with_publish=True, processes=8
+    )
+    assert len(split(both)) == 8
+    assert sorted(n for s in split(both) for n in s.subscribers(both)) == list(range(10))
+
+
+def _fill(url, path, **overrides):
+    values = {
+        "fill": True,
+        "dataset": str(path),
+        "events": 2000,
+        "authors": 50,
+        "tags": 20,
+        "content_bytes": 40,
+        "created_at_spread": SPREAD,
+        "publishers": 3,
+        "sign_processes": 1,
+    }
+    return Config(url=url, **{**values, **overrides})
+
+
+def _query(url, path, **overrides):
+    values = {
+        "queries": DEFAULT_WEIGHTS,
+        "dataset": str(path),
+        "query_connections": 4,
+        "query_rate": 0,
+        "query_count": 120,
+        "query_in_flight": 2,
+        "query_sample": 1,
+    }
+    return Config(url=url, **{**values, **overrides})
+
+
+def _assert_queries_found_what_they_should(report, config):
+    queries = report["queries"]
+    assert report["errors"]["total"] == 0, (report["errors"], queries)
+    assert queries["sent"] == queries["eose"] == config.query_count
+    assert queries["closed"] == queries["unanswered"] == queries["over_limit"] == 0
+    assert queries["checked"] == queries["events"] > 0
+    assert queries["mismatched"] == 0
+    assert set(queries["types"]) == set(QUERY_TYPES)
+    for name, each in queries["types"].items():
+        assert each["latency_ms"]["eose"]["count"] == each["eose"] > 0, name
+        assert each["latency_ms"]["first_event"]["count"] == each["eose"] - each["empty"], name
+        if name == "miss":
+            assert each["events"] == each["bytes"] == 0
+        else:
+            assert each["empty"] == 0 and each["events"] > 0 and each["bytes"] > 0, name
+    assert queries["latency_ms"]["eose"]["count"] == queries["eose"]
+    assert queries["per_second"]["queries"] > 0 and queries["per_second"]["events"] > 0
+
+
+@pytest.mark.parametrize("processes", [1, 3])
+async def test_fill_then_query(tmp_path, processes):
+    path = tmp_path / "dataset.json"
+    with spawn_refrelay() as url:
+        filled = await run(_fill(url, path, processes=processes))
+        assert filled["errors"]["total"] == 0, filled["errors"]
+        assert filled["processes"] == processes
+        assert filled["events"]["sent"] == filled["events"]["accepted"] == 2000
+        assert filled["latency_ms"]["ok"]["count"] == 2000
+        assert filled["per_second"]["ok"] > 0
+        config = _query(url, path, processes=processes)
+        report = await run(config)
+    dataset = Dataset.load(path)
+    assert dataset.events == 2000 and dataset.created_at_spread == SPREAD
+    assert report["processes"] == processes
+    assert report["queries"]["dataset_events"] == 2000
+    assert report["events"]["prepared"] == report["deliveries"]["expected"] == 0
+    _assert_queries_found_what_they_should(report, config)
+    factory = QueryFactory.from_dataset(dataset, DEFAULT_WEIGHTS, seed=0)
+    built = [factory.build(number) for number in range(120)]
+    types = report["queries"]["types"]
+    assert {name: each["sent"] for name, each in types.items()} == Counter(q.type for q in built)
+    assert types["ids"]["events"] == sum(len(q.filter["ids"]) for q in built if q.type == "ids")
+
+
+async def test_processes_get_the_same_answers_as_one(tmp_path):
+    path = tmp_path / "dataset.json"
+    with spawn_refrelay() as url:
+        await run(_fill(url, path))
+        reports = [await run(_query(url, path, processes=n)) for n in (1, 3)]
+    alone, split_up = (
+        {
+            name: (each["sent"], each["events"], each["bytes"])
+            for name, each in report["queries"]["types"].items()
+        }
+        for report in reports
+    )
+    assert alone == split_up
+
+
+async def test_fill_signs_in_a_pool_of_processes(tmp_path, monkeypatch):
+    monkeypatch.setattr(fill_module, "PARALLEL_SIGNING_THRESHOLD", 10)
+    monkeypatch.setattr(fill_module, "POOL_CHUNK_SIZE", 70)
+    path = tmp_path / "dataset.json"
+    with spawn_refrelay() as url:
+        report = await run(_fill(url, path, events=1000, sign_processes=2, created_at_spread=0))
+        assert report["errors"]["total"] == 0, report["errors"]
+        assert report["events"]["accepted"] == 1000
+        answered = await run(
+            _query(url, path, queries=(("ids", 1.0),), query_count=20, query_connections=2)
+        )
+    assert answered["errors"]["total"] == 0, answered["errors"]
+    assert answered["queries"]["events"] == sum(
+        len(query.filter["ids"])
+        for query in map(
+            QueryFactory.from_dataset(Dataset.load(path), (("ids", 1.0),), 0).build, range(20)
+        )
+    )
+
+
+async def test_queries_follow_the_rate(tmp_path):
+    path = tmp_path / "dataset.json"
+    with spawn_refrelay() as url:
+        await run(_fill(url, path, events=500))
+        report = await run(_query(url, path, query_count=0, query_rate=50, duration=1))
+    assert report["errors"]["total"] == 0, report["errors"]
+    assert report["queries"]["sent"] == report["queries"]["eose"] == 50
+    assert report["queries"]["send_lag_ms"]["count"] == 50
+    assert report["elapsed_s"] >= 49 / 50
+
+
+async def test_queries_without_rate_or_count_stop_at_the_duration(tmp_path):
+    path = tmp_path / "dataset.json"
+    with spawn_refrelay() as url:
+        await run(_fill(url, path, events=500))
+        report = await run(_query(url, path, query_count=0, duration=0.5))
+    assert report["errors"]["total"] == 0, report["errors"]
+    assert report["queries"]["sent"] == report["queries"]["eose"] > 0
+    assert report["queries"]["send_lag_ms"] == {"count": 0}
+    assert 0.5 <= report["elapsed_s"] < 10
+
+
+@pytest.mark.parametrize("processes", [1, 3])
+async def test_queries_while_publishing(tmp_path, processes):
+    path = tmp_path / "dataset.json"
+    with spawn_refrelay() as url:
+        await run(_fill(url, path, events=500))
+        config = _query(
+            url,
+            path,
+            with_publish=True,
+            processes=processes,
+            connections=3,
+            publishers=2,
+            filter="all",
+            rate=60,
+            duration=1,
+            content_bytes=40,
+            query_count=60,
+        )
+        report = await run(config)
+    assert report["errors"]["total"] == 0, (report["errors"], report["queries"])
+    assert report["events"]["sent"] == report["events"]["accepted"] == 60
+    assert report["deliveries"] == {"expected": 180, "received": 180, "foreign": 0}
+    assert report["queries"]["sent"] == report["queries"]["eose"] == 60
+    assert report["queries"]["mismatched"] == 0 < report["queries"]["checked"]
+
+
+async def test_publishing_without_queries_reports_as_before():
+    with spawn_refrelay() as url:
+        report = await run(Config(url=url, connections=1, rate=20, duration=0.5, sign_processes=1))
+    assert "queries" not in report
+    assert set(report["errors"]) == {
+        "total",
+        "rejected",
+        "no_reply",
+        "missing_deliveries",
+        "duplicate_deliveries",
+        "notice",
+        "closed",
+        "connection",
+    }
+
+
+@contextlib.asynccontextmanager
+async def _scripted_relay(replies_to):
+    async def handle(websocket):
+        async for data in websocket:
+            replies = replies_to(json.loads(data))
+            if replies is None:
+                await websocket.close()
+                return
+            for reply in replies:
+                await websocket.send(to_json(reply))
+
+    async with serve(handle, "127.0.0.1", 0) as server:
+        yield f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+
+
+def _saved(tmp_path, **overrides):
+    path = tmp_path / "dataset.json"
+    _dataset(**overrides).save(path)
+    return path
+
+
+async def test_closed_and_notice_are_counted_with_their_reasons(tmp_path):
+    def refuse(message):
+        if message[0] != "REQ":
+            return []
+        if int(message[1][1:]) % 2:
+            return [["NOTICE", "rate-limited: too many requests"], ["EOSE", message[1]]]
+        return [["CLOSED", message[1], "rate-limited: too many requests", "100"]]
+
+    async with _scripted_relay(refuse) as url:
+        report = await run(_query(url, _saved(tmp_path), query_count=20))
+    queries = report["queries"]
+    assert queries["closed"] == 10 and queries["eose"] == 10 and queries["unanswered"] == 0
+    assert queries["closed_reasons"] == {"rate-limited: too many requests": 10}
+    assert queries["notice_reasons"] == {"rate-limited: too many requests": 10}
+    assert report["errors"]["closed"] == report["errors"]["notice"] == 10
+    assert report["errors"]["total"] == 20
+
+
+async def test_too_many_and_wrong_events_are_found(tmp_path):
+    stranger = make_event(Key.from_label("sabotenic-test-stranger"), created_at=CREATED_AT)
+
+    def too_many(message):
+        if message[0] != "REQ":
+            return []
+        events = [["EVENT", message[1], stranger]] * 21
+        return [*events, ["EOSE", message[1]]]
+
+    async with _scripted_relay(too_many) as url:
+        report = await run(_query(url, _saved(tmp_path), queries=(("author", 1.0),), query_count=4))
+    assert report["queries"]["over_limit"] == 4
+    assert report["queries"]["mismatched"] == report["queries"]["checked"] == 84
+    assert report["errors"]["query_over_limit"] == 4
+    assert report["errors"]["query_mismatched"] == 84
+
+
+async def test_a_relay_that_never_answers_does_not_hang_the_run(tmp_path):
+    async with _scripted_relay(lambda message: []) as url:
+        report = await run(
+            _query(url, _saved(tmp_path), query_count=50, query_in_flight=1, drain_timeout=0.2)
+        )
+    assert report["queries"]["sent"] == report["queries"]["unanswered"] == 4
+    assert report["errors"]["query_unanswered"] == 4
+
+
+async def test_a_connection_closed_by_the_relay_is_counted(tmp_path):
+    async with _scripted_relay(lambda message: None) as url:
+        report = await run(_query(url, _saved(tmp_path), query_count=50, drain_timeout=0.5))
+    assert report["errors"]["connection"] == 4
+    assert report["queries"]["unanswered"] == report["queries"]["sent"] > 0
+    assert report["queries"]["eose"] == 0
+
+
+async def test_refused_events_are_counted_while_filling(tmp_path):
+    def every_other(message):
+        accepted = int(message[1]["content"].split()[1]) % 2 == 0
+        reason = "" if accepted else "rate-limited: too many events"
+        return [["OK", message[1]["id"], accepted, reason]]
+
+    path = tmp_path / "dataset.json"
+    async with _scripted_relay(every_other) as url:
+        report = await run(_fill(url, path, events=40))
+    assert report["events"]["accepted"] == 20
+    assert report["events"]["rejected"] == {"rate-limited": 20}
+    assert report["errors"]["total"] == report["errors"]["rejected"] == 20
+    assert Dataset.load(path).events == 40
+
+
+async def test_filling_fails_when_nothing_is_accepted(tmp_path):
+    def refuse(message):
+        return [["OK", message[1]["id"], False, "blocked: no"]]
+
+    path = tmp_path / "dataset.json"
+    async with _scripted_relay(refuse) as url:
+        with pytest.raises(SetupError, match="1 件も受け付けられなかった"):
+            await run(_fill(url, path, events=10))
+    assert not path.exists()
+
+
+async def test_events_without_reply_are_counted_while_filling(tmp_path):
+    def first_only(message):
+        number = int(message[1]["content"].split()[1])
+        return [["OK", message[1]["id"], True, ""]] if number == 0 else []
+
+    path = tmp_path / "dataset.json"
+    async with _scripted_relay(first_only) as url:
+        report = await run(_fill(url, path, events=40, in_flight=2, drain_timeout=0.2))
+    assert report["events"]["accepted"] == 1
+    assert report["errors"]["no_reply"] == report["events"]["sent"] - 1
+    assert report["errors"]["unsent"] == 40 - report["events"]["sent"] > 0
+
+
+def _cli(*arguments):
+    return subprocess.run(
+        [sys.executable, "-m", "tools.loadgen", *arguments],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=60,
+        check=False,
+    )
+
+
+def test_command_line_fills_and_then_queries(tmp_path):
+    dataset, output = tmp_path / "dataset.json", tmp_path / "report.json"
+    with spawn_refrelay() as url:
+        common = ("--url", url, "--dataset", str(dataset), "--output", str(output))
+        filled = _cli(*common, "--fill", "--events", "300", "--authors", "10")
+        assert filled.returncode == 0, filled.stderr
+        assert json.loads(output.read_text(encoding="utf-8"))["events"]["accepted"] == 300
+        queried = _cli(
+            *common,
+            "--queries",
+            "author=2,tag",
+            "--query-count",
+            "30",
+            "--query-rate",
+            "0",
+            "--query-connections",
+            "2",
+        )
+    assert queried.returncode == 0, queried.stderr
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["config"]["queries"] == [["author", 2.0], ["tag", 1.0]]
+    assert report["queries"]["eose"] == 30 and report["errors"]["total"] == 0
+    assert set(report["queries"]["types"]) == {"author", "tag"}
+
+
+@pytest.mark.parametrize(
+    ("arguments", "explanation"),
+    [
+        (["--fill"], "--dataset が要る"),
+        (["--queries", "mix"], "--dataset が要る"),
+        (["--fill", "--queries", "mix", "--dataset", "d.json"], "一緒に使えない"),
+        (["--with-publish"], "--queries と使う"),
+        (["--dataset", "d.json"], "--fill か --queries と使う"),
+        (["--queries", "search", "--dataset", "d.json"], "知らない問い合わせの種類"),
+        (["--created-at-spread", "-1"], "0 以上にする"),
+    ],
+)
+def test_command_line_refuses_arguments_that_do_not_fit(arguments, explanation):
+    result = _cli("--url", "ws://127.0.0.1:1", *arguments)
+    assert result.returncode == 2
+    assert explanation in result.stderr
+
+
+def test_command_line_refuses_to_query_a_remote_relay():
+    result = _cli("--url", "wss://relay.example.invalid", "--queries", "mix", "--dataset", "d")
+    assert result.returncode == 2
+    assert "--allow-remote" in result.stderr
+
+
+def test_command_line_fails_without_the_dataset_file(tmp_path):
+    missing = str(tmp_path / "missing.json")
+    result = _cli("--url", "ws://127.0.0.1:1", "--queries", "mix", "--dataset", missing)
+    assert result.returncode == 1, result.stderr
+    assert "埋めた条件を読めない" in result.stderr
+
+
+def test_queries_of_generated_datasets_match_their_events():
+    dataset = _dataset(authors=5, events=2000)
+    events = [json.loads(event.message)[1] for event in build_events(dataset.spec(), range(2000))]
+    factory = QueryFactory.from_dataset(dataset, DEFAULT_WEIGHTS, seed=1)
+    for query in map(factory.build, range(200)):
+        found = [event for event in events if matches(parse_filter(query.filter), event)]
+        assert bool(found) == (query.type != "miss"), query
