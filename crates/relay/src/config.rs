@@ -155,6 +155,7 @@ pub struct Limits {
     pub max_filter_values: usize,
     pub max_filter_values_per_request: usize,
     pub max_filter_values_per_connection: usize,
+    pub max_filter_values_per_ip: usize,
     pub max_subscription_memory_mib: usize,
     pub max_limit: u64,
     pub default_limit: u64,
@@ -249,6 +250,7 @@ impl Default for Limits {
             max_filter_values: 2000,
             max_filter_values_per_request: 5000,
             max_filter_values_per_connection: 20_000,
+            max_filter_values_per_ip: 100_000,
             max_subscription_memory_mib: 256,
             max_limit: 500,
             default_limit: 500,
@@ -430,6 +432,13 @@ impl Config {
                 "limits の max_filter_values、max_filter_values_per_request、max_filter_values_per_connection は、この順に大きくするか、同じにする",
             );
         }
+        if l.max_filter_values_per_ip != 0
+            && l.max_filter_values_per_ip < l.max_filter_values_per_connection
+        {
+            return invalid(
+                "limits.max_filter_values_per_ip は 0 か、limits.max_filter_values_per_connection 以上にする",
+            );
+        }
         if l.max_subscription_memory_mib == 0
             || l.max_subscription_memory_mib > MAX_SUBSCRIPTION_MEMORY_MIB
         {
@@ -524,10 +533,11 @@ impl Config {
         };
         let counts_the_proxy_as_everyone = is_only_for_this_machine
             && server.client_ip_header.is_empty()
-            && self.limits.max_connections_per_ip != 0;
+            && (self.limits.max_connections_per_ip != 0
+                || self.limits.max_filter_values_per_ip != 0);
         counts_the_proxy_as_everyone
             .then_some(
-                "ループバックか Unix ドメインソケットで待ち受けていて、server.client_ip_header が空になっている。同じ機械のプロキシやトンネルを通すと、全員が 1 つの接続元として数えられ、limits.max_connections_per_ip が全体の上限になる",
+                "ループバックか Unix ドメインソケットで待ち受けていて、server.client_ip_header が空になっている。同じ機械のプロキシやトンネルを通すと、全員が 1 つの接続元として数えられ、limits の max_connections_per_ip と max_filter_values_per_ip が全体の上限になる",
             )
             .into_iter()
             .collect()
@@ -578,7 +588,7 @@ mod tests {
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 6);
         assert_eq!(count("storage"), 13);
-        assert_eq!(count("limits"), 28);
+        assert_eq!(count("limits"), 29);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
     }
@@ -638,6 +648,7 @@ mod tests {
             "[limits]\nidle_timeout_secs = 9223372036854775807\n",
             "[limits]\nmax_filter_values_per_request = 1999\n",
             "[limits]\nmax_filter_values_per_connection = 4999\n",
+            "[limits]\nmax_filter_values_per_ip = 19999\n",
             "[server]\nclient_ip_header = \"x-real-ip\"\n",
             "[server]\nclient_ip_header = \"X-Real-IP\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
             "[server]\nclient_ip_header = \"x real ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
@@ -653,6 +664,8 @@ mod tests {
         let good = [
             "[limits]\nevent_rate_per_sec = 0\nevent_burst = 0\n",
             "[limits]\nsend_buffer_bytes = 524288\n",
+            "[limits]\nmax_filter_values_per_ip = 0\n",
+            "[limits]\nmax_filter_values_per_ip = 20000\n",
             "[limits]\nmax_send_memory_mib = 24\n",
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\", \"::1\"]\n",
             "[server]\nclient_ip_header = \"cf-connecting-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
@@ -675,7 +688,11 @@ mod tests {
         assert!(warned("[server]\nlisten = \"[::1]:7777\"\n"));
         assert!(warned("[server]\nlisten = \"[::ffff:127.0.0.1]:7777\"\n"));
         assert!(!warned("[server]\nlisten = \"0.0.0.0:7777\"\n"));
-        assert!(!warned("[limits]\nmax_connections_per_ip = 0\n"));
+        assert!(warned("[limits]\nmax_connections_per_ip = 0\n"));
+        assert!(warned("[limits]\nmax_filter_values_per_ip = 0\n"));
+        assert!(!warned(
+            "[limits]\nmax_connections_per_ip = 0\nmax_filter_values_per_ip = 0\n"
+        ));
         assert!(!warned(
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
         ));

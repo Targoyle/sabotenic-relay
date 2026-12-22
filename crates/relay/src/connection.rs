@@ -48,7 +48,7 @@ pub async fn serve(
         Err(_) => return tracing::debug!(%peer, "ハンドシェイクが時間内に終わらなかった"),
     };
 
-    let registration = worker.register();
+    let registration = worker.register(permit.source_load());
     tracing::debug!(%peer, conn = registration.conn.id, "接続を開いた");
     let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
     let ending = connection.run().await;

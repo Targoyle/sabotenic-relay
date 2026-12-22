@@ -84,10 +84,7 @@ impl Relay {
             message_limits: policy::message_limits(&config.limits),
             rules: HandshakeRules::new(&config)?,
             store: store.clone(),
-            admission: Admission::new(
-                config.limits.max_connections,
-                config.limits.max_connections_per_ip,
-            ),
+            admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),

@@ -12,6 +12,7 @@ use tokio::time::Instant;
 use crate::clock::unix_now;
 use crate::config::Limits;
 use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, WriteResult};
+use crate::load::{ConnectionLoad, SourceLoad};
 use crate::memory::MemoryTotal;
 use crate::outbox::Outbox;
 use crate::policy::{self, Weight};
@@ -67,7 +68,7 @@ pub struct Session {
     waiting_jobs: VecDeque<QueryJob>,
     slice_in_flight: bool,
     pending_counts: usize,
-    load: usize,
+    load: ConnectionLoad,
     held_bytes: usize,
     receipts_expected: usize,
     event_rate: TokenBucket,
@@ -81,6 +82,7 @@ impl Session {
         limits: Arc<Limits>,
         query_slice_bytes: usize,
         send_memory: &MemoryTotal,
+        source_load: SourceLoad,
     ) -> Self {
         let now = Instant::now();
         let event_rate = RateLimit {
@@ -101,7 +103,7 @@ impl Session {
             waiting_jobs: VecDeque::new(),
             slice_in_flight: false,
             pending_counts: 0,
-            load: 0,
+            load: ConnectionLoad::new(source_load),
             held_bytes: 0,
             receipts_expected: 0,
             event_rate: TokenBucket::new(event_rate, now),
@@ -328,7 +330,6 @@ impl Session {
             weight,
             held_until_eose: Some(Vec::new()),
         };
-        self.load += subscription.load();
         if let Some(place) = self.subscriptions.get_mut(slot) {
             *place = Some(subscription);
         }
@@ -349,7 +350,6 @@ impl Session {
             return;
         }
         let Request { id, filters } = request;
-        self.load += weight.while_running();
         self.pending_counts += 1;
         self.waiting_jobs.push_back(QueryJob {
             worker: worker.index(),
@@ -379,7 +379,8 @@ impl Session {
             .or_else(|| {
                 (!worker.has_room_for_subscriptions())
                     .then(|| "error: the relay has too many subscriptions and queries".to_owned())
-            });
+            })
+            .or_else(|| self.count_unless_source_is_over_limit(weight));
         if let Some(reason) = &refusal {
             self.reply_closed(id, reason);
         }
@@ -394,9 +395,18 @@ impl Session {
             ));
         }
         let max_load = self.limits.max_filter_values_per_connection;
-        (self.load + weight.while_running() > max_load).then(|| {
+        (self.load.used() + weight.while_running() > max_load).then(|| {
             format!(
                 "error: open subscriptions have too many filter values or author and kind pairs (at most {max_load})"
+            )
+        })
+    }
+
+    fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
+        let max_load = self.limits.max_filter_values_per_ip;
+        (!self.load.try_add(weight.while_running())).then(|| {
+            format!(
+                "error: open subscriptions from your address have too many filter values or author and kind pairs (at most {max_load})"
             )
         })
     }
@@ -439,7 +449,7 @@ impl Session {
     fn end_slot(&mut self, worker: &Worker, slot: usize) -> Option<Subscription> {
         let ended = self.subscriptions.get_mut(slot)?.take()?;
         worker.unsubscribe(self.key(slot));
-        self.load -= ended.load();
+        self.load.give_back(ended.load());
         self.held_bytes -= ended
             .held_until_eose
             .iter()
@@ -521,7 +531,7 @@ impl Session {
                     }
                 }
                 self.pending_counts -= 1;
-                self.load -= count.weight.while_running();
+                self.load.give_back(count.weight.while_running());
             }
         }
     }
@@ -533,9 +543,10 @@ impl Session {
         self.outbox.push_message(RelayMessage::Eose {
             subscription_id: subscription.id.as_str(),
         });
-        self.load -= subscription.load();
+        let load_while_running = subscription.load();
         let held_until_eose = subscription.held_until_eose.take();
-        self.load += subscription.load();
+        self.load
+            .give_back(load_while_running.saturating_sub(subscription.load()));
         for held in held_until_eose.into_iter().flatten() {
             self.held_bytes -= held_cost(&held);
             self.outbox
@@ -564,6 +575,7 @@ impl Session {
             self.end_slot(worker, slot);
         }
         self.waiting_jobs.clear();
+        self.load.give_back_everything();
     }
 }
 
