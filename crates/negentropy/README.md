@@ -3,7 +3,7 @@
 Negentropy プロトコル v1（NIP-77 で使う集合の差分検出）のメッセージ処理。
 `(created_at, id)` の集合を 2 者が 1 つずつ持つとき、相手だけが持つ ID と自分だけが持つ ID を、全件を送らずに求める。
 入出力もランタイムも持たない。メッセージはバイト列で受け渡し、16 進数との変換は呼び出し側で行う。
-リレー本体への組み込みはまだない。
+リレー本体での使い方は `crates/relay/README.md` の「差分の同期（NIP-77）」に記載している。
 
 仕様は [NIP-77](https://github.com/nostr-protocol/nips/blob/master/77.md) の付録と、
 [Negentropy Protocol V1](https://github.com/hoytech/negentropy/blob/master/docs/negentropy-protocol-v1.md) にある。

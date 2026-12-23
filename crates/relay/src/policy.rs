@@ -50,6 +50,7 @@ pub fn message_limits(config: &Config) -> MessageLimits {
         max_bytes: limits.max_message_bytes,
         max_filters: limits.max_filters,
         max_total_values: limits.max_filter_values_per_request,
+        max_sync_message_bytes: config.sync.max_request_bytes,
         event: EventLimits {
             max_bytes: limits.max_message_bytes,
             max_tags: limits.max_event_tags,

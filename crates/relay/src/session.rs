@@ -1,5 +1,6 @@
 mod event;
 mod query;
+mod sync;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
 use self::query::Subscription;
+use self::sync::OpenSync;
 use crate::access_log::Received;
 use crate::config::Limits;
 use crate::flow::{Client, LiveEvent};
@@ -45,6 +47,7 @@ pub struct Session {
     query_slice_bytes: usize,
     outbox: Outbox,
     subscriptions: Vec<Option<Subscription>>,
+    syncs: Vec<OpenSync>,
     next_serial: u64,
     waiting_jobs: VecDeque<QueryJob>,
     slice_in_flight: bool,
@@ -81,6 +84,7 @@ impl Session {
             query_slice_bytes,
             outbox: Outbox::new(send_memory),
             subscriptions: Vec::new(),
+            syncs: Vec::new(),
             next_serial: 0,
             waiting_jobs: VecDeque::new(),
             slice_in_flight: false,
@@ -145,6 +149,9 @@ impl Session {
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
             Ok(ClientMessage::Close(id)) => self.on_close(worker, &id),
             Ok(ClientMessage::Auth(event)) => self.refuse_auth(&event),
+            Ok(ClientMessage::NegOpen(request)) => self.on_neg_open(worker, request),
+            Ok(ClientMessage::NegMsg(message)) => self.on_neg_msg(worker, message),
+            Ok(ClientMessage::NegClose(id)) => self.on_neg_close(worker, &id),
             Err(error) => self.on_unreadable(worker, text, &error),
         }
         None
@@ -157,6 +164,9 @@ impl Session {
     }
 
     fn on_unreadable(&mut self, worker: &Worker, text: &str, error: &ClientMessageError) {
+        if let ErrorReply::NegErr { subscription_id } = &error.reply {
+            return self.on_unreadable_sync_message(worker, text, error, subscription_id);
+        }
         self.note_malformed(worker, text, &error.reply);
         if self.passes_request_rate() {
             if let Some(id) = policy::subscription_ended_by(error) {
@@ -179,7 +189,7 @@ impl Session {
                     log.malformed_event(self.client, event_id);
                 }
             }
-            ErrorReply::Notice | ErrorReply::Ok(_) => {}
+            ErrorReply::Notice | ErrorReply::Ok(_) | ErrorReply::NegErr { .. } => {}
             ErrorReply::Closed {
                 request,
                 subscription_id,
@@ -254,6 +264,7 @@ impl Session {
         for slot in 0..self.subscriptions.len() {
             self.end_slot(worker, slot);
         }
+        self.syncs.clear();
         self.waiting_jobs.clear();
         self.load.give_back_everything();
     }

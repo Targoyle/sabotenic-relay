@@ -1152,6 +1152,7 @@ dependencies = [
  "proptest",
  "rustix",
  "sabotenic-geoip",
+ "sabotenic-negentropy",
  "sabotenic-proto",
  "sabotenic-search",
  "sabotenic-store",

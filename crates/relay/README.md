@@ -1,7 +1,7 @@
 # sabotenic-relay
 
 リレー本体。
-接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、45、50、70 に対応する。
+接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、45、50、70、77 に対応する。
 01 と 11 以外は設定で有効・無効を切り替えられる（「NIP ごとの有効・無効」の節）。
 
 設計全体は `docs/architecture.md` にある。
@@ -72,7 +72,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `version` | バージョン文字列とビルド識別子の付与 |
 | `worker` | ワーカー。接続テーブル、購読インデックス、受信箱処理、配信 |
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
-| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読） |
+| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読、`sync` は `NEG-OPEN`・`NEG-MSG`・`NEG-CLOSE` と同期） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` がイベントを拒否する理由、応答文言、間引きログ |
@@ -83,6 +83,8 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `writer` | ライター。一定間隔でバッチ書き込みし、応答と配信を送信。期限切れ削除も実行 |
 | `query` | 問い合わせスレッド。1 スライス分を実行 |
 | `search` | 全文検索。インデックス更新スレッド、セグメントファイル、候補検証 |
+| `sync` | 同期 1 件の問い合わせスレッド側の処理。集合の構築と `NEG-MSG` への応答 |
+| `sync_memory` | 同期が使うメモリの計上（全体と接続元ごと） |
 | `flow` | スレッド間受け渡しデータと待機イベントのメモリ制限枠 |
 | `memory` | 全ワーカー合計のメモリ使用量管理 |
 | `affinity` | ワーカーの CPU コア固定（Linux のみ） |
@@ -105,6 +107,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip45` | true | `COUNT` を `CLOSED`（`unsupported:`）で拒否する |
 | `nip50` | false | `search` を含むリクエストを `CLOSED`（`unsupported:`）で拒否する。インデックスの更新もしない |
 | `nip70` | true | `["-"]` の付いたイベントの拒否は続ける。`supported_nips` に 70 を載せないだけである |
+| `nip77` | false | `NEG-OPEN` と `NEG-MSG` を `NEG-ERR`（`unsupported:`）で拒否する |
 
 設定を切り替えたときの保存済みデータの扱いは次のとおり。
 
@@ -161,6 +164,14 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 | 問い合わせの累計コスト上限 | `CLOSED`、`error:`。それまでに送信したイベントはそのまま |
 | 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search` | `CLOSED`、`unsupported:` |
 | 長すぎる `search` | `CLOSED`、`invalid:` |
+| 同期の集合を構築した、`NEG-MSG` を処理した | `NEG-MSG` |
+| 同期の件数上限 | `NEG-ERR`、`blocked:` と最大件数 |
+| 同期の集合を構築する累計コスト上限 | `NEG-ERR`、`blocked:` |
+| 同期の応答待ちタイムアウト、開いていない ID の `NEG-MSG` | `NEG-ERR`、`closed:` |
+| 同期の数・メモリ・値数・範囲数の上限、読み取り失敗 | `NEG-ERR`、`error:` |
+| 同期無効時（`nips.nip77`）、`NEG-OPEN` と `search` | `NEG-ERR`、`unsupported:` |
+| 不正な `NEG-OPEN` と `NEG-MSG`、応答より先に届いた `NEG-MSG` | `NEG-ERR`、`invalid:` |
+| レート制限（`NEG-OPEN`、解析不能な `NEG-MSG`） | `NEG-ERR`、`rate-limited:` |
 | `AUTH` | `OK` の false、`error:` |
 | バイナリメッセージ | `NOTICE`。接続は切断しない |
 
@@ -175,6 +186,8 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
   上限超過時は内容に応じた応答を生成せず `NOTICE` のみを返す。
   `CLOSED` を返さないため、解析不能な `REQ` と同一 ID の購読があっても残存する。
 - `CLOSE` はレート制限に含めない。リソースを解放する操作であり、拒否すると購読が残り続けるためである。
+- `NEG-ERR` を返した同期は、理由によらず閉じる（NIP-77）。同じ ID の購読には影響しない。
+  `NEG-CLOSE` は `CLOSE` と同じくレート制限に含めない。`NEG-MSG` の超過時は拒否せず処理を遅らせる（「差分の同期（NIP-77）」）。
 - 保存しない kind は重複排除を行わない。
   同一イベントが再送されるたびに配信する。
   保存しないためインデックスで判定できず、排除するには直近の ID を別メモリに保持する必要がある。
@@ -431,6 +444,41 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 - ファイルを差し替えても再起動までは旧画像を返す。
   キャッシュ有効期間は 1 日のため、即時反映したい場合は `info.icon` の URL に `?v=2` のようなキャッシュバスターを付与する。リレー側は `?` 以降を無視する。
 
+### 差分の同期（NIP-77）
+
+`nips.nip77` を有効にすると `NEG-OPEN`、`NEG-MSG`、`NEG-CLOSE` に対応する。
+処理の流れは `docs/architecture.md` の「同期の流れ（`NEG-OPEN`）」、仕様の解釈は `docs/interop.md` の「差分の同期（NIP-77）」にある。
+設定は `[sync]` にまとめる。既定値の根拠は次のとおり。計測値は `docs/benchmarks.md` の「差分の同期」にある。
+
+| 項目 | 既定値 | 根拠 |
+| --- | --- | --- |
+| `max_records` | 500,000 | 集合 1 個で約 18 MB（1 件あたり約 37 バイト）になる。集合の整列は分割せずに 1 回で行うため、所要時間もこの件数で抑える |
+| `max_syncs_per_connection` | 8 | 種別や期間を分けて並行に同期する使い方を想定する。集合の合計量は次の 2 項目で抑える |
+| `max_memory_mib` | 128 | 上限件数の集合が 6 個入る |
+| `max_memory_per_ip_mib` | 48 | 上限件数の集合が 2 個入る。1 つの接続元が全体の上限を使い切れない値にする |
+| `max_request_bytes` | 65,536 | 応答の計算時間は要求の長さに比例する。JSON では 16 進数で約 2 倍になるため、`limits.max_message_bytes` の既定値（128 KiB）が先に上限になる |
+| `max_response_bytes` | 60,000 | 16 進数で 120,000 文字になる。受信メッセージ長の上限を 128 KiB とする相手でも受信できる大きさにする |
+| `idle_timeout_secs` | 120 | 応答を受信したクライアントが差分のイベントを取得してから次のメッセージを送る場合を見込む |
+
+- 1 件の同期は、開いている間 1 件あたり約 37 バイトを保持する。
+- 集合の構築は `REQ` と同じスライス単位で進め、完了後に整列と最初の応答を 1 スライスで行う。
+  整列は分割しない。
+- `NEG-MSG` への応答は問い合わせスレッドで 1 スライスとして計算する。
+- 接続 1 本が同時に実行できるスライスは `REQ` と合わせて 1 つである。同期を多数開いても、占有する問い合わせスレッドは 1 本分にとどまる。
+- 値数と範囲数は、集合の構築が終わるまで `REQ` と同じ枠で計上し、構築後に返却する。
+- `NEG-MSG` は `REQ` と同じトークンバケットからトークンを 1 つ消費する。
+  不足している場合は拒否せず、トークンが補充された時点で処理する。
+  既定の応答サイズでは、リレーだけが持つ ID を 1 往復で約 1,900 件しか伝えられない。
+  20 万件の差分には 100 回以上の往復が必要で、拒否すると大きな同期を完了できなくなるためである。
+  1 つの同期が待たせるメッセージは 1 件だけなので、遅らせても処理待ちは増えない。
+- タイムアウトは、応答を送信待ちに積んだ時点から計測する。レート制限で処理を遅らせている間は計測しない。
+- 集合のメモリは増加するたびに計上し、上限に達した同期だけを `NEG-ERR` で閉じる。
+  計上の窓口は `SyncMemory::share_for`（接続元から計上枠を作成）と `SyncShare::resize`（計上量の変更）の 2 つである。
+  計上枠は同期のドロップ時に返却されるため、切断や処理中の `NEG-CLOSE` でも残らない。
+- 保存層には、時刻と ID だけを返す専用の経路を設けていない。
+  `Store::query_step` が渡す `Record` はメモリマップ上のレコードへの参照で、JSON は呼び出し側が `Record::json` を使わない限り読まれない。
+  ID のインデックスキーに含まれるのは先頭 8 バイトだけなので、32 バイトの ID を得るにはレコードの先頭（84 バイト）を読む必要がある。
+
 ## アクセスログ
 
 `[access_log]` の `enabled` を true にすると、接続と投稿の記録を `access_log.dir` ディレクトリに書き出す。
@@ -468,10 +516,10 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `conn`、`worker` | `open`、`close`、`event`、`query` | 接続番号と担当ワーカー番号。接続番号はワーカーごとに 0 から採番し、再起動で 0 に戻る |
 | `reason` | `close` | 切断理由（下表） |
 | `secs` | `close` | 接続継続秒数 |
-| `events`、`queries` | `close` | 受信した `EVENT` 数と `REQ`・`COUNT` 合計数。解析失敗分も含む |
+| `events`、`queries` | `close` | 受信した `EVENT` 数と `REQ`・`COUNT`・`NEG-OPEN` 合計数。解析失敗分も含む |
 | `id`、`pubkey`、`kind` | `event` | 送信側が申告した値。`malformed` では `id` のみ |
 | `result`、`reason` | `event` | 処理結果と拒否理由（下表） |
-| `verb`、`sub`、`filters` | `query` | `REQ`・`COUNT`・`CLOSE` のいずれか、購読 ID、フィルター数。`CLOSE` と解析不能リクエストには `filters` を含めない |
+| `verb`、`sub`、`filters` | `query` | `REQ`・`COUNT`・`CLOSE`・`NEG-OPEN`・`NEG-CLOSE` のいずれか、購読または同期の ID、フィルター数。`CLOSE`、`NEG-CLOSE`、解析不能リクエストには `filters` を含めない |
 | `count` | `dropped` | 書き込めず破棄した行数。前日に上限超過で破棄した分も含む |
 | `max_mib` | `full` | その時点の `access_log.max_file_size_mib`。この行以降、その日の行は記録されない |
 
@@ -479,6 +527,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
   保存結果はライタースレッドが書き込むため、同一接続の `close` より後に出力されることがある。
 - ID や署名エラーで拒否された行の `id` と `pubkey` は送信側が申告した値であり、本人の投稿とは限らない。
 - `query` は `access_log.queries` が true のときのみ記録する。`close` の `queries` は false でも計上する。
+  `NEG-MSG` は記録も計上もしない。1 件の同期で数百回届くことがあり、対象のフィルターは `NEG-OPEN` で決まっているためである。
 - `http` はアップグレードせず応答を返したリクエストである。解析不能なリクエストおよび接続数上限で読まずに拒否したものには `method` と `path` が含まれない。
   これらと接続元不明で 400 を返したものの `src` はソケットの対向（リバースプロキシがあればそのアドレス）になる。
 - リクエスト完了前に切断された接続やタイムアウトした接続は応答を返していないため記録しない。
@@ -690,6 +739,11 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 | 1 問い合わせの累計コスト | `storage.max_query_effort` | `CLOSED` で終了 |
 | 検索文字列長 | `search.max_query_bytes` | `CLOSED` |
 | 検索で検証する候補数（フィルター 1 つ） | `search.max_candidates` | そこまでの結果に `EOSE` を付けて終了 |
+| 同期 1 件の集合の件数 | `sync.max_records` | `NEG-ERR` |
+| 接続 1 本の同期の数 | `sync.max_syncs_per_connection` | `NEG-ERR` |
+| 同期のメモリ（全体、接続元 1 つ） | `sync.max_memory_mib`、`sync.max_memory_per_ip_mib` | 上限に達した同期を `NEG-ERR` で終了 |
+| Negentropy メッセージのサイズ（受信、応答） | `sync.max_request_bytes`、`sync.max_response_bytes` | 受信は `NEG-ERR`。応答は残りの範囲を次の往復へ繰り越す |
+| 同期の応答待ち | `sync.idle_timeout_secs` | `NEG-ERR` で終了 |
 | `EOSE` 前のバッファイベント | `limits.send_buffer_bytes` の半分 | 該当購読を `CLOSED` で終了 |
 | 未読応答 | 64 KiB（固定） | 該当接続からの読み取りを停止 |
 | 未読配信 | `limits.send_buffer_bytes`、`send_buffer_grace_secs` | 猶予後に切断。4 倍超過時は即時切断 |
@@ -763,6 +817,7 @@ max_connections × (max_message_bytes + 64 KiB + 待たせるイベント)
   + max_send_memory_mib
   + max_subscription_memory_mib × 3 + workers × 4 MiB
   + write_queue_bytes
+  + sync.max_memory_mib + query_threads × sync.max_records × 37 バイト（同期が有効なとき）
   + geoip_database のファイルの大きさ × 2
   + search.memory_mib × 3（検索が有効なとき）
   + 32 MiB（アクセスログが有効なとき）
@@ -772,6 +827,10 @@ max_connections × (max_message_bytes + 64 KiB + 待たせるイベント)
 タグ要素数は最大 16,000 個のため、既定設定では最大約 1.2 MiB になる。
 
 GeoIP データベースはファイル全体をメモリに保持する。2 倍にするのはリロード中に新旧両方を保持するためである。
+
+同期の集合は `sync.max_memory_mib` に計上する。
+集合の配列は 2 倍ずつ拡張し、計上するのは拡張後である。
+拡張の途中は旧配列も残るため、問い合わせスレッド 1 本につき集合 1 個分を加えている。
 
 検索インデックスは通常 `search.memory_mib` までのインデックスを 1 つ保持する。
 3 倍にするのは書き出し待ち分と再構築中分が同時に存在し得るためである。
@@ -957,6 +1016,14 @@ req_burst = 0
 ```sh
 cargo bench -p sabotenic-relay --bench search
 ```
+
+同期の集合の構築と応答のレイテンシ、同期中の `REQ` のレイテンシは次のコマンドで計測する。件数は環境変数 `SYNC_RECORDS` で変更できる（既定は 100000）。
+
+```sh
+SYNC_RECORDS=100000,500000 cargo bench -p sabotenic-relay --bench sync
+```
+
+同期の適合性テストを実行するには `[nips]` に `nip77 = true` を追加する。未設定なら該当テストはスキップされる。
 
 ## unsafe の前提
 

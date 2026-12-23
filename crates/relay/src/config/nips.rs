@@ -78,6 +78,7 @@ define_nips! {
     nip45: 45 = true;
     nip50: 50 = false;
     nip70: 70 = true;
+    nip77: 77 = false;
 }
 
 impl Config {

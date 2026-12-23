@@ -10,7 +10,7 @@ use crate::common::*;
 
 type Switch = fn(&mut Config, bool);
 
-const SWITCHES: [(u16, Switch); 6] = [
+const SWITCHES: [(u16, Switch); 7] = [
     (9, |config, is_enabled| config.nips.nip09 = is_enabled),
     (13, |config, is_enabled| {
         config.nips.nip13 = is_enabled;
@@ -20,6 +20,7 @@ const SWITCHES: [(u16, Switch); 6] = [
     (45, |config, is_enabled| config.nips.nip45 = is_enabled),
     (50, |config, is_enabled| config.nips.nip50 = is_enabled),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),
+    (77, |config, is_enabled| config.nips.nip77 = is_enabled),
 ];
 
 fn event_of(seed: u64, kind: u16, tags: &[[&str; 2]]) -> Event {

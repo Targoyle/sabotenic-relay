@@ -19,5 +19,5 @@ pub use filter::{Filter, FilterError, FilterField, FilterLimits, TagFilter};
 pub use kind::{KIND_DELETION, KindClass, classify};
 pub use message::{
     ClientMessage, ClientMessageError, ErrorReply, InvalidSubscriptionId, MessageErrorKind,
-    MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
+    MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId, SyncMessage, SyncRequest,
 };

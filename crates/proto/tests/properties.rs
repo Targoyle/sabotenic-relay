@@ -592,5 +592,7 @@ proptest! {
             ),
         }
         parse_everything(&mutate(format!("[\"REQ\",\"s\",{filter}]").into_bytes(), &edits));
+        let sync = format!("[\"NEG-OPEN\",\"s\",{filter},\"6100\"]");
+        parse_everything(&mutate(sync.into_bytes(), &edits));
     }
 }

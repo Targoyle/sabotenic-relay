@@ -22,6 +22,8 @@ nip45 = true
 nip50 = false
 # 保護されたイベント（`["-"]` タグ）。false の場合も拒否は続け、supported_nips に 70 を載せなくなるだけである。
 nip70 = true
+# 差分の同期（Negentropy、`NEG-OPEN`）。false の場合は NEG-ERR で拒否する。詳細は [sync] で設定する。
+nip77 = false
 
 [server]
 # 待ち受けアドレス。TLS は終端しない。外部公開時は TLS を終端するリバースプロキシやトンネルの背後に配置する。
@@ -219,6 +221,27 @@ max_query_bytes = 256
 # フィルター 1 つあたり本文を読み込んで確認する候補数の上限。到達するとそこまでの結果を返して終了する。
 # 候補は保存の新しい順に確認するため、上限到達時は古いイベントが結果から漏れる。
 max_candidates = 10000
+
+[sync]
+# 差分の同期（NIP-77）の設定。有効・無効は nips.nip77 で切り替える。無効の場合は、以下の項目を使用しない。
+# `NEG-OPEN` を受信すると、フィルターに一致する全イベントの時刻と ID をメモリに集め、同期が終わるまで保持する。
+# 既定値の根拠は crates/relay/README.md の「差分の同期（NIP-77）」を参照。
+# 1 件の `NEG-OPEN` で集めるイベント数の上限（最大 10000000）。超過すると NEG-ERR の `blocked:` で拒否し、この値を返す。
+# 1 件あたり約 37 バイトを使う。storage.max_query_effort に先に達した場合も `blocked:` で拒否する。
+max_records = 500000
+# 接続 1 本が同時に開ける同期の数。
+max_syncs_per_connection = 8
+# 同期が使うメモリの上限（MiB）。リレー全体と、接続元アドレス 1 つあたり（0 は無制限）。
+# どちらも max_records 件の集合 1 個（1 件 41 バイトで計算）が収まる値にする。超過した同期は NEG-ERR で終了する。
+max_memory_mib = 128
+max_memory_per_ip_mib = 48
+# 受信する Negentropy メッセージと、返す Negentropy メッセージのサイズ上限（バイト、194 以上 1048576 以下）。
+# 16 進数に変換する前の大きさで数える。WebSocket メッセージはこの約 2 倍になる。
+# 受信できる大きさは limits.max_message_bytes でも決まり、小さい方が上限になる。
+max_request_bytes = 65536
+max_response_bytes = 60000
+# 応答を返してから次の `NEG-MSG` を受信するまでのタイムアウト（秒）。超過すると NEG-ERR の `closed:` で終了し、メモリを解放する。
+idle_timeout_secs = 120
 
 [info]
 # NIP-11 リレー情報として返す項目。空の項目は出力しない。

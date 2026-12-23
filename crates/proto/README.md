@@ -17,7 +17,7 @@ Nostr プロトコルの型と処理。
 | `filter`   | `Filter`、その解析、イベントとの照合 |
 | `message`  | クライアントからのメッセージの解析、リレーからのメッセージのシリアライズ |
 | `kind`     | kind の分類 |
-| `hex`      | 小文字のみの 16 進数 |
+| `hex`      | 16 進数。長さの決まったものは小文字のみ、`decode_either_case` は大文字も受け付ける |
 | `signing`  | 署名付きイベントを作る補助（feature `signing`） |
 
 よく使う型はクレート直下からも利用できる。
@@ -174,7 +174,8 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
 | ---- | ---- | ------ |
 | `MessageLimits::max_bytes` | メッセージ全体のバイト数 | 256 KiB |
 | `MessageLimits::max_filters` | `REQ` と `COUNT` のフィルター数 | 32 |
-| `MessageLimits::max_total_values` | `REQ` と `COUNT` 1 件あたりのフィルター値総数 | 5,000 |
+| `MessageLimits::max_total_values` | `REQ`、`COUNT`、`NEG-OPEN` 1 件あたりのフィルター値総数 | 5,000 |
+| `MessageLimits::max_sync_message_bytes` | `NEG-OPEN` と `NEG-MSG` の Negentropy メッセージのバイト数（16 進数をデコードした後） | 64 KiB |
 | `EventLimits::max_bytes` | イベント JSON のバイト数 | 128 KiB |
 | `EventLimits::max_tags` | タグ数 | 2,000 |
 | `EventLimits::max_tag_elements` | タグ 1 つあたりの要素数（名前を含む） | 256 |
@@ -235,6 +236,10 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
 - 購読 ID の長さは Unicode スカラー値で数える。
   64 文字は最大で 256 バイトになる。
 - 余分な要素があればエラーにする。
+- `NEG-OPEN` と `NEG-MSG`（NIP-77）の Negentropy メッセージは、16 進数をデコードしたバイト列（`Vec<u8>`）で返す。
+  長さの上限（`max_sync_message_bytes`）はデコードの前に、文字数の半分で確認する。
+  NIP-77 は大文字と小文字を規定していないため、どちらも受け付ける。
+  バイト列の中身（バージョンや範囲）は検証しない。
 - 種別名（`EVENT` など）に JSON エスケープが使われていた場合は未知の種別として扱う。
 
 ## 解析失敗時の応答
@@ -245,6 +250,7 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
 | ------- | -------- | -------- |
 | `ErrorReply::Ok(id)` | `OK` の false | `EVENT` か `AUTH` が壊れていたが ID は読めた |
 | `ErrorReply::Closed { request, subscription_id }` | `CLOSED` | `REQ` か `COUNT` を拒否する。購読 ID は文字列として読めた |
+| `ErrorReply::NegErr { subscription_id }` | `NEG-ERR` | `NEG-OPEN` か `NEG-MSG` を拒否する。購読 ID は文字列として読めた |
 | `ErrorReply::Notice` | `NOTICE` | 対象を特定できない |
 
 - `write_reply` はこの表のとおりのメッセージを組み立てる。
@@ -253,6 +259,7 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
   `RequestKind::Req` なら、リレーは同じ ID の古い購読を削除する。
   クライアントは `REQ` で置き換えたつもりの購読が `CLOSED` で終わったとみなすためである。
   `RequestKind::Count` なら削除しない。
+- `NEG-ERR` を返したら、リレーは同じ ID の同期を閉じる（NIP-77）。
 - `subscription_id` は受け取った文字列そのままである。
   空文字列や 64 文字を超えるもののように `SubscriptionId` に変換できない値も入る。
   応答は受信メッセージと同程度の長さになりうるため、送信待ちバッファには実際のバイト数を計上する。

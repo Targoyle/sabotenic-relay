@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use criterion::{
     BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
-use sabotenic_proto::{Event, Filter, TagFilter};
-use sabotenic_store::{Durability, Progress, Query, Store, StoreOptions};
+use sabotenic_proto::{Event, EventView, Filter, TagFilter};
+use sabotenic_store::{Durability, Progress, Query, Record, Store, StoreOptions};
 use tempfile::TempDir;
 
 const EVENTS: u64 = 100_000;
@@ -289,7 +289,41 @@ fn reads(c: &mut Criterion) {
     }
     group.finish();
 
+    all_events(c, &store);
     wide_filters(c, &store);
+}
+
+fn all_events(c: &mut Criterion, store: &Store) {
+    let run = |on_event: &mut dyn FnMut(&Record<'_>)| {
+        let mut query = Query::new(vec![Filter::default()], NOW);
+        let mut step = || {
+            store.query_step(&mut query, QUERY_BUDGET, |rec| {
+                on_event(rec);
+                ControlFlow::Continue(())
+            })
+        };
+        while step().unwrap() == Progress::More {}
+    };
+    let mut group = c.benchmark_group("all_events");
+    group.throughput(Throughput::Elements(EVENTS));
+    group.bench_function("ids_and_times", |b| {
+        b.iter(|| {
+            let mut items = Vec::with_capacity(EVENTS as usize);
+            run(&mut |rec| items.push((rec.created_at(), *rec.id())));
+            items
+        });
+    });
+    group.bench_function("json", |b| {
+        b.iter(|| {
+            let mut json = Vec::with_capacity(EVENTS as usize * JSON_LEN);
+            run(&mut |rec| json.extend_from_slice(rec.json()));
+            json
+        });
+    });
+    group.bench_function("count", |b| {
+        b.iter(|| store.count_all(vec![Filter::default()], NOW).unwrap());
+    });
+    group.finish();
 }
 
 fn wide_filters(c: &mut Criterion, store: &Store) {

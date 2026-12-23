@@ -13,6 +13,7 @@ mod process;
 mod rates;
 mod search;
 mod search_page;
+mod sync;
 #[cfg(unix)]
 mod unix_socket;
 mod version;
