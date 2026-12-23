@@ -337,6 +337,10 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 現時点で署名するのは、メンバー管理（NIP-43）のイベントだけである。
 `self` は、リレー自身を表す公開鍵である。管理者の連絡先を表す `info.pubkey` とは別の値であり、互いに影響しない。
 
+鍵を設定すると、その公開鍵のイベントはリレーだけが発行できる。クライアントが `EVENT` で送ってきたものは、kind によらず `blocked:` で拒否する。
+リレーが取り除いた以前の状態を、送り直しによって戻せないようにするためである。保存済みのイベントが再び届いた場合は、ほかのイベントと同じく `duplicate:` を返す。
+利用者としての投稿には、別の鍵を使う。`import` には適用しないため、書き出したファイルからリレーのイベントを復元できる。
+
 鍵のファイルは次のコマンドで作る。
 
 ```sh
@@ -393,6 +397,7 @@ sabotenic-relay generate-key relay.key
 | このリレーを指さない消去依頼（`nips.nip62` が有効なとき） | `OK` の false、`invalid:` |
 | 消去依頼の記録数の上限（`storage.max_vanish_marks`） | `OK` の false、`error:` |
 | 非許可 kind（`limits.allowed_kinds`）、`EVENT` で届いた認証イベント（kind 22242） | `OK` の false、`blocked:` |
+| リレー自身の公開鍵（`server.secret_key_file`）のイベント。保存済みなら上の「保存済み」と同じ | `OK` の false、`blocked:` |
 | 保護イベント（NIP-70）で、`nips.nip42` か `nips.nip70` が無効 | `OK` の false、`blocked:` |
 | 保護イベントで、両方有効 | 認証していなければ `OK` の false、`auth-required:`。別の公開鍵だけを認証していれば `restricted:` |
 | 保護イベントを埋め込んだリポスト（NIP-70） | `OK` の false、`blocked:` |
@@ -683,9 +688,9 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   拒否総数は行数と `unreported` の合計になる。最終行以降に省略された分は次回出力まで不明であり、停止時には失われる。
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
-- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
+- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`author_is_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
   `protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` のいずれかである。
-  `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind である。
+  `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind、`author_is_the_relay` はリレー自身の公開鍵のイベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
@@ -1089,7 +1094,7 @@ only_allowed_pubkeys_can_write = true
 - 記録する接続元は 1,024 個までとする。埋まっている間は、記録の無い接続元からの参加を断る。リレー全体で確認するコードの数にも、これで上限が付く。
   IPv6 では、先頭 48 ビットが同じ接続元を合わせて 128 個までとする。超えた分は、その 48 ビットの中の新しい接続元だけを断る。
   1 つの回線で多数の /64 を使える相手が、1 人で記録を埋めてほかの利用者の参加を止めることを防ぐためである。
-- `server.client_ip_header` を設定せずにリバースプロキシの背後に置くと、全員が 1 つの接続元になる。1 人が間違え続けると、全員が参加できなくなる。
+- `server.client_ip_header` を設定せずにリバースプロキシの背後に置くと、全員が 1 つの接続元になる。1 人が間違え続けるか、続けて 10 人が参加すると、しばらく誰も参加できなくなる。
 
 参加の成功にも、次の上限がある。1 回ごとに `state_file` 全体の書き直しと一覧の再発行が必要なためと、1 つの接続元だけでメンバーの上限に達することを防ぐためである。
 
@@ -1100,7 +1105,7 @@ only_allowed_pubkeys_can_write = true
 | 公開鍵 | 参加と離脱を合わせて 4 回。超えると参加だけを断る | `rate-limited: too many requests to join or leave` |
 
 - 接続元の上限を超えている間は、招待コードが正しくても誤っていても同じ応答を返す。
-- 同じ回線や Unix ドメインソケットから多くの人が参加する場合は、`allowpubkey` で加えるか、時間を空けて参加してもらう。
+- 会場などの同じ回線から多くの人が参加する場合は、`allowpubkey` で加えるか、時間を空けて参加してもらう。
 - 離脱は、これらの回数の上限では断らない。離脱できるのはメンバーだけであり、参加の上限が離脱の回数も抑えるためである。
 - 公開鍵の記録は 10,000 個までとする。埋まっている間は、記録の無い公開鍵の参加を断る。
 
@@ -1474,7 +1479,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`author_is_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |

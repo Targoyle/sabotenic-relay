@@ -197,6 +197,27 @@ fn 取り込んだイベントを_ファイルか標準出力に書き出せる(
 }
 
 #[test]
+fn リレーの鍵で署名したイベントも_制限を適用するかによらず取り込める() {
+    let key = SigningKey::from_bytes([0x0b; 32]).unwrap();
+    let group = vec![vec!["d".to_owned(), "a".to_owned()]];
+    let events =
+        [(39000, group), (1, Vec::new())].map(|(kind, tags)| key.sign_event(now(), kind, tags, ""));
+    for options in [&["import"][..], &["import", "--apply-limits"]] {
+        let dir = folder_with_settings();
+        std::fs::write(dir.path().join("relay.key"), "0b".repeat(32)).unwrap();
+        let settings = SETTINGS.replace("[server]", "[server]\nsecret_key_file = \"relay.key\"");
+        std::fs::write(dir.path().join("relay.toml"), settings).unwrap();
+        std::fs::write(dir.path().join("in.jsonl"), json_lines(&events)).unwrap();
+        let imported = succeeded(run(
+            dir.path(),
+            &[options, &["--input", "in.jsonl"]].concat(),
+        ));
+        let output = text(&imported.stdout);
+        assert!(output.starts_with("stored: 2\n"), "{options:?} {output}");
+    }
+}
+
+#[test]
 fn 不正な行と破損したレコードは_終了コード_3_で報告する() {
     let dir = folder_with_settings();
     let events: Vec<Event> = (1..=3).map(|n| note(n, now(), "x")).collect();

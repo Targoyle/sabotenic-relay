@@ -70,6 +70,9 @@ impl Session {
         if !is_vanish_request && self.refuse_stored(worker, &event) {
             return None;
         }
+        if self.refuse_author_as_the_relay(worker, &event) {
+            return None;
+        }
         if is_readable && self.refuse_wrong_signature(worker, &event) {
             return None;
         }
@@ -114,6 +117,17 @@ impl Session {
         };
         self.note_event(worker, event, result.into());
         self.reply_outcome(&event.id, result);
+        true
+    }
+
+    fn refuse_author_as_the_relay(&mut self, worker: &Worker, event: &Event) -> bool {
+        if worker.moderation().relay() != Some(event.pubkey) {
+            return false;
+        }
+        let refusal = EventRefusal::AuthorIsTheRelay;
+        worker.shared().refused_events.report(&refusal, event.kind);
+        self.note_event(worker, event, EventResult::Refused((&refusal).into()));
+        self.reply_ok(event, false, &refusal.to_string());
         true
     }
 
