@@ -223,7 +223,8 @@ max_filter_values_per_ip = 0
                 let line = log.next().expect("待ち受けを始めるはず").unwrap();
                 match field(&line, "address=") {
                     Some(address) => break address.to_owned(),
-                    None => warnings.push(line),
+                    None if line.contains(" WARN ") => warnings.push(line),
+                    None => {}
                 }
             };
             Self {
