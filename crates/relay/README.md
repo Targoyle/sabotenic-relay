@@ -74,6 +74,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
 | `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`auth` は `AUTH` と認証済みの公開鍵、`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
+| `groups` | グループ（NIP-29）の状態機械。権限と親子関係の規則、リレーが発行するイベントの内容。入出力は行わない。リレーの処理には未接続 |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` がイベントを拒否する理由、応答文言、間引きログ |
 | `proof_of_work` | イベントの Proof of Work 検証（NIP-13） |
@@ -391,6 +392,58 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
 - 保護イベントの拒否は NIP-70 の既定動作であるため条件には含めない。
   `auth.required_to_write` も含めない。どの公開鍵でも認証でき、利用者が方針を事前に知っておく必要が無いためである。
   本文長上限と data URL 拒否も含めない。通常の投稿はいずれにも該当しないためである。
+
+### グループの状態機械（NIP-29）
+
+`src/groups.rs` と `src/groups/` は、グループの状態と規則だけを扱う。署名、保存、時刻の取得は呼び出し側が行う。
+リレーの処理にはまだ接続していないため、クレートの外に公開している（`sabotenic_relay::groups`）。接続した時点で非公開に戻す。
+設計は `docs/architecture.md` の「グループ（NIP-29）」、仕様の解釈は `docs/interop.md` の「グループ（NIP-29）」に記載している。
+
+```rust
+use sabotenic_relay::config::Groups;
+use sabotenic_relay::groups::{Circumstances, Registry};
+
+let mut registry = Registry::new(Groups::default(), relay_admins);
+let change = registry.decide(
+    &event,
+    &Circumstances {
+        now,
+        author_is_relay_member,
+        stored: &stored_events,
+    },
+)?;
+registry.apply(change)?;
+```
+
+- `decide` の前に、イベントの ID と署名を検証し、保存済みのイベントの再送でないことを確認しておく。`decide` はどちらも確認しない。
+  確認しないと、以前の 9000 を再送するだけで、除外された利用者が復帰できる。
+- `h` タグの無い通常のイベントには、空の変更（`Change::is_nothing`）を返す。
+- `Change` の内容は、1 回の書き込みトランザクションで保存する。保存に成功したときだけ `apply` を呼ぶ。
+  - `events_to_publish`：リレーの鍵で署名して保存、配信するイベントの内容。本文は空にする。
+  - `event_to_delete`：削除するイベントの ID。作者による再送も拒否できるように、削除マーカーを残す。
+  - `deleted_group`：削除されたグループの ID。`h` タグがこの ID のイベント（9008 自体を除く）と、`d` タグがこの ID の 39000 から 39005 を削除する。
+    終わったら `finish_removal` を呼ぶ。それまでは同じ ID で作成できない。
+- `apply` は、`decide` の後に状態が変わっていれば `StaleChange` を返す。その場合は `decide` からやり直す。
+- `StoredEvents` の問い合わせに失敗した場合は、見つからなかったものとして `None` と `false` を返す。どちらもイベントを拒否する結果になる。
+
+設定項目（`config::Groups`）と既定値は次のとおり。`relay.example.toml` には、設定の節をリレーに接続するときに記載する。
+
+| 項目 | 既定 | 範囲 | 内容 |
+| --- | --- | --- | --- |
+| `creators` | `"admin"` | `"admin"`、`"members"`、`"anyone"` | グループを作成できる人。リレーの管理者、リレーのメンバー、全員。リレーの管理者は常に作成できる |
+| `max_event_age_secs` | 3600 | 0 から 366 日 | 受け付けるイベントの古さの上限。0 なら確認しない |
+| `max_groups` | 1000 | 1 から 100000 | グループの総数。削除中のものを含む |
+| `max_members` | 1000 | 1 から 10000 | 1 グループのメンバー数。`max_groups` との積は 1000 万まで |
+| `max_admins` | 32 | 1 から 1000 | 1 グループでロールを持つ利用者の数。`max_members` 以下 |
+| `max_children` | 100 | 0 から 1000 | 1 グループの子の数 |
+| `max_invites` | 32 | 0 から 1000 | 1 グループの招待コードの数 |
+| `max_pins` | 50 | 0 から 1000 | 1 グループのピン留めの数 |
+| `max_supported_kinds` | 100 | 0 から 1000 | `supported_kinds` に書ける kind の数 |
+| `max_id_bytes` | 64 | 1 から 256 | グループの ID の長さ |
+| `max_name_bytes` | 200 | 1 から 4096 | 名前の長さ |
+| `max_about_bytes` | 4000 | 1 から 65536 | 説明の長さ |
+| `max_url_bytes` | 1000 | 1 から 4096 | `picture` と `banner` の長さ |
+| `max_address_bytes` | 500 | 1 から 4096 | ピン留めの `a` タグの値の長さ |
 
 ### HTTP リクエストへの応答仕様
 
