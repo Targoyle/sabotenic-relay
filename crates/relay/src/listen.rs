@@ -400,15 +400,27 @@ async fn take_over_for(worker: &Rc<Worker>, mut handed_over: mpsc::UnboundedRece
     {
         match stream.attach() {
             Ok(stream) => {
-                let serving = serve(Rc::clone(worker), stream, peer, permit);
-                spawn_local(async move {
-                    serving.await;
-                    drop(place);
-                });
+                spawn_local(serve_in_place(
+                    Rc::clone(worker),
+                    stream,
+                    peer,
+                    permit,
+                    place,
+                ));
             }
             Err(error) => tracing::error!(%error, "cannot handle an accepted connection"),
         }
     }
+}
+
+async fn serve_in_place(
+    worker: Rc<Worker>,
+    stream: Stream,
+    peer: Source,
+    permit: ConnectionPermit,
+    _place: Place,
+) {
+    serve(worker, stream, peer, permit).await;
 }
 
 #[derive(Debug)]
