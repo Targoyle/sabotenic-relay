@@ -50,6 +50,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 - [MUST] `sabotenic-proto`、`sabotenic-ws`、`sabotenic-subs`、`sabotenic-geoip`、`sabotenic-search` には、入出力もランタイムも入れない（`docs/architecture.md` の「クレートの分担」）。
 - [MUST] 設計を変えるときは `docs/architecture.md` を同じ commit で更新する。
 - [MUST] コードとスクリプトにコメントを書かない。行コメント、ブロックコメント、文書コメント（`///`、`//!`）、Python の docstring、lint を黙らせるための指示のコメントを含む。
+  リレーが返すページ（HTML、CSS、JavaScript）も同じ。
   説明は、名前、型、テストの名前で表す。足りない分は、クレートの `README.md` か `docs/` に書く。
   設定とマニフェスト（TOML、`.gitignore` など）のコメントは対象外。残ったコメントは、`cargo test` と `uv run pytest` が検出する。
 - [MUST] `unsafe` を書くときは、成り立たせている前提を、そのクレートの `README.md` の「unsafe の前提」に、場所と組にして書く。使わないクレートには `#![forbid(unsafe_code)]` を付ける。
