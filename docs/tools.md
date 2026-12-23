@@ -650,7 +650,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 フィルターの種類は次のとおり。割合は `mix` の値である。
 割合を省いて種類だけを書くと、どれも同じ割合になる。
-`home` は `mix` に含まれず、`--queries home` や `--queries home=1,author=1` のように指定したときだけ使う。
+`home` と `latest` は `mix` に含まれず、`--queries home` や `--queries home=1,author=1` のように指定したときだけ使う。
 `mix` の内訳を変えないのは、これまでの計測値と比較できるようにするためである。
 
 | 種類       | 割合 | フィルター                                                                     |
@@ -662,6 +662,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 | `range`    | 10   | `kinds` 1 個、`since`、`until`（幅は散らした範囲の 100 分の 1）、`limit` 100   |
 | `miss`     | 5    | 何にも当たらない。存在しない `authors` 1 個か、存在しない `ids` 10 個          |
 | `home`     | なし | `authors` 100 から 500 個（公開鍵の数が上限）、`kinds` はデータセットの全部、`since`、`limit` 20 |
+| `latest`   | なし | `authors` 1 個、`limit` 1。応答の小さいクエリの固定コストを計測するために使う |
 
 `home` は、クライアントのフォロー中タイムラインと同じ形のクエリである。
 `since` はデータセットの最新時刻の `--home-window` 秒前（0 未満にはしない）で、現在時刻を基準にしない。
