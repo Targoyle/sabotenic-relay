@@ -175,7 +175,7 @@ impl Worker {
             queries,
             read_buffer: RefCell::new(vec![0; READ_BUFFER_BYTES].into_boxed_slice()),
             conns: RefCell::new(HashMap::new()),
-            subs: RefCell::new(SubIndex::new()),
+            subs: RefCell::new(SubIndex::tidied_by_caller()),
             subs_are_untidy: Notify::new(),
             next_conn: Cell::new(0),
             is_stopping: Cell::new(false),
@@ -584,7 +584,7 @@ mod tests {
 
     use bytes::Bytes;
     use sabotenic_proto::signing::SigningKey;
-    use sabotenic_proto::{Event, hex};
+    use sabotenic_proto::{Event, TagFilter, hex};
     use sabotenic_store::StoreOptions;
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role, client};
     use serde_json::{Value, json};
@@ -1391,6 +1391,44 @@ mod tests {
                 stage.worker.subs.borrow().memory_in_use()
             );
         });
+    }
+
+    #[test]
+    fn 購読の解除ではクリーンアップを進めず_使用量に計上したまま空き時間に解放する() {
+        const SUBS: usize = 200;
+        let stage = stage(|_| {});
+        let worker = &stage.worker;
+        let empty = worker.subs.borrow().memory_in_use();
+        let filters_of = |n: usize| {
+            let values = (0..100).map(|i| format!("{}", n * 100 + i).into_bytes());
+            vec![Filter {
+                tags: vec![TagFilter {
+                    name: b't',
+                    values: values.collect(),
+                }],
+                ..Filter::default()
+            }]
+        };
+        let key = |slot| SubKey { conn: 0, slot };
+        for slot in 0..SUBS {
+            worker.subscribe(key(slot), &filters_of(slot));
+        }
+        let before = worker.subscription_memory().used();
+        assert!(before > SUBS * 100 * 32, "{before}");
+
+        for slot in 0..SUBS {
+            worker.unsubscribe(key(slot));
+        }
+        assert!(worker.subs.borrow().is_empty());
+        let after = worker.subscription_memory().used();
+        assert!(after > before * 9 / 10, "{before} -> {after}");
+
+        let mut turns = 0;
+        while worker.tidy_subs_for_a_turn() {
+            turns += 1;
+        }
+        assert!(turns >= SUBS * 100 / TIDY_STEPS_PER_TURN, "{turns}");
+        assert_eq!(worker.subscription_memory().used(), empty);
     }
 
     #[test]
