@@ -21,6 +21,7 @@ const CHECK_FOR_EVENTS_EVERY: Duration = Duration::from_millis(100);
 const CHECK_FOR_SYNC_EVERY: Duration = Duration::from_millis(10);
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 const RECORDS_PER_SNAPSHOT: usize = 500;
+const BYTES_PER_SNAPSHOT: usize = 1024 * 1024;
 const MERGE_STEPS: usize = 1_000;
 const FIRST_SERIAL: u64 = 1;
 
@@ -54,14 +55,14 @@ pub struct IndexerOptions {
 }
 
 #[derive(Debug, Clone)]
-struct Growing {
-    serials: Range<u64>,
+pub(super) struct Growing {
+    pub(super) serials: Range<u64>,
     memory: SharedMemory,
     memory_usage: usize,
 }
 
 impl Growing {
-    fn starting_at(serial: u64) -> Self {
+    pub(super) fn starting_at(serial: u64) -> Self {
         Self {
             serials: serial..serial,
             memory: SharedMemory::default(),
@@ -76,7 +77,7 @@ impl Growing {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reading {
+pub(super) enum Reading {
     Paused,
     ReachedEnd,
 }
@@ -242,7 +243,7 @@ impl Indexer {
         true
     }
 
-    fn index_some(
+    pub(super) fn index_some(
         &mut self,
         growing: &mut Growing,
         end: Option<u64>,
@@ -254,13 +255,18 @@ impl Indexer {
             None => snapshot.next_serial()?,
         };
         let serials = snapshot.serials(growing.serials.end..end)?;
+        let mut bytes_read = 0;
         for (records_read, serial) in serials.enumerate() {
             let serial = serial?;
-            if records_read == RECORDS_PER_SNAPSHOT || growing.is_full(&self.options) {
+            if records_read == RECORDS_PER_SNAPSHOT
+                || bytes_read >= BYTES_PER_SNAPSHOT
+                || growing.is_full(&self.options)
+            {
                 return Ok(Reading::Paused);
             }
             match snapshot.record(serial) {
                 Ok(Some(record)) if self.index.covers(record.kind()) => {
+                    bytes_read += record.json().len();
                     self.add(growing, serial, record.json());
                 }
                 Ok(_) => {}
