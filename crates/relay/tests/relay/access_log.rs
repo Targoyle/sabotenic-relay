@@ -235,6 +235,39 @@ fn クエリは設定有効時のみ内容を除いて記録する() {
 }
 
 #[test]
+fn 接続元_1_つが書ける行数は上限に収まり_省略した件数と保存したイベントは残る() {
+    const CLOSES: u64 = 2000;
+    let relay = start(|config| {
+        config.access_log.queries = true;
+        config.access_log.line_rate_per_sec_per_ip = 1;
+        config.access_log.line_burst_per_ip = 50;
+    });
+    let mut client = relay.connect();
+    for _ in 0..CLOSES {
+        client.send(json!(["CLOSE", "s"]));
+    }
+    client.publish_accepted(&note(1, now(), SECRET));
+    close(client);
+
+    let lines = stop_and_read(relay);
+    let written = u64::try_from(of_kind(&lines, "query").len()).unwrap();
+    assert!((50..200).contains(&written), "{written}");
+    let omitted = of_kind(&lines, "omitted");
+    let counts: Option<u64> = omitted.iter().map(|line| line["count"].as_u64()).sum();
+    assert_eq!(counts, Some(CLOSES - written));
+    assert!(omitted.len() < 10, "{omitted:?}");
+    for line in omitted {
+        assert_eq!(line["src"], "127.0.0.1");
+        let [from, to] = fields(line, ["from", "to"]).map(|time| time.as_str().unwrap());
+        assert!((from.len(), to.len()) == (24, 24) && from <= to, "{line}");
+    }
+    for kind in ["open", "event", "close"] {
+        assert_eq!(of_kind(&lines, kind).len(), 1, "{kind}");
+    }
+    assert!(of_kind(&lines, "dropped").is_empty());
+}
+
+#[test]
 fn 信頼するリバースプロキシ配下ではヘッダーのアドレスと国を記録する() {
     let relay = start(|config| {
         behind_proxy(config);

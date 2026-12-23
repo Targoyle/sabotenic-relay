@@ -15,6 +15,8 @@ pub struct AccessLog {
     pub keep_days: u32,
     pub max_file_size_mib: u64,
     pub queries: bool,
+    pub line_rate_per_sec_per_ip: u32,
+    pub line_burst_per_ip: u32,
 }
 
 impl Default for AccessLog {
@@ -25,6 +27,8 @@ impl Default for AccessLog {
             keep_days: 0,
             max_file_size_mib: 1024,
             queries: false,
+            line_rate_per_sec_per_ip: 10,
+            line_burst_per_ip: 200,
         }
     }
 }
@@ -45,13 +49,18 @@ impl Config {
                 "access_log.max_file_size_mib must be at most {MAX_ACCESS_LOG_FILE_MIB}"
             ));
         }
+        if (access_log.line_rate_per_sec_per_ip == 0) != (access_log.line_burst_per_ip == 0) {
+            return invalid(
+                "access_log.line_rate_per_sec_per_ip and access_log.line_burst_per_ip must both be 0 or both be at least 1",
+            );
+        }
         Ok(())
     }
 
     pub(super) fn access_log_warnings(&self) -> Vec<&'static str> {
         (self.access_log.enabled && self.cannot_tell_clients_apart())
             .then_some(
-                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, the access log has the address of the proxy instead of the addresses of the clients",
+                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, the access log has the address of the proxy instead of the addresses of the clients, and all clients share one limit on its lines",
             )
             .into_iter()
             .collect()
@@ -70,12 +79,15 @@ mod tests {
             "[access_log]\nenabled = true\ndir = \"\"\nkeep_days = 7\n",
             "[access_log]\nkeep_days = 36501\n",
             "[access_log]\nmax_file_size_mib = 16777217\n",
+            "[access_log]\nline_rate_per_sec_per_ip = 0\n",
+            "[access_log]\nline_burst_per_ip = 0\n",
         ]);
         assert_valid(&[
             "[access_log]\nenabled = true\ndir = \"log\"\n",
             "[access_log]\nkeep_days = 36500\nqueries = true\n",
             "[access_log]\nmax_file_size_mib = 0\n",
             "[access_log]\nmax_file_size_mib = 16777216\n",
+            "[access_log]\nline_rate_per_sec_per_ip = 0\nline_burst_per_ip = 0\n",
         ]);
     }
 
