@@ -69,7 +69,7 @@ fn full_device() -> Stdio {
     device.unwrap().into()
 }
 
-const UNWRITABLE: &[fn() -> Stdio] = &[
+pub const UNWRITABLE: &[fn() -> Stdio] = &[
     closed_pipe,
     #[cfg(target_os = "linux")]
     full_device,
@@ -283,6 +283,37 @@ fn 標準エラーに書けなくても_最後まで処理する() {
         let exported = succeeded(without_diagnostics(&["export"]));
         assert_eq!(exported.stdout, json_lines(&events));
         assert_eq!(code(&without_diagnostics(&["export", "--unknown"])), 2);
+    }
+}
+
+#[test]
+fn データベースを使わない表示も_書けなければ終了コードで報告する() {
+    for unwritable in UNWRITABLE {
+        let dir = folder_with_settings();
+        let relay = |args: &[&str]| {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_sabotenic-relay"));
+            command.args(args).current_dir(dir.path());
+            command
+        };
+        for args in [
+            &["--version"][..],
+            &["--help"],
+            &["--config", "relay.toml", "--check-config"],
+            &["generate-key", "relay.key"],
+        ] {
+            let output = relay(args).stdout(unwritable()).output().unwrap();
+            assert_eq!(code(&output), 1, "{args:?}: {output:?}");
+            let reason = text(&output.stderr);
+            assert!(reason.starts_with("cannot write the output: "), "{reason}");
+        }
+        for (args, expected) in [
+            (&["--unknown"][..], 2),
+            (&["--config", "missing.toml"], 2),
+            (&["generate-key", "relay.key"], 1),
+        ] {
+            let output = relay(args).stderr(unwritable()).output().unwrap();
+            assert_eq!(code(&output), expected, "{args:?}: {output:?}");
+        }
     }
 }
 

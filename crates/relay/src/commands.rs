@@ -123,13 +123,23 @@ impl Command {
     }
 }
 
+pub fn show(text: &str) -> ExitCode {
+    match print(text) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            print_diagnostic(error);
+            ExitCode::from(EXIT_FAILED)
+        }
+    }
+}
+
 fn print(text: &str) -> Result<(), CommandError> {
     let mut output = io::stdout().lock();
     output.write_all(text.as_bytes())?;
     Ok(output.flush()?)
 }
 
-fn print_diagnostic(text: impl Display) {
+pub fn print_diagnostic(text: impl Display) {
     let _ = writeln!(io::stderr(), "{text}");
 }
 

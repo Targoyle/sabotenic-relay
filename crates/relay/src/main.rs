@@ -27,6 +27,7 @@ usage: sabotenic-relay [options]
 enum Request {
     Relay(Args),
     GenerateKey(PathBuf),
+    Show(String),
 }
 
 struct Args {
@@ -34,7 +35,7 @@ struct Args {
     check_config: bool,
 }
 
-fn parse_args() -> Result<Option<Request>, String> {
+fn parse_args() -> Result<Request, String> {
     let mut args = Args {
         config: None,
         check_config: false,
@@ -44,7 +45,7 @@ fn parse_args() -> Result<Option<Request>, String> {
         let path = it.next().ok_or("generate-key requires a file")?;
         return match it.next() {
             Some(_) => Err("generate-key takes only one file".to_owned()),
-            None => Ok(Some(Request::GenerateKey(PathBuf::from(path)))),
+            None => Ok(Request::GenerateKey(PathBuf::from(path))),
         };
     }
     while let Some(arg) = it.next() {
@@ -55,17 +56,15 @@ fn parse_args() -> Result<Option<Request>, String> {
             }
             Some("--check-config") => args.check_config = true,
             Some("--version") => {
-                println!("sabotenic-relay {}", version());
-                return Ok(None);
+                return Ok(Request::Show(format!("sabotenic-relay {}\n", version())));
             }
             Some("--help") => {
-                print!("{USAGE}\n{}", commands::SUMMARY);
-                return Ok(None);
+                return Ok(Request::Show(format!("{USAGE}\n{}", commands::SUMMARY)));
             }
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
         }
     }
-    Ok(Some(Request::Relay(args)))
+    Ok(Request::Relay(args))
 }
 
 fn main() -> ExitCode {
@@ -75,11 +74,12 @@ fn main() -> ExitCode {
     }
 
     let args = match parse_args() {
-        Ok(Some(Request::Relay(args))) => args,
-        Ok(Some(Request::GenerateKey(path))) => return make_key(&path),
-        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Request::Relay(args)) => args,
+        Ok(Request::GenerateKey(path)) => return make_key(&path),
+        Ok(Request::Show(text)) => return commands::show(&text),
         Err(message) => {
-            eprintln!("{message}\n\n{USAGE}\n{}", commands::SUMMARY);
+            let summary = commands::SUMMARY;
+            commands::print_diagnostic(format_args!("{message}\n\n{USAGE}\n{summary}"));
             return ExitCode::from(2);
         }
     };
@@ -91,21 +91,13 @@ fn main() -> ExitCode {
     let config = match config.and_then(|config| config.check_files().map(|()| config)) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("{error}");
+            commands::print_diagnostic(error);
             return ExitCode::from(2);
         }
     };
 
     if args.check_config {
-        println!(
-            "configuration is valid (workers: {})",
-            config.worker_count()
-        );
-        println!("supported NIPs: {:?}", config.nips.supported());
-        for warning in config.warnings() {
-            println!("warning: {warning}");
-        }
-        return ExitCode::SUCCESS;
+        return commands::show(&summary_of(&config));
     }
 
     init_logging(config.log.level);
@@ -118,14 +110,22 @@ fn main() -> ExitCode {
     }
 }
 
+fn summary_of(config: &Config) -> String {
+    let workers = config.worker_count();
+    let nips = config.nips.supported();
+    let mut text =
+        format!("configuration is valid (workers: {workers})\nsupported NIPs: {nips:?}\n");
+    for warning in config.warnings() {
+        text += &format!("warning: {warning}\n");
+    }
+    text
+}
+
 fn make_key(path: &Path) -> ExitCode {
     match generate_key(path) {
-        Ok(pubkey) => {
-            println!("public key: {}", hex::encode(&pubkey));
-            ExitCode::SUCCESS
-        }
+        Ok(pubkey) => commands::show(&format!("public key: {}\n", hex::encode(&pubkey))),
         Err(error) => {
-            eprintln!("{error}");
+            commands::print_diagnostic(error);
             ExitCode::FAILURE
         }
     }
@@ -159,5 +159,6 @@ fn init_logging(level: LogLevel) {
         .with_max_level(level)
         .with_writer(std::io::stderr)
         .with_ansi(std::io::stderr().is_terminal())
+        .log_internal_errors(false)
         .init();
 }
