@@ -215,7 +215,7 @@ mod tests {
 
     use super::*;
 
-    const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
+    pub const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
 
     #[test]
     fn 設定サンプルファイルは既定値と一致する() {
