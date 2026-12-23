@@ -2,11 +2,12 @@ use sabotenic_proto::{
     ClientMessageError, ErrorReply, Event, EventLimits, Filter, FilterLimits, KIND_AUTHENTICATION,
     MessageLimits, Pubkey, RequestKind, SubscriptionId,
 };
-use sabotenic_store::{Count, Query};
+use sabotenic_store::{Count, Query, Viewer, Visibility};
 use sabotenic_subs::count_values;
 
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
+use crate::read_rules::APP_DATA;
 use crate::refused_events::EventRefusal;
 use crate::session::Denial;
 
@@ -87,6 +88,9 @@ pub fn refuse_event(
     if let Some(refusal) = refuse_protected(nips, authenticated, event) {
         return Some(refusal);
     }
+    if nips.nip78 && authenticated.is_empty() && APP_DATA.contains(&event.kind) {
+        return Some(EventRefusal::AppDataNotAuthenticated);
+    }
     if let Some(refusal) = refuse_long_content(limits, event) {
         return Some(refusal);
     }
@@ -148,6 +152,11 @@ pub fn refuse_heavy_request(limits: &Limits, weight: Weight) -> Option<String> {
     })
 }
 
+pub fn asks_only_for_hidden_events(viewer: &Viewer, filters: &[Filter]) -> bool {
+    let is_hidden = |filter| viewer.visibility_of(filter) == Visibility::Hidden;
+    !filters.is_empty() && filters.iter().all(is_hidden)
+}
+
 pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
     for filter in filters {
         let asked = filter.limit.unwrap_or(limits.default_limit);
@@ -168,9 +177,10 @@ pub fn subscription_ended_by(error: &ClientMessageError) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use sabotenic_proto::signing::SigningKey;
-    use sabotenic_proto::{ClientMessage, Request};
+    use sabotenic_proto::{ClientMessage, Request, hex};
 
     use super::*;
+    use crate::read_rules::read_rules;
 
     const NOW: u64 = 1_700_000_000;
 
@@ -288,6 +298,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn アプリのデータは_nip_78_が有効なら_認証していない接続からは受け付けない() {
+        let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
+        let refusal = |nip78: bool, kind: u16, authenticated: &[Pubkey]| {
+            let nips = Nips {
+                nip42: true,
+                nip78,
+                ..Nips::default()
+            };
+            let event = SigningKey::from_seed(1).sign_event(NOW, kind, vec![], "");
+            super::refuse_event(&Limits::default(), &nips, authenticated, &event, NOW)
+        };
+        for kind in [78, 30078] {
+            assert_eq!(
+                refusal(true, kind, &[]),
+                Some(EventRefusal::AppDataNotAuthenticated)
+            );
+            assert_eq!(refusal(true, kind, &[author]), None);
+            assert_eq!(refusal(true, kind, &[other]), None);
+            assert_eq!(refusal(false, kind, &[]), None);
+        }
+        for kind in [1, 4, 1059, 31234] {
+            assert_eq!(refusal(true, kind, &[]), None);
+        }
+    }
+
+    #[test]
+    fn すべてのフィルターが読めないイベントだけを求めているかを判定する() {
+        let nips = Nips {
+            nip59: true,
+            nip78: true,
+            ..Nips::default()
+        };
+        let [own, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
+        let anonymous = Viewer::new(read_rules(&nips), &[]);
+        let viewer = Viewer::new(read_rules(&nips), &[own]);
+        let by_other = format!(r#"{{"kinds":[78],"authors":["{}"]}}"#, hex::encode(&other));
+        for (filters, for_anonymous, for_viewer) in [
+            (r#"{"kinds":[1059]}"#, true, false),
+            (r#"{"kinds":[1059]},{"kinds":[78,30078]}"#, true, false),
+            (r#"{"kinds":[1059]},{"kinds":[1]}"#, false, false),
+            (r#"{"kinds":[1,1059]}"#, false, false),
+            (r#"{}"#, false, false),
+            (&by_other, true, true),
+        ] {
+            let filters = request(&format!(r#"["REQ","s",{filters}]"#)).filters;
+            let asks = |viewer| asks_only_for_hidden_events(viewer, &filters);
+            assert_eq!(asks(&anonymous), for_anonymous, "{filters:?}");
+            assert_eq!(asks(&viewer), for_viewer, "{filters:?}");
+            assert!(!asks(&Viewer::default()));
+        }
+        assert!(!asks_only_for_hidden_events(&anonymous, &[]));
     }
 
     #[test]

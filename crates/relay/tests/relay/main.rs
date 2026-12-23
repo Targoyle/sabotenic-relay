@@ -12,6 +12,7 @@ mod policy;
 #[cfg(unix)]
 mod process;
 mod rates;
+mod restricted_reads;
 mod search;
 mod search_page;
 #[cfg(unix)]

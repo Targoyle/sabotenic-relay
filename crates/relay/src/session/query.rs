@@ -7,7 +7,7 @@ use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::flow::EventBody;
 use crate::policy::{self, Weight};
-use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
+use crate::query::{CountQuery, QueryJob, Reading, Slice, SliceEnd, StoredQuery, Work};
 use crate::rate::WaitMillis;
 use crate::search::SearchQuery;
 use crate::worker::{SubKey, Worker};
@@ -15,6 +15,8 @@ use crate::worker::{SubKey, Worker};
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
 const COUNT_TURNED_OFF: &str = "unsupported: this relay does not support COUNT";
 const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
+const ONLY_FOR_INVOLVED: &str =
+    "events of the requested kinds are only served to their authors or recipients";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
 
 #[derive(Debug)]
@@ -40,7 +42,7 @@ impl Session {
         self.note_request(worker, RequestKind::Req, &request);
         self.end_subscription(worker, request.id.as_str());
         let weight = Weight::of_req(&request.filters);
-        if !self.admits(worker, &request.id, weight) {
+        if !self.admits(worker, &request, weight) {
             return;
         }
         let Request { id, mut filters } = request;
@@ -60,14 +62,18 @@ impl Session {
         }
         let now = unix_now();
         let search = (worker.search().filter(|_| !searches.is_empty()))
-            .map(|index| SearchQuery::new(index, searches, now, &mut filters));
+            .map(|index| SearchQuery::new(index, searches, self.viewer.clone(), now, &mut filters));
+        let reading = Reading {
+            viewer: self.viewer.clone(),
+            filters,
+            weight,
+            now,
+        };
         let stored = StoredQuery::new(
             serial,
             event_prefix.clone(),
-            filters,
+            reading,
             search,
-            weight,
-            now,
             worker.subscription_memory(),
         );
         let subscription = Subscription {
@@ -105,21 +111,22 @@ impl Session {
             return;
         }
         let weight = Weight::of_count(&request.filters);
-        if !self.admits(worker, &request.id, weight) {
+        if !self.admits(worker, &request, weight) {
             return;
         }
         let Request { id, filters } = request;
+        let reading = Reading {
+            viewer: self.viewer.clone(),
+            filters,
+            weight,
+            now: unix_now(),
+        };
+        let count = CountQuery::new(id, reading, worker.subscription_memory());
         self.pending_counts += 1;
         self.waiting_jobs.push_back(QueryJob {
             worker: worker.index(),
             conn: self.client.conn,
-            work: Work::Count(CountQuery::new(
-                id,
-                filters,
-                weight,
-                unix_now(),
-                worker.subscription_memory(),
-            )),
+            work: Work::Count(count),
         });
     }
 
@@ -168,7 +175,8 @@ impl Session {
         false
     }
 
-    fn admits(&mut self, worker: &Worker, id: &SubscriptionId, weight: Weight) -> bool {
+    fn admits(&mut self, worker: &Worker, request: &Request, weight: Weight) -> bool {
+        let id = &request.id;
         if !self.is_within_rate_or_closed(id) {
             return false;
         }
@@ -176,6 +184,7 @@ impl Session {
             .refuse_unauthenticated_reading(worker)
             .or_else(|| policy::refuse_subscription_id(&self.limits, id))
             .or_else(|| policy::refuse_heavy_request(&self.limits, weight))
+            .or_else(|| self.refuse_reading_only_hidden_events(worker, &request.filters))
             .or_else(|| self.refuse_for_open_work(weight))
             .or_else(|| {
                 (!worker.has_room_for_subscriptions())
@@ -186,6 +195,15 @@ impl Session {
             self.reply_closed(id, reason);
         }
         refusal.is_none()
+    }
+
+    fn refuse_reading_only_hidden_events(
+        &mut self,
+        worker: &Worker,
+        filters: &[Filter],
+    ) -> Option<String> {
+        policy::asks_only_for_hidden_events(&self.viewer, filters)
+            .then(|| self.deny(worker, ONLY_FOR_INVOLVED))
     }
 
     fn refuse_for_open_work(&self, weight: Weight) -> Option<String> {

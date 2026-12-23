@@ -6,7 +6,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use sabotenic_proto::{Filter, MessageLimits};
-use sabotenic_store::Store;
+use sabotenic_store::{ReadRules, Store, Viewer};
 use sabotenic_subs::SubIndex;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::task::{spawn_local, yield_now};
@@ -43,6 +43,7 @@ pub struct Shared {
     pub config: Config,
     pub limits: Arc<Limits>,
     pub message_limits: MessageLimits,
+    pub read_rules: ReadRules,
     pub rules: HandshakeRules,
     pub store: Store,
     pub search: Option<Arc<SearchIndex>>,
@@ -221,6 +222,10 @@ impl Worker {
         &self.shared.config.auth
     }
 
+    pub fn read_rules(&self) -> &ReadRules {
+        &self.shared.read_rules
+    }
+
     pub fn message_limits(&self) -> &MessageLimits {
         &self.shared.message_limits
     }
@@ -302,6 +307,7 @@ impl Worker {
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
             source_load,
+            Viewer::new(self.read_rules().clone(), &[]),
         );
         session.challenge_if_unsent(self);
         let conn = Rc::new(Conn {
@@ -381,9 +387,12 @@ impl Worker {
     fn deliver_one(&self, live: &LiveEvent, matched: &mut Vec<SubKey>) {
         matched.clear();
         self.subs.borrow_mut().find_matches(&live.event, matched);
+        let is_restricted = self.read_rules().readers_of(live.event.kind).is_some();
+        let can_read =
+            |conn: &Conn| !is_restricted || conn.session.borrow().viewer().can_read(&live.event);
         let conns = self.conns.borrow();
         for key in matched.iter() {
-            if let Some(conn) = conns.get(&key.conn) {
+            if let Some(conn) = conns.get(&key.conn).filter(|conn| can_read(conn)) {
                 self.push_to(conn, |session| session.deliver(self, key.slot, &live.body));
             }
         }
@@ -609,6 +618,7 @@ mod tests {
     use crate::flow::EventBody;
     use crate::policy;
     use crate::query::{Slice, SliceEnd};
+    use crate::read_rules::read_rules;
     use crate::stream::Stream;
     use crate::test_support::{TemporaryDir, country, country_database, temporary_dir};
 
@@ -643,6 +653,7 @@ mod tests {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
+            read_rules: read_rules(&config.nips),
             rules: HandshakeRules::new(&config, CountryRules::load(&config.access).unwrap(), None)
                 .unwrap(),
             store,

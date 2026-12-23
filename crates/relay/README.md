@@ -1,7 +1,7 @@
 # sabotenic-relay
 
 リレー本体。
-接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、42、45、50、70 に対応する。
+接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、04、09、11、13、17、37、40、42、45、50、59、70、78 に対応する。
 01 と 11 以外は設定で有効・無効を切り替えられる（「NIP ごとの有効・無効」の節）。
 
 設計全体は `docs/architecture.md` にある。
@@ -74,6 +74,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
 | `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`auth` は `AUTH` と認証済みの公開鍵、`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
+| `read_rules` | 有効な NIP から、読める人を制限する kind の表を作る |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` がイベントを拒否する理由、応答文言、間引きログ |
 | `proof_of_work` | イベントの Proof of Work 検証（NIP-13） |
@@ -99,13 +100,18 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 
 | キー | 既定 | 無効にしたときの動作 |
 | --- | --- | --- |
+| `nip04` | false | 暗号化ダイレクトメッセージ（kind 4）を誰にでも返す |
 | `nip09` | true | 削除依頼（kind 5）を通常のイベントとして保存し、削除を適用しない |
 | `nip13` | false | Proof of Work を確認しない |
+| `nip37` | false | 下書き（kind 31234）とその履歴（kind 1234）を誰にでも返す |
 | `nip40` | true | `expiration` タグを無視して保存し、期限で消さない。クエリでも隠さない |
 | `nip42` | false | challenge を送らず、`AUTH` を `OK` の false（`error:`）で拒否する |
 | `nip45` | true | `COUNT` を `CLOSED`（`unsupported:`）で拒否する |
 | `nip50` | false | `search` を含むリクエストを `CLOSED`（`unsupported:`）で拒否する。インデックスの更新もしない |
+| `nip59` | false | gift wrap（kind 1059 と 21059）を誰にでも返す。有効なら `supported_nips` に 17 と 59 の両方を載せる |
 | `nip70` | true | `["-"]` の付いたイベントを、`nip42` が有効でも、認証済みの本人からも含めて拒否する |
+
+| `nip78` | false | アプリのデータ（kind 78 と 30078）を誰にでも返し、認証していない接続からも受け付ける |
 
 設定を切り替えたときの保存済みデータの扱いは次のとおり。
 
@@ -117,12 +123,15 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
   無効な間に保存したイベントは、有効に戻しても期限切れにならない。
   期限はレコードとインデックスに保存時に書き込むため、切り替えのたびに保存済みのイベントを書き換えずに済む。
 - `nip50`：無効な間はインデックスを更新しない。有効に戻すと、続きから追いつく。
+- `nip04`、`nip37`、`nip59`、`nip78`：保存済みのイベントにも、切り替えた時点の設定を適用する。
+  無効な間に誰かが読み取ったイベントは、有効にしても取り戻せない。
 
 その他の規則：
 
 - `nips.nip13` と `limits.min_pow_difficulty` は組で設定する。
   `nip13` が true で難易度が 0 の場合と、false で難易度が 1 以上の場合は設定エラーになる。片方だけを設定して効いていない状態を防ぐためである。
 - `nip42` を有効にするには `server.public_url` が必要である。`[auth]` の `required_to_read` と `required_to_write` は、`nip42` が有効な場合だけ true にできる。
+- `nip04`、`nip37`、`nip59`、`nip78` を有効にするには `nip42` が必要である。読む人が誰かを確認できないと、誰にも返せないためである。
 - `nip70` が有効でも、`nip42` が無効なら `["-"]` の付いたイベントを受け付けない。本人かどうかを確認できないためである。
   その場合も `supported_nips` には 70 を載せる。拒否するだけでも NIP-70 に適合するためである。
 - `nip70` が無効でも拒否を続けるのは、NIP-70 が `["-"]` の付いたイベントの拒否をリレーの既定動作と定めている（MUST）ためである。
@@ -133,6 +142,8 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 `supported_nips`、起動ログ、`--check-config` の出力、キーと番号の対応の検査、設定サンプルの網羅の検査には、この 1 行だけで反映される。
 機能の側では、接続の処理は `Worker::nips()`、起動時の組み立ては `Config::nips` からフラグを読む。
 空にできない設定（`Option` の項目）がある NIP は、`nip42: 42 = false, needs server.public_url;` のように書く。有効なのに項目が空なら設定エラーになる。
+ほかの NIP を前提とする場合は `nip78: 78 = false, requires nip42;` のように書く。前提のキーが false なら設定エラーになる。
+1 つのキーで複数の番号に対応する場合は `nip59: 17, 59 = false, requires nip42;` のように番号を並べる。キーの番号は必ず含める。
 
 ### リレーの公開 URL
 
@@ -157,6 +168,8 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 | 非許可 kind（`limits.allowed_kinds`）、`EVENT` で届いた認証イベント（kind 22242） | `OK` の false、`blocked:` |
 | 保護イベント（NIP-70）で、`nips.nip42` か `nips.nip70` が無効 | `OK` の false、`blocked:` |
 | 保護イベントで、両方有効 | 認証していなければ `OK` の false、`auth-required:`。別の公開鍵だけを認証していれば `restricted:` |
+| `nips.nip78` が有効なときの、認証していない接続からのアプリのデータ（kind 78 と 30078） | `OK` の false、`auth-required:` |
+| すべてのフィルターが読めないイベントだけを求める `REQ` と `COUNT`（「閲覧の制限」の節） | `CLOSED`。認証していなければ `auth-required:`、認証済みなら `restricted:` |
 | 認証が必要（`auth.required_to_write`、`auth.required_to_read`） | `OK` の false または `CLOSED`、`auth-required:` |
 | 長すぎる本文（`limits.max_content_length`） | `OK` の false、`invalid:` と上限文字数 |
 | base64 の data URL（`limits.refuse_data_urls`） | `OK` の false、`blocked:` |
@@ -247,6 +260,38 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
 | `Session::challenge_if_unsent` | challenge が未送信なら送る。送信済みの場合と `nips.nip42` が無効な場合は何もしない |
 | `Denial::of` | 認証済みの公開鍵の一覧だけから、2 つの接頭辞のどちらを使うかを決める |
 
+### 閲覧の制限（NIP-04、17、37、59、78）
+
+次の kind のイベントを、読んでよい人だけに返す。それぞれ対応するフラグが有効な場合だけ制限する。
+設計は `docs/architecture.md` の「閲覧の制限」、仕様本文の解釈は `docs/interop.md` の「非公開のイベントの閲覧（NIP-04、17、37、59、78）」にある。
+
+| フラグ | kind | 読める人 |
+| --- | --- | --- |
+| `nips.nip04` | 4 | 署名者と `p` タグの宛先 |
+| `nips.nip37` | 1234、31234 | 署名者 |
+| `nips.nip59` | 1059、21059 | 署名者と `p` タグの宛先 |
+| `nips.nip78` | 78、30078 | 署名者 |
+
+読む人は、その接続で認証済みの公開鍵で判定する。複数の公開鍵を認証した接続には、いずれかの鍵で読めるイベントを返す。
+
+- 読めないイベントは、保存済みイベントのクエリ、検索、`COUNT`、新着の配信のどれでも、存在しないものとして扱う。
+  `limit` にも件数にも数えない。
+- すべてのフィルターが読めないイベントだけを求めている場合は、`CLOSED` で拒否する。フィルターだけから次のように判定する。
+  - 認証していない接続：`kinds` に、制限のある kind だけを指定したもの。
+  - 認証済みの接続：上に加えて、署名者だけが読める kind について、`authors` に自分の公開鍵を 1 つも含まないもの。
+- それ以外では拒否せず、読めないイベントを黙って除く。`kinds` の無いフィルターや、制限の無い kind が混ざるフィルターが当たる。
+  認証済みの接続が `{"kinds":[1059],"#p":["<ほかの人>"]}` を求めた場合も、自分が署名したイベントに一致し得るため、拒否せずに除く。
+- 保存済みイベントには `REQ` を受け取った時点、新着の配信には届いた時点の認証済み公開鍵を使う。
+  認証する前に送った `REQ` の保存済みイベントは、認証した後に送り直す必要がある（NIP-42 の手順と同じ）。
+- 制限のある kind に当たり得る `COUNT` は、レコードを 1 件ずつ読んで数えるため、当たらない場合より遅い。
+  `kinds` を指定しない `COUNT` も当たり得る。
+- 検索（`search.kinds`）の対象に制限のある kind を含めても、読めないイベントは返さない。
+  ただし、`search.max_candidates` には読めない候補も数える。
+- 存在や件数を応答で示すことはないが、処理時間と、処理コストの上限（`storage.max_query_effort`）に達したかどうかは、読めないイベントの量に影響される。
+
+制限のある kind を追加するときは、`src/read_rules.rs` の表に、フラグ、kind、読める人（`Readers`）を 1 行追加する。
+保存済みイベントを読む処理を追加するときは、`Query::new` と `Count::new` ではなく、`Session::viewer` を渡す `for_viewer` を使う。
+
 ### 本文の長さ制限と data URL の拒否
 
 `limits.max_content_length` を 1 以上にすると、`content` がこれを超えるイベントを拒否する。
@@ -287,9 +332,10 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
 - `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`kind_not_allowed`、`protected`、
-  `protected_auth_required`、`protected_not_the_author`、`content_too_long`、`data_url`、`expired` のいずれかである。
+  `protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired` のいずれかである。
   `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
+  `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
 ### Proof of Work の下限（NIP-13）
@@ -559,7 +605,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`kind_not_allowed`、`protected`、`protected_auth_required`、`protected_not_the_author`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`kind_not_allowed`、`protected`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
@@ -1014,6 +1060,7 @@ req_burst = 0
 ```
 
 検索の適合性テストも実行するには `[nips]` に `nip50 = true` を追加する。未設定なら該当テストはスキップされる。
+認証と閲覧の制限の適合性テスト（`test_nip42.py`）では、`[nips]` に `nip42 = true` と `nip59 = true`、`[server]` に `public_url = "wss://relay.example/"` を追加し、pytest に `--service-url wss://relay.example/` を渡す。
 
 検索レイテンシとインデックス構築速度は次のコマンドでベンチマークする。文書数は環境変数 `SEARCH_DOCS` で変更できる（既定は 100000）。
 

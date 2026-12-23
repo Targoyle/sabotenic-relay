@@ -3,7 +3,7 @@ use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, SubscriptionId};
-use sabotenic_store::{Count, Progress, Query, Record, Store, StoreError};
+use sabotenic_store::{Count, Progress, Query, Record, Store, StoreError, Viewer};
 use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
 
@@ -31,6 +31,22 @@ pub enum Work {
 }
 
 #[derive(Debug)]
+pub struct Reading {
+    pub viewer: Viewer,
+    pub filters: Vec<Filter>,
+    pub weight: Weight,
+    pub now: u64,
+}
+
+impl Reading {
+    fn memory_estimate(&self) -> usize {
+        let values: usize = self.filters.iter().map(value_bytes).sum();
+        let sources = self.weight.sources * SOURCE_BYTES;
+        QUERY_BYTES + self.filters.len() * FILTER_BYTES + values + sources
+    }
+}
+
+#[derive(Debug)]
 pub struct StoredQuery {
     pub subscription_serial: u64,
     event_prefix: Box<[u8]>,
@@ -43,20 +59,16 @@ impl StoredQuery {
     pub fn new(
         subscription_serial: u64,
         event_prefix: Box<[u8]>,
-        filters: Vec<Filter>,
+        reading: Reading,
         search: Option<SearchQuery>,
-        weight: Weight,
-        now: u64,
         memory: &MemoryTotal,
     ) -> Self {
+        let of_search = search.as_ref().map_or(0, search_memory_estimate);
         Self {
             subscription_serial,
             event_prefix,
-            _memory: memory.share_of(
-                memory_estimate(&filters, weight)
-                    + search.as_ref().map_or(0, search_memory_estimate),
-            ),
-            query: Query::new(filters, now),
+            _memory: memory.share_of(reading.memory_estimate() + of_search),
+            query: Query::for_viewer(reading.filters, reading.now, reading.viewer),
             search,
         }
     }
@@ -107,29 +119,18 @@ pub struct CountQuery {
 }
 
 impl CountQuery {
-    pub fn new(
-        id: SubscriptionId,
-        filters: Vec<Filter>,
-        weight: Weight,
-        now: u64,
-        memory: &MemoryTotal,
-    ) -> Self {
+    pub fn new(id: SubscriptionId, reading: Reading, memory: &MemoryTotal) -> Self {
         Self {
             id,
-            weight,
-            _memory: memory.share_of(memory_estimate(&filters, weight)),
-            count: Count::new(filters, now),
+            weight: reading.weight,
+            _memory: memory.share_of(reading.memory_estimate()),
+            count: Count::for_viewer(reading.filters, reading.now, reading.viewer),
         }
     }
 
     pub fn total(&self) -> u64 {
         self.count.total()
     }
-}
-
-fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
-    let values: usize = filters.iter().map(value_bytes).sum();
-    QUERY_BYTES + filters.len() * FILTER_BYTES + values + weight.sources * SOURCE_BYTES
 }
 
 fn search_memory_estimate(search: &SearchQuery) -> usize {
@@ -275,13 +276,20 @@ mod tests {
         (store, dir)
     }
 
+    fn reading(filters: Vec<Filter>) -> Reading {
+        Reading {
+            viewer: Viewer::default(),
+            weight: Weight::of_req(&filters),
+            filters,
+            now: 2000,
+        }
+    }
+
     fn stored_job() -> QueryJob {
         let mut prefix = Vec::new();
         RelayMessage::write_event_prefix("s", &mut prefix);
-        let filters = vec![Filter::default()];
-        let weight = Weight::of_req(&filters);
-        let memory = MemoryTotal::default();
-        let stored = StoredQuery::new(1, prefix.into(), filters, None, weight, 2000, &memory);
+        let reading = reading(vec![Filter::default()]);
+        let stored = StoredQuery::new(1, prefix.into(), reading, None, &MemoryTotal::default());
         QueryJob {
             worker: 0,
             conn: 0,
@@ -291,18 +299,11 @@ mod tests {
 
     fn count_job() -> QueryJob {
         let id = SubscriptionId::new("c").unwrap();
-        let filters = vec![Filter::default()];
-        let weight = Weight::of_count(&filters);
+        let reading = reading(vec![Filter::default()]);
         QueryJob {
             worker: 0,
             conn: 0,
-            work: Work::Count(CountQuery::new(
-                id,
-                filters,
-                weight,
-                2000,
-                &MemoryTotal::default(),
-            )),
+            work: Work::Count(CountQuery::new(id, reading, &MemoryTotal::default())),
         }
     }
 
@@ -420,8 +421,7 @@ mod tests {
     fn 使うメモリの見積もりは_フィルターと範囲の数と値の長さで増え_捨てれば戻る() {
         let memory = MemoryTotal::default();
         let used_by = |filters: Vec<Filter>| {
-            let weight = Weight::of_req(&filters);
-            let stored = StoredQuery::new(1, Box::default(), filters, None, weight, 2000, &memory);
+            let stored = StoredQuery::new(1, Box::default(), reading(filters), None, &memory);
             let used = memory.used();
             drop(stored);
             assert_eq!(memory.used(), 0);

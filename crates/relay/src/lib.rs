@@ -26,6 +26,7 @@ mod policy;
 mod proof_of_work;
 mod query;
 mod rate;
+mod read_rules;
 mod refused_events;
 mod relay;
 mod repeated;

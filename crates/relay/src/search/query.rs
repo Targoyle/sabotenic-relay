@@ -2,9 +2,9 @@ use std::collections::{HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sabotenic_proto::Filter;
+use sabotenic_proto::{EventView, Filter};
 use sabotenic_search::{Error as IndexError, Limits, NormalizedText, Query, Search};
-use sabotenic_store::{Query as StoreQuery, Record, Snapshot, Store, StoreError};
+use sabotenic_store::{Query as StoreQuery, Record, Snapshot, Store, StoreError, Viewer};
 
 use super::content_of;
 use super::index::{SearchIndex, View};
@@ -30,6 +30,7 @@ pub struct SearchQuery {
     index: Arc<SearchIndex>,
     scans: VecDeque<Scan>,
     returned: HashSet<u64>,
+    viewer: Viewer,
     now: u64,
     effort: u64,
     memory_estimate: usize,
@@ -50,6 +51,7 @@ impl SearchQuery {
     pub fn new(
         index: &Arc<SearchIndex>,
         searches: Vec<Filter>,
+        viewer: Viewer,
         now: u64,
         without_terms: &mut Vec<Filter>,
     ) -> Self {
@@ -57,6 +59,7 @@ impl SearchQuery {
             index: Arc::clone(index),
             scans: VecDeque::new(),
             returned: HashSet::new(),
+            viewer,
             now,
             effort: 0,
             memory_estimate: 0,
@@ -124,7 +127,8 @@ impl SearchQuery {
             && let Some(scan) = self.scans.front_mut()
         {
             let mut cost = 0;
-            let found = scan.take_step(&view, &snapshot, self.now, &mut text, &mut cost);
+            let (viewer, now) = (&self.viewer, self.now);
+            let found = scan.take_step(&view, &snapshot, viewer, now, &mut text, &mut cost);
             left = left.saturating_sub(cost);
             self.effort = self.effort.saturating_add(cost as u64);
             if scan.is_finished() {
@@ -159,6 +163,7 @@ impl Scan {
         &mut self,
         view: &View,
         snapshot: &'s Snapshot<'_>,
+        viewer: &Viewer,
         now: u64,
         text: &mut NormalizedText,
         cost: &mut usize,
@@ -174,10 +179,10 @@ impl Scan {
             return Ok(None);
         };
         let units_to_read = record.json().len() / EVENT_BYTES_PER_UNIT;
-        if !self.filter.tags.is_empty() {
+        if !self.filter.tags.is_empty() || viewer.restricts(record.kind()) {
             *cost += units_to_read;
         }
-        if record.is_expired(now) || !record.matches(&self.filter)? {
+        if record.is_expired(now) || !record.matches(&self.filter)? || !viewer.can_read(&record) {
             return Ok(None);
         }
         *cost += units_to_read;

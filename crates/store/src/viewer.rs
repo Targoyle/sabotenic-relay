@@ -90,6 +90,10 @@ impl Viewer {
         self.sorted_pubkeys.is_empty()
     }
 
+    pub fn restricts(&self, kind: u16) -> bool {
+        self.rules.readers_of(kind).is_some()
+    }
+
     pub fn can_read(&self, event: &impl EventView) -> bool {
         let Some(readers) = self.rules.readers_of(event.kind()) else {
             return true;
