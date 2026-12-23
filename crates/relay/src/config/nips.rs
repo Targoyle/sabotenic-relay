@@ -161,8 +161,99 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
-    use crate::config::tests::{assert_invalid, assert_valid, keys_accepted_in};
+    use crate::config::tests::{EXAMPLE, assert_invalid, assert_valid, keys_accepted_in};
+
+    const PROJECT_README: &str = include_str!("../../../../README.md");
+    const RELAY_README: &str = include_str!("../../README.md");
+    const ARCHITECTURE: &str = include_str!("../../../../docs/architecture.md");
+
+    fn table_in<'a>(document: &'a str, heading: &str) -> Vec<Vec<&'a str>> {
+        let (_, section) = document.split_once(&format!("\n{heading}\n")).unwrap();
+        let rows = section.lines().skip_while(|line| !line.starts_with('|'));
+        rows.take_while(|line| line.starts_with('|'))
+            .skip(2)
+            .map(|line| line.trim_matches('|').split('|').map(str::trim).collect())
+            .collect()
+    }
+
+    fn numbers_in(cell: &str) -> BTreeSet<u16> {
+        cell.split('、').map(|nip| nip.parse().unwrap()).collect()
+    }
+
+    fn supported_with(keys: &str) -> BTreeSet<u16> {
+        let nips: Nips = toml::from_str(keys).unwrap();
+        nips.supported().into_iter().collect()
+    }
+
+    #[test]
+    fn 文書の対応する_nip_の表は_番号と既定値が実装と一致する() {
+        let enable = |key: &String| format!("{key} = true\n");
+        let all: String = keys_accepted_in("[nips]").iter().map(enable).collect();
+        let (all, by_default) = (supported_with(&all), supported_with(""));
+        for document in [PROJECT_README, ARCHITECTURE] {
+            let mut listed = Vec::new();
+            for row in table_in(document, "## 対応する NIP") {
+                let numbers = numbers_in(row[0]);
+                let expected = match numbers {
+                    _ if numbers.iter().all(|nip| ALWAYS_SUPPORTED.contains(nip)) => "常に有効",
+                    _ if numbers.is_subset(&by_default) => "有効",
+                    _ if numbers.is_disjoint(&by_default) => "無効",
+                    _ => "番号ごとに異なる",
+                };
+                assert_eq!(row[2], expected, "{row:?}");
+                listed.extend(numbers);
+            }
+            listed.sort_unstable();
+            assert_eq!(listed, Vec::from_iter(all.iter().copied()));
+        }
+        let shown = format!("nips={:?}", Nips::default().supported());
+        assert!(RELAY_README.contains(&shown), "{shown}");
+    }
+
+    #[test]
+    fn 直下の_readme_の表は_切り替えるキーと必要な設定の有無が実装と一致する() {
+        let mut keys = BTreeSet::new();
+        for row in table_in(PROJECT_README, "## 対応する NIP") {
+            let Some(key) = row[3].strip_prefix("`nips.") else {
+                assert_eq!((row[2], row[3]), ("常に有効", ""), "{row:?}");
+                continue;
+            };
+            let key = key.strip_suffix('`').unwrap();
+            let of = |value| supported_with(&format!("{key} = {value}"));
+            let switched = &of(true) - &of(false);
+            assert_eq!(switched, numbers_in(row[0]), "{row:?}");
+            let enabled = Config::from_toml(&format!("[nips]\n{key} = true\n"));
+            assert_eq!(enabled.is_ok(), row[4].is_empty(), "{row:?}");
+            keys.insert(key.to_owned());
+        }
+        assert_eq!(keys, keys_accepted_in("[nips]"));
+    }
+
+    #[test]
+    fn 無効にしたときの動作の表は_全部のキーと既定値を示す() {
+        let example: toml::Table = EXAMPLE.parse().unwrap();
+        let expected: BTreeSet<_> = (example["nips"].as_table().unwrap().iter())
+            .map(|(key, value)| (format!("`{key}`"), value.to_string()))
+            .collect();
+        let rows = table_in(RELAY_README, "## NIP ごとの有効・無効");
+        let listed: BTreeSet<_> = (rows.iter())
+            .map(|row| (row[0].to_owned(), row[1].to_owned()))
+            .collect();
+        assert_eq!(rows.len(), listed.len());
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn 直下の_readme_の設定例は読める() {
+        let examples: Vec<_> = (PROJECT_README.split("```toml\n").skip(1))
+            .map(|rest| rest.split_once("```").unwrap().0)
+            .collect();
+        assert!(!examples.is_empty());
+        assert_valid(&examples);
+    }
 
     #[test]
     fn キーの番号と_対応する_nip_の番号は一致し_有効なときだけ載る() {

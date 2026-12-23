@@ -1,8 +1,8 @@
 # sabotenic-relay
 
 リレー本体。
-接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、04、09、11、13、17、37、40、42、45、50、59、67、70、77、78、86、98 に対応する。
-01 と 11 以外は設定で有効・無効を切り替えられる（「NIP ごとの有効・無効」の節）。
+接続を受け付け、`proto`・`ws`・`store`・`subs`・`search`・`negentropy` などのクレートを連携させて Nostr の NIP に対応する。
+対応する NIP は、01 と 11 を除いて設定で有効・無効を切り替えられる（「NIP ごとの有効・無効」の節）。
 
 設計全体は `docs/architecture.md` にある。
 ここでは使い方と、このクレート内部の仕様・規約をまとめる。
@@ -237,6 +237,7 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 | `writer` | ライター。一定間隔でバッチ書き込みし、応答と配信を送信。期限切れ削除も実行 |
 | `fair_queue` | 書き込み待ちのイベントを、接続元の間で書き込みコストが公平になる順に並べる queue |
 | `query` | 問い合わせスレッド。1 スライス分を実行 |
+| `job_queue` | ワーカーから問い合わせスレッドへの上限付きの queue。依頼 1 件につき、待機中のスレッドを 1 つだけ起こす |
 | `search` | 全文検索。インデックス更新スレッド、セグメントファイル、候補検証 |
 | `sync` | 同期 1 件の問い合わせスレッド側の処理。集合の構築と `NEG-MSG` への応答 |
 | `sync_memory` | 同期が使うメモリの計上（全体と接続元ごと） |
@@ -304,6 +305,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 
 NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip40: 40 = true;` の形で 1 行追加し、`config/relay.example.toml` の `[nips]` に説明と既定値を書く。
 `supported_nips`、起動ログ、`--check-config` の出力、キーと番号の対応の検査、設定サンプルの網羅の検査には、この 1 行だけで反映される。
+文書では、この節の表、リポジトリ直下の `README.md` と `docs/architecture.md` の「対応する NIP」の表に行を追加する。番号、既定値、必要な設定の有無が実装と一致しなければ、`config/nips.rs` のテストが失敗する。
 機能の側では、接続の処理は `Worker::nips()`、起動時の組み立ては `Config::nips` からフラグを読む。
 空にできない設定（`Option` の項目）がある NIP は、`nip42: 42 = false, needs server.public_url;` のように書く。有効なのに項目が空なら設定エラーになる。
 ほかの NIP を前提とする場合は `nip78: 78 = false, requires nip42;` のように書く。前提のキーが false なら設定エラーになる。
@@ -755,7 +757,8 @@ NIP-11 文書の `name`、`description`、`banner`、`icon`、`pubkey`、`contac
 - `software`、`icon`、`banner`、`terms_of_service` が `http://` か `https://` の URL でない場合と、`contact` が URI でない場合は、起動時と `--check-config` で警告を表示する。
   確認するのは形だけで、リンク先には接続しない。形が違っても起動し、値はそのまま返す。
 - 日本語などの ASCII 以外の文字は、パーセントエンコーディングで書く。そのまま書くと警告の対象になる。
-- `self`、`payments_url`、`fees` には対応していない。リレーは自身の鍵を持たず、支払いも扱わないためである。
+- `self` には、`server.secret_key_file` を設定した場合だけ、リレー自身の公開鍵を載せる（「リレーの鍵」の節）。
+- `payments_url` と `fees` には対応していない。支払いを扱わないためである。
 
 ### 管理 API（NIP-86、NIP-98）
 
@@ -1603,7 +1606,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 | `connections_opened_total` | | WebSocket を開始した接続の数 |
 | `connections_refused_total` | `reason` | WebSocket を開始せずに終えた接続の数。検索ページや NIP-11 への応答は含まない |
 | `connections_closed_total` | `reason` | 開始後に終了した接続の数 |
-| `http_responses_total` | `status` | 接続の最初のリクエストに返した HTTP 応答の数。`101` は WebSocket の開始 |
+| `http_responses_total` | `status` | 接続の最初のリクエストに返した HTTP 応答の数。`101` は WebSocket の開始。一覧に無い状態コードは `other` にまとめる |
 
 - `connections_refused_total` の `reason`：
   `relay_full`（`limits.max_connections`）、`source_full`（`limits.max_connections_per_ip`）、`source_unknown`（リバースプロキシのヘッダーから接続元が決まらない）、
@@ -1789,7 +1792,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 送信者が読めないイベントでは省略せず、署名を検証してから調べる（「閲覧の制限」）。
 問い合わせスレッドへオフロードすると、全受信イベントでスレッド間往復が発生する。
 インデックスページがメモリ上にない場合は読み込み中にそのワーカーの全接続がブロックされる。
-段階 3 でベンチマークし見直す予定である。
+データベースがメモリに収まる場合のルックアップは 1 回約 0.5 µs である（`docs/benchmarks.md` の「store：読み出しと件数」）。収まらない規模では計測していない。
 
 接続タスクが待機状態に入る前には必ずフラッシュとタイマー確認を実行する構造にしている（`Connection::poll_step`）。
 送信データの積載処理はフラッシュより前に置くか、積載後にループ先頭へ戻ること。
@@ -2323,7 +2326,7 @@ Linux 以外では何もしない。
 | 計測値（`[metrics]` の出力をどれか 1 つでも有効にしたとき） | 1 | データベースの統計 |
 | リレーのイベントの発行（`server.secret_key_file`） | 1 | 前回発行したイベント |
 
-- 起動時の読み取りは、スレッドを開始する前に 1 つずつ開いて閉じるため、合計に含めない。
+- 起動時の読み取りは、ワーカーとクエリスレッドを開始する前に 1 つずつ開いて閉じるため、合計に含めない。
 - 書き込みトランザクションは数えない。
 - 同じデータベースをほかのプロセス（`mdb_copy` など）が読む場合は、その分も必要になる。下限の検証には含まれない。
 - 上限に達している間の読み取りは失敗する。リレーは停止せず、`REQ` と `COUNT` には `CLOSED`、`NEG-OPEN` には `NEG-ERR`、`EVENT` には `OK` の false を、
