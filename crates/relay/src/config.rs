@@ -31,6 +31,7 @@ const MAX_HEADER_NAME_BYTES: usize = 64;
 const MAX_ALLOWED_KINDS: usize = 256;
 const MAX_KINDS_WITH_OWN_CONTENT_LENGTH: usize = 256;
 const MAX_KEEP_DAYS: u32 = 36_500;
+const MAX_ACCESS_LOG_FILE_MIB: u64 = 16 * 1024 * 1024;
 pub const COUNTRY_NOT_KNOWN: &str = "XX";
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -327,13 +328,26 @@ pub enum LogLevel {
     Trace,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AccessLog {
     pub enabled: bool,
     pub dir: PathBuf,
     pub keep_days: u32,
+    pub max_file_size_mib: u64,
     pub queries: bool,
+}
+
+impl Default for AccessLog {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: PathBuf::new(),
+            keep_days: 0,
+            max_file_size_mib: 1024,
+            queries: false,
+        }
+    }
 }
 
 impl Default for Server {
@@ -697,6 +711,11 @@ impl Config {
                 "access_log.keep_days must be at most {MAX_KEEP_DAYS}"
             )));
         }
+        if access_log.max_file_size_mib > MAX_ACCESS_LOG_FILE_MIB {
+            return Err(ConfigError::Invalid(format!(
+                "access_log.max_file_size_mib must be at most {MAX_ACCESS_LOG_FILE_MIB}"
+            )));
+        }
         Ok(())
     }
 
@@ -875,7 +894,7 @@ mod tests {
         assert_eq!(count("info"), 7);
         assert_eq!(count("web"), 2);
         assert_eq!(count("log"), 1);
-        assert_eq!(count("access_log"), 4);
+        assert_eq!(count("access_log"), 5);
     }
 
     #[test]
@@ -954,6 +973,7 @@ mod tests {
             "[access_log]\nenabled = true\n",
             "[access_log]\nenabled = true\ndir = \"\"\nkeep_days = 7\n",
             "[access_log]\nkeep_days = 36501\n",
+            "[access_log]\nmax_file_size_mib = 16777217\n",
         ];
         for text in bad {
             assert!(
@@ -982,6 +1002,8 @@ mod tests {
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n[search]\nenabled = true\n",
             "[access_log]\nenabled = true\ndir = \"log\"\n",
             "[access_log]\nkeep_days = 36500\nqueries = true\n",
+            "[access_log]\nmax_file_size_mib = 0\n",
+            "[access_log]\nmax_file_size_mib = 16777216\n",
         ];
         for text in good {
             Config::from_toml(text).unwrap_or_else(|e| panic!("読めるはず: {text:?}: {e}"));

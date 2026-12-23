@@ -6,10 +6,18 @@ use super::utc::Day;
 
 const NAME_START: &str = "access-";
 const NAME_END: &str = ".jsonl";
+const END_BYTES: u64 = 256;
 #[cfg(unix)]
 const FILE_MODE: u32 = 0o640;
 #[cfg(unix)]
 const FOLDER_MODE: u32 = 0o750;
+
+#[derive(Debug)]
+pub struct DayFile {
+    pub file: File,
+    pub len: u64,
+    pub end: Vec<u8>,
+}
 
 #[derive(Debug)]
 pub struct DayFiles {
@@ -26,14 +34,18 @@ impl DayFiles {
         })
     }
 
-    pub fn open(&self, day: Day) -> io::Result<File> {
+    pub fn open(&self, day: Day) -> io::Result<DayFile> {
         let mut options = OpenOptions::new();
         options.read(true).append(true).create(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, FILE_MODE);
         let mut file = options.open(self.folder.join(name_of(day)))?;
-        end_line_cut_short(&mut file)?;
-        Ok(file)
+        let (mut len, end) = read_end(&mut file)?;
+        if end.last().is_some_and(|last| *last != b'\n') {
+            file.write_all(b"\n")?;
+            len += 1;
+        }
+        Ok(DayFile { file, len, end })
     }
 
     pub fn remove_older(&self, today: Day) -> io::Result<()> {
@@ -73,17 +85,12 @@ fn create_folder(folder: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).create(folder)
 }
 
-fn end_line_cut_short(file: &mut File) -> io::Result<()> {
-    if file.seek(SeekFrom::End(0))? == 0 {
-        return Ok(());
-    }
-    file.seek(SeekFrom::End(-1))?;
-    let mut last = [0];
-    file.read_exact(&mut last)?;
-    if last != *b"\n" {
-        file.write_all(b"\n")?;
-    }
-    Ok(())
+fn read_end(file: &mut File) -> io::Result<(u64, Vec<u8>)> {
+    let len = file.seek(SeekFrom::End(0))?;
+    file.seek(SeekFrom::Start(len.saturating_sub(END_BYTES)))?;
+    let mut end = Vec::new();
+    file.take(END_BYTES).read_to_end(&mut end)?;
+    Ok((len, end))
 }
 
 fn name_of(day: Day) -> String {
@@ -166,16 +173,36 @@ mod tests {
         let today = day("2026-12-23");
         let path = dir.path().join("a/b/access-2026-12-23.jsonl");
         let append = |text: &str| {
-            files
-                .open(today)
-                .unwrap()
-                .write_all(text.as_bytes())
-                .unwrap();
+            let mut opened = files.open(today).unwrap();
+            assert_eq!(opened.len, std::fs::metadata(&path).unwrap().len());
+            opened.file.write_all(text.as_bytes()).unwrap();
             std::fs::read_to_string(&path).unwrap()
         };
         assert_eq!(append("{}\n"), "{}\n");
         assert_eq!(append("{\"t\":"), "{}\n{\"t\":");
         assert_eq!(append("{}\n"), "{}\n{\"t\":\n{}\n");
+    }
+
+    #[test]
+    fn 開くときに_長さと終わりの部分を伝える() {
+        let dir = temporary_dir();
+        let files = DayFiles::in_folder(dir.path(), 0).unwrap();
+        let today = day("2026-12-23");
+        let path = dir.path().join("access-2026-12-23.jsonl");
+        for (text, len, end) in [
+            (String::new(), 0, String::new()),
+            ("a\nb\n".to_owned(), 4, "a\nb\n".to_owned()),
+            ("a\nb".to_owned(), 4, "a\nb".to_owned()),
+            (
+                format!("{}\nb\n", "a".repeat(1000)),
+                1003,
+                format!("{}\nb\n", "a".repeat(253)),
+            ),
+        ] {
+            std::fs::write(&path, &text).unwrap();
+            let opened = files.open(today).unwrap();
+            assert_eq!((opened.len, opened.end), (len, end.into_bytes()));
+        }
     }
 
     #[cfg(unix)]
