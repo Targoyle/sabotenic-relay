@@ -280,7 +280,8 @@ fn upgrades_that_announce_a_body_are_rejected() {
 fn body_length_is_one_plain_number() {
     use BodyLengthError::{Invalid, Missing, TransferEncoding};
     const LENGTH: &str = "Content-Length";
-    let cases: [(&[(&str, &str)], Result<u64, BodyLengthError>); 16] = [
+    type Headers = &'static [(&'static str, &'static str)];
+    let cases: [(Headers, Result<u64, BodyLengthError>); 16] = [
         (&[(LENGTH, "0")], Ok(0)),
         (&[("content-length", "65536")], Ok(65536)),
         (&[(LENGTH, "18446744073709551615")], Ok(u64::MAX)),
