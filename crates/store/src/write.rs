@@ -392,11 +392,14 @@ impl<'s> Writer<'s> {
         if self.has_vanished(ev)? {
             return Ok(WriteOutcome::Vanished);
         }
-        if let Some(slot) = self.find(Index::Id, &short(&ev.id))? {
-            return Ok(match self.is_wrap_being_erased(ev, slot)? {
-                true => WriteOutcome::Vanished,
-                false => WriteOutcome::Duplicate,
-            });
+        let stored = self.find(Index::Id, &short(&ev.id))?;
+        if let Some(slot) = stored {
+            if self.is_wrap_being_erased(ev, slot)? {
+                return Ok(WriteOutcome::Vanished);
+            }
+            if !self.is_erased_by_ban(&ev.pubkey, slot)? {
+                return Ok(WriteOutcome::Duplicate);
+            }
         }
 
         let address = address_key(ev.kind, &ev.pubkey, ev.d_tag());
@@ -418,7 +421,9 @@ impl<'s> Writer<'s> {
             let old = read_record(&self.dbs, &self.txn, slot)?;
             let is_same_address = old.pubkey() == &ev.pubkey && old.kind() == ev.kind;
             let old_wins = (ev.created_at, old.id()) < (old.created_at(), &ev.id);
-            let old_is_gone = old.is_expired(now) || is_same_address && self.has_vanished(&old)?;
+            let old_is_gone = old.is_expired(now)
+                || is_same_address
+                    && (self.is_erased_by_ban(old.pubkey(), slot)? || self.has_vanished(&old)?);
             if !is_same_address || !old_is_gone && old_wins {
                 return Ok(WriteOutcome::Superseded);
             }
@@ -430,7 +435,7 @@ impl<'s> Writer<'s> {
         if !self.has_room(requests_deletion, cost)? {
             return Ok(WriteOutcome::Full);
         }
-        if let Some(slot) = old {
+        for slot in [stored, old].into_iter().flatten() {
             self.discard(slot)?;
         }
         self.insert(ev, address.as_ref(), expiration, json)?;

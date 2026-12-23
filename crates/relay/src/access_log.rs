@@ -29,6 +29,8 @@ use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
 use crate::management::{ChangeRecord, ChangeResult};
+use crate::membership::MembershipAnswer;
+use crate::metrics::{self, RefusalReason};
 use crate::rate::RateLimit;
 
 const QUEUE_LINES: usize = 8192;
@@ -65,14 +67,16 @@ pub enum EventResult {
     Replaced,
     Duplicate,
     Broadcast,
-    Refused(&'static str),
+    Joined,
+    Left,
+    Refused(RefusalReason),
     Failed,
 }
 
 impl EventResult {
-    pub const RATE_LIMITED: Self = Self::Refused("rate_limited");
-    pub const TOO_LITTLE_WORK: Self = Self::Refused("proof_of_work");
-    const MALFORMED: Self = Self::Refused("malformed");
+    pub const RATE_LIMITED: Self = Self::Refused(RefusalReason::RateLimited);
+    pub const TOO_LITTLE_WORK: Self = Self::Refused(RefusalReason::ProofOfWork);
+    pub const MALFORMED: Self = Self::Refused(RefusalReason::Malformed);
 
     fn name(self) -> &'static str {
         match self {
@@ -80,18 +84,23 @@ impl EventResult {
             Self::Replaced => "replaced",
             Self::Duplicate => "duplicate",
             Self::Broadcast => "broadcast",
+            Self::Joined => "joined",
+            Self::Left => "left",
             Self::Refused(_) => "refused",
             Self::Failed => "failed",
         }
     }
 
     fn is_always_recorded(self) -> bool {
-        matches!(self, Self::Stored | Self::Replaced)
+        matches!(
+            self,
+            Self::Stored | Self::Replaced | Self::Joined | Self::Left
+        )
     }
 
     fn reason(self) -> Option<&'static str> {
         match self {
-            Self::Refused(reason) => Some(reason),
+            Self::Refused(reason) => Some(reason.name()),
             _ => None,
         }
     }
@@ -105,30 +114,40 @@ impl From<WriteResult> for EventResult {
                 WriteOutcome::Replaced => Self::Replaced,
                 WriteOutcome::Duplicate => Self::Duplicate,
                 WriteOutcome::Ephemeral => Self::Broadcast,
-                WriteOutcome::Superseded => Self::Refused("superseded"),
-                WriteOutcome::Deleted => Self::Refused("deleted"),
-                WriteOutcome::Vanished => Self::Refused("vanished"),
-                WriteOutcome::VanishLimitReached => Self::Refused("vanish_limit"),
-                WriteOutcome::Expired => Self::Refused("expired"),
-                WriteOutcome::Full => Self::Refused("storage_full"),
+                WriteOutcome::Superseded => Self::Refused(RefusalReason::Superseded),
+                WriteOutcome::Deleted => Self::Refused(RefusalReason::Deleted),
+                WriteOutcome::Vanished => Self::Refused(RefusalReason::Vanished),
+                WriteOutcome::VanishLimitReached => Self::Refused(RefusalReason::VanishLimit),
+                WriteOutcome::Expired => Self::Refused(RefusalReason::Expired),
+                WriteOutcome::Full => Self::Refused(RefusalReason::StorageFull),
             },
-            WriteResult::Refused(refusal) => Self::Refused(refusal.name_in_log()),
+            WriteResult::Refused(refusal) => Self::Refused((&refusal).into()),
+            WriteResult::Membership(answer) => answer.into(),
             WriteResult::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<MembershipAnswer> for EventResult {
+    fn from(answer: MembershipAnswer) -> Self {
+        match answer {
+            MembershipAnswer::Joined => Self::Joined,
+            MembershipAnswer::Left => Self::Left,
+            MembershipAnswer::AlreadyMember | MembershipAnswer::NotAMember => Self::Duplicate,
+            MembershipAnswer::WrongClaim => Self::Refused(RefusalReason::WrongClaim),
+            MembershipAnswer::Banned => Self::Refused(RefusalReason::PubkeyBanned),
+            MembershipAnswer::Full => Self::Refused(RefusalReason::MemberListFull),
+            MembershipAnswer::TooManyWrongClaims(_) | MembershipAnswer::TooManyChanges(_) => {
+                Self::RATE_LIMITED
+            }
+            MembershipAnswer::NotSaved => Self::Failed,
         }
     }
 }
 
 impl From<VerifyError> for EventResult {
     fn from(error: VerifyError) -> Self {
-        Self::Refused(name_of_verify_error(error))
-    }
-}
-
-pub fn name_of_verify_error(error: VerifyError) -> &'static str {
-    match error {
-        VerifyError::IdMismatch => "id_mismatch",
-        VerifyError::InvalidPubkey => "invalid_pubkey",
-        VerifyError::InvalidSignature => "invalid_signature",
+        Self::Refused(error.into())
     }
 }
 
@@ -427,6 +446,7 @@ impl AccessLog {
                 ChangeResult::Done => "done",
                 ChangeResult::Refused => "refused",
                 ChangeResult::NotSaved => "failed",
+                ChangeResult::NotErased => "not_erased",
             },
         };
         self.record("change", source, &details);
@@ -504,9 +524,13 @@ impl AccessLog {
     }
 
     fn omits_line_of(&self, source: Source) -> bool {
-        !self
+        let is_allowed = self
             .limiter
-            .allows_line(source, Instant::now(), self.clock.unix_millis())
+            .allows_line(source, Instant::now(), self.clock.unix_millis());
+        if !is_allowed {
+            metrics::count_omitted_access_log_line();
+        }
+        !is_allowed
     }
 
     fn record_of_connection(&self, e: &'static str, client: Client, details: impl Serialize) {
@@ -630,7 +654,7 @@ mod tests {
             events: 3,
             queries: 2,
         };
-        let refused = EventResult::Refused("content_too_long");
+        let refused = EventResult::Refused(RefusalReason::ContentTooLong);
         let change = ChangeRecord {
             admin: [0xef; 32].into(),
             method: "changerelayname",

@@ -10,6 +10,10 @@ pub(crate) fn allocated(bytes: usize) -> usize {
     }
 }
 
+pub(crate) const fn table_bytes_per_entry<T>() -> usize {
+    (size_of::<T>() + 1) * 8 / 7
+}
+
 pub(crate) fn reserve_half_more<T>(items: &mut Vec<T>, min: usize, max_len: usize) {
     if items.len() == items.capacity() {
         let room = max_len.saturating_sub(items.len());

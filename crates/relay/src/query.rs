@@ -1,5 +1,5 @@
 use std::ops::ControlFlow;
-use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use bytes::Bytes;
 use sabotenic_proto::{EoseHint, Filter, HyperLogLog, RelayMessage, SubscriptionId};
@@ -9,8 +9,10 @@ use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
 
 use crate::flow::{ConnId, Inbox, WorkerIndex};
+use crate::job_queue::JobReceiver;
 use crate::load::Load;
 use crate::memory::{MemoryShare, MemoryTotal};
+use crate::metrics;
 use crate::policy::Weight;
 use crate::search::{SearchError, SearchIndex, SearchQuery};
 use crate::sync::SyncJob;
@@ -283,22 +285,18 @@ pub struct SliceLimits {
 pub fn run_query_thread(
     store: &Store,
     limits: SliceLimits,
-    jobs: &Mutex<mpsc::Receiver<QueryJob>>,
+    jobs: &JobReceiver<QueryJob>,
     inboxes: &[mpsc::Sender<Inbox>],
 ) {
-    while let Some(job) = next_job(jobs) {
+    while let Some(job) = jobs.recv() {
         let worker = job.worker;
+        let started_at = Instant::now();
         let slice = run_slice(store, limits, job);
+        metrics::count_query_time(started_at.elapsed());
         if let Some(inbox) = inboxes.get(worker) {
             let _ = inbox.blocking_send(Inbox::Slice(Box::new(slice)));
         }
     }
-}
-
-fn next_job(jobs: &Mutex<mpsc::Receiver<QueryJob>>) -> Option<QueryJob> {
-    jobs.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .blocking_recv()
 }
 
 pub fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {

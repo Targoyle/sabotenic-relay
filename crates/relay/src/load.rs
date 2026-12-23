@@ -36,25 +36,21 @@ impl Load {
 pub enum OverLimit {
     Values,
     Bytes,
+    BytesOfNetwork,
 }
 
 #[derive(Debug, Clone)]
-pub struct SourceLoad {
+struct SharedLoad {
     used: Arc<Mutex<Load>>,
     max: Load,
 }
 
-impl SourceLoad {
-    pub fn with_limit(max: Load) -> Self {
+impl SharedLoad {
+    fn with_limit(max: Load) -> Self {
         Self {
             used: Arc::default(),
             max,
         }
-    }
-
-    #[cfg(test)]
-    pub fn used(&self) -> Load {
-        *self.lock()
     }
 
     fn lock(&self) -> MutexGuard<'_, Load> {
@@ -76,6 +72,50 @@ impl SourceLoad {
     fn give_back(&self, amount: Load) {
         let mut used = self.lock();
         *used = used.saturating_sub(amount);
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SourceLoad {
+    own: SharedLoad,
+    network: Option<SharedLoad>,
+}
+
+impl SourceLoad {
+    pub fn with_limit(max: Load) -> Self {
+        Self {
+            own: SharedLoad::with_limit(max),
+            network: None,
+        }
+    }
+
+    pub fn within(self, network: Option<&Self>) -> Self {
+        Self {
+            own: self.own,
+            network: network.map(|network| network.own.clone()),
+        }
+    }
+
+    pub fn used(&self) -> Load {
+        *self.own.lock()
+    }
+
+    fn try_add(&self, amount: Load) -> Result<(), OverLimit> {
+        self.own.try_add(amount)?;
+        let Some(network) = &self.network else {
+            return Ok(());
+        };
+        network.try_add(amount).map_err(|_| {
+            self.own.give_back(amount);
+            OverLimit::BytesOfNetwork
+        })
+    }
+
+    fn give_back(&self, amount: Load) {
+        self.own.give_back(amount);
+        if let Some(network) = &self.network {
+            network.give_back(amount);
+        }
     }
 }
 
@@ -152,6 +192,32 @@ mod tests {
         assert_eq!(first.used(), load(4, 200));
         assert_eq!(second.used(), load(6, 800));
         assert_eq!(source.used(), MAX);
+    }
+
+    #[test]
+    fn ネットワークの合計上限を超える分は拒否し_接続元の分にも残さない() {
+        let network = SourceLoad::with_limit(load(usize::MAX, 1500));
+        let source = || SourceLoad::with_limit(MAX).within(Some(&network));
+        let (first_source, second_source) = (source(), source());
+        let mut first = ConnectionLoad::new(first_source.clone());
+        let mut second = ConnectionLoad::new(second_source.clone());
+        assert_eq!(first.try_add(load(10, 1000)), Ok(()));
+        assert_eq!(first.try_add(load(0, 1)), Err(OverLimit::Bytes));
+        assert_eq!(
+            second.try_add(load(10, 501)),
+            Err(OverLimit::BytesOfNetwork)
+        );
+        assert_eq!(second.used(), Load::default());
+        assert_eq!(second_source.used(), Load::default());
+        assert_eq!(second.try_add(load(10, 500)), Ok(()));
+        first.give_back(load(0, 100));
+        assert_eq!(first_source.used(), load(10, 900));
+        assert_eq!(second.try_add(load(0, 100)), Ok(()));
+        assert_eq!(second.try_add(load(0, 1)), Err(OverLimit::BytesOfNetwork));
+        drop(first);
+        assert_eq!(second.try_add(load(0, 400)), Ok(()));
+        drop(second);
+        assert_eq!(network.used(), Load::default());
     }
 
     #[test]

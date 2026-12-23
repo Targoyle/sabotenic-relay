@@ -82,7 +82,7 @@ fn event_of(seed: u64, kind: u16, tags: &[[&str; 2]]) -> Event {
 
 fn stored_ids(client: &mut Client) -> Vec<Value> {
     let events = client.query("stored", json!({"limit": 500}));
-    client.send(json!(["CLOSE", "stored"]));
+    client.close_subscription("stored");
     events.iter().map(|event| event["id"].clone()).collect()
 }
 
@@ -229,6 +229,7 @@ fn nip_67_を無効にすると_eose_に何も付けない() {
                 false => json!(["EOSE", "s"]),
             };
             assert_eq!(client.recv(), expected);
+            client.close_subscription("s");
         }
     }
 }

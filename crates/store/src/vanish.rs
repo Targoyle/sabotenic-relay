@@ -1,36 +1,28 @@
 use std::collections::HashMap;
-use std::ops::Bound;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use heed::{RoTxn, RwTxn};
 use sabotenic_proto::{Event, EventView, KIND_GIFT_WRAP, KIND_VANISH, Pubkey, hex};
 
+use crate::ban::{BanErasure, is_erased_by_ban};
+use crate::cleanup::EraseStep;
 use crate::gift_wrap::{RECIPIENT_TAG, gift_wrap_recipients, is_gift_wrap_for};
 use crate::keys::{Index, Prefix, SHORT_LEN, Short, Slot, TAIL_LEN, Tail, short, tag_key};
 use crate::record::Record;
+use crate::scan::{Examined, Found, Scan};
 use crate::store::Dbs;
 use crate::write::{WriteOutcome, Writer};
 use crate::{Result, StoreError};
 
-const ENTRIES_PER_UNIT: usize = 8;
-const TAGS_PER_UNIT: usize = 16;
 const LEAST_SEARCH_BUDGET: usize = 2;
 const SEARCH_STEP: usize = 64;
 
 #[derive(Debug)]
-pub(crate) struct EraseStep {
-    pub(crate) spent: usize,
-    pub(crate) damaged: u64,
-}
-
-#[derive(Debug)]
-struct Found {
-    targets: Vec<Slot>,
+struct Vanished {
+    found: Found,
     wraps: Vec<Short>,
-    damaged: Vec<Vec<u8>>,
     next: Option<Erasure>,
-    spent: usize,
 }
 
 impl Writer<'_> {
@@ -58,7 +50,7 @@ impl Writer<'_> {
         Ok(false)
     }
 
-    pub(crate) fn is_wrap_being_erased(&self, ev: &Event, slot: Slot) -> Result<bool> {
+    pub(crate) fn is_wrap_being_erased<E: EventView>(&self, ev: &E, slot: Slot) -> Result<bool> {
         if self.dbs.vanishing.is_empty(&self.txn)? {
             return Ok(false);
         }
@@ -88,7 +80,11 @@ impl Writer<'_> {
         if expiration.is_some_and(|at| at <= now) {
             return Ok((WriteOutcome::Expired, 0));
         }
-        let is_stored = self.find(Index::Id, &short(&request.id))?.is_some();
+        let stored = self.find(Index::Id, &short(&request.id))?;
+        let is_stored = match stored {
+            Some(slot) => !self.is_erased_by_ban(&request.pubkey, slot)?,
+            None => false,
+        };
         let mark = self.readable_vanish_mark(&request.pubkey)?;
         let erasure = self.erasure_for(request, mark)?;
         if is_stored && erasure.is_none() {
@@ -109,6 +105,9 @@ impl Writer<'_> {
             return Ok((WriteOutcome::Full, searched));
         }
         if !is_stored {
+            if let Some(being_erased) = stored {
+                self.discard(being_erased)?;
+            }
             self.insert(request, None, expiration, json)?;
         }
         if let Some(erasure) = erasure {
@@ -168,12 +167,13 @@ impl Writer<'_> {
             if spent >= budget {
                 return Ok((true, spent));
             }
-            let found = self.find_targets(pubkey, erasure, SEARCH_STEP.min(budget - spent))?;
-            spent += found.spent;
-            if !found.targets.is_empty() {
+            let step = SEARCH_STEP.min(budget - spent);
+            let vanished = self.find_vanished(pubkey, erasure, step)?;
+            spent += vanished.found.spent;
+            if !vanished.found.targets.is_empty() {
                 return Ok((true, spent));
             }
-            next = found.next;
+            next = vanished.next;
         }
         Ok((false, spent))
     }
@@ -186,7 +186,7 @@ impl Writer<'_> {
             vanishing.delete(&mut self.txn, pubkey)?;
             return Ok(());
         };
-        Ok(vanishing.put(&mut self.txn, pubkey, &erasure.to_bytes())?)
+        vanishing.put(&mut self.txn, pubkey, &erasure.to_bytes())
     }
 
     pub(crate) fn erase_step(
@@ -195,20 +195,11 @@ impl Writer<'_> {
         erasure: Erasure,
         budget: usize,
     ) -> Result<EraseStep> {
-        let found = self.find_targets(pubkey, erasure, budget)?;
-        let (index, _) = erasure.stage.range_of(pubkey);
-        for key in &found.damaged {
-            self.dbs.index(index).delete(&mut self.txn, key)?;
-        }
-        for slot in &found.targets {
-            self.discard(*slot)?;
-        }
-        self.refuse_erased_wraps(pubkey, erasure.until, &found.wraps)?;
-        self.save_erasure(pubkey, found.next)?;
-        Ok(EraseStep {
-            spent: found.spent,
-            damaged: found.damaged.len() as u64,
-        })
+        let Vanished { found, wraps, next } = self.find_vanished(pubkey, erasure, budget)?;
+        self.discard_found(&found)?;
+        self.refuse_erased_wraps(pubkey, erasure.until, &wraps)?;
+        self.save_erasure(pubkey, next)?;
+        Ok(found.as_step())
     }
 
     fn refuse_erased_wraps(&mut self, pubkey: &Pubkey, until: u64, wraps: &[Short]) -> Result<()> {
@@ -229,78 +220,42 @@ impl Writer<'_> {
             until: mark.map_or(until, |mark| mark.until),
             refuses_wraps_until: Some(until),
         };
-        Ok(self
-            .dbs
+        self.dbs
             .vanished
-            .put(&mut self.txn, pubkey, &mark.to_bytes())?)
+            .put(&mut self.txn, pubkey, &mark.to_bytes())
     }
 
-    fn find_targets(&self, pubkey: &Pubkey, erasure: Erasure, budget: usize) -> Result<Found> {
-        let (index, prefix) = erasure.stage.range_of(pubkey);
-        let start = prefix.key(erasure.passed);
-        let end = prefix.key(Tail::oldest(Some(erasure.oldest())));
-        let range = (
-            Bound::Excluded(start.as_slice()),
-            Bound::Included(end.as_slice()),
-        );
-
-        let mut next = erasure.next_stage();
-        let mut passed = erasure.passed;
-        let (mut entries, mut reading) = (0usize, 0usize);
-        let mut targets: Vec<Slot> = Vec::new();
-        let mut wraps: Vec<Short> = Vec::new();
-        let mut damaged: Vec<Vec<u8>> = Vec::new();
-        let cost = |entries: usize, reading: usize, targets: usize| {
-            (entries / ENTRIES_PER_UNIT)
-                .saturating_add(reading)
-                .saturating_add(targets.saturating_mul(erasure.stage.cost_per_target()))
+    fn find_vanished(&self, pubkey: &Pubkey, erasure: Erasure, budget: usize) -> Result<Vanished> {
+        let stage = erasure.stage;
+        let (index, prefix) = stage.range_of(pubkey);
+        let scan = Scan {
+            index,
+            prefix,
+            after: erasure.passed,
+            last: Tail::oldest(Some(erasure.oldest())),
+            cost_per_target: stage.cost_per_target(),
+            budget,
         };
-        for entry in self.dbs.index(index).range(&self.txn, &range)? {
-            if entries > 0 && cost(entries, reading, targets.len()) >= budget {
-                next = Some(Erasure { passed, ..erasure });
-                break;
-            }
-            let (key, value) = entry?;
-            entries += 1;
-            let Some(tail) = Tail::parse(key, prefix.len()) else {
-                damaged.push(key.to_vec());
-                continue;
-            };
-            passed = tail;
-            if !erasure.may_be_target(tail.slot, value) {
-                continue;
-            }
-            reading += 1;
-            if self.dbs.is_removed(&self.txn, tail.slot)? {
-                continue;
-            }
-            let bytes = self.dbs.events.get(&self.txn, &tail.slot.serial_key())?;
-            let is_target = match bytes.map(Record::parse) {
-                Some(Ok(rec)) => {
-                    reading =
-                        reading.saturating_add(erasure.stage.tags_to_read(&rec) / TAGS_PER_UNIT);
-                    let is_target = erasure.stage.is_target(&rec, pubkey);
-                    if is_target && erasure.stage == Stage::GiftWraps {
-                        wraps.push(short(rec.id()));
-                    }
-                    is_target
+        let mut wraps: Vec<Short> = Vec::new();
+        let found = self.find_targets(
+            &scan,
+            |slot, value| erasure.may_be_target(slot, value),
+            |rec| {
+                let is_target = stage.is_target(rec, pubkey);
+                if is_target && stage == Stage::GiftWraps {
+                    wraps.push(short(rec.id()));
                 }
-                Some(Err(_)) => true,
-                None => false,
-            };
-            if is_target {
-                targets.push(tail.slot);
-            }
-        }
-
-        let spent = cost(entries, reading, targets.len()).max(1);
-        Ok(Found {
-            targets,
-            wraps,
-            damaged,
-            next,
-            spent,
-        })
+                Examined {
+                    is_target,
+                    tags_read: stage.tags_to_read(rec),
+                }
+            },
+        )?;
+        let next = match found.stopped_after {
+            Some(passed) => Some(Erasure { passed, ..erasure }),
+            None => erasure.next_stage(),
+        };
+        Ok(Vanished { found, wraps, next })
     }
 }
 
@@ -310,6 +265,9 @@ pub(crate) fn is_being_erased<E: EventView>(
     ev: &E,
     slot: Slot,
 ) -> Result<bool> {
+    if is_erased_by_ban(dbs, txn, ev.pubkey(), slot)? {
+        return Ok(true);
+    }
     if dbs.vanishing.is_empty(txn)? {
         return Ok(false);
     }
@@ -539,26 +497,46 @@ impl VanishMark {
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct ErasingKeys(HashMap<Pubkey, Erasure>);
+pub(crate) struct ErasingKeys {
+    vanishing: HashMap<Pubkey, Erasure>,
+    banned: HashMap<Pubkey, BanErasure>,
+}
 
 impl ErasingKeys {
     fn load(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<Self> {
-        let mut keys = HashMap::new();
+        let mut keys = Self::default();
         for entry in dbs.vanishing.iter(txn)? {
             let (key, value) = entry?;
-            keys.extend(Erasure::read(dbs, txn, key, value)?);
+            keys.vanishing.extend(Erasure::read(dbs, txn, key, value)?);
         }
-        Ok(Self(keys))
+        for entry in dbs.erasing_banned.iter(txn)? {
+            let (key, value) = entry?;
+            keys.banned.extend(BanErasure::read(key, value));
+        }
+        Ok(keys)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.vanishing.is_empty() && self.banned.is_empty()
+    }
+
+    pub(crate) fn load_if_any(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<Option<Arc<Self>>> {
+        let keys = Self::load(dbs, txn)?;
+        Ok((!keys.is_empty()).then(|| Arc::new(keys)))
     }
 
     pub(crate) fn hides(&self, rec: &Record<'_>, slot: Slot) -> bool {
+        let by_ban = self.banned.get(rec.pubkey());
+        if by_ban.is_some_and(|erasure| erasure.covers(slot)) {
+            return true;
+        }
         let created_at = rec.created_at();
-        let by_author = self.0.get(rec.pubkey());
+        let by_author = self.vanishing.get(rec.pubkey());
         if rec.kind() != KIND_VANISH && by_author.is_some_and(|it| created_at <= it.until) {
             return true;
         }
         gift_wrap_recipients(rec)
-            .filter_map(|recipient| self.0.get(&recipient))
+            .filter_map(|recipient| self.vanishing.get(&recipient))
             .any(|by_recipient| by_recipient.covers_wrap(created_at, slot))
     }
 
@@ -586,7 +564,7 @@ impl SharedErasingKeys {
     pub(crate) fn load(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<Self> {
         let keys = ErasingKeys::load(dbs, txn)?;
         Ok(Self {
-            is_any: AtomicBool::new(!keys.0.is_empty()),
+            is_any: AtomicBool::new(!keys.is_empty()),
             latest: RwLock::new(Published {
                 txn_id: txn.id(),
                 keys: Arc::new(keys),
@@ -615,7 +593,7 @@ impl SharedErasingKeys {
         if txn_id < latest.txn_id {
             return;
         }
-        self.is_any.store(!keys.0.is_empty(), Ordering::Release);
+        self.is_any.store(!keys.is_empty(), Ordering::Release);
         *latest = Published {
             txn_id,
             keys: Arc::new(keys),

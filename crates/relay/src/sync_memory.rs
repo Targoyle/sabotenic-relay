@@ -25,28 +25,37 @@ struct SourceUse {
     load: SourceLoad,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct SyncMemoryLimits {
+    pub total: usize,
+    pub per_source: usize,
+    pub sums_up_ipv6_networks: bool,
+}
+
 #[derive(Debug)]
 pub struct SyncMemory {
     of_relay: SourceLoad,
-    max_per_source: usize,
+    limits: SyncMemoryLimits,
     per_source: Mutex<HashMap<SourceKey, SourceUse>>,
 }
 
 impl SyncMemory {
-    pub fn new(max: usize, max_per_source: usize) -> Arc<Self> {
+    pub fn new(limits: SyncMemoryLimits) -> Arc<Self> {
         Arc::new(Self {
-            of_relay: SourceLoad::with_limit(up_to(max)),
-            max_per_source,
+            of_relay: SourceLoad::with_limit(up_to(limits.total)),
+            limits,
             per_source: Mutex::default(),
         })
     }
 
     pub fn share_for(self: &Arc<Self>, source: Source) -> SyncShare {
-        let source = SourceKey::from(source);
+        let source = SourceKey::of_network(source)
+            .filter(|_| self.limits.sums_up_ipv6_networks)
+            .unwrap_or_else(|| SourceKey::from(source));
         let mut sources = self.sources();
         let of_source = sources.entry(source).or_insert_with(|| SourceUse {
             shares: 0,
-            load: SourceLoad::with_limit(up_to(self.max_per_source)),
+            load: SourceLoad::with_limit(up_to(self.limits.per_source)),
         });
         of_source.shares += 1;
         SyncShare {
@@ -57,7 +66,6 @@ impl SyncMemory {
         }
     }
 
-    #[cfg(test)]
     pub fn used(&self) -> usize {
         self.of_relay.used().bytes
     }
@@ -119,12 +127,36 @@ mod tests {
         text.parse::<IpAddr>().unwrap().into()
     }
 
+    fn memory(total: usize, per_source: usize) -> Arc<SyncMemory> {
+        SyncMemory::new(SyncMemoryLimits {
+            total,
+            per_source,
+            sums_up_ipv6_networks: true,
+        })
+    }
+
+    #[test]
+    fn ipv6_は先頭_48_ビットの合計を_接続元_1_つの上限までに抑える() {
+        let addresses = ["2001:db8:1:1::1", "2001:db8:1:2::1", "2001:db8:2:1::1"];
+        for (sums_up_ipv6_networks, second) in [(true, Err(MemoryFull::OfSource)), (false, Ok(()))]
+        {
+            let memory = SyncMemory::new(SyncMemoryLimits {
+                total: 100,
+                per_source: 10,
+                sums_up_ipv6_networks,
+            });
+            let mut shares = addresses.map(|address| memory.share_for(ip(address)));
+            let accepted = shares.each_mut().map(|share| share.resize(6));
+            assert_eq!(accepted, [Ok(()), second, Ok(())]);
+        }
+    }
+
     #[test]
     fn 同じ接続元の同期は_上限を共有する() {
-        let memory = SyncMemory::new(100, 10);
+        let memory = memory(100, 10);
         let mut first = memory.share_for(ip("2001:db8:1:2::1"));
         let mut second = memory.share_for(ip("2001:db8:1:2::2"));
-        let mut other = memory.share_for(ip("2001:db8:1:3::1"));
+        let mut other = memory.share_for(ip("2001:db8:2:2::1"));
         assert_eq!(first.resize(7), Ok(()));
         assert_eq!(second.resize(4), Err(MemoryFull::OfSource));
         assert_eq!(second.resize(3), Ok(()));
@@ -141,7 +173,7 @@ mod tests {
 
     #[test]
     fn 全体の上限を超える分は_接続元の分も含めて計上しない() {
-        let memory = SyncMemory::new(10, 8);
+        let memory = memory(10, 8);
         let mut first = memory.share_for(ip("192.0.2.1"));
         let mut second = memory.share_for(ip("192.0.2.2"));
         assert_eq!(first.resize(8), Ok(()));
@@ -154,7 +186,7 @@ mod tests {
 
     #[test]
     fn すべて手放すと_接続元の記録も消える() {
-        let memory = SyncMemory::new(100, 0);
+        let memory = memory(100, 0);
         let mut shares = ["192.0.2.1", "192.0.2.1", "192.0.2.2"].map(|address| {
             let mut share = memory.share_for(ip(address));
             assert_eq!(share.resize(30), Ok(()));

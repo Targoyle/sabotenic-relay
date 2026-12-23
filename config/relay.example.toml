@@ -27,6 +27,11 @@ nip40 = true
 # クライアントの認証（`AUTH`）。true の場合は server.public_url が必須になる。接続直後に challenge を送り、公開鍵の持ち主かどうかを署名で確認する。
 # false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip04、nip29、nip37、nip59、nip70、nip78 と [auth] で決まる。
 nip42 = false
+# メンバー管理。true の場合は、招待コードによる参加と離脱の申請を受け付け、メンバー一覧とロールをリレーの鍵で署名して公開する。
+# メンバーは管理 API の許可の一覧（allowpubkey）にある公開鍵で、true にするとこの一覧が誰でも見られるようになる。
+# メンバーだけが投稿できるようにするには、management.only_allowed_pubkeys_can_write も true にする。
+# 有効にする場合は nip42、nip70、server.secret_key_file、management.state_file も設定する。1 つでも欠けるとエラーになる。
+nip43 = false
 # 件数の問い合わせ（`COUNT`）。false の場合は CLOSED で拒否する。
 nip45 = true
 # 全文検索（フィルターの `search`）。false の場合は `search` を含むリクエストを CLOSED で拒否する。
@@ -146,8 +151,9 @@ durability = "full"
 read_ahead = true
 # クエリスレッド数。
 query_threads = 2
-# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計より大きくする。
-# nips.nip50 が true の場合はさらに 1 大きくする。
+# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計に 1 を加えた値以上にする。
+# 次の設定を使う場合は、それぞれ 1 を加える：nips.nip50、[metrics] の出力（既定で有効）、server.secret_key_file。
+# 内訳は crates/relay/README.md の「読み取りトランザクションの数」を参照。
 max_readers = 126
 # 1 回のトランザクションに費やすコスト上限。書き込みとクリーンアップの両方に適用する。
 # インデックス項目の追加・削除 1 件を 1、レコードサイズ 4 KiB を 1 として数える（crates/store/README.md の「コスト上限（budget）」）。
@@ -170,6 +176,7 @@ query_slice_bytes = 65536
 # 目安は crates/relay/README.md の「処理量の上限」を参照。
 max_query_effort = 2000000
 # 書き込みおよび配信待ちイベントのメモリ使用量上限（バイト）。満杯になると送信元の接続を待機させる。
+# 接続元アドレス 1 つが占有できるのはこの 8 分の 1 まで、IPv6 の先頭 48 ビットが同じ接続元の合計は 4 分の 1 までとする。
 write_queue_bytes = 16777216
 
 [limits]
@@ -222,6 +229,7 @@ max_subscription_memory_mib = 256
 # 接続元アドレス 1 つが使えるメモリの上限。max_subscription_memory_mib に対する割合（%、1 から 100）。0 は無制限。
 # 開いている購読と未完了クエリが使うメモリの見積もりを、全接続の合計で計上する。長いタグ値は長さの分も数える。
 # 接続元のまとめ方は max_filter_values_per_ip と同じ。
+# IPv6 の先頭 48 ビットが同じ接続元の合計は、この 2 倍までとする（ipv6_48_limit_multiple が 0 なら合計を制限しない）。
 max_subscription_memory_percent_per_ip = 12
 # フィルターの limit の上限値と、省略時の既定値。
 max_limit = 500
@@ -278,6 +286,7 @@ write_cost_burst_per_ip = 20000
 max_stored_mib_per_day_per_ip = 64
 # IPv6 の先頭 48 ビットが同じ接続元の合計に、接続元 1 つの上限の何倍まで許すか。0 なら合計を制限しない。
 # 接続数、EVENT と REQ のレート制限、書き込みのコスト、1 日に保存できる量に適用する。
+# 購読、同期、書き込み待ちのイベントのメモリの合計は、この倍数ではなく固定の割合で制限する。0 ならこれらの合計も制限しない。
 ipv6_48_limit_multiple = 8
 
 # kind ごとの本文長上限。指定した kind では max_content_length の代わりにこの値を適用する。0 は該当 kind のみ無制限。
@@ -294,7 +303,7 @@ path = ""
 # 検索対象とする kind。変更すると次回起動時にインデックスを再構築する。
 kinds = [1, 30023]
 # メモリ上インデックスのサイズ上限（MiB、最大 1024）。これに達するとセグメントファイルへ書き出す。
-# 書き出し中および再構築中は最大約 3 倍のメモリを消費する。
+# 書き出し中および再構築中は最大約 4 倍のメモリを消費する。
 memory_mib = 16
 # 検索クエリ文字列の最大長（UTF-8 バイト数、最大 4096）。
 max_query_bytes = 256
@@ -312,6 +321,7 @@ max_records = 500000
 # 接続 1 本が同時に開ける同期の数。
 max_syncs_per_connection = 8
 # 同期が使うメモリの上限（MiB）。リレー全体と、接続元アドレス 1 つあたり（0 は無制限）。
+# IPv6 は先頭 48 ビットが同じ接続元の合計を、アドレス 1 つの上限までとする（limits.ipv6_48_limit_multiple が 0 なら先頭 64 ビットごと）。
 # どちらも max_records 件の集合 1 個（1 件 41 バイトで計算）が収まる値にする。超過した同期は NEG-ERR で終了する。
 max_memory_mib = 128
 max_memory_per_ip_mib = 48
@@ -361,12 +371,15 @@ state_file = ""
 only_allowed_pubkeys_can_write = false
 # 管理 API が受け取る本文の最大バイト数（1024 から 1048576）。超えた場合は本文を読まずに 413 で拒否する。
 max_body_bytes = 65536
+# 管理 API の banpubkey と banevent で、保存済みのイベントも消すかどうか。消したイベントは、禁止を取り消しても戻らない。
+# banpubkey はその公開鍵が署名したイベントを、banevent はその ID のイベントを消す。false の場合は消さずに、問い合わせにも返し続ける。
+erase_banned_events = true
 
 [groups]
 # リレーが管理するグループ（nips.nip29）の設定。nips.nip29 が false の場合は使わない。
 # management.admins にある公開鍵の持ち主は、すべてのグループを管理できる。
 # グループを作成できる人。"admin"（management.admins にある公開鍵だけ）、"anyone"（すべての人）。
-# "members" は、このリレーがメンバーの一覧を持たないため、nips.nip29 が true の場合はエラーになる。
+# "members" は、メンバー管理（nips.nip43）の一覧との連携に対応していないため、nips.nip29 が true の場合はエラーになる。
 creators = "admin"
 # グループに送るイベントの `created_at` が、この秒数より過去なら拒否する。0 なら制限しない。
 max_event_age_secs = 3600
@@ -434,3 +447,17 @@ queries = false
 # 接続の開始と終了、保存したイベント、管理 API による変更の行は数えず、省略もしない。
 line_rate_per_sec_per_ip = 10
 line_burst_per_ip = 200
+
+[metrics]
+# 稼働状況の数値（計測値）の出力。指標の一覧、読み方、調整する設定は crates/relay/README.md の「計測値」を参照。
+# 数値はすべてリレー全体の合計で、公開鍵、イベント ID、接続元アドレスなど、利用者を特定できる値は含まない。
+
+# 主要な数値を 1 行にまとめてログ（INFO）へ出力する間隔（秒、最大 31622400）。0 の場合は出力しない。
+log_interval_secs = 600
+# Prometheus のテキスト形式で計測値を返す HTTP の待ち受けアドレス。空なら開かない。パスは /metrics。
+# "アドレス:ポート" または "unix:<パス>" の形式で指定する。server.listen とは別のアドレスにする。
+# 例："127.0.0.1:9464"、"unix:/run/sabotenic-relay/metrics.sock"。
+# 認証は無いため、ループバックか Unix ドメインソケットで待ち受ける。それ以外を指定すると起動時に警告する。
+listen = ""
+# 計測値用の Unix ドメインソケットファイルのアクセス権（3 桁の 8 進数）。既定は所有者とグループのみ。
+unix_socket_mode = "660"

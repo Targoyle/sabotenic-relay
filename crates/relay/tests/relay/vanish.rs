@@ -1,10 +1,13 @@
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, KIND_GIFT_WRAP, KIND_VANISH};
 use sabotenic_relay::config::{Config, PublicUrl};
-use serde_json::json;
+use sabotenic_store::{Store, StoreOptions};
+use serde_json::{Value, json};
 
 use crate::common::*;
+use crate::metrics::{read_metrics, serve_metrics};
 use crate::source_limits::{behind_proxy, connect_from};
+use crate::sync::{set_of, synchronize};
 
 const PUBLIC_URL: &str = "wss://relay.example/";
 
@@ -27,7 +30,7 @@ fn request(seed: u64, created_at: u64, relay: &str) -> Event {
 
 fn remaining(client: &mut Client) -> Vec<String> {
     let events = client.query("remaining", json!({"limit": 500}));
-    client.send(json!(["CLOSE", "remaining"]));
+    client.close_subscription("remaining");
     let mut ids: Vec<String> = events
         .iter()
         .map(|event| event["id"].as_str().unwrap().to_owned())
@@ -242,6 +245,37 @@ fn 記録の上限に達すると_消すものが無い公開鍵の依頼だけ�
 }
 
 #[test]
+fn 消去依頼の結果と_消去にかかわる拒否の理由を_計測値に数える() {
+    let relay = TestRelay::start(|config| {
+        supporting_vanish(config);
+        serve_metrics(config);
+        config.storage.max_vanish_marks = 0;
+    });
+    let mut client = relay.connect();
+    let old = note(1, now() - 100, "old");
+    client.publish_accepted(&old);
+    client.publish_accepted(&request(1, now(), PUBLIC_URL));
+    for refused in [
+        old,
+        request(2, now(), PUBLIC_URL),
+        request(1, now(), "wss://other.example/"),
+    ] {
+        assert!(!client.publish(&refused).0);
+    }
+    let page = read_metrics(&relay);
+    for (result, count) in [("stored", 2.0), ("refused", 3.0)] {
+        assert_eq!(page.labeled("sabotenic_events_total", result), count);
+    }
+    for reason in ["vanished", "vanish_limit", "not_for_this_relay"] {
+        let refused = page.labeled("sabotenic_events_refused_total", reason);
+        assert_eq!(refused, 1.0, "{reason}");
+    }
+    assert_eq!(page.value("sabotenic_commit_events_total"), 4.0);
+    assert_eq!(page.value("sabotenic_event_ok_seconds_count"), 4.0);
+    assert_eq!(page.value("sabotenic_write_queue_events"), 0.0);
+}
+
+#[test]
 fn 記録の上限で拒否した依頼も_接続元の書き込みコストに数える() {
     let relay = TestRelay::start(|config| {
         supporting_vanish(config);
@@ -296,4 +330,105 @@ fn 空きが少なく投稿を拒否されている接続元からも依頼を�
         client.publish(&short).0
     });
     assert_eq!(remaining(&mut client), ids(&[&short, &ask]));
+}
+
+fn stored_and_unfinished(relay: &TestRelay) -> (u64, u64) {
+    let options = StoreOptions::new(16 << 20);
+    let store = Store::open(relay.folder().join("db"), &options).unwrap();
+    let stats = store.stats().unwrap();
+    (stats.events, stats.vanishing)
+}
+
+fn assert_only_visible(client: &mut Client, visible: &[&Event]) {
+    let count = |client: &mut Client, filter: Value| {
+        client.send(json!(["COUNT", "count", filter]));
+        client.recv()[2]["count"].as_u64().unwrap()
+    };
+    for filter in [json!({"limit": 500}), json!({"kinds": [1, 62, 1059]})] {
+        let found = client.query("found", filter.clone());
+        client.close_subscription("found");
+        assert_eq!(found.len(), visible.len(), "{filter}");
+        assert_eq!(count(client, filter), visible.len() as u64);
+    }
+    let differences = synchronize(client, "sync", &json!({}), &set_of([]), 60_000);
+    assert_eq!(differences.need.len(), visible.len());
+    assert!(
+        client
+            .query("search", json!({"search": "サボテン"}))
+            .is_empty()
+    );
+    client.send(json!(["CLOSE", "search"]));
+    assert_eq!(remaining(client), ids(visible));
+}
+
+#[test]
+fn 消去の途中のイベントはどの方法でも読めず_再起動すると続きから消す() {
+    const MINE: u64 = 300;
+    let mut relay = TestRelay::start(|config| {
+        supporting_vanish(config);
+        config.nips.nip45 = true;
+        config.nips.nip50 = true;
+        config.nips.nip77 = true;
+        config.search.memory_mib = 1;
+    });
+    let mut client = relay.connect();
+    let start = now() - 10_000;
+    let theirs = note(2, start, "theirs");
+    let recipient = author(&note(1, start, ""));
+    client.publish_accepted(&theirs);
+    for n in 0..MINE {
+        client.publish_accepted(&note(1, start + n, format!("サボテン {n}")));
+    }
+    let wrap = event_of(3, start, KIND_GIFT_WRAP, &[["p", &recipient]], "");
+    client.publish_accepted(&wrap);
+    wait_until("検索できる", || {
+        let found = client.query("search", json!({"search": "サボテン", "limit": 500}));
+        client.send(json!(["CLOSE", "search"]));
+        found.len() as u64 == MINE
+    });
+    drop(client);
+    relay.stop();
+    relay.adjust(|config| config.storage.write_budget = 1);
+    relay.restart();
+
+    let mut client = relay.connect();
+    let ask = request(1, now(), "ALL_RELAYS");
+    client.publish_accepted(&ask);
+    assert_only_visible(&mut client, &[&theirs, &ask]);
+    drop(client);
+    relay.stop();
+    let (stored, unfinished) = stored_and_unfinished(&relay);
+    assert!(stored > 2, "{stored}");
+    assert_eq!(unfinished, 1);
+
+    relay.restart();
+    let mut client = relay.connect();
+    assert_only_visible(&mut client, &[&theirs, &ask]);
+    drop(client);
+    wait_until("続きから消し終える", || {
+        relay.stop();
+        let left = stored_and_unfinished(&relay);
+        relay.adjust(|config| config.storage.write_budget = 128);
+        relay.restart();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        left == (2, 0)
+    });
+    assert_only_visible(&mut relay.connect(), &[&theirs, &ask]);
+}
+
+#[test]
+fn 保存しない_kind_は_消すイベントが無いため依頼以前の時刻でも配信する() {
+    const EPHEMERAL: u16 = 20_001;
+    let relay = TestRelay::start(supporting_vanish);
+    let mut client = relay.connect();
+    client.publish_accepted(&request(1, now(), "ALL_RELAYS"));
+    let mut watcher = relay.connect();
+    assert!(
+        watcher
+            .query("live", json!({"kinds": [EPHEMERAL]}))
+            .is_empty()
+    );
+    let old = event_of(1, now() - 100, EPHEMERAL, &[], "");
+    client.publish_accepted(&old);
+    assert_eq!(watcher.recv()[2]["id"], hex_id(&old));
 }

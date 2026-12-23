@@ -45,6 +45,11 @@ impl Marks {
         allocated(self.words.capacity() * size_of::<u64>())
     }
 
+    pub(crate) fn free_bytes(&self, ids_in_use: usize) -> usize {
+        let words_in_use = ids_in_use.div_ceil(u64::BITS as usize);
+        self.words.capacity().saturating_sub(words_in_use) * size_of::<u64>()
+    }
+
     #[cfg(test)]
     pub(crate) fn is_clear(&self) -> bool {
         self.words.iter().all(|&word| word == 0)

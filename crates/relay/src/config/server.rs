@@ -118,7 +118,7 @@ impl Config {
         if server.workers > MAX_WORKERS {
             return invalid(format!("server.workers must be at most {MAX_WORKERS}"));
         }
-        self.validate_socket_path()?;
+        check_socket_path("server.listen", &server.listen)?;
         if has_only_key_digits(&server.secret_key_file) {
             return invalid(
                 "server.secret_key_file must be the path of a file with the secret key, not the key itself; if this was the real key, make a new one",
@@ -141,28 +141,6 @@ impl Config {
             );
         }
         Ok(())
-    }
-
-    #[cfg(unix)]
-    fn validate_socket_path(&self) -> Result<(), ConfigError> {
-        if let ListenAddress::Unix(path) = &self.server.listen
-            && let Err(error) = std::os::unix::net::SocketAddr::from_pathname(path)
-        {
-            return invalid(format!(
-                "path in server.listen cannot be used for a Unix domain socket: {error}"
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    fn validate_socket_path(&self) -> Result<(), ConfigError> {
-        match self.server.listen {
-            ListenAddress::Tcp(_) => Ok(()),
-            ListenAddress::Unix(_) => invalid(format!(
-                "{UNIX_SOCKET_PREFIX} (Unix domain socket) in server.listen is only available on Unix-like systems"
-            )),
-        }
     }
 
     pub(super) fn listens_on_port(&self) -> bool {
@@ -202,6 +180,28 @@ impl Config {
             0 => std::thread::available_parallelism().map_or(1, usize::from),
             n => n,
         }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn check_socket_path(name: &str, address: &ListenAddress) -> Result<(), ConfigError> {
+    if let ListenAddress::Unix(path) = address
+        && let Err(error) = std::os::unix::net::SocketAddr::from_pathname(path)
+    {
+        return invalid(format!(
+            "path in {name} cannot be used for a Unix domain socket: {error}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn check_socket_path(name: &str, address: &ListenAddress) -> Result<(), ConfigError> {
+    match address {
+        ListenAddress::Tcp(_) => Ok(()),
+        ListenAddress::Unix(_) => invalid(format!(
+            "{UNIX_SOCKET_PREFIX} (Unix domain socket) in {name} is only available on Unix-like systems"
+        )),
     }
 }
 

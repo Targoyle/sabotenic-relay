@@ -7,6 +7,7 @@ mod limits;
 mod link;
 mod log;
 mod management;
+mod metrics;
 mod nips;
 mod public_url;
 mod search;
@@ -28,6 +29,7 @@ pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
 pub use self::management::Management;
+pub use self::metrics::Metrics;
 pub use self::nips::Nips;
 pub use self::public_url::PublicUrl;
 pub use self::search::Search;
@@ -73,6 +75,7 @@ pub struct Config {
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
+    pub metrics: Metrics,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -140,7 +143,8 @@ impl Config {
         self.validate_info()?;
         self.validate_management()?;
         self.validate_groups()?;
-        self.validate_access_log()
+        self.validate_access_log()?;
+        self.validate_metrics()
     }
 
     pub fn warnings(&self) -> Vec<&'static str> {
@@ -150,6 +154,8 @@ impl Config {
             self.limits_warnings(),
             self.info_warnings(),
             self.access_log_warnings(),
+            self.membership_warnings(),
+            self.metrics_warnings(),
         ]
         .concat()
     }
@@ -213,7 +219,7 @@ mod tests {
 
     use super::*;
 
-    const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
+    pub const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
 
     #[test]
     fn 設定サンプルファイルは既定値と一致する() {

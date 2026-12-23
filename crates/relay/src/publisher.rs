@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+#[cfg(test)]
+use std::sync::mpsc::TryRecvError;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use sabotenic_proto::signing::SigningKey;
@@ -9,15 +12,18 @@ use sabotenic_proto::{classify, hex};
 use sabotenic_store::{Store, StoreError};
 
 use crate::clock::Clock;
-use crate::flow::{EventBody, EventBudget, IncomingEvent, LiveEvent, Submitter};
+use crate::flow::{
+    EventBody, EventBudget, EventReservation, IncomingEvent, LiveEvent, Submitter, WriterTask,
+};
 use crate::memory::MemoryTotal;
+use crate::metrics;
 
 const LONGEST_WAIT_SECS: u64 = 2;
 const REMEMBERED_SECS: u64 = 60 * 60;
 const SECS_BETWEEN_FORGETTING: u64 = 60;
 const MILLIS: u64 = 1000;
 pub const TIME_BETWEEN_STATES: Duration = Duration::from_secs(1);
-const NO_LIMITS: EventLimits = EventLimits {
+pub const NO_LIMITS: EventLimits = EventLimits {
     max_bytes: usize::MAX,
     max_tags: usize::MAX,
     max_tag_elements: usize::MAX,
@@ -54,12 +60,21 @@ pub struct StateDraft {
 enum Order {
     Publish(Draft),
     PublishState(StateDraft),
-    Stop,
 }
 
 #[derive(Debug, Clone)]
 pub struct Publisher {
-    orders: Sender<Order>,
+    orders: Arc<Sender<Order>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StatePublisher {
+    orders: Weak<Sender<Order>>,
+}
+
+#[cfg(test)]
+pub struct Recorded {
+    orders: Receiver<Order>,
 }
 
 pub struct PublisherThread {
@@ -69,13 +84,12 @@ pub struct PublisherThread {
     event_budget: EventBudget,
     send_memory: MemoryTotal,
     orders: Receiver<Order>,
-    writer: Sender<IncomingEvent>,
+    writer: Sender<WriterTask>,
     waiting: Vec<Draft>,
     published_at: HashMap<Subject, u64>,
     waiting_states: HashMap<Subject, StateDraft>,
     states_sent_at: HashMap<Subject, Duration>,
     forgets_at: u64,
-    is_stopping: bool,
 }
 
 pub struct PublisherParts {
@@ -84,7 +98,7 @@ pub struct PublisherParts {
     pub clock: Clock,
     pub event_budget: EventBudget,
     pub send_memory: MemoryTotal,
-    pub writer: Sender<IncomingEvent>,
+    pub writer: Sender<WriterTask>,
 }
 
 impl Subject {
@@ -133,6 +147,16 @@ impl Draft {
 }
 
 impl Publisher {
+    #[cfg(test)]
+    pub fn recording() -> (Self, Recorded) {
+        let (sender, orders) = channel();
+        let orders_of_publisher = Arc::new(sender);
+        let publisher = Self {
+            orders: orders_of_publisher,
+        };
+        (publisher, Recorded { orders })
+    }
+
     pub fn new(parts: PublisherParts) -> (Self, PublisherThread) {
         let PublisherParts {
             key,
@@ -156,9 +180,9 @@ impl Publisher {
             waiting_states: HashMap::new(),
             states_sent_at: HashMap::new(),
             forgets_at: 0,
-            is_stopping: false,
         };
-        (Self { orders: sender }, thread)
+        let orders = Arc::new(sender);
+        (Self { orders }, thread)
     }
 
     pub fn publish(&self, draft: Draft) {
@@ -167,20 +191,40 @@ impl Publisher {
         }
     }
 
+    pub fn for_states(&self) -> StatePublisher {
+        StatePublisher {
+            orders: Arc::downgrade(&self.orders),
+        }
+    }
+}
+
+impl StatePublisher {
     pub fn publish_state(&self, state: StateDraft) {
-        if self.orders.send(Order::PublishState(state)).is_err() {
+        let orders = self.orders.upgrade();
+        let is_sent = orders.is_some_and(|orders| orders.send(Order::PublishState(state)).is_ok());
+        if !is_sent {
             tracing::debug!("leaving the state of a group to be published after the next start");
         }
     }
+}
 
-    pub fn stop(&self) {
-        let _ = self.orders.send(Order::Stop);
+#[cfg(test)]
+impl Recorded {
+    pub fn try_recv(&self) -> Result<Draft, TryRecvError> {
+        match self.orders.try_recv()? {
+            Order::Publish(draft) => Ok(draft),
+            Order::PublishState(state) => panic!("状態の発行は依頼しないはず: {}", state.kind),
+        }
+    }
+
+    pub fn try_iter(&self) -> impl Iterator<Item = Draft> {
+        std::iter::from_fn(|| self.try_recv().ok())
     }
 }
 
 impl PublisherThread {
     pub fn run(mut self) {
-        while !self.is_stopping {
+        loop {
             let received = match self.publish_due() {
                 Some(wait) => self.orders.recv_timeout(wait),
                 None => self.orders.recv().map_err(RecvTimeoutError::from),
@@ -214,7 +258,6 @@ impl PublisherThread {
             Order::PublishState(state) => {
                 self.waiting_states.insert(state.subject.clone(), state);
             }
-            Order::Stop => self.is_stopping = true,
         }
     }
 
@@ -356,17 +399,22 @@ impl PublisherThread {
             body: EventBody::from_json(json, &self.send_memory),
             event,
         };
-        let Some(budget) = self.event_budget.reserve_or_exceed(&live) else {
+        let Some(in_total) = self.event_budget.reserve_or_exceed(live.memory_estimate()) else {
             return tracing::error!("cannot store an event of the relay without a memory budget");
         };
         let incoming = IncomingEvent {
             submitter: Submitter::Relay,
             asks_to_vanish: false,
-            budget,
+            reservation: EventReservation::of_relay(in_total),
             live,
         };
-        if self.writer.send(incoming).is_err() {
-            tracing::error!("cannot store an event of the relay because the writer has stopped");
+        match self.writer.send(incoming.into()) {
+            Ok(()) => metrics::count_requested_write(),
+            Err(_) => {
+                tracing::error!(
+                    "cannot store an event of the relay because the writer has stopped"
+                );
+            }
         }
     }
 
@@ -398,7 +446,6 @@ pub fn sign(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use sabotenic_store::WriteOutcome;
@@ -415,7 +462,7 @@ mod tests {
     struct Bench {
         thread: PublisherThread,
         publisher: Publisher,
-        written: Receiver<IncomingEvent>,
+        written: Receiver<WriterTask>,
         store: Store,
         millis: Arc<AtomicU64>,
         _dir: TemporaryDir,
@@ -501,6 +548,15 @@ mod tests {
         );
     }
 
+    fn event_of_the_relay(task: WriterTask) -> Event {
+        match task {
+            WriterTask::Store(incoming) if matches!(incoming.submitter, Submitter::Relay) => {
+                incoming.live.event
+            }
+            other => panic!("リレーのイベントが届くはず: {other:?}"),
+        }
+    }
+
     impl Bench {
         fn ask(&mut self, drafts: impl IntoIterator<Item = Draft>) -> Vec<Event> {
             for draft in drafts {
@@ -518,12 +574,7 @@ mod tests {
         }
 
         fn store_all(&self) -> Vec<Event> {
-            let events: Vec<Event> = self
-                .written
-                .try_iter()
-                .inspect(|incoming| assert!(matches!(incoming.submitter, Submitter::Relay)))
-                .map(|incoming| incoming.live.event)
-                .collect();
+            let events: Vec<Event> = self.written.try_iter().map(event_of_the_relay).collect();
             for event in &events {
                 store_signed(&self.store, event);
             }
@@ -531,8 +582,9 @@ mod tests {
         }
 
         fn ask_states(&mut self, states: impl IntoIterator<Item = StateDraft>) -> Vec<Event> {
+            let publisher = self.publisher.for_states();
             for state in states {
-                self.publisher.publish_state(state);
+                publisher.publish_state(state);
             }
             self.ask([])
         }
@@ -716,19 +768,21 @@ mod tests {
     }
 
     #[test]
-    fn 止める指示を受けると_待っていた状態を発行して_依頼する側が残っていても終わる() {
+    fn 状態の発行を依頼する側が残っていても_待っていた状態を発行して終わる() {
         let Bench {
             thread,
             publisher,
             written,
             ..
         } = bench();
-        publisher.publish_state(state("a", "1", NOW));
-        publisher.publish_state(state("b", "1", NOW));
-        publisher.stop();
+        let states = publisher.for_states();
+        states.publish_state(state("a", "1", NOW));
+        states.publish_state(state("b", "1", NOW));
+        drop(publisher);
         thread.run();
         assert_eq!(written.try_iter().count(), 2);
-        publisher.publish_state(state("a", "2", NOW + 1));
+        states.publish_state(state("a", "2", NOW + 1));
+        assert_eq!(written.try_iter().count(), 0);
     }
 
     #[test]
@@ -746,7 +800,7 @@ mod tests {
         publisher.publish(role("a", ""));
         drop(publisher);
         running.join().unwrap();
-        let events: Vec<_> = written.iter().map(|incoming| incoming.live.event).collect();
+        let events: Vec<_> = written.iter().map(event_of_the_relay).collect();
         let last_list = events.iter().rfind(|event| event.kind == LIST).unwrap();
         assert_eq!(last_list.tags, list("c").tags);
         assert_eq!(events.iter().filter(|event| event.kind == ROLE).count(), 1);

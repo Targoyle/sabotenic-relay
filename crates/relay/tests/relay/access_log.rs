@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::common::{
     Client, TestRelay, author, event_message, hex_id, note, now, small_config, temporary_dir,
 };
+use crate::metrics::{read_metrics, serve_metrics};
 
 const FOLDER: &str = "log/access";
 const SECRET: &str = "do not record this text";
@@ -115,9 +116,9 @@ fn 要求と接続と投稿を_接続元と一緒に記録する() {
         &mut client,
         format!("[\"AUTH\",{{\"id\":\"{unreadable}\"}}]"),
     );
-    assert_eq!(client.query("s", json!({"kinds": [1]})).len(), 1);
     client.send(json!(["COUNT", "c", {"kinds": [1]}]));
     assert_eq!(client.recv()[0], "COUNT");
+    assert_eq!(client.query("s", json!({"kinds": [1]})).len(), 1);
     close(client);
 
     let lines = stop_and_read(relay);
@@ -241,6 +242,7 @@ fn 接続元_1_つが書ける行数は上限に収まり_省略した件数と�
         config.access_log.queries = true;
         config.access_log.line_rate_per_sec_per_ip = 1;
         config.access_log.line_burst_per_ip = 50;
+        serve_metrics(config);
     });
     let mut client = relay.connect();
     for _ in 0..CLOSES {
@@ -248,6 +250,7 @@ fn 接続元_1_つが書ける行数は上限に収まり_省略した件数と�
     }
     client.publish_accepted(&note(1, now(), SECRET));
     close(client);
+    let omitted_in_metrics = read_metrics(&relay).value("sabotenic_access_log_omitted_lines_total");
 
     let lines = stop_and_read(relay);
     let written = u64::try_from(of_kind(&lines, "query").len()).unwrap();
@@ -255,6 +258,7 @@ fn 接続元_1_つが書ける行数は上限に収まり_省略した件数と�
     let omitted = of_kind(&lines, "omitted");
     let counts: Option<u64> = omitted.iter().map(|line| line["count"].as_u64()).sum();
     assert_eq!(counts, Some(CLOSES - written));
+    assert_eq!(omitted_in_metrics, (CLOSES - written) as f64);
     assert!(omitted.len() < 10, "{omitted:?}");
     for line in omitted {
         assert_eq!(line["src"], "127.0.0.1");

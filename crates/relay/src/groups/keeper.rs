@@ -14,12 +14,12 @@ use super::{
 };
 use crate::flow::{EventBody, LiveEvent};
 use crate::memory::MemoryTotal;
-use crate::publisher::{Publisher, StateDraft, Subject, sign};
+use crate::publisher::{StateDraft, StatePublisher, Subject, sign};
 
 pub struct GroupKeeper {
     live: Arc<LiveGroups>,
     key: SigningKey,
-    publisher: Publisher,
+    publisher: StatePublisher,
     send_memory: MemoryTotal,
     now: u64,
     working: Arc<Registry>,
@@ -73,7 +73,7 @@ impl GroupKeeper {
     pub fn new(
         live: Arc<LiveGroups>,
         key: SigningKey,
-        publisher: Publisher,
+        publisher: StatePublisher,
         send_memory: MemoryTotal,
     ) -> Self {
         Self {

@@ -107,7 +107,7 @@ impl Config {
                 "nips.nip29 is true and groups.creators is \"admin\", but management.admins is empty, so nobody can create a group; set management.admins, or set groups.creators to \"anyone\"",
             ),
             Creators::Members => invalid(
-                "nips.nip29 is true and groups.creators is \"members\", but this relay does not keep a list of members; set groups.creators to \"admin\" or \"anyone\"",
+                "nips.nip29 is true and groups.creators is \"members\", which is not supported; set groups.creators to \"admin\" or \"anyone\"",
             ),
             Creators::Admin | Creators::Anyone => Ok(()),
         }

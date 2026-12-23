@@ -18,10 +18,14 @@ fn 投稿したイベントを_問い合わせと配信のどちらでも受け�
     let first = note(1, now() - 10, "保存済み");
     let second = note(1, now(), "新しい");
     let mut publisher = relay.connect();
-    publisher.publish_accepted(&first);
-
     let mut readers: Vec<_> = (0..6).map(|_| relay.connect()).collect();
     for reader in &mut readers {
+        reader.watch_for_delivery_of(&first);
+    }
+    publisher.publish_accepted(&first);
+
+    for reader in &mut readers {
+        reader.wait_for_watched_delivery();
         let stored = reader.query("s", json!({"authors": [author(&first)]}));
         assert_eq!(ids(&stored), [hex_id(&first)]);
         assert_eq!(stored[0]["content"], "保存済み");

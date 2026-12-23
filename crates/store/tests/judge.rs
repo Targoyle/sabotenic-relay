@@ -243,6 +243,22 @@ fn 消去の途中のイベントは_判定では無いものとして扱い_削
 }
 
 #[test]
+fn 禁止による消去の途中のイベントも_判定では無いものとして扱う() {
+    let t = TestStore::new();
+    let banned = event(5, 1, 1, 100, &[&["h", "a"]]);
+    t.write_many(&[banned.clone(), event(7, 2, 1, 100, &[&["h", "a"]])]);
+    assert!(t.store.erase_author(&banned.pubkey, &[]).unwrap());
+    let mut judge = Notebook::default();
+    let events = [event(6, 2, 1, 100, &[]), event(8, 2, 1, 100, &[])];
+    write(&t, &events, &mut judge);
+    assert_eq!(judge.seen_before, [false, true]);
+    assert_eq!(judge.seen_by_prefix, judge.seen_before);
+    t.clean_all(NOW);
+    assert_eq!(t.all(), [id(6), id(7), id(8)]);
+    t.verify();
+}
+
+#[test]
 fn 台帳は_元のイベントを消去で失っても残る() {
     let t = TestStore::new();
     let mut judge = Notebook::default();

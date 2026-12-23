@@ -4,6 +4,7 @@ use std::sync::{Mutex, PoisonError};
 use tokio::time::Instant;
 
 use crate::groups::GroupRefusal;
+use crate::metrics::RefusalReason;
 use crate::repeated::RepeatedReports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -16,6 +17,8 @@ pub enum EventRefusal {
     TooNew,
     #[error("blocked: authentication events are neither stored nor broadcast")]
     AuthEvent,
+    #[error("blocked: only the relay itself can publish events of this kind")]
+    OnlyFromTheRelay,
     #[error("blocked: this event is banned from this relay")]
     EventBanned,
     #[error("blocked: this public key is banned from this relay")]
@@ -62,6 +65,7 @@ impl EventRefusal {
             Self::TooOld => "created_at_too_old",
             Self::TooNew => "created_at_too_new",
             Self::AuthEvent => "auth_event",
+            Self::OnlyFromTheRelay => "only_from_the_relay",
             Self::EventBanned => "event_banned",
             Self::PubkeyBanned => "pubkey_banned",
             Self::PubkeyNotAllowed => "pubkey_not_allowed",
@@ -75,7 +79,7 @@ impl EventRefusal {
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
             Self::NotForThisRelay => "not_for_this_relay",
-            Self::Group(refusal) => refusal.name_in_log(),
+            Self::Group(refusal) => RefusalReason::from(*refusal).name(),
             Self::GroupNotAuthenticated => "group_auth_required",
             Self::GroupNotTheAuthor => "group_not_the_author",
         }
@@ -134,10 +138,11 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::metrics::RefusalReason;
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 17] = [
+    const ALL: [EventRefusal; 18] = [
         EventRefusal::AuthRequired,
         EventRefusal::TooOld,
         EventRefusal::TooNew,
@@ -155,6 +160,7 @@ mod tests {
         EventRefusal::DataUrl,
         EventRefusal::Expired,
         EventRefusal::NotForThisRelay,
+        EventRefusal::OnlyFromTheRelay,
     ];
 
     const fn too_long(characters: usize) -> EventRefusal {
@@ -203,6 +209,13 @@ mod tests {
         for (line, refusal) in lines.iter().zip(ALL) {
             let reason = format!("reason={} ", refusal.name_in_log());
             assert!(line.contains(&reason), "{line}");
+        }
+    }
+
+    #[test]
+    fn ログの理由の名前は_計測値とアクセスログの理由の名前と一致する() {
+        for refusal in ALL {
+            assert_eq!(refusal.name_in_log(), RefusalReason::from(&refusal).name());
         }
     }
 

@@ -7,7 +7,10 @@ from ..nostr.event import Key
 from ..nostr.net import is_loopback_url
 from ..nostr.nip59 import KIND_GIFT_WRAP
 from ..refrelay.spawn import spawn_refrelay
+from .admin import Admin
+from .helpers import skip_unless_supported
 
+ADMIN_SECRET = "RELAY_ADMIN_SECRET"
 GUARD_GIFT_WRAPS = (
     f"--auth-read-kinds={KIND_GIFT_WRAP}",
     f"--auth-write-kinds={KIND_GIFT_WRAP}",
@@ -44,3 +47,12 @@ def key() -> Key:
 @pytest.fixture
 def other_key() -> Key:
     return Key.random()
+
+
+@pytest.fixture
+def admin(relay_url: str, service_url: str) -> Admin:
+    skip_unless_supported(relay_url, 86)
+    secret = os.environ.get(ADMIN_SECRET)
+    if not secret:
+        pytest.skip(f"管理者の秘密鍵が環境変数 {ADMIN_SECRET} に無い")
+    return Admin(relay_url, service_url, Key.from_secret(bytes.fromhex(secret)))

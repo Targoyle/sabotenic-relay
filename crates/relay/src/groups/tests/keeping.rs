@@ -8,7 +8,7 @@ use sabotenic_store::{Progress, Store, StoreOptions, WriteItem, WriteOutcome};
 use super::simulation::{NOW, tag};
 use crate::clock::Clock;
 use crate::config::{Creators, Groups};
-use crate::flow::{EventBudget, IncomingEvent, LiveEvent};
+use crate::flow::{EventBudget, LiveEvent, WriterTask};
 use crate::groups::*;
 use crate::memory::MemoryTotal;
 use crate::publisher::{Publisher, PublisherParts, PublisherThread};
@@ -23,7 +23,8 @@ struct Bench {
     live: Arc<LiveGroups>,
     keeper: GroupKeeper,
     thread: PublisherThread,
-    written: Receiver<IncomingEvent>,
+    written: Receiver<WriterTask>,
+    _publisher: Publisher,
     sent: u64,
     _dir: TemporaryDir,
 }
@@ -73,13 +74,15 @@ impl Bench {
             writer,
         });
         let live = Arc::new(LiveGroups::new(restored(&store)));
-        let keeper = GroupKeeper::new(Arc::clone(&live), key(1), publisher, MemoryTotal::default());
+        let states = publisher.for_states();
+        let keeper = GroupKeeper::new(Arc::clone(&live), key(1), states, MemoryTotal::default());
         Self {
             store,
             live,
             keeper,
             thread,
             written,
+            _publisher: publisher,
             sent: 0,
             _dir: dir,
         }
@@ -277,7 +280,7 @@ fn 起動時は_発行できていなかった状態だけを発行する() {
             writer,
         });
         let total = MemoryTotal::default();
-        let keeper = GroupKeeper::new(live, key(1), publisher, total);
+        let keeper = GroupKeeper::new(live, key(1), publisher.for_states(), total);
         bench.keeper = keeper.having_published_all_states(NOW);
         let sender = std::thread::spawn(move || thread.run());
         let first = written.recv_timeout(std::time::Duration::from_millis(500));
@@ -290,7 +293,7 @@ fn 起動時は_発行できていなかった状態だけを発行する() {
             let outcome = bench.write(&state.live.event).0;
             assert_eq!(outcome, Ok(WriteOutcome::Stored));
         }
-        bench.keeper = Bench::new(MAP_SIZE / 4).keeper;
+        drop(publisher);
         sender.join().unwrap();
     }
 }

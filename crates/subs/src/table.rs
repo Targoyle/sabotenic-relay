@@ -2,7 +2,9 @@ use hashbrown::HashTable;
 
 use crate::{
     cost::count_copies,
-    memory::{ALLOCATION_OVERHEAD, allocated, reserve_half_more, steps_to_drop},
+    memory::{
+        ALLOCATION_OVERHEAD, allocated, reserve_half_more, steps_to_drop, table_bytes_per_entry,
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -11,7 +13,7 @@ struct Bucket {
     id: u32,
 }
 
-const BYTES_PER_ENTRY: usize = (size_of::<Bucket>() + 1) * 8 / 7;
+const BYTES_PER_ENTRY: usize = table_bytes_per_entry::<Bucket>();
 const ENTRIES_PER_SHARD: usize = 1600;
 const SPARSEST_BUCKETS_PER_ENTRY: usize = 8;
 const BITS_USED_INSIDE_SHARD: u32 = 12;
