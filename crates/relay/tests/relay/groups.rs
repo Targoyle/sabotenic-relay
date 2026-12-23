@@ -527,6 +527,13 @@ fn 削除したグループの古い管理イベントを_ほかの人が再送�
     operator.wait_for_members(TECH, &[OPERATOR]);
 }
 
+fn count(person: &mut Person, filter: Value) -> u64 {
+    person.client.send(json!(["COUNT", "count", filter]));
+    let reply = person.client.recv();
+    assert_eq!(reply[0], "COUNT", "{reply}");
+    reply[2]["count"].as_u64().unwrap()
+}
+
 fn delete_and_found_again(admin: &mut Person, group: &str, founder: u64) {
     admin.send(9008, group, &[]);
     wait_until("同じ ID で作り直せる", || {
@@ -558,6 +565,36 @@ fn 作り直したグループに_以前の投稿を再送しても_受け付け
             assert_eq!(reason, "invalid: the event is older than the group");
         }
         assert!(outsider.sees(json!({"kinds": [1]})).is_empty());
+    }
+}
+
+#[test]
+fn 隠したグループの削除の記録は_同じ_id_で作り直した人に見えない() {
+    let relay = start(|config| {
+        support_groups(config);
+        config.groups.creators = Creators::Anyone;
+        config.nips.nip77 = true;
+    });
+    let mut former = Person::join(&relay, MEMBER);
+    former.found(TECH, &["hidden", "private", "closed"]);
+    delete_and_found_again(&mut former, TECH, OUTSIDER);
+    let mut founder = Person::join(&relay, OUTSIDER);
+    let mut operator = Person::join(&relay, OPERATOR);
+    for filter in [
+        json!({"kinds": [9008]}),
+        json!({"kinds": [9008], "#h": [TECH]}),
+        json!({"kinds": [9007, 9008], "authors": [pubkey(MEMBER)], "#h": [TECH]}),
+    ] {
+        assert!(founder.sees(filter.clone()).is_empty(), "{filter}");
+        assert_eq!(count(&mut founder, filter.clone()), 0, "{filter}");
+        assert_eq!(former.sees(filter.clone()).len(), 1, "{filter}");
+        assert_eq!(operator.sees(filter.clone()).len(), 1, "{filter}");
+        assert_eq!(count(&mut operator, filter.clone()), 1, "{filter}");
+        for (person, expected) in [(&mut founder, 0), (&mut former, 1), (&mut operator, 1)] {
+            let client = &mut person.client;
+            let found = synchronize(client, "n", &filter, &set_of([]), 60_000);
+            assert_eq!(found.need.len(), expected, "{filter}");
+        }
     }
 }
 

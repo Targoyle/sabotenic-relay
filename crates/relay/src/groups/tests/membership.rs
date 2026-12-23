@@ -1,5 +1,8 @@
+use sabotenic_store::Visibility;
+
 use super::simulation::*;
 use crate::config::{Creators, Groups};
+use crate::groups::ledger::GROUP_TAG;
 use crate::groups::*;
 
 const TECH: &str = "tech";
@@ -461,6 +464,43 @@ fn 参加と退会を繰り返して発行時刻が進みすぎると_申請だ�
     assert_eq!(still, Err(GroupRefusal::TooFast));
     simulation.now += 10;
     simulation.send(DAVE, KIND_JOIN_REQUEST, TECH, &[]).unwrap();
+}
+
+#[test]
+fn 作り直したグループの_以前の削除の記録は_送った人とリレーの管理者だけが読める() {
+    let mut simulation = Simulation::with_groups(&[TECH]);
+    for flags in [&[][..], &[tag(&["private"])], &[tag(&["hidden"])]] {
+        simulation
+            .send(ALICE, KIND_EDIT_METADATA, TECH, flags)
+            .unwrap();
+        let registry = &simulation.registry;
+        let group = (GROUP_TAG, TECH.as_bytes());
+        for (reader, reads) in [
+            (ALICE, false),
+            (BOB, true),
+            (CAROL, false),
+            (OPERATOR, true),
+        ] {
+            let can_read = registry.can_read_tag(&[reader], KIND_DELETE_GROUP, &BOB, group);
+            assert_eq!(can_read, reads, "{flags:?}");
+            for kinds in [None, Some(&[1, KIND_DELETE_GROUP][..])] {
+                let visibility = registry.visibility(&[reader], kinds, group);
+                let is_full = visibility == Visibility::Full;
+                assert_eq!(is_full, reader == OPERATOR, "{flags:?} {kinds:?}");
+            }
+        }
+        let asks = Some(&[KIND_DELETE_GROUP][..]);
+        assert_eq!(
+            registry.visibility(&[BOB], asks, group),
+            Visibility::Partial
+        );
+        assert!(!registry.can_read_tag(&[], KIND_DELETE_GROUP, &BOB, group));
+        assert_ne!(registry.visibility(&[], asks, group), Visibility::Full);
+        assert_eq!(
+            registry.visibility(&[ALICE], Some(&[1, 9009]), group),
+            Visibility::Full
+        );
+    }
 }
 
 #[test]
