@@ -225,6 +225,7 @@ max_subscription_memory_mib = 256
 # 接続元アドレス 1 つが使えるメモリの上限。max_subscription_memory_mib に対する割合（%、1 から 100）。0 は無制限。
 # 開いている購読と未完了クエリが使うメモリの見積もりを、全接続の合計で計上する。長いタグ値は長さの分も数える。
 # 接続元のまとめ方は max_filter_values_per_ip と同じ。
+# IPv6 の先頭 48 ビットが同じ接続元の合計は、この 2 倍までとする（ipv6_48_limit_multiple が 0 なら合計を制限しない）。
 max_subscription_memory_percent_per_ip = 12
 # フィルターの limit の上限値と、省略時の既定値。
 max_limit = 500
@@ -281,6 +282,7 @@ write_cost_burst_per_ip = 20000
 max_stored_mib_per_day_per_ip = 64
 # IPv6 の先頭 48 ビットが同じ接続元の合計に、接続元 1 つの上限の何倍まで許すか。0 なら合計を制限しない。
 # 接続数、EVENT と REQ のレート制限、書き込みのコスト、1 日に保存できる量に適用する。
+# 購読、同期、書き込み待ちのイベントのメモリの合計は、この倍数ではなく固定の割合で制限する。0 ならこれらの合計も制限しない。
 ipv6_48_limit_multiple = 8
 
 # kind ごとの本文長上限。指定した kind では max_content_length の代わりにこの値を適用する。0 は該当 kind のみ無制限。
@@ -315,6 +317,7 @@ max_records = 500000
 # 接続 1 本が同時に開ける同期の数。
 max_syncs_per_connection = 8
 # 同期が使うメモリの上限（MiB）。リレー全体と、接続元アドレス 1 つあたり（0 は無制限）。
+# IPv6 は先頭 48 ビットが同じ接続元の合計を、アドレス 1 つの上限までとする（limits.ipv6_48_limit_multiple が 0 なら先頭 64 ビットごと）。
 # どちらも max_records 件の集合 1 個（1 件 41 バイトで計算）が収まる値にする。超過した同期は NEG-ERR で終了する。
 max_memory_mib = 128
 max_memory_per_ip_mib = 48

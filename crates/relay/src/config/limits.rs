@@ -9,6 +9,7 @@ use crate::load::Load;
 
 const MAX_SUBSCRIPTION_MEMORY_MIB: usize = 1024 * 1024;
 const MAX_SEND_MEMORY_MIB: usize = 1024 * 1024;
+const SUBSCRIPTION_MEMORY_MULTIPLE_OF_NETWORK: usize = 2;
 const LARGEST_MESSAGES_IN_SEND_BUFFER: usize = 4;
 const ID_BITS: u32 = 256;
 const MAX_ALLOWED_KINDS: usize = 256;
@@ -107,6 +108,18 @@ impl Limits {
                 0 => usize::MAX,
                 percent => (self.max_subscription_memory() / 100).saturating_mul(percent),
             },
+        }
+    }
+
+    pub(crate) fn sums_up_ipv6_networks(&self) -> bool {
+        self.ipv6_48_limit_multiple != 0
+    }
+
+    pub(crate) fn max_load_per_network(&self) -> Load {
+        let bytes_per_source = self.max_load_per_source().bytes;
+        Load {
+            values: usize::MAX,
+            bytes: bytes_per_source.saturating_mul(SUBSCRIPTION_MEMORY_MULTIPLE_OF_NETWORK),
         }
     }
 
@@ -365,6 +378,22 @@ mod tests {
         assert_eq!(of(0, 100, 1), load(usize::MAX, MIB));
         assert_eq!(of(20_000, 100, 0), load(20_000, usize::MAX));
         assert_eq!(of(0, 100, 0), Load::UNLIMITED);
+    }
+
+    #[test]
+    fn ネットワークの購読のメモリは_接続元_1_つの_2_倍まで許し_値の数は制限しない() {
+        let bytes = |percent| {
+            let limits = Limits {
+                max_subscription_memory_percent_per_ip: percent,
+                ..Limits::default()
+            };
+            let of_network = limits.max_load_per_network();
+            assert_eq!(of_network.values, usize::MAX);
+            (limits.max_load_per_source().bytes, of_network.bytes)
+        };
+        let of_source = 256 * MIB / 100 * 12;
+        assert_eq!(bytes(12), (of_source, of_source * 2));
+        assert_eq!(bytes(0), (usize::MAX, usize::MAX));
     }
 
     #[test]

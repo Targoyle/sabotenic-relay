@@ -174,6 +174,7 @@ labels! {
         ConnectionTooHeavy => "connection_too_heavy",
         SourceTooHeavy => "source_too_heavy",
         SourceMemoryFull => "source_memory_full",
+        NetworkMemoryFull => "network_memory_full",
         SubscriptionMemoryFull => "subscription_memory_full",
         TooMuchWork => "too_much_work",
         TooManyHeldEvents => "too_many_held_events",
@@ -298,6 +299,7 @@ impl From<OverLimit> for ClosedReason {
         match over {
             OverLimit::Values => Self::SourceTooHeavy,
             OverLimit::Bytes => Self::SourceMemoryFull,
+            OverLimit::BytesOfNetwork => Self::NetworkMemoryFull,
         }
     }
 }
@@ -306,7 +308,7 @@ impl From<OverLimit> for SyncRefusalReason {
     fn from(over: OverLimit) -> Self {
         match over {
             OverLimit::Values => Self::SourceTooHeavy,
-            OverLimit::Bytes => Self::SourceMemoryFull,
+            OverLimit::Bytes | OverLimit::BytesOfNetwork => Self::SourceMemoryFull,
         }
     }
 }
