@@ -618,6 +618,7 @@ impl Session {
                         subscription_id: count.id.as_str(),
                         count: count.total(),
                         approximate: false,
+                        hll: count.hll(),
                     }),
                     SliceEnd::TooMuchWork => self.reply_closed(&count.id, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
