@@ -210,3 +210,22 @@ fn タグ値の範囲はキー長分だけ多くメモリを持つ() {
     let keys = sources * BYTES_PER_TAG_VALUE;
     assert!((keys..=keys + BYTES_PER_QUERY).contains(&held), "{held}");
 }
+
+#[test]
+fn hyperloglog_のレジスタを含めても件数集計は問い合わせ_1_件分に収まる() {
+    let t = TestStore::new();
+    t.write_many(&[1, 2, 3].map(|n| event(n, n, 7, u64::from(n), &[&["t", "x"]])));
+    let filters = vec![tag_filter(b't', &["x"])];
+    let (count, held) = still_held_after(|| {
+        let mut count = Count::new(filters, NOW);
+        let progress = t.store.count_step(&mut count, 3);
+        assert_eq!(progress.unwrap(), Progress::More);
+        count
+    });
+    let registers = count.hll().unwrap().registers();
+    assert!(registers.iter().any(|rank| *rank != 0));
+    assert!(
+        (registers.len()..=BYTES_PER_QUERY).contains(&held),
+        "{held}"
+    );
+}

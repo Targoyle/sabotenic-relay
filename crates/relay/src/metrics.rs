@@ -11,7 +11,7 @@ use std::cell::OnceCell;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use sabotenic_proto::{ClientMessage, ClientMessageError, ErrorReply};
+use sabotenic_proto::{ClientMessage, ErrorReply};
 
 pub use self::awaited_receipts::AwaitedReceipts;
 use self::counter::{ThreadCounts, Totals};
@@ -19,7 +19,9 @@ pub use self::exporter::Exporter;
 #[cfg(target_os = "linux")]
 pub use self::exporter::OPEN_FILES as OPEN_FILES_OF_EXPORTER;
 use self::histogram::whole_nanos;
-pub use self::labels::{ClosedReason, ConnectionEnd, ConnectionRefusal, RefusalReason};
+pub use self::labels::{
+    AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, RefusalReason,
+};
 use self::labels::{EventOutcome, HttpStatus, MessageType};
 pub use self::readings::Readings;
 use crate::access_log::EventResult;
@@ -92,6 +94,22 @@ impl Drop for OpenConnection {
     }
 }
 
+#[derive(Debug)]
+pub struct OngoingRegistration(());
+
+impl OngoingRegistration {
+    pub fn begin() -> Self {
+        here(|counts| counts.registrations_begun.add(0, 1));
+        Self(())
+    }
+}
+
+impl Drop for OngoingRegistration {
+    fn drop(&mut self) {
+        here(|counts| counts.registrations_ended.add(0, 1));
+    }
+}
+
 pub fn count_accepted_connection() {
     here(|counts| counts.connections_accepted.add(0, 1));
 }
@@ -111,14 +129,14 @@ pub fn count_message<E>(message: &Result<ClientMessage, E>) {
     }
 }
 
-pub fn count_unreadable_message(text: &str, error: &ClientMessageError) {
+pub fn count_unreadable_message(text: &str, reply: &ErrorReply, closed_for: ClosedReason) {
     let message = MessageType::of_unreadable(ClientMessage::label_of(text));
     count_message_of(message);
     if message == MessageType::Event {
         count_event(EventResult::MALFORMED);
     }
-    if let ErrorReply::Closed { .. } = error.reply {
-        count_closed_request(error.kind.into());
+    if let ErrorReply::Closed { .. } = reply {
+        count_closed_request(closed_for);
     }
 }
 
@@ -136,6 +154,13 @@ pub fn count_event(result: EventResult) {
         if let EventResult::Refused(reason) = result {
             counts.refused_events.add(reason as usize, 1);
         }
+    });
+}
+
+pub fn count_authentication(result: Result<(), AuthenticationFailure>) {
+    here(|counts| match result {
+        Ok(()) => counts.authentications.add(0, 1),
+        Err(failure) => counts.failed_authentications.add(failure as usize, 1),
     });
 }
 
@@ -244,6 +269,16 @@ mod tests {
     }
 
     #[test]
+    fn 分割登録は_途中で取り消しても_進行中の数に残らない() {
+        let totals = totals_after(|| {
+            drop(OngoingRegistration::begin());
+            std::mem::forget(OngoingRegistration::begin());
+        });
+        assert_eq!(totals.registrations_begun, [2]);
+        assert_eq!(totals.ongoing_registrations(), 1);
+    }
+
+    #[test]
     fn 読めないメッセージは_種別と_返した応答の両方で数える() {
         let limits = MessageLimits::default();
         let totals = totals_after(|| {
@@ -256,7 +291,7 @@ mod tests {
                 "x",
             ] {
                 let error = ClientMessage::parse_str(text, &limits).unwrap_err();
-                count_unreadable_message(text, &error);
+                count_unreadable_message(text, &error.reply, error.kind.into());
             }
         });
         let messages = |of: MessageType| totals.messages[of as usize];

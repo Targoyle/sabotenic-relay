@@ -1,14 +1,19 @@
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, Request, RequestKind, SubscriptionId};
+use sabotenic_store::Completeness;
+use sabotenic_subs::estimate_memory;
 use tokio::time::Instant;
 
-use super::{Phase, Session};
+use super::{Phase, Session, TOO_MANY_REQUESTS};
 use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::flow::EventBody;
-use crate::metrics::{self, ClosedReason};
+use crate::memory::MemoryShare;
+use crate::metrics::{self, ClosedReason, OngoingRegistration};
 use crate::policy::{self, Weight};
-use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
+use crate::query::{
+    CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work, eose_hints, memory_estimate,
+};
 use crate::rate::WaitMillis;
 use crate::search::SearchQuery;
 use crate::worker::{SubKey, Worker};
@@ -16,6 +21,8 @@ use crate::worker::{SubKey, Worker};
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
 const COUNT_TURNED_OFF: &str = "unsupported: this relay does not support COUNT";
 const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
+const SEARCH_FOR_NEW_EVENTS: &str =
+    "unsupported: `search` returns stored events only, so it cannot be combined with `limit` 0";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
 
 #[derive(Debug)]
@@ -26,41 +33,131 @@ pub(super) struct Subscription {
     weight: Weight,
     received_at: Instant,
     held_until_eose: Option<Vec<Bytes>>,
+    is_superseded: bool,
 }
 
 impl Subscription {
     fn load(&self) -> usize {
         match self.held_until_eose {
+            _ if self.is_superseded => 0,
             Some(_) => self.weight.while_running(),
             None => self.weight.after_running(),
         }
     }
 }
 
+#[derive(Debug)]
+struct AdmittedReq {
+    id: SubscriptionId,
+    filters: Vec<Filter>,
+    searches: Vec<Filter>,
+    weight: Weight,
+    received_at: Instant,
+    slot: usize,
+    superseded_slot: Option<usize>,
+}
+
+#[derive(Debug)]
+pub(super) struct Registering {
+    req: AdmittedReq,
+    _reserved_memory: MemoryShare,
+    _counted: OngoingRegistration,
+}
+
 impl Session {
     pub(super) fn on_req(&mut self, worker: &Worker, request: Request) {
         let received_at = Instant::now();
         self.note_request(worker, RequestKind::Req, &request);
-        self.end_subscription(worker, request.id.as_str());
-        let weight = Weight::of_req(&request.filters);
-        if !self.admits(worker, &request.id, weight) {
+        let Request { id, mut filters } = request;
+        let registers_at_once = Worker::registers_at_once(&filters);
+        let mut superseded_slot = self.slot_of(id.as_str());
+        if let Some(slot) = superseded_slot {
+            if registers_at_once || !worker.has_room_for_subscriptions() {
+                self.end_slot(worker, slot);
+                superseded_slot = None;
+            } else {
+                self.supersede(slot);
+            }
+        }
+        let weight = Weight::of_req(&filters);
+        let is_admitted = if filters.iter().any(policy::searches_only_new_events) {
+            self.refuse_unsupported(&id, SEARCH_FOR_NEW_EVENTS);
+            false
+        } else {
+            self.admits(worker, &id, weight)
+        };
+        if !is_admitted {
+            if let Some(slot) = superseded_slot {
+                self.end_slot(worker, slot);
+            }
             return;
         }
-        let Request { id, mut filters } = request;
         policy::clamp_limits(&self.limits, &mut filters);
+        let needed_memory =
+            memory_estimate(&filters, weight).saturating_add(estimate_memory(&filters));
+        let searches = filters
+            .extract_if(.., |filter| filter.search.is_some())
+            .collect();
+        let req = AdmittedReq {
+            id,
+            filters,
+            searches,
+            weight,
+            received_at,
+            slot: self.free_slot(),
+            superseded_slot,
+        };
+        if registers_at_once {
+            if !req.filters.is_empty() {
+                worker.subscribe(self.key(req.slot), &req.filters);
+            }
+            self.open_subscription(worker, req);
+        } else {
+            self.registering = Some(Registering {
+                req,
+                _reserved_memory: worker.subscription_memory().share_of(needed_memory),
+                _counted: OngoingRegistration::begin(),
+            });
+        }
+    }
+
+    pub fn register_some(&mut self, worker: &Worker) -> bool {
+        let Some(registering) = self.registering.take() else {
+            return false;
+        };
+        let req = &registering.req;
+        if worker.subscribe_some(self.key(req.slot), &req.filters) {
+            self.open_subscription(worker, registering.req);
+        } else {
+            self.registering = Some(registering);
+        }
+        true
+    }
+
+    pub(super) fn cancel_registering(&mut self, worker: &Worker) {
+        if let Some(registering) = self.registering.take() {
+            worker.unsubscribe(self.key(registering.req.slot));
+        }
+    }
+
+    fn open_subscription(&mut self, worker: &Worker, registered: AdmittedReq) {
+        let AdmittedReq {
+            id,
+            mut filters,
+            searches,
+            weight,
+            received_at,
+            slot,
+            superseded_slot,
+        } = registered;
+        if let Some(superseded) = superseded_slot {
+            self.end_slot(worker, superseded);
+        }
         let mut event_prefix = Vec::new();
         RelayMessage::write_event_prefix(id.as_str(), &mut event_prefix);
         let event_prefix = event_prefix.into_boxed_slice();
         let serial = self.next_serial;
         self.next_serial += 1;
-
-        let slot = self.free_slot();
-        let searches: Vec<Filter> = filters
-            .extract_if(.., |filter| filter.search.is_some())
-            .collect();
-        if !filters.is_empty() {
-            worker.subscribe(self.key(slot), &filters);
-        }
         let now = unix_now();
         let search = (worker.search().filter(|_| !searches.is_empty()))
             .map(|index| SearchQuery::new(index, searches, now, &mut filters));
@@ -72,7 +169,8 @@ impl Session {
             weight,
             now,
             worker.subscription_memory(),
-        );
+        )
+        .reporting_completeness(worker.nips().nip67);
         let subscription = Subscription {
             id,
             serial,
@@ -80,13 +178,14 @@ impl Session {
             weight,
             received_at,
             held_until_eose: Some(Vec::new()),
+            is_superseded: false,
         };
         if let Some(place) = self.subscriptions.get_mut(slot) {
             *place = Some(subscription);
             metrics::count_opened_subscription();
         }
         if stored.is_done() {
-            self.finish_stored_events(slot);
+            self.finish_stored_events(slot, stored.completeness(worker.store()));
         } else {
             self.waiting_jobs.push_back(QueryJob {
                 worker: worker.index(),
@@ -104,10 +203,7 @@ impl Session {
             true => has_search.then_some(COUNT_OF_SEARCH),
         };
         if let Some(reason) = unsupported {
-            if self.is_within_rate_or_closed(&request.id) {
-                self.reply_closed(&request.id, ClosedReason::Unsupported, reason);
-            }
-            return;
+            return self.refuse_unsupported(&request.id, reason);
         }
         let weight = Weight::of_count(&request.filters);
         if !self.admits(worker, &request.id, weight) {
@@ -161,6 +257,12 @@ impl Session {
         }
     }
 
+    fn refuse_unsupported(&mut self, id: &SubscriptionId, reason: &str) {
+        if self.is_within_rate_or_closed(id) {
+            self.reply_closed(id, ClosedReason::Unsupported, reason);
+        }
+    }
+
     fn is_within_rate_or_closed(&mut self, id: &SubscriptionId) -> bool {
         let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) else {
             return true;
@@ -168,7 +270,7 @@ impl Session {
         metrics::count_closed_request(ClosedReason::RateLimited);
         self.outbox.push_message(RelayMessage::Closed {
             subscription_id: id.as_str(),
-            message: "rate-limited: too many requests",
+            message: TOO_MANY_REQUESTS,
             params: Some(&wait.to_string()),
         });
         false
@@ -178,8 +280,13 @@ impl Session {
         if !self.is_within_rate_or_closed(id) {
             return false;
         }
-        let refusal = policy::refuse_subscription_id(&self.limits, id)
-            .map(|message| (ClosedReason::SubscriptionIdTooLong, message))
+        let refusal = self
+            .refuse_unauthenticated_reading(worker)
+            .map(|message| (ClosedReason::AuthRequired, message))
+            .or_else(|| {
+                policy::refuse_subscription_id(&self.limits, id)
+                    .map(|message| (ClosedReason::SubscriptionIdTooLong, message))
+            })
             .or_else(|| {
                 policy::refuse_heavy_request(&self.limits, weight)
                     .map(|message| (ClosedReason::RequestTooHeavy, message))
@@ -203,7 +310,9 @@ impl Session {
 
     fn refuse_for_open_work(&self, weight: Weight) -> Option<(ClosedReason, String)> {
         let max_open = self.limits.max_subscriptions;
-        if self.subscriptions.iter().flatten().count() + self.pending_counts >= max_open {
+        let open = self.subscriptions.iter().flatten();
+        let staying = open.filter(|open| !open.is_superseded).count();
+        if staying + self.pending_counts >= max_open {
             return Some((
                 ClosedReason::TooManySubscriptions,
                 format!("error: too many open subscriptions (at most {max_open})"),
@@ -244,13 +353,22 @@ impl Session {
         }
     }
 
-    pub(super) fn end_subscription(&mut self, worker: &Worker, id: &str) {
-        let found = self
-            .subscriptions
+    fn slot_of(&self, id: &str) -> Option<usize> {
+        self.subscriptions
             .iter()
-            .position(|place| place.as_ref().is_some_and(|open| open.id.as_str() == id));
-        if let Some(slot) = found {
+            .position(|place| place.as_ref().is_some_and(|open| open.id.as_str() == id))
+    }
+
+    pub(super) fn end_subscription(&mut self, worker: &Worker, id: &str) {
+        if let Some(slot) = self.slot_of(id) {
             self.end_slot(worker, slot);
+        }
+    }
+
+    fn supersede(&mut self, slot: usize) {
+        if let Some(Some(open)) = self.subscriptions.get_mut(slot) {
+            self.load.give_back(open.load());
+            open.is_superseded = true;
         }
     }
 
@@ -272,7 +390,9 @@ impl Session {
     }
 
     fn close_slot(&mut self, worker: &Worker, slot: usize, reason: ClosedReason, message: &str) {
-        if let Some(ended) = self.end_slot(worker, slot) {
+        if let Some(ended) = self.end_slot(worker, slot)
+            && !ended.is_superseded
+        {
             self.reply_closed(&ended.id, reason, message);
         }
     }
@@ -306,7 +426,12 @@ impl Session {
         if self.phase != Phase::Open {
             return;
         }
-        let Slice { job, frames, end } = slice;
+        let Slice {
+            job,
+            frames,
+            end,
+            completeness,
+        } = slice;
         match &job.work {
             Work::Stored(stored) => {
                 let serial = stored.subscription_serial;
@@ -320,7 +445,7 @@ impl Session {
                 self.outbox.push_query_frames(frames);
                 match end {
                     SliceEnd::More => self.waiting_jobs.push_back(job),
-                    SliceEnd::Done => self.finish_stored_events(slot),
+                    SliceEnd::Done => self.finish_stored_events(slot, completeness),
                     SliceEnd::TooMuchWork => {
                         self.close_slot(worker, slot, ClosedReason::TooMuchWork, TOO_MUCH_WORK);
                     }
@@ -337,6 +462,7 @@ impl Session {
                         subscription_id: count.id.as_str(),
                         count: count.total(),
                         approximate: false,
+                        hll: count.hll(),
                     }),
                     SliceEnd::TooMuchWork => {
                         self.reply_closed(&count.id, ClosedReason::TooMuchWork, TOO_MUCH_WORK);
@@ -352,12 +478,13 @@ impl Session {
         }
     }
 
-    fn finish_stored_events(&mut self, slot: usize) {
+    fn finish_stored_events(&mut self, slot: usize, completeness: Completeness) {
         let Some(Some(subscription)) = self.subscriptions.get_mut(slot) else {
             return;
         };
         self.outbox.push_message(RelayMessage::Eose {
             subscription_id: subscription.id.as_str(),
+            hints: eose_hints(completeness),
         });
         metrics::observe_stored_events_sent(subscription.received_at.elapsed());
         let load_while_running = subscription.load();

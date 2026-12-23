@@ -6,6 +6,7 @@ mod json;
 pub mod event;
 pub mod filter;
 pub mod hex;
+pub mod hyperloglog;
 pub mod kind;
 pub mod message;
 #[cfg(feature = "signing")]
@@ -13,11 +14,14 @@ pub mod signing;
 
 pub use event::{
     Event, EventError, EventField, EventLimits, EventView, Id, Pubkey, Sig, VerifyError,
-    verify_schnorr,
+    embeds_protected_event, verify_schnorr,
 };
 pub use filter::{Filter, FilterError, FilterField, FilterLimits, TagFilter};
-pub use kind::{KIND_DELETION, KindClass, classify};
+pub use hyperloglog::HyperLogLog;
+pub use kind::{
+    KIND_AUTHENTICATION, KIND_DELETION, KIND_GENERIC_REPOST, KIND_REPOST, KindClass, classify,
+};
 pub use message::{
-    ClientMessage, ClientMessageError, ErrorReply, InvalidSubscriptionId, MessageErrorKind,
-    MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
+    ClientMessage, ClientMessageError, EoseHint, ErrorReply, InvalidSubscriptionId,
+    MessageErrorKind, MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
 };

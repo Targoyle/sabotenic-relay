@@ -111,30 +111,35 @@ pub struct ClientMessageError {
     pub reply: ErrorReply,
 }
 
+impl ErrorReply {
+    pub fn write_to(&self, message: &str, params: Option<&str>, out: &mut Vec<u8>) {
+        match self {
+            Self::Notice => RelayMessage::Notice { message },
+            Self::Ok(event_id) => RelayMessage::Ok {
+                event_id,
+                accepted: false,
+                message,
+                params,
+            },
+            Self::Closed {
+                subscription_id, ..
+            } => RelayMessage::Closed {
+                subscription_id,
+                message,
+                params,
+            },
+        }
+        .write_to(out);
+    }
+}
+
 impl ClientMessageError {
     pub fn reason(&self) -> String {
         format!("{}: {}", self.kind.reason_prefix(), self.kind)
     }
 
     pub fn write_reply(&self, out: &mut Vec<u8>) {
-        let message = &self.reason();
-        match &self.reply {
-            ErrorReply::Notice => RelayMessage::Notice { message },
-            ErrorReply::Ok(event_id) => RelayMessage::Ok {
-                event_id,
-                accepted: false,
-                message,
-                params: None,
-            },
-            ErrorReply::Closed {
-                subscription_id, ..
-            } => RelayMessage::Closed {
-                subscription_id,
-                message,
-                params: None,
-            },
-        }
-        .write_to(out);
+        self.reply.write_to(&self.reason(), None, out);
     }
 }
 

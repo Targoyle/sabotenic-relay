@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{
-    ClientMessage, ClientMessageError, ErrorReply, Event, EventError, EventField, EventLimits,
-    Filter, FilterError, FilterField, InvalidSubscriptionId, MessageErrorKind, MessageLimits,
-    RelayMessage, Request, RequestKind, SubscriptionId, hex,
+    ClientMessage, ClientMessageError, EoseHint, ErrorReply, Event, EventError, EventField,
+    EventLimits, Filter, FilterError, FilterField, HyperLogLog, InvalidSubscriptionId,
+    MessageErrorKind, MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId, hex,
 };
 
 fn parse(message: &str) -> Result<ClientMessage, ClientMessageError> {
@@ -496,6 +496,27 @@ fn 失敗への応答を組み立てる() {
 }
 
 #[test]
+fn 失敗の理由とは別の文言と追加要素でも_同じ宛先に応答できる() {
+    let id = "ab".repeat(32);
+    for (message, expected) in [
+        (r#"["HELLO"]"#, r#"["NOTICE","slow: down"]"#.to_owned()),
+        (
+            r#"["REQ","a\"b",{"limit":-1}]"#,
+            r#"["CLOSED","a\"b","slow: down","20"]"#.to_owned(),
+        ),
+        (
+            &format!(r#"["EVENT",{{"id":"{id}"}}]"#),
+            format!(r#"["OK","{id}",false,"slow: down","20"]"#),
+        ),
+    ] {
+        let mut out = Vec::new();
+        let (_, reply) = error(message);
+        reply.write_to("slow: down", Some("20"), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+}
+
+#[test]
 fn リレーからのメッセージ() {
     let id = [0xab; 32];
     let hex = "ab".repeat(32);
@@ -545,8 +566,30 @@ fn リレーからのメッセージ() {
         (
             RelayMessage::Eose {
                 subscription_id: "あ",
+                hints: &[],
             },
             r#"["EOSE","あ"]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::Finish],
+            },
+            r#"["EOSE","s",["finish"]]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::More],
+            },
+            r#"["EOSE","s",["more"]]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::More, EoseHint::Finish],
+            },
+            r#"["EOSE","s",["more","finish"]]"#.to_owned(),
         ),
         (
             RelayMessage::Closed {
@@ -565,6 +608,7 @@ fn リレーからのメッセージ() {
                 subscription_id: "s",
                 count: 238,
                 approximate: false,
+                hll: None,
             },
             r#"["COUNT","s",{"count":238}]"#.to_owned(),
         ),
@@ -573,6 +617,7 @@ fn リレーからのメッセージ() {
                 subscription_id: "s",
                 count: 0,
                 approximate: true,
+                hll: None,
             },
             r#"["COUNT","s",{"count":0,"approximate":true}]"#.to_owned(),
         ),
@@ -606,5 +651,73 @@ fn event_は分割して組み立てても同じ結果になる() {
             serde_json::from_str::<serde_json::Value>(&json).unwrap()
         );
         assert_eq!(value.as_array().unwrap().len(), 3);
+    }
+}
+
+fn hll_of_count(filters: &str) -> Option<HyperLogLog> {
+    match parse(&format!(r#"["COUNT","c",{filters}]"#)).unwrap() {
+        ClientMessage::Count(request) => HyperLogLog::for_filters(&request.filters),
+        other => panic!("COUNT のはず: {other:?}"),
+    }
+}
+
+#[test]
+fn count_応答の_hll_は_256_個のレジスタを順に並べた小文字の_16_進数になる() {
+    let target = "0".repeat(64);
+    let mut hll = hll_of_count(&format!(r##"{{"#e":["{target}"],"kinds":[7]}}"##)).unwrap();
+    let empty = write(RelayMessage::Count {
+        subscription_id: "s",
+        count: 0,
+        approximate: false,
+        hll: Some(&hll),
+    });
+    let zeros = "00".repeat(256);
+    assert_eq!(
+        empty,
+        format!(r#"["COUNT","s",{{"count":0,"hll":"{zeros}"}}]"#)
+    );
+
+    let mut pubkey = [0xff; 32];
+    pubkey[8..11].copy_from_slice(&[1, 0, 0b0000_1000]);
+    hll.add(&pubkey);
+    pubkey[8..11].copy_from_slice(&[255, 1, 0]);
+    hll.add(&pubkey);
+    let both = write(RelayMessage::Count {
+        subscription_id: "s",
+        count: 2,
+        approximate: true,
+        hll: Some(&hll),
+    });
+    let middle = "00".repeat(253);
+    assert_eq!(
+        both,
+        format!(r#"["COUNT","s",{{"count":2,"approximate":true,"hll":"000d{middle}08"}}]"#)
+    );
+}
+
+#[test]
+fn タグ条件が複数あるときはメッセージに先に書かれた条件でオフセットが決まる() {
+    let register_index_is_the_offset: [u8; 32] = std::array::from_fn(|at| at as u8);
+    let (zeros, ones) = ("0".repeat(64), "f".repeat(64));
+    let e = format!(r##""#e":["{zeros}"]"##);
+    let p = format!(r##""#p":["{ones}"]"##);
+    for (filter, offset) in [
+        (format!("{{{e},{p}}}"), 8),
+        (format!("{{{p},{e}}}"), 23),
+        (format!(r#"{{{p},"kinds":[7],"limit":1,{e}}}"#), 23),
+        (format!(r##"{{"#e":["{zeros}","{zeros}"]}}"##), 8),
+    ] {
+        let mut hll = hll_of_count(&filter).unwrap();
+        hll.add(&register_index_is_the_offset);
+        let set = hll.registers().iter().position(|rank| *rank != 0);
+        assert_eq!(set, Some(offset), "{filter}");
+    }
+    for filters in [
+        r#"{"kinds":[7]}"#.to_owned(),
+        format!(r##"{{"#e":["{zeros}","{ones}"]}}"##),
+        r##"{"#t":[]}"##.to_owned(),
+        format!("{{{e}}},{{{e}}}"),
+    ] {
+        assert_eq!(hll_of_count(&filters), None, "{filters}");
     }
 }

@@ -93,7 +93,7 @@ impl HandshakeRules {
             ),
             countries,
             max_head_bytes: config.limits.max_http_head_bytes,
-            root: RootPages::new(config)?,
+            root: RootPages::new(config, icon.is_some().then_some(ICON_PATH))?,
             icon,
         })
     }

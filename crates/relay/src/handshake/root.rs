@@ -16,10 +16,10 @@ pub(super) struct RootPages {
 }
 
 impl RootPages {
-    pub(super) fn new(config: &Config) -> Result<Self, serde_json::Error> {
+    pub(super) fn new(config: &Config, icon_path: Option<&str>) -> Result<Self, serde_json::Error> {
         Ok(Self {
             information: relay_information(config)?,
-            search_page: config.web.search_page.then(SearchPage::new),
+            search_page: config.web.search_page.then(|| SearchPage::new(icon_path)),
         })
     }
 
@@ -69,9 +69,9 @@ fn write_search_page(
     let policy = page.content_security_policy(request.host());
     let mut headers = with_cors(&SearchPage::HEADERS);
     headers.extend([("Content-Security-Policy", policy.as_str()), VARY, CLOSE]);
-    write_response_head(out, 200, &headers, SearchPage::BODY.len())?;
+    write_response_head(out, 200, &headers, page.body().len())?;
     if request.method() == "GET" {
-        out.extend_from_slice(SearchPage::BODY);
+        out.extend_from_slice(page.body());
     }
     Ok(())
 }

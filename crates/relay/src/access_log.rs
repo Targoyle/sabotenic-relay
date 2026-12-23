@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 use sabotenic_geoip::CountryCode;
-use sabotenic_proto::{Event, Id, VerifyError, hex};
+use sabotenic_proto::{Event, Id, Pubkey, VerifyError, hex};
 use sabotenic_store::WriteOutcome;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -199,6 +199,15 @@ struct EventDetails {
 }
 
 #[derive(Debug, Serialize)]
+struct Auth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
+    result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
 struct Query {
     verb: QueryVerb,
     sub: String,
@@ -366,6 +375,18 @@ impl AccessLog {
         self.record_of_connection("event", client, details);
     }
 
+    pub fn auth(&self, client: Client, pubkey: Option<&Pubkey>, result: Result<(), &'static str>) {
+        let details = Auth {
+            pubkey: pubkey.map(|pubkey| hex::encode(pubkey)),
+            result: match result {
+                Ok(()) => "accepted",
+                Err(_) => "refused",
+            },
+            reason: result.err(),
+        };
+        self.record_of_connection("auth", client, details);
+    }
+
     pub fn query(&self, client: Client, verb: QueryVerb, sub: &str, filters: Option<usize>) {
         if !self.records_queries {
             return;
@@ -506,6 +527,9 @@ mod tests {
             log.event(client(), &event(), EventResult::Stored);
             log.event(client(), &event(), refused);
             log.malformed_event(client(), &event().id);
+            log.auth(client(), Some(&event().pubkey), Ok(()));
+            log.auth(client(), Some(&event().pubkey), Err("wrong_challenge"));
+            log.auth(client(), None, Err("malformed"));
             log.query(client(), QueryVerb::Req, "sub", Some(2));
             log.query(client(), QueryVerb::Close, "sub", None);
             log.closed(client(), "closed", 12, received);
@@ -528,6 +552,12 @@ mod tests {
                 "reason": "content_too_long"}),
             json!({"t": t, "e": "event", "src": src, "conn": 7, "worker": 1,
                 "id": id, "result": "refused", "reason": "malformed"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "pubkey": pubkey, "result": "accepted"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "pubkey": pubkey, "result": "refused", "reason": "wrong_challenge"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "result": "refused", "reason": "malformed"}),
             json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,
                 "verb": "REQ", "sub": "sub", "filters": 2}),
             json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,

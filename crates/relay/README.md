@@ -1,7 +1,7 @@
 # sabotenic-relay
 
 リレー本体。
-接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、45、50、70 に対応する。
+接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、42、45、50、67、70 に対応する。
 01 と 11 以外は設定で有効・無効を切り替えられる（「NIP ごとの有効・無効」の節）。
 
 設計全体は `docs/architecture.md` にある。
@@ -73,7 +73,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `version` | バージョン文字列とビルド識別子の付与 |
 | `worker` | ワーカー。接続テーブル、購読インデックス、受信箱処理、配信 |
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
-| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読） |
+| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`auth` は `AUTH` と認証済みの公開鍵、`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` がイベントを拒否する理由、応答文言、間引きログ |
@@ -104,9 +104,11 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip09` | true | 削除依頼（kind 5）を通常のイベントとして保存し、削除を適用しない |
 | `nip13` | false | Proof of Work を確認しない |
 | `nip40` | true | `expiration` タグを無視して保存し、期限で消さない。クエリでも隠さない |
+| `nip42` | false | challenge を送らず、`AUTH` を `OK` の false（`error:`）で拒否する |
 | `nip45` | true | `COUNT` を `CLOSED`（`unsupported:`）で拒否する |
 | `nip50` | false | `search` を含むリクエストを `CLOSED`（`unsupported:`）で拒否する。インデックスの更新もしない |
-| `nip70` | true | `["-"]` の付いたイベントの拒否は続ける。`supported_nips` に 70 を載せないだけである |
+| `nip67` | true | `EOSE` にヒントを付けず、`["EOSE", <購読 ID>]` の形で返す。全件を送ったかの判定もしない |
+| `nip70` | true | `["-"]` の付いたイベントを、`nip42` が有効でも、認証済みの本人からも含めて拒否する |
 
 設定を切り替えたときの保存済みデータの扱いは次のとおり。
 
@@ -123,18 +125,21 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 
 - `nips.nip13` と `limits.min_pow_difficulty` は組で設定する。
   `nip13` が true で難易度が 0 の場合と、false で難易度が 1 以上の場合は設定エラーになる。片方だけを設定して効いていない状態を防ぐためである。
+- `nip42` を有効にするには `server.public_url` が必要である。`[auth]` の `required_to_read` と `required_to_write` は、`nip42` が有効な場合だけ true にできる。
+- `nip70` が有効でも、`nip42` が無効なら `["-"]` の付いたイベントを受け付けない。本人かどうかを確認できないためである。
+  その場合も `supported_nips` には 70 を載せる。拒否するだけでも NIP-70 に適合するためである。
 - `nip70` が無効でも拒否を続けるのは、NIP-70 が `["-"]` の付いたイベントの拒否をリレーの既定動作と定めている（MUST）ためである。
   `COUNT` を `CLOSED` で拒否するのも、NIP-45 が拒否時の応答を定めている（MUST）ためである。
 - 以前の `search.enabled` は廃止した。設定に残っていると、`nips.nip50` を使うよう案内して起動を中止する。
 
-NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip42: 42 = false;` の形で 1 行追加し、`config/relay.example.toml` の `[nips]` に説明と既定値を書く。
+NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip40: 40 = true;` の形で 1 行追加し、`config/relay.example.toml` の `[nips]` に説明と既定値を書く。
 `supported_nips`、起動ログ、`--check-config` の出力、キーと番号の対応の検査、設定サンプルの網羅の検査には、この 1 行だけで反映される。
 機能の側では、接続の処理は `Worker::nips()`、起動時の組み立ては `Config::nips` からフラグを読む。
 空にできない設定（`Option` の項目）がある NIP は、`nip42: 42 = false, needs server.public_url;` のように書く。有効なのに項目が空なら設定エラーになる。
 
 ### リレーの公開 URL
 
-`server.public_url` に、利用者が接続に使う URL を設定する。既定は空（未設定）で、現時点ではどの NIP も必須にしない。
+`server.public_url` に、利用者が接続に使う URL を設定する。既定は空（未設定）で、`nips.nip42` を有効にする場合は必須である。
 認証などのイベントには接続先の URL が書かれるため、それがこのリレーを指すかを `PublicUrl::matches` で判定する。
 設定できるのは `wss://` と `ws://`（開発用）で、形式が違えば起動を中止する。
 
@@ -152,53 +157,159 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 | より新しいイベントが保存済み | `OK` の false、`duplicate:` |
 | 削除済み | `OK` の false、`blocked:` |
 | 期限切れ、時刻範囲外、ID または署名エラー | `OK` の false、`invalid:` |
-| 非許可 kind（`limits.allowed_kinds`）、保護イベント（NIP-70） | `OK` の false、`blocked:` |
+| 非許可 kind（`limits.allowed_kinds`）、`EVENT` で届いた認証イベント（kind 22242） | `OK` の false、`blocked:` |
+| 保護イベント（NIP-70）で、`nips.nip42` か `nips.nip70` が無効 | `OK` の false、`blocked:` |
+| 保護イベントで、両方有効 | 認証していなければ `OK` の false、`auth-required:`。別の公開鍵だけを認証していれば `restricted:` |
+| 保護イベントを埋め込んだリポスト（NIP-70） | `OK` の false、`blocked:` |
+| 認証が必要（`auth.required_to_write`、`auth.required_to_read`） | `OK` の false または `CLOSED`、`auth-required:` |
 | 長すぎる本文（`limits.max_content_length`） | `OK` の false、`invalid:` と上限文字数 |
 | base64 の data URL（`limits.refuse_data_urls`） | `OK` の false、`blocked:` |
 | Proof of Work 不足 | `OK` の false、`pow:` |
-| レート制限（`EVENT`、`REQ`、`COUNT`） | `OK` の false または `CLOSED`、`rate-limited:` と待機時間（ミリ秒） |
-| レート制限（`AUTH`、解析不能メッセージ） | `NOTICE`、`rate-limited:` |
+| レート制限（`EVENT`、`AUTH`、`REQ`、`COUNT`。解析に失敗しても ID を読み取れたものを含む） | `OK` の false または `CLOSED`、`rate-limited:` と待機時間（ミリ秒） |
+| レート制限（ID を読み取れないメッセージ、バイナリメッセージ） | `NOTICE`、`rate-limited:` |
 | 保存失敗、空き容量不足 | `OK` の false、`error:` |
 | 購読数、値数・範囲数、購読・問い合わせメモリ上限 | `CLOSED`、`error:` |
 | 問い合わせの累計コスト上限 | `CLOSED`、`error:`。それまでに送信したイベントはそのまま |
-| 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search` | `CLOSED`、`unsupported:` |
+| 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search`、`limit: 0` と `search` | `CLOSED`、`unsupported:` |
 | 長すぎる `search` | `CLOSED`、`invalid:` |
-| `AUTH` | `OK` の false、`error:` |
+| `REQ` の保存済みイベントを送り終えた | `EOSE`。`nips.nip67` が有効で、全件を送ったか分かればヒントを付ける（下述） |
+| `AUTH` | 認証したら `OK` の true。失敗は `OK` の false（「認証（NIP-42）」の節） |
 | バイナリメッセージ | `NOTICE`。接続は切断しない |
 
 - より新しいイベントが存在する場合に false を返すのは、送信イベントが保存されなかったことを明確に伝えるためである。
 - `REQ` を `CLOSED` で拒否した場合、理由によらず同一 ID の既存購読も終了させる。
   `COUNT` を拒否しても同一 ID の購読には影響しない。
+- 値の総数が 500 を超える `REQ` は、購読インデックスへの登録を分割し、合間に他の接続の処理を進める（「値の多い `REQ` の分割登録」）。
+  応答の内容と順序は、一括で登録する `REQ` と同じである。
 - 集計途中の `COUNT` も購読数・値数・範囲数・メモリ上限に計上する。
+- `COUNT` の件数は常に正確な値で、`approximate` は付けない。
+  フィルターが 1 つで、最初のタグ条件の値が 1 つのとき（リアクション数、リプライ数、フォロワー数など）は、
+  件数に加えて HyperLogLog のレジスタを `hll` に添える（NIP-45）。
+  条件に当てはまらない場合は `hll` を書かない。対象の条件は `crates/proto/README.md`、解釈は `docs/interop.md` にある。
 - コスト上限で終了させた `REQ` は購読も削除する。
   保存済みイベントが欠落したまま購読だけ残すと、クライアントが欠落に気づけないためである。
+- `EOSE` の 3 番目の要素（NIP-67）は、一致する保存済みイベントをすべて送っていれば `["finish"]`、
+  `limit` で止まり残りがあると確認できれば `["more"]` とする。どちらとも言えなければ要素自体を付けない。
+  - 判定はクエリスレッドが最後のスライスで行う（`Slice::completeness`）。追加で読むレコードは最大 1 件である。
+  - `search` を含む `REQ` と `limit: 0` のフィルターを含む `REQ` には付けない。
+  - 付けない理由と仕様本文との差異は `docs/interop.md` の「`EOSE` のヒント」にある。
 - `AUTH`、解析失敗メッセージ、バイナリメッセージは `REQ`・`COUNT` と同じレート制限枠で計上する。
   いずれも応答を返すため、計上しないと無制限の処理負荷になり得る。
-  上限超過時は内容に応じた応答を生成せず `NOTICE` のみを返す。
-  `CLOSED` を返さないため、解析不能な `REQ` と同一 ID の購読があっても残存する。
+  `AUTH` の上限超過時は `OK` の false を返す。`AUTH` には必ず `OK` で答える（NIP-42、MUST）ためである。
+- 解析に失敗した `REQ`・`COUNT`・`EVENT`・`AUTH` も、レート制限の超過時は `CLOSED` か `OK` の false で拒否する（NIP-01、NIP-42、NIP-45 の MUST）。
+  - 宛先にするのは、1 文字から 64 文字の購読 ID と、64 桁の 16 進数として読めたイベント ID だけである。どちらも読み取れなければ `NOTICE` を返す。
+    64 文字を超える購読 ID は、そのまま返すと応答が受信メッセージと同じ長さになるため対象にしない。
+  - 応答の量は、正しい `REQ` や `EVENT` を拒否する場合と変わらない。`NOTICE` の 44 バイトに対し、`CLOSED` は最大 54 バイトと購読 ID、`OK` は最大 120 バイトになる。
+    ID は受信メッセージに書かれていたものなので、応答は最大でも受信メッセージより 48 バイト長いだけである。
+    読まれていない応答が 64 KiB に達した接続からは読み取りを停止するため、蓄積する量の上限も変わらない。
+  - `REQ` を `CLOSED` で拒否するため、同一 ID の既存購読も終了させる。
 - `CLOSE` はレート制限に含めない。リソースを解放する操作であり、拒否すると購読が残り続けるためである。
 - 保存しない kind は重複排除を行わない。
   同一イベントが再送されるたびに配信する。
   保存しないためインデックスで判定できず、排除するには直近の ID を別メモリに保持する必要がある。
   再送による配信増加は `EVENT` のレート制限で抑制する。
 
+### 値の多い `REQ` の分割登録
+
+購読インデックスへの登録時間は、値の数に比例する。
+1 つのワーカーが多数の接続を処理するため、値の多い `REQ` を一括で登録すると、その間ほかの接続の配信と応答が止まる。
+そこで、値の総数が 500 以下の `REQ` は一括で登録し、それより多い `REQ` は 1 回 500 ステップずつ登録する（`SubIndex::insert_some`）。
+1 回進めるごとに、受信箱の処理とほかの接続へ順番を譲る。
+`search` を持つフィルターは登録しないため、値の総数に含めない。
+
+登録が完了した時点を、その `REQ` を処理した時点とみなす。
+
+| 時点 | 動作 |
+| --- | --- |
+| 受信 | レート制限と上限を判定し、拒否するなら `CLOSED` を返す。受け付けたら負荷とメモリを計上する |
+| 登録の途中 | この接続からの読み取りを止める。書き出し、配信、ping は続ける |
+| 登録の完了 | 同じ ID の前の購読を終了し、保存済みイベントの問い合わせを始める |
+| `EOSE` まで | 一致した新しいイベントを保留し、`EOSE` のあとに送る |
+
+- 登録の途中に届いたイベントは、保存済みイベントとして 1 度だけ返る。
+  問い合わせは登録の完了後に始まるため、それまでに保存されたイベントはすべて問い合わせの対象になる。
+  まだ登録されていない購読には配信されないため、二重に届くこともない。
+  同じ ID の購読を置き換える場合は、前の購読で届いたイベントが、新しい購読の保存済みイベントとしても返る。
+- 登録の完了後に届いたイベントは、一括で登録した場合と同じ扱いになる。
+  保留するため取りこぼさない。問い合わせの開始前に保存され、登録の完了後に配信されたイベントは、2 回届くことがある。
+- 登録の途中に届いた保存しない kind のイベントは、新しい購読には届かない。`REQ` の処理前に届いたイベントと同じ扱いである。
+- 続けて送られた `CLOSE`、同じ ID の `REQ`、ほかのメッセージは、登録の完了後に、届いた順に処理する。
+  登録は決まった回数以内に完了するため、読み取りが止まり続けることはない（`crates/subs/README.md` の「分割登録が完了することの保証」）。
+- 接続が切れたら、登録の途中の分を取り消す。
+- 同じ ID の購読を置き換える場合は、登録が完了するまで前の購読を残す。
+  先に終了すると、登録の途中に届いた保存しない kind のイベントを、前の購読でも新しい購読でも受け取れないためである。
+  - 前の購読の保存済みイベントと `EOSE` も、登録が完了するまでは送り続ける。
+    クライアントが `REQ` を送った直後に、前の購読への応答が届く場合と同じである。
+  - 上限の判定では、前の購読の分を差し引く。
+  - `REQ` を拒否した場合は、前の購読もその時点で終了する。
+  - 前の購読が、置き換えの途中に上限の超過などで終了しても `CLOSED` は返さない。
+    新しい購読への応答と区別できないためである。
+  - 購読メモリが上限に達しているときは、空きを作るために前の購読を先に終了する。
+    この場合だけ、登録の途中に届いた保存しない kind のイベントは届かない。
+- 登録中のメモリは、問い合わせの見積もりと、購読インデックスで増える量の目安（`sabotenic_subs::estimate_memory`）の合計を、受け付けた時点で計上する。
+  登録が進んでから計上すると、多数の接続の `REQ` を同時に受け付けて、合計が上限を大きく超えるためである。
+  作成途中の分はインデックスの使用量にも含まれるため、完了するまでは実際より多く計上する。
+
 ### 受け取る kind と保護されたイベント
 
 `limits.allowed_kinds` に kind を指定すると、一覧にない kind のイベントを拒否する。空（既定）であればすべての kind を受け入れる。
 
 - 保存しない kind にも削除依頼（kind 5）にも適用する。
-  5 を含めずに制限すると利用者が自分の投稿を削除できなくなる。
+  5 を含めずに制限すると利用者が自分の投稿を削除できなくなる。`nips.nip09` が有効なままなら、起動時と `--check-config` で警告を表示する。
 - `REQ` と `COUNT` には適用しない。一覧外の kind への問い合わせも拒否せず、保存済みのものがあれば返す。
 - すでに保存済みのイベントは設定変更後も削除しない。
   同一イベントが再送された場合は重複ではなく `blocked:` で拒否する。
 - 指定できる上限は重複除去後で 256 個までである。
 - 絞り込んでも NIP-11 の `restricted_writes` は変わらない。示す場合は `info.restricted_writes` を true にする（「Proof of Work の下限（NIP-13）」の節）。
 
-`["-"]` が付与されたイベント（NIP-70）は、`nips.nip70` の値によらず拒否する。
-保護タグ（`["-"]`）の判定範囲と未対応点は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
+認証イベント（kind 22242）が `EVENT` で届いた場合は、`limits.allowed_kinds` と `nips.nip42` の値によらず拒否する。
+
+`["-"]` が付与されたイベント（NIP-70）は、`nips.nip70` と `nips.nip42` が両方有効で、その公開鍵を認証済みの接続から届いた場合だけ受け付ける。
+それ以外は拒否する。
+保護されたイベントを `content` に埋め込んだリポスト（kind 6 と 16）は、認証と `nips.nip70` の値によらず拒否する。
+埋め込みの判定は本文の長さ制限の後に、kind 6 と 16 だけを対象に行う。処理時間は `content` の長さに比例する。
+保護タグ（`["-"]`）の判定範囲は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
 
 いずれも時刻範囲の次に kind、保護タグの順で確認する。
-ID と署名の検証前であるため、ID が不正なイベントでも理由は `blocked:` になる。
+ID と署名の検証前であるため、ID が不正なイベントでも理由は `blocked:`、`auth-required:`、`restricted:` のいずれかになる。
+
+### 認証（NIP-42）
+
+`nips.nip42` を true にすると、クライアントの認証に対応する。`server.public_url` が必須である。
+設計は `docs/architecture.md` の「認証（`AUTH`）」、仕様に記載が無い点の解釈は `docs/interop.md` の「認証（NIP-42）」にある。
+
+接続直後に `["AUTH","<challenge>"]` を送る。challenge は 32 文字の 16 進数で、接続ごとに異なり、接続が閉じるまで変わらない。
+届いた `AUTH` は次の順に確認し、最初に当てはまった理由で拒否する。
+
+| 確認 | 応答 | アクセスログの `reason` |
+| --- | --- | --- |
+| `REQ` と同じ枠のレート制限 | `rate-limited:` と待機時間（ミリ秒） | `rate_limited` |
+| `nips.nip42` が有効 | `error:` | `not_supported` |
+| kind が 22242 | `invalid:` | `wrong_kind` |
+| `created_at` と現在時刻の差が `auth.max_clock_skew_secs` 以下 | `invalid:` | `wrong_time` |
+| challenge を送信済み（乱数を取得できなかった接続では未送信のまま） | `error:` | `no_challenge` |
+| 最初の `challenge` タグが送った値と一致 | `invalid:` | `wrong_challenge` |
+| 最初の `relay` タグが `server.public_url` と一致（「リレーの公開 URL」の節） | `invalid:` | `wrong_relay` |
+| 認証済みの公開鍵の数が `auth.max_pubkeys_per_connection` 未満（認証済みの公開鍵は数えない） | `error:` | `too_many_pubkeys` |
+| ID が内容と一致 | `invalid:` | `id_mismatch` |
+| 公開鍵と署名が正しい | `invalid:` | `invalid_pubkey`、`invalid_signature` |
+
+- 1 接続で複数の公開鍵を認証でき、すべてを認証済みとして扱う。認証は接続が閉じるまで有効で、取り消す手段は無い。
+- `auth.required_to_write` を true にすると、公開鍵を 1 つも認証していない接続からの `EVENT` を拒否する。
+  投稿者と認証した公開鍵が異なっていても受け付ける。ほかの人のイベントを転送するクライアントを妨げないためである。
+- `auth.required_to_read` を true にすると、同じ接続からの `REQ` と `COUNT` を拒否する。拒否した `REQ` と同じ ID の購読は終了する。
+  検索ページ（`web.search_page`）は認証に対応していないため、投稿を表示できなくなる。
+- どちらも、どの公開鍵でも認証すれば満たせる。特定の人だけに限定する機能ではない。
+- NIP-11 の `limitation.auth_required` は、両方が true の場合だけ true になる。`limitation.restricted_writes` は変わらない。
+
+認証の結果を使う処理を追加するときは、`session/auth.rs` の次の関数を使う。
+
+| 関数 | 用途 |
+| --- | --- |
+| `Session::authenticated_pubkeys` | 認証済みの公開鍵（`&Arc<[Pubkey]>`）。`Arc::clone` でクエリスレッドへ渡せる。後から認証が増えても、渡した値は変わらない |
+| `Session::deny` | 拒否の理由文を作る。認証の有無から `auth-required:` か `restricted:` を選び、前者で challenge が未送信なら先に送る |
+| `Session::challenge_if_unsent` | challenge が未送信なら送る。送信済みの場合と `nips.nip42` が無効な場合は何もしない |
+| `Denial::of` | 認証済みの公開鍵の一覧だけから、2 つの接頭辞のどちらを使うかを決める |
 
 ### 本文の長さ制限と data URL の拒否
 
@@ -229,7 +340,7 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
 
 ### 拒否したイベントのログ
 
-時刻・kind・保護タグ・本文長・data URL・期限のいずれかで拒否すると、`info` ログに `refusing events` 行を出力する。
+認証の要求・時刻・kind・保護タグ・本文長・data URL・期限のいずれかで拒否すると、`info` ログに `refusing events` 行を出力する。
 
 ```text
 INFO sabotenic_relay::refused_events: refusing events reason=content_too_long kind=1 characters=6120 max_characters=5000 unreported=37
@@ -239,7 +350,10 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   拒否総数は行数と `unreported` の合計になる。最終行以降に省略された分は次回出力まで不明であり、停止時には失われる。
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
-- `reason` は `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`content_too_long`、`data_url`、`expired` のいずれかである。
+- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`kind_not_allowed`、`protected`、`protected_repost`、
+  `protected_auth_required`、`protected_not_the_author`、`content_too_long`、`data_url`、`expired` のいずれかである。
+  `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベントである。
+  保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
 ### Proof of Work の下限（NIP-13）
@@ -277,6 +391,7 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
   狭い kind だけを受け付けるリレーなのか、一般的な kind を受け付けてそれ以外を拒否しているだけなのかは一覧からは判定できないため、運用者が設定で示す。
   一般的なリレーが true にすると、クライアントは許可された人だけが書き込めるリレーと解釈し、利用者に警告を表示することがある。
 - 保護イベントの拒否は NIP-70 の既定動作であるため条件には含めない。
+  `auth.required_to_write` も含めない。どの公開鍵でも認証でき、利用者が方針を事前に知っておく必要が無いためである。
   本文長上限と data URL 拒否も含めない。通常の投稿はいずれにも該当しないためである。
 
 ### HTTP リクエストへの応答仕様
@@ -304,6 +419,13 @@ HTTP リクエストには接続元（400）、国（403）、パス（404）、
 接続終了時も同じ手順を用いる（`connection::finish_writing`）。
 即座に両方向を閉じると、未読リクエストのために接続がリセットされ応答が相手に届かない場合がある。
 同時に読み捨てる接続数は待ち受け 1 つにつき最大 16 本とし、超過分は応答書き出し後に即座に閉じる。
+
+NIP-11 文書の `name`、`description`、`banner`、`icon`、`pubkey`、`contact`、`software`、`terms_of_service` には、`[info]` の値をそのまま載せる。空の項目は載せない。
+
+- `software`、`icon`、`banner`、`terms_of_service` が `http://` か `https://` の URL でない場合と、`contact` が URI でない場合は、起動時と `--check-config` で警告を表示する。
+  確認するのは形だけで、リンク先には接続しない。形が違っても起動し、値はそのまま返す。
+- 日本語などの ASCII 以外の文字は、パーセントエンコーディングで書く。そのまま書くと警告の対象になる。
+- `self`、`payments_url`、`fees` には対応していない。リレーは自身の鍵を持たず、支払いも扱わないためである。
 
 ### 国による制限
 
@@ -387,6 +509,7 @@ NIP-11 文書には国制限を記載しない。
 - `search` を含まないフィルターを先に実行し、`search` を含むフィルターを記載順に後続実行する。
 - 複数フィルターに一致したイベントは 1 回のみ返却する。重複として除外した分も該当フィルターの `limit` に計上する。
 - `search` のみの `REQ` も `CLOSE` 受信まで購読数と値数に計上する。
+- `limit: 0` と `search` を両方持つフィルターが 1 つでもあれば、`REQ` 全体を `CLOSED` で拒否する。理由は `docs/interop.md` の「検索フィルターと新規受信イベント」にある。
 
 ### 検索ページ
 
@@ -400,24 +523,68 @@ NIP-11 文書には国制限を記載しない。
 ページの動作仕様は次のとおり。
 
 - ページと同一ホストの WebSocket へ接続する。`https:` なら `wss:`、`http:` なら `ws:` を使用する。
-- 検索語が空なら最新投稿を 50 件表示し、`EOSE` 以降に届いた投稿を先頭に追加する。
+- 検索欄の入力を空白で区切り、語ごとに次の条件として解釈する。すべての条件に一致する投稿を表示する。
+
+  | 入力 | 条件 |
+  | --- | --- |
+  | `npub1…`、`nprofile1…` | 投稿者（`authors`）。複数あれば、いずれかの投稿者に一致すればよい |
+  | `#タグ`、`＃タグ` | `t` タグ（`#t`）。複数あれば、すべてのタグを持つ投稿だけを表示する |
+  | `since:2026-12-01`、`until:2026-12-31` | 期間。日付は閲覧者の環境のタイムゾーンで解釈し、`until` はその日の終わりまでを含む |
+  | `note1…`、`nevent1…`、`naddr1…` | その投稿（kind は問わない）と、投稿への返信。ほかの条件とは組み合わせられない |
+  | 64 桁の 16 進数 | 単独なら投稿の ID として検索し、見つからなければ公開鍵とみなす。ほかの条件があれば公開鍵とみなす |
+  | それ以外 | 検索語（`search`） |
+
+  - `nostr:` と `@` が先頭に付いた `npub1…` などは、取り除いて解釈する。
+  - `since:` と `until:` 以外の `key:value` は NIP-50 の拡張として、変更せずリレーへ送信する。
+  - Bech32（NIP-19）はチェックサムを検証する。誤りのある `npub1…` などや存在しない日付は、検索せずに入力欄の下で理由を示す。
+  - `nsec1…` と `ncryptsec1…`（秘密鍵）を含む入力は、検索にも URL にも使用せず、入力欄から消去する。
+    `?q=` に含まれていた場合は URL から取り除く。ただし、ページを取得するリクエストではすでに送信されている。
+- 入力した条件は `?q=` に格納する。最大 500 文字で、連続空白は半角スペース 1 つに正規化する。リレー側は `?` 以降を無視する。
+  `nprofile1…` は `npub1…`、`nevent1…` は `note1…` に変換し、含まれるリレーの URL は使用しない。接続先はページと同一ホストのリレーだけである。
+  条件は URL に含まれるため、リバースプロキシがアクセスログを記録している場合はそこにも残る。
+- 検索語が無い場合は `created_at` の新しい順に 50 件表示し、`EOSE` 以降に届いた投稿を先頭に追加する。
+  - 画面を下へスクロールしている間と、一覧にポインターやフォーカスがある間は、表示位置が動かないよう新しい投稿を追加せず、
+    件数を示すボタンだけを表示する。
   - 「さらに読み込む」で `until` を用いて古い投稿を 50 件ずつ追加する。
     `until` は指定時刻を含むため、表示済みの同一秒投稿数を `limit` に加算して同一秒大量投稿時にも進行できるようにする。
+  - 最初の取得が 50 件未満なら、続きの有無を確認するため 1 回だけ自動で追加取得する。
   - 表示上限は 500 件。超過分は末尾から削除する。
   - 再接続時に表示中の投稿が 1 件も返らなければ欠落区間があるとみなし、新規取得分だけで再描画する。
-- 検索語がある場合は `{"kinds":[1],"search":"…","limit":100}` を送信し、受信順に表示する。`EOSE` 受信で `CLOSE` する。
-  - 検索語は `?q=` に格納する。最大 200 文字で、連続空白は半角スペース 1 つに正規化する。リレー側は `?` 以降を無視する。
-    検索語は URL に含まれるため、リバースプロキシがアクセスログを記録している場合はそこにも残る。
+- 検索語がある場合は `{"kinds":[1],"search":"…","limit":100}` に他の条件を加えて送信し、受信順に表示する。`EOSE` 受信で `CLOSE` する。
   - `CLOSED` が返った場合は理由を表示する。NIP-11 の `supported_nips` に 50 がなければ検索非対応である旨も表示する。
-- 投稿者名は表示中投稿のうち未取得の公開鍵をまとめて 1 回の `REQ`（kind 0）で取得する。
-  `display_name`、`name` の順に使用する。どちらもなければ公開鍵先頭 8 文字を表示する。
+- 投稿者が 1 人だけの検索では、プロフィール（名前、自己紹介、公開鍵のコピー）も表示する。
+- 投稿者名は表示中の公開鍵のうち未取得のものをまとめて `REQ`（kind 0、1 回につき最大 500 個）で取得する。
+  `display_name`、`name` の順に使用し、`npub1` に続く 8 文字を併記する。どちらもなければ公開鍵だけを表示する。
+- 本文中の `npub1…`、`note1…` など（`nostr:` の有無は問わない）は、チェックサムが正しい場合だけページ内の検索へのリンクにする。
+  公開鍵は名前に置き換える。`#タグ` は、そのイベントの `t` タグにある場合だけリンクにする。リンクは 1 件につき最大 200 個とする。
+- 返信先は NIP-10 の `reply`、`root` の順に選び、どちらもなければマーカーのない最後の `e` タグとする。
+- `content-warning` タグ（NIP-36）の付いた投稿は、理由だけを表示し、操作するまで本文を隠す。
 - 600 文字または 12 行を超える本文は折りたたむ。途中まで切れた URL は意図しない遷移先になり得るため、展開するまでリンク化しない。
-- 切断時は 1 秒から 60 秒まで間隔を倍増させながら再接続する。
+- 投稿ごとに ID のコピー（`nevent1…`。このリレーの URL、投稿者、kind を含む）と、`nostr:` のリンク（対応するアプリで開く）を表示する。
+  クリップボードを使用できない環境では、選択済みの入力欄を代わりに表示する。
+- ページ内の移動は履歴に追加する。戻る操作では、直近 8 画面までは表示済みの投稿、スクロール位置、フォーカスを復元する。
+- 切断時は 1 秒から 60 秒まで間隔を倍増させながら再接続する。「今すぐ再接続する」で待たずに接続できる。
   再接続集中を避けるため、間隔の半分までの範囲で乱数ジッターを減算する。60 秒以上継続した接続が切れた場合は 1 秒へリセットする。
   ページが非表示の間は再接続せず、再表示時に接続する。
+- 「このリレーについて」に、クライアントへ登録する URL（コピー可能）と、NIP-11 の `pubkey`、`contact`、`supported_nips` を表示する。
+- スクリーンリーダーへの通知（`role="status"`）は、読み込みの完了、コピーの完了、接続状態に限る。新着の投稿は通知しない。
+
+表示しないものと、その理由は次のとおり。
+
+- リポスト（kind 6、16）は一覧に含めない。`content` に埋め込まれた投稿の署名をリレーは検証しないため、本人の投稿ではない可能性がある。
+  ID を指定して開いた場合は、埋め込みの内容ではなくリポスト元へのリンクを表示する。
+- カスタム絵文字（NIP-30）は画像を読み込まず、`:name:` のまま表示する。
+- `nip05` は、確認に外部サーバーへの接続が必要なため表示しない。
+
+`web.icon` を設定すると、起動時にページの `<head>` へ `<link rel="icon" href="/icon.png">` を追加し、CSP に `img-src 'self'` を加える。
+未設定ならどちらも付けない。画像の読み込みは禁止したままである。
 
 1 ユーザーがページを開くと HTTP 接続を 2 本（HTML ページと NIP-11 文書）と WebSocket 接続を 1 本使用する。
+ブラウザーはこのほかにアイコン（`/icon.png`、未設定なら `/favicon.ico`）を 1 回要求する。
 HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限に計上する。
+
+ページの `<script>` は 2 つの部分から成る。`const byId =` より前には、DOM を使用しない関数（入力の解釈、Bech32、本文の分割など）だけを置く。
+`tools/tests/test_search_page.py` がこの部分を `node` で実行して検証する（`docs/tools.md`）。
 
 ### アイコン
 
@@ -429,6 +596,8 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 - データは接続ごとのバッファへコピーせず、共有メモリから直接書き出す。メモリ使用量は全体で 1 つ分（最大 256 KiB）のみである。
 - 送信完了までの時間は他 HTTP 応答と同様に `limits.handshake_timeout_secs` の対象となる。
   ファイルサイズが大きいと低速回線で途中切断されるため、小さい画像を用意すること。
+- 検索ページのアイコン（favicon）にも使う（「検索ページ」の節）。
+- `/favicon.ico` には、設定によらず 404 を返す。
 - 検証対象はファイルサイズと先頭 8 バイトの PNG シグネチャ（マジックバイト）のみである。画像データとしての妥当性は検査しない。
 - ファイルを差し替えても再起動までは旧画像を返す。
   キャッシュ有効期間は 1 日のため、即時反映したい場合は `info.icon` の URL に `?v=2` のようなキャッシュバスターを付与する。リレー側は `?` 以降を無視する。
@@ -452,6 +621,8 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 {"t":"2026-12-23T05:06:02.004Z","e":"open","src":"192.0.2.1","conn":12,"worker":0,"path":"/","ua":"example-client/1.0","origin":"https://client.example","country":"JP"}
 {"t":"2026-12-23T05:06:02.310Z","e":"event","src":"192.0.2.1","conn":12,"worker":0,"id":"<64 桁の 16 進数>","pubkey":"<64 桁の 16 進数>","kind":1,"result":"stored"}
 {"t":"2026-12-23T05:06:02.471Z","e":"event","src":"192.0.2.1","conn":12,"worker":0,"id":"<64 桁の 16 進数>","pubkey":"<64 桁の 16 進数>","kind":1,"result":"refused","reason":"content_too_long"}
+{"t":"2026-12-23T05:06:02.733Z","e":"auth","src":"192.0.2.1","conn":12,"worker":0,"pubkey":"<64 桁の 16 進数>","result":"accepted"}
+{"t":"2026-12-23T05:06:02.950Z","e":"auth","src":"192.0.2.1","conn":12,"worker":0,"pubkey":"<64 桁の 16 進数>","result":"refused","reason":"wrong_challenge"}
 {"t":"2026-12-23T05:06:03.020Z","e":"query","src":"192.0.2.1","conn":12,"worker":0,"verb":"REQ","sub":"feed","filters":2}
 {"t":"2026-12-23T05:07:10.555Z","e":"close","src":"192.0.2.1","conn":12,"worker":0,"reason":"closed","secs":68,"events":2,"queries":1}
 {"t":"2026-12-23T05:07:11.000Z","e":"dropped","count":37}
@@ -467,12 +638,14 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `path` | `http`、`open` | パス。`?` 以降は検索語などが含まれ得るため記録しない |
 | `ua`、`origin` | `http`、`open` | `User-Agent` と `Origin` |
 | `country` | `http`、`open` | 国判定で得られた国コード。ヘッダーとデータベースの両方で得られた場合はデータベースの値 |
-| `conn`、`worker` | `open`、`close`、`event`、`query` | 接続番号と担当ワーカー番号。接続番号はワーカーごとに 0 から採番し、再起動で 0 に戻る |
+| `conn`、`worker` | `open`、`close`、`event`、`auth`、`query` | 接続番号と担当ワーカー番号。接続番号はワーカーごとに 0 から採番し、再起動で 0 に戻る |
 | `reason` | `close` | 切断理由（下表） |
 | `secs` | `close` | 接続継続秒数 |
 | `events`、`queries` | `close` | 受信した `EVENT` 数と `REQ`・`COUNT` 合計数。解析失敗分も含む |
 | `id`、`pubkey`、`kind` | `event` | 送信側が申告した値。`malformed` では `id` のみ |
 | `result`、`reason` | `event` | 処理結果と拒否理由（下表） |
+| `pubkey` | `auth` | 認証イベントの公開鍵。`refused` の行では送信側が申告した値。`malformed` には含めない |
+| `result`、`reason` | `auth` | `accepted`（認証した）または `refused`（拒否した）。`refused` には `reason` が付く（下記） |
 | `verb`、`sub`、`filters` | `query` | `REQ`・`COUNT`・`CLOSE` のいずれか、購読 ID、フィルター数。`CLOSE` と解析不能リクエストには `filters` を含めない |
 | `count` | `dropped` | 書き込めず破棄した行数。前日に上限超過で破棄した分も含む |
 | `max_mib` | `full` | その時点の `access_log.max_file_size_mib`。この行以降、その日の行は記録されない |
@@ -480,6 +653,10 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 - `event` は ID を読み取れた `EVENT` 1 件につき 1 行記録する。結果が確定した時点で書き込む。
   保存結果はライタースレッドが書き込むため、同一接続の `close` より後に出力されることがある。
 - ID や署名エラーで拒否された行の `id` と `pubkey` は送信側が申告した値であり、本人の投稿とは限らない。
+- `auth` は `AUTH` 1 件につき 1 行記録する。`access_log.queries` の値と `nips.nip42` の有効・無効は影響しない。
+  `reason` は「認証（NIP-42）」の節の表の値か、イベントとして解析できなかったことを示す `malformed` である。
+  認証済みの公開鍵で再び認証した場合も `accepted` を記録する。
+  `close` の `events` と `queries` には `AUTH` を計上しない。
 - `query` は `access_log.queries` が true のときのみ記録する。`close` の `queries` は false でも計上する。
 - `http` はアップグレードせず応答を返したリクエストである。解析不能なリクエストおよび接続数上限で読まずに拒否したものには `method` と `path` が含まれない。
   これらと接続元不明で 400 を返したものの `src` はソケットの対向（リバースプロキシがあればそのアドレス）になる。
@@ -500,7 +677,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
@@ -542,7 +719,8 @@ jq -cR 'fromjson? | select(.src == "192.0.2.1")' access-2026-12-23.jsonl
 - イベント本文、タグ、署名、`created_at`
 - フィルター内容とパスの `?` 以降
 - `EVENT` のうち ID を読み取れなかったもの（`close` の `events` には計上する）
-- `AUTH` および未知のメッセージ種別
+- `AUTH` の challenge、URL、時刻、イベント ID
+- 未知のメッセージ種別
 
 外部から届いた値（`method`、`path`、`ua`、`origin`、`sub`）は文字境界で 256 バイト以内に切り詰め、不正な UTF-8 バイトは U+FFFD へ置換する。
 引用符、バックスラッシュ、制御文字（U+0080〜U+009F を含む）、行区切り文字（U+2028、U+2029）は必ずエスケープする。
@@ -655,17 +833,21 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 | `messages_received_total` | `type` | 受信したメッセージの数。種別を読み取れないものは `unknown`、バイナリフレームは `binary` |
 | `events_total` | `result` | `EVENT` の結果。`stored`、`replaced`、`duplicate`、`broadcast`（保存しない kind）、`refused`、`failed` |
 | `events_refused_total` | `reason` | `refused` の内訳。名前はアクセスログの `reason` と同じである。アクセスログと異なり、`malformed` は ID を読み取れなかったものも含む |
+| `authentications_total` | | 受け付けた `AUTH`（NIP-42）の数。認証済みの公開鍵での再認証も含む |
+| `authentications_failed_total` | `reason` | 拒否した `AUTH` の数。名前はアクセスログの `auth` 行の `reason` と同じである |
 | `event_deliveries_total` | | 新しいイベントが購読に一致した回数 |
 | `sent_bytes_total` | | WebSocket 接続へ書き込んだバイト数。HTTP の応答は含まない |
 | `subscriptions_open` | | 現在の購読の数 |
 | `subscriptions_opened_total` | | `REQ` で開始した購読の数。同じ ID での置き換えも 1 件に数える |
+| `subscriptions_registering` | | 値が多いため、購読インデックスに分割して登録している途中の `REQ` の数。登録が終わるまでその接続からは読み取らない |
 | `requests_closed_total` | `reason` | `REQ` と `COUNT` に `CLOSED` を返した数 |
 
 - `requests_closed_total` の `reason` と、対応する設定：
 
   | `reason` | 意味 |
   | --- | --- |
-  | `rate_limited` | `limits.req_rate_per_sec`、`limits.req_burst` |
+  | `auth_required` | `auth.required_to_read`。認証していない接続からの要求 |
+  | `rate_limited` | `limits.req_rate_per_sec`、`limits.req_burst`。形式の正しくない要求も含む |
   | `malformed` | 形式が正しくない |
   | `unsupported` | 無効にした NIP など、対応していない要求 |
   | `subscription_id_too_long` | 購読 ID の長さ |
@@ -685,7 +867,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 | 指標 | 意味 |
 | --- | --- |
 | `event_ok_seconds` | `EVENT` を受信してから `OK` を送信 queue に積むまで。書き込みを経由したイベントだけを数える |
-| `req_eose_seconds` | `REQ` を受信してから `EOSE` を送信 queue に積むまで。途中で終了した購読は含まない |
+| `req_eose_seconds` | `REQ` を受信してから `EOSE` を送信 queue に積むまで。購読インデックスへの登録の時間も含む。途中で終了した購読は含まない |
 | `commit_seconds` | ライターが 1 回のバッチ（書き込みと commit）に要した時間。期限切れの削除だけの処理は含まない |
 
 - 書き込みの前に結果が決まるイベント（重複、拒否、保存しない kind）を `event_ok_seconds` に含めないのは、
@@ -728,6 +910,9 @@ queue、メモリ、データベース
 | `event_ok_seconds` だけ | 遅い | `storage.commit_interval_ms` を小さくする。ただし書き込み回数は増える |
 | `commit_events_total` ÷ `commit_seconds_count` | 1 に近く、書き込み回数が多すぎる | `storage.commit_interval_ms` を大きくする |
 | `write_queue_events` | 増え続ける | 書き込みが受信に追いつかない。`limits.event_rate_per_sec` を小さくする |
+| `authentications_failed_total{reason="wrong_relay"}` | 正規の利用者でも増える | `server.public_url` が、利用者が接続に使う URL と一致しているか |
+| `authentications_failed_total{reason="wrong_time"}` | 正規の利用者でも増える | サーバーの時刻。正しければ `auth.max_clock_skew_secs` |
+| `subscriptions_registering` | 0 に戻らない | 値の多い `REQ` が続いている。`limits.max_filter_values_per_request` を小さくする |
 | `req_eose_seconds` と `query_queue_jobs` | 遅い、0 に戻らない | `storage.query_threads` を増やす。CPU に余裕が無ければ `storage.max_query_effort` を小さくする |
 
 分位数は、Prometheus では次のように求める。
@@ -746,7 +931,7 @@ histogram_quantile(0.99, rate(sabotenic_event_ok_seconds_bucket[5m]))
 - 現在の接続数と購読数は、開始数から終了数を引いて求める。
 - 割り当ての無いスレッド（単体テストなど）で数えた分は捨てる。
 - 拒否などの理由は列挙型（`metrics/labels.rs`）で、変換は `_` を使わない `match` で書く。
-  `EventRefusal`、`VerifyError`、`WriteOutcome`、`ClientMessage` に種類を追加すると、対応するラベルを決めるまでコンパイルできない。
+  `EventRefusal`、`AuthRefusal`、`VerifyError`、`WriteOutcome`、`ClientMessage` に種類を追加すると、対応するラベルを決めるまでコンパイルできない。
   `CLOSED` を返す `reply_closed` と `close_slot`、接続を拒否する `Reception::refuse` は、理由を引数で必ず受け取る。
 - 1 メッセージあたりの処理コストは `docs/benchmarks.md` の「計測値の記録コスト」に記録している。
 
@@ -859,6 +1044,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 | 検索文字列長 | `search.max_query_bytes` | `CLOSED` |
 | 検索で検証する候補数（フィルター 1 つ） | `search.max_candidates` | そこまでの結果に `EOSE` を付けて終了 |
 | `EOSE` 前のバッファイベント | `limits.send_buffer_bytes` の半分 | 該当購読を `CLOSED` で終了 |
+| 購読の登録 1 回 | 500 ステップ（固定） | ほかの接続へ順番を譲ってから続ける |
 | 未読応答 | 64 KiB（固定） | 該当接続からの読み取りを停止 |
 | 未読配信 | `limits.send_buffer_bytes`、`send_buffer_grace_secs` | 猶予後に切断。4 倍超過時は即時切断 |
 | 送信キューメモリ（全体） | `limits.max_send_memory_mib` | 占有量の大きい接続から切断 |
@@ -906,7 +1092,8 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
   - タグ条件がある場合は照合コストが加算される。
     `#p` 値 500 個でタグ 2,000 個のイベントを 500 件返すと、照合約 62 万、複数範囲での重複排除分が最大 25 万になる。
   - 上限に抵触するのは走査対象の大半が不一致となる問い合わせと、大量イベントを集計する `COUNT` である。
-    インデックスのみで数えられる `COUNT` は 1 件あたりコスト 1、レコードを読む `COUNT` は 2 のため、集計可能数は 100 万〜200 万件になる。
+    `COUNT` は 1 件あたりコスト 2（インデックス項目とイベントの確認で各 1）のため、集計可能数は約 100 万件になる。
+    `hll` を計算する場合も同じコストで計上し、同じ上限とスライスで制限する。
     それ以上保存し件数応答したい場合は上限値を引き上げる。
   - 所要時間はデータがメモリ上に載っていれば 1 秒未満の見込みである（`docs/benchmarks.md` の `query/latest_100` からの見積もり）。
 - 検索コストは、候補取得 1 回（最大コスト 4,000、候補最大 64 件）を 128、候補確認 1 件を 1 と計上し、
@@ -965,6 +1152,7 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 | 受信途中のメッセージ | `max_message_bytes` | 128 KiB |
 | 読み取り済み未処理バイト | 64 KiB（固定） | 64 KiB |
 | 制限枠待ちのイベント | 1 件。`max_message_bytes × 2 + タグ要素数 × 64 バイト` | 256 KiB + 要素分 |
+| 認証済みの公開鍵 | `auth.max_pubkeys_per_connection × 32 バイト` | 512 バイト |
 | 応答 | 64 KiB（固定）+ 超過時の 1 件分 | 約 64 KiB |
 | 問い合わせ結果 | `query_slice_bytes × 3 + max_message_bytes × 2` | 448 KiB |
 | 配信ヘッダーと購読 ID | イベント 1 件あたり約 110 バイト + 購読 ID 長 | 配信量の 7 割まで |
@@ -981,8 +1169,11 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 - 購読と未完了問い合わせは `max_subscription_memory_mib` に計上されるため接続数を乗じない。
   式中で 3 倍しているのは、インデックスの確保量が計上量（空き領域を除いた量）より多いためである。
   格納領域は余裕をもって拡張するため通常は 2 倍まで、大量切断後のコンパクション途中では 3 倍程度まで増える（`crates/subs/README.md` の「インデックス全体の上限」）。
-  ワーカーあたり 4 MiB を足しているのは、削除済み購読の遅延解放を蓄積量がそこに達するまで急がないためである。
-  遅延解放はワーカーのアイドル時に少しずつ進める（1 回 500 ステップ、0.2 ms 前後）。
+  ワーカーあたり 4 MiB は、上限に比例しない分（縮小せずに残す空き領域など）の余裕である。
+  遅延解放は、ワーカーがほかの接続の処理の合間に少しずつ進める（1 回 500 ステップ、0.2 ms 前後）。
+  購読の削除と配信の照合には上乗せしない（`SubIndex::tidied_by_caller`）。
+  多数の接続が続けて切断されても、削除 1 件の処理は論理削除フラグを立てるだけで終わる。
+  解放が終わるまでの分は使用量に計上し続けるため、解放待ちを含めて上限までに収まる。
   上限到達時に `REQ` や `COUNT` が届いた場合は拒否前に 4,000 ステップまで進めて空きができるか確認する（1 ステップ 0.1 µs〜0.4 µs として最大 0.4 ms〜1.6 ms）。
   問い合わせは実行待機中もスライス間も次の合計で見積もる。
 
@@ -1004,6 +1195,8 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
   既定設定では 1 スレッドあたり最大 700 KB 程度である（`crates/store/README.md` の「メモリ」からの見積もり）。
 - ソケットバッファはカーネルが別途確保する。Linux では `net.ipv4.tcp_mem` などで決まる。
 - データベースページはメモリ不足時にカーネルが解放するため式には含めない。
+  データベースがメモリに収まらない場合は `storage.read_ahead` を false にすると、OS の先読みが使わないページを読み込まなくなる（Windows では効果がない）。
+  既定は true である。この規模での効果は未計測のため、切り替えるときは前後のクエリの遅延とディスクの読み取り量を比較する。
 
 ## 待ち受け
 

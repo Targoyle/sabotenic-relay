@@ -3,8 +3,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::histogram::{Histogram, HistogramTotal};
 use super::labels::{
-    ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome, HttpStatus, MessageType,
-    RefusalReason,
+    AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
+    HttpStatus, MessageType, RefusalReason,
 };
 
 #[derive(Debug)]
@@ -98,10 +98,14 @@ thread_counts! {
         messages: MessageType::COUNT,
         events: EventOutcome::COUNT,
         refused_events: RefusalReason::COUNT,
+        authentications: 1,
+        failed_authentications: AuthenticationFailure::COUNT,
         deliveries: 1,
         sent_bytes: 1,
         subscriptions_opened: 1,
         subscriptions_ended: 1,
+        registrations_begun: 1,
+        registrations_ended: 1,
         subscription_index_bytes: 1,
         closed_requests: ClosedReason::COUNT,
         writes_requested: 1,
@@ -130,6 +134,10 @@ impl Totals {
 
     pub fn open_subscriptions(&self) -> u64 {
         still_open(&self.subscriptions_opened, &self.subscriptions_ended)
+    }
+
+    pub fn ongoing_registrations(&self) -> u64 {
+        still_open(&self.registrations_begun, &self.registrations_ended)
     }
 
     pub fn writes_in_queue(&self) -> u64 {

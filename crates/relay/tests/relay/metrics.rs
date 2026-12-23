@@ -12,9 +12,13 @@ use crate::prometheus::{Kind, Page};
 
 const GET_METRICS: &str = "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
 
+pub fn serve_metrics(config: &mut Config) {
+    config.metrics.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)).into());
+}
+
 fn start(adjust: impl FnOnce(&mut Config)) -> TestRelay {
     TestRelay::start(|config| {
-        config.metrics.listen = Some(SocketAddr::from(([127, 0, 0, 1], 0)).into());
+        serve_metrics(config);
         adjust(config);
     })
 }
@@ -25,7 +29,7 @@ fn dial(relay: &TestRelay) -> TcpStream {
     stream
 }
 
-fn read_metrics(relay: &TestRelay) -> Page {
+pub fn read_metrics(relay: &TestRelay) -> Page {
     let response = exchange(dial(relay), GET_METRICS);
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
@@ -146,6 +150,41 @@ fn 購読と配信と_closed_の理由を数え_終わった購読は今の数�
     page_where(&relay, "切断で全部減る", |page| {
         page.value("sabotenic_subscriptions_open") == 0.0
     });
+}
+
+#[test]
+fn 値の多い購読も_登録が終われば_1_件として数え_置き換えても今の数は増えない() {
+    let relay = start(|_| {});
+    let mut client = relay.connect();
+    let topics: Vec<String> = (0..2_000).map(|n| n.to_string()).collect();
+    for _ in 0..2 {
+        assert!(client.query("s", json!({ "#t": topics })).is_empty());
+    }
+    let page = read_metrics(&relay);
+    assert_eq!(page.value("sabotenic_subscriptions_open"), 1.0);
+    assert_eq!(page.value("sabotenic_subscriptions_opened_total"), 2.0);
+    assert_eq!(page.value("sabotenic_subscriptions_registering"), 0.0);
+    assert_eq!(page.value("sabotenic_req_eose_seconds_count"), 2.0);
+}
+
+#[test]
+fn 頻度の上限を超えた要求は_形式が正しくなくても_頻度の超過として数える() {
+    let relay = start(|config| {
+        config.limits.req_rate_per_sec = 1;
+        config.limits.req_burst = 1;
+    });
+    let mut client = relay.connect();
+    for request in [
+        json!(["REQ", "a", {"kinds": [1]}]),
+        json!(["REQ", "b", {"kinds": [1]}]),
+        json!(["REQ", "c", {"kinds": "x"}]),
+    ] {
+        client.send(request);
+        client.recv();
+    }
+    let page = read_metrics(&relay);
+    let closed = |reason| page.labeled("sabotenic_requests_closed_total", reason);
+    assert_eq!((closed("rate_limited"), closed("malformed")), (2.0, 0.0));
 }
 
 #[test]
@@ -286,6 +325,8 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
         assert!(!value.to_ascii_lowercase().contains("secret"), "{value}");
     }
     let expected = [
+        ("sabotenic_authentications_failed_total", Kind::Counter),
+        ("sabotenic_authentications_total", Kind::Counter),
         ("sabotenic_commit_events_total", Kind::Counter),
         ("sabotenic_commit_seconds", Kind::Histogram),
         ("sabotenic_connections_accepted_total", Kind::Counter),
@@ -313,6 +354,7 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
         ("sabotenic_subscription_index_bytes", Kind::Gauge),
         ("sabotenic_subscriptions_open", Kind::Gauge),
         ("sabotenic_subscriptions_opened_total", Kind::Counter),
+        ("sabotenic_subscriptions_registering", Kind::Gauge),
         ("sabotenic_write_queue_events", Kind::Gauge),
     ];
     assert_eq!(page.kinds(), expected.into_iter().collect());

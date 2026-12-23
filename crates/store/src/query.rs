@@ -6,7 +6,7 @@ use std::vec;
 
 use heed::types::Bytes;
 use heed::{RoRange, RoTxn};
-use sabotenic_proto::{EventView, Filter, Id};
+use sabotenic_proto::{EventView, Filter, HyperLogLog, Id};
 
 use crate::keys::{Index, Prefix, Short, Slot, Tail, short, tag_key};
 use crate::record::Record;
@@ -27,6 +27,13 @@ const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("malformed index entry");
 pub enum Progress {
     More,
     Done,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completeness {
+    Complete,
+    HasMore,
+    Unknown,
 }
 
 #[derive(Debug)]
@@ -59,6 +66,7 @@ impl Query {
 pub struct Count {
     engine: Engine,
     total: u64,
+    hll: Option<Box<HyperLogLog>>,
 }
 
 impl Count {
@@ -67,6 +75,7 @@ impl Count {
             filter.limit = None;
         }
         Self {
+            hll: HyperLogLog::for_filters(&filters).map(Box::new),
             engine: Engine::new(filters, now),
             total: 0,
         }
@@ -79,6 +88,10 @@ impl Count {
 
     pub fn total(&self) -> u64 {
         self.total
+    }
+
+    pub fn hll(&self) -> Option<&HyperLogLog> {
+        self.hll.as_deref()
     }
 
     pub fn is_done(&self) -> bool {
@@ -97,10 +110,12 @@ impl Store {
         budget: usize,
         mut on_event: impl FnMut(&Record<'_>) -> ControlFlow<()>,
     ) -> Result<Progress> {
-        query.0.step(self, budget, false, |rec| match rec {
-            Some(rec) => on_event(rec),
-            None => ControlFlow::Continue(()),
-        })
+        query
+            .0
+            .step(self, budget, Purpose::Return, |rec| match rec {
+                Some(rec) => on_event(rec),
+                None => ControlFlow::Continue(()),
+            })
     }
 
     pub fn query_all(
@@ -113,10 +128,42 @@ impl Store {
         Ok(())
     }
 
+    pub fn completeness(&self, query: &Query) -> Result<Completeness> {
+        let engine = &query.0;
+        if !engine.is_done() {
+            return Ok(Completeness::Unknown);
+        }
+        if engine.has_returned_everything() {
+            return Ok(Completeness::Complete);
+        }
+        let Some((scan, slot)) = engine.first_unread_entry() else {
+            return Ok(Completeness::Unknown);
+        };
+        let snapshot = self.snapshot()?;
+        let Some(rec) = snapshot.record(slot.serial())? else {
+            return Ok(Completeness::Unknown);
+        };
+        let is_left = scan.accepts(&rec, engine.now)? && !query.has_returned(&rec);
+        Ok(if is_left {
+            Completeness::HasMore
+        } else {
+            Completeness::Unknown
+        })
+    }
+
     pub fn count_step(&self, count: &mut Count, budget: usize) -> Result<Progress> {
-        let total = &mut count.total;
-        count.engine.step(self, budget, true, |_| {
+        let Count { engine, total, hll } = count;
+        let Some(hll) = hll else {
+            return engine.step(self, budget, Purpose::Count, |_| {
+                *total += 1;
+                ControlFlow::Continue(())
+            });
+        };
+        engine.step(self, budget, Purpose::CountWithPubkeys, |rec| {
             *total += 1;
+            if let Some(rec) = rec {
+                hll.add(rec.pubkey());
+            }
             ControlFlow::Continue(())
         })
     }
@@ -126,6 +173,13 @@ impl Store {
         self.count_step(&mut count, usize::MAX)?;
         Ok(count.total())
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Return,
+    Count,
+    CountWithPubkeys,
 }
 
 #[derive(Debug)]
@@ -154,11 +208,13 @@ struct Engine {
     scans: Vec<Scan>,
     now: u64,
     effort: u64,
+    may_have_left_out: bool,
 }
 
 impl Engine {
     fn new(filters: Vec<Filter>, now: u64) -> Self {
         Self {
+            may_have_left_out: filters.iter().any(is_skipped_by_limit),
             waiting: filters.into_iter(),
             scans: Vec::new(),
             now,
@@ -174,16 +230,29 @@ impl Engine {
         self.scans.last().is_some_and(|scan| scan.end.is_none())
     }
 
+    fn has_returned_everything(&self) -> bool {
+        let reached_the_end = |scan: &Scan| matches!(scan.unread, Unread::Nothing);
+        !self.may_have_left_out && self.scans.iter().all(reached_the_end)
+    }
+
+    fn first_unread_entry(&self) -> Option<(&Scan, Slot)> {
+        self.scans.iter().find_map(|scan| match scan.unread {
+            Unread::Entry(slot) => Some((scan, slot)),
+            Unread::Nothing | Unread::Unknown => None,
+        })
+    }
+
     fn step(
         &mut self,
         store: &Store,
         budget: usize,
-        index_only: bool,
+        purpose: Purpose,
         mut sink: impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<Progress> {
         let mut meter = Meter::new(budget);
-        let result = self.advance(store, &mut meter, index_only, &mut sink);
+        let result = self.advance(store, &mut meter, purpose, &mut sink);
         self.effort = self.effort.saturating_add(meter.spent);
+        self.may_have_left_out |= result.is_err();
         result?;
         Ok(if self.is_done() {
             Progress::Done
@@ -196,7 +265,7 @@ impl Engine {
         &mut self,
         store: &Store,
         meter: &mut Meter,
-        index_only: bool,
+        purpose: Purpose,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<()> {
         let txn = store.env.read_txn()?;
@@ -207,7 +276,7 @@ impl Engine {
                     break;
                 };
                 let is_first = self.scans.is_empty();
-                self.scans.push(Scan::new(filter, index_only, is_first));
+                self.scans.push(Scan::new(filter, purpose, is_first));
             }
             let Some((scan, earlier)) = self.scans.split_last_mut() else {
                 break;
@@ -217,7 +286,7 @@ impl Engine {
                 txn: &txn,
                 now: self.now,
                 has_removing,
-                index_only,
+                purpose,
                 earlier,
             };
             if scan.run(&ctx, meter, sink)?.is_break() {
@@ -233,7 +302,7 @@ struct Context<'a, 't, 'e> {
     txn: &'t RoTxn<'e>,
     now: u64,
     has_removing: bool,
-    index_only: bool,
+    purpose: Purpose,
     earlier: &'a [Scan],
 }
 
@@ -266,6 +335,7 @@ struct Scan {
     heads: BinaryHeap<Reverse<Head>>,
     pending: VecDeque<Slot>,
     end: Option<End>,
+    unread: Unread,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -279,6 +349,13 @@ struct Head {
 enum End {
     All,
     At { created_at: u64, id: Id },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Unread {
+    Unknown,
+    Nothing,
+    Entry(Slot),
 }
 
 #[derive(Debug)]
@@ -404,13 +481,14 @@ struct Cursor<'t> {
 }
 
 impl Scan {
-    fn new(mut filter: Filter, index_only: bool, is_first: bool) -> Self {
+    fn new(mut filter: Filter, purpose: Purpose, is_first: bool) -> Self {
         sort_values(&mut filter);
         let without_probe = Plan::new(&filter);
-        let probing = if index_only {
-            None
-        } else {
+        let returns_events = purpose == Purpose::Return;
+        let probing = if returns_events {
             Probe::new(&filter, without_probe)
+        } else {
+            None
         };
         let (plan, probe) = match probing {
             Some((plan, probe)) => (plan, Some(Box::new(probe))),
@@ -418,7 +496,7 @@ impl Scan {
         };
         let comparisons = |values: usize| 1 + values.checked_ilog2().unwrap_or(0) as usize;
         Self {
-            counts_by_source: index_only
+            counts_by_source: !returns_events
                 && is_first
                 && plan.settled_by_index
                 && has_separate_sources(&filter, &plan),
@@ -440,6 +518,7 @@ impl Scan {
             heads: BinaryHeap::new(),
             pending: VecDeque::new(),
             end: None,
+            unread: Unread::Unknown,
         }
     }
 
@@ -480,10 +559,27 @@ impl Scan {
 
     fn finish(&mut self, end: End) {
         self.end = Some(end);
+        self.unread = self.next_unread();
         self.probe = None;
         self.tag_keys = Vec::new();
         self.heads = BinaryHeap::new();
         self.pending = VecDeque::new();
+    }
+
+    fn next_unread(&self) -> Unread {
+        if self.opened < self.plan.source_count {
+            return Unread::Unknown;
+        }
+        if self.pending.is_empty() && self.heads.is_empty() {
+            return Unread::Nothing;
+        }
+        let next_head = || {
+            let heads = self.heads.iter().map(|Reverse(head)| head);
+            let next = heads.filter(|head| !head.skip).min();
+            next.map(|head| head.tail.slot)
+        };
+        let next = self.pending.front().copied().or_else(next_head);
+        next.map_or(Unread::Unknown, Unread::Entry)
     }
 
     fn leaves_unpromising_probe(&mut self) -> bool {
@@ -759,8 +855,16 @@ impl Scan {
             return Ok(ControlFlow::Continue(()));
         }
         let settled_by_index = self.plan.settled_by_index && !slot.expires();
-        if ctx.index_only && settled_by_index && ctx.earlier.is_empty() {
-            return Ok(sink(None));
+        if settled_by_index && ctx.earlier.is_empty() {
+            match ctx.purpose {
+                Purpose::Return => {}
+                Purpose::Count => return Ok(sink(None)),
+                Purpose::CountWithPubkeys => {
+                    let record = ctx.read_record(slot);
+                    let flow = sink(record.as_ref().ok().and_then(Option::as_ref));
+                    return record.map(|_| flow);
+                }
+            }
         }
 
         let record = ctx.read_record(slot);
@@ -777,7 +881,7 @@ impl Scan {
             meter.spend(1);
         }
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
-        if rec.is_expired(ctx.now) || !rec.matches(&self.filter)? {
+        if !self.accepts(&rec, ctx.now)? {
             return Ok(ControlFlow::Continue(()));
         }
 
@@ -798,10 +902,14 @@ impl Scan {
         if ctx.earlier.iter().any(|scan| scan.has_returned(&rec)) {
             return Ok(ControlFlow::Continue(()));
         }
-        if !ctx.index_only {
+        if ctx.purpose == Purpose::Return {
             meter.spend(rec.json().len() / BYTES_PER_UNIT);
         }
         Ok(sink(Some(&rec)))
+    }
+
+    fn accepts(&self, rec: &Record<'_>, now: u64) -> Result<bool> {
+        Ok(!rec.is_expired(now) && rec.matches(&self.filter)?)
     }
 
     fn lists_author_of(&self, rec: &Record<'_>) -> bool {
@@ -913,6 +1021,10 @@ fn returns_nothing(filter: &Filter) -> bool {
     filter.is_empty_set() || filter.limit == Some(0)
 }
 
+fn is_skipped_by_limit(filter: &Filter) -> bool {
+    filter.limit == Some(0) && !filter.is_empty_set()
+}
+
 fn count_sources(filter: &Filter) -> usize {
     Plan::new(filter).source_count
 }
@@ -961,7 +1073,7 @@ mod tests {
     }
 
     fn chosen(filter: &Filter) -> (Option<Index>, usize, bool) {
-        let scan = Scan::new(filter.clone(), true, true);
+        let scan = Scan::new(filter.clone(), Purpose::Count, true);
         let Plan {
             sources,
             source_count,
@@ -1027,7 +1139,7 @@ mod tests {
 
     fn probed(filter: &Filter) -> Option<(Index, usize)> {
         let by_filter = Plan::new(filter);
-        let scan = Scan::new(filter.clone(), false, true);
+        let scan = Scan::new(filter.clone(), Purpose::Return, true);
         let Some(probe) = scan.probe else {
             assert_eq!(scan.plan, by_filter);
             return None;
@@ -1035,7 +1147,10 @@ mod tests {
         assert_eq!(probe.fallback, by_filter);
         assert_eq!(probe.most_entries(), by_filter.source_count * 2);
         assert!(!scan.plan.settled_by_index && !scan.counts_by_source);
-        assert_eq!(Scan::new(filter.clone(), true, true).plan, by_filter);
+        assert_eq!(
+            Scan::new(filter.clone(), Purpose::Count, true).plan,
+            by_filter
+        );
         Some((scan.plan.sources.index(), scan.plan.source_count))
     }
 

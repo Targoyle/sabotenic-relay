@@ -2,8 +2,8 @@ use std::fmt::{Display, Write};
 
 use super::histogram::{HistogramTotal, seconds};
 use super::labels::{
-    ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome, HttpStatus, Label, MessageType,
-    RefusalReason,
+    AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
+    HttpStatus, Label, MessageType, RefusalReason,
 };
 use super::readings::Snapshot;
 
@@ -124,6 +124,18 @@ impl Page {
             "reason",
             &totals.refused_events,
         );
+        let [authentications] = totals.authentications;
+        self.counter(
+            "authentications_total",
+            "AUTH messages accepted.",
+            authentications,
+        );
+        self.counters::<AuthenticationFailure>(
+            "authentications_failed_total",
+            "AUTH messages refused, by reason.",
+            "reason",
+            &totals.failed_authentications,
+        );
         let [deliveries] = totals.deliveries;
         self.counter(
             "event_deliveries_total",
@@ -140,6 +152,11 @@ impl Page {
             "subscriptions_open",
             "Subscriptions open now.",
             totals.open_subscriptions(),
+        );
+        self.gauge(
+            "subscriptions_registering",
+            "Subscriptions with many filter values that are being registered in several steps.",
+            totals.ongoing_registrations(),
         );
         let [opened] = totals.subscriptions_opened;
         self.counter(

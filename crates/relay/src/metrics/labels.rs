@@ -93,10 +93,15 @@ labels! {
     }
 
     enum RefusalReason {
+        AuthRequired => "auth_required",
         CreatedAtTooOld => "created_at_too_old",
         CreatedAtTooNew => "created_at_too_new",
+        AuthEvent => "auth_event",
         KindNotAllowed => "kind_not_allowed",
         Protected => "protected",
+        ProtectedRepost => "protected_repost",
+        ProtectedAuthRequired => "protected_auth_required",
+        ProtectedNotTheAuthor => "protected_not_the_author",
         ContentTooLong => "content_too_long",
         DataUrl => "data_url",
         Expired => "expired",
@@ -111,7 +116,23 @@ labels! {
         StorageFull => "storage_full",
     }
 
+    enum AuthenticationFailure {
+        NotSupported => "not_supported",
+        NoChallenge => "no_challenge",
+        WrongKind => "wrong_kind",
+        WrongTime => "wrong_time",
+        WrongChallenge => "wrong_challenge",
+        WrongRelay => "wrong_relay",
+        TooManyPubkeys => "too_many_pubkeys",
+        IdMismatch => "id_mismatch",
+        InvalidPubkey => "invalid_pubkey",
+        InvalidSignature => "invalid_signature",
+        RateLimited => "rate_limited",
+        Malformed => "malformed",
+    }
+
     enum ClosedReason {
+        AuthRequired => "auth_required",
         RateLimited => "rate_limited",
         Malformed => "malformed",
         Unsupported => "unsupported",
@@ -201,10 +222,15 @@ impl From<EventResult> for EventOutcome {
 impl From<&EventRefusal> for RefusalReason {
     fn from(refusal: &EventRefusal) -> Self {
         match refusal {
+            EventRefusal::AuthRequired => Self::AuthRequired,
             EventRefusal::TooOld => Self::CreatedAtTooOld,
             EventRefusal::TooNew => Self::CreatedAtTooNew,
+            EventRefusal::AuthEvent => Self::AuthEvent,
             EventRefusal::KindNotAllowed => Self::KindNotAllowed,
             EventRefusal::Protected => Self::Protected,
+            EventRefusal::ProtectedRepost => Self::ProtectedRepost,
+            EventRefusal::AuthorNotAuthenticated => Self::ProtectedAuthRequired,
+            EventRefusal::NotTheAuthor => Self::ProtectedNotTheAuthor,
             EventRefusal::ContentTooLong { .. } => Self::ContentTooLong,
             EventRefusal::DataUrl => Self::DataUrl,
             EventRefusal::Expired => Self::Expired,
@@ -213,6 +239,16 @@ impl From<&EventRefusal> for RefusalReason {
 }
 
 impl From<VerifyError> for RefusalReason {
+    fn from(error: VerifyError) -> Self {
+        match error {
+            VerifyError::IdMismatch => Self::IdMismatch,
+            VerifyError::InvalidPubkey => Self::InvalidPubkey,
+            VerifyError::InvalidSignature => Self::InvalidSignature,
+        }
+    }
+}
+
+impl From<VerifyError> for AuthenticationFailure {
     fn from(error: VerifyError) -> Self {
         match error {
             VerifyError::IdMismatch => Self::IdMismatch,
@@ -241,6 +277,7 @@ mod tests {
             names::<MessageType>(),
             names::<EventOutcome>(),
             names::<RefusalReason>(),
+            names::<AuthenticationFailure>(),
             names::<ClosedReason>(),
             names::<MemoryUse>(),
         ] {
