@@ -548,11 +548,12 @@ mod tests {
 
     use super::*;
     use crate::connection::serve;
+    use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
     use crate::policy;
     use crate::query::{Slice, SliceEnd};
     use crate::stream::Stream;
-    use crate::test_support::{TemporaryDir, temporary_dir};
+    use crate::test_support::{TemporaryDir, country, country_database, temporary_dir};
 
     const PATIENCE: Duration = Duration::from_secs(20);
     const INBOX_MESSAGES: usize = 256;
@@ -585,7 +586,8 @@ mod tests {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config.limits),
-            rules: HandshakeRules::new(&config).unwrap(),
+            rules: HandshakeRules::new(&config, CountryRules::load(&config.access).unwrap())
+                .unwrap(),
             store,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
@@ -712,6 +714,20 @@ mod tests {
         }
 
         async fn join_worker(worker: &Rc<Worker>) -> Self {
+            let (id, stream, head) = Self::knock(worker).await;
+            assert!(head.starts_with(b"HTTP/1.1 101 "));
+            Self {
+                id,
+                stream,
+                decoder: Decoder::new(DecoderConfig {
+                    role: Role::Client,
+                    ..DecoderConfig::default()
+                }),
+                unread: Vec::new(),
+            }
+        }
+
+        async fn knock(worker: &Rc<Worker>) -> (ConnId, TcpStream, Vec<u8>) {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
@@ -730,16 +746,7 @@ mod tests {
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(stream.read_u8().await.unwrap());
             }
-            assert!(head.starts_with(b"HTTP/1.1 101 "));
-            Self {
-                id,
-                stream,
-                decoder: Decoder::new(DecoderConfig {
-                    role: Role::Client,
-                    ..DecoderConfig::default()
-                }),
-                unread: Vec::new(),
-            }
+            (id, stream, head)
         }
 
         async fn subscribed_to(stage: &Stage, kind: u16) -> Self {
@@ -1361,6 +1368,39 @@ mod tests {
             peer.send(&json!(["COUNT", "again", pairs(64, 64)])).await;
             stage.finish_next_query().await;
             assert_eq!(peer.next_text().await[0], "COUNT");
+        });
+    }
+
+    #[test]
+    fn 更新した国のデータベースは_新しい接続から効き_開いている接続はそのまま残す() {
+        let dir = temporary_dir();
+        let path = dir.path().join("country.mmdb");
+        let loopback_in =
+            |code: &str| country_database(&[("127.0.0.0", 8, code), ("192.0.2.0", 24, "JP")]);
+        std::fs::write(&path, loopback_in("JP")).unwrap();
+        let stage = stage(|config| {
+            config.access.allowed_countries = vec![country("JP")];
+            config.access.geoip_database = path.clone();
+        });
+        run(async {
+            let mut staying = Peer::subscribed_to(&stage, 1).await;
+            let elsewhere = loopback_in("US");
+            std::fs::write(&path, [elsewhere.as_slice(), &[0]].concat()).unwrap();
+            let countries = stage.worker.shared.rules.countries.as_ref().unwrap();
+            let database = countries.database().unwrap();
+            assert!(database.load_again_if_updated().unwrap());
+
+            let (_, mut refused, head) = Peer::knock(&stage.worker).await;
+            assert!(head.starts_with(b"HTTP/1.1 403 "));
+            assert_eq!(refused.read(&mut [0]).await.unwrap(), 0);
+            staying
+                .send(&json!(["REQ", "t", {"kinds": [1], "limit": 0}]))
+                .await;
+            assert_eq!(staying.next().await, Seen::Text(json!(["EOSE", "t"])));
+
+            std::fs::write(&path, loopback_in("JP")).unwrap();
+            assert!(database.load_again_if_updated().unwrap());
+            Peer::join(&stage).await;
         });
     }
 }

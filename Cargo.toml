@@ -12,6 +12,7 @@ publish = false
 # クレートは、ここにあるものを `名前.workspace = true` で使う。
 # ここに無いものを足すときは、まずそのクレートの Cargo.toml に書き、複数のクレートで使うようになったらここへ移す。
 [workspace.dependencies]
+sabotenic-geoip = { path = "crates/geoip" }
 sabotenic-proto = { path = "crates/proto" }
 sabotenic-store = { path = "crates/store" }
 sabotenic-subs = { path = "crates/subs" }

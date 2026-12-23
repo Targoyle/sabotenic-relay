@@ -2,6 +2,7 @@ use sabotenic_ws::{Request, ResponseError, parse_request, write_response, write_
 
 use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::Config;
+use crate::country_rules::CountryRules;
 use crate::info::relay_information;
 
 const NOSTR_JSON: &str = "application/nostr+json";
@@ -33,6 +34,7 @@ pub const REFUSAL_FOR_SOURCE: &[u8] = refusal_before_reading!("429 Too Many Requ
 #[derive(Debug)]
 pub struct HandshakeRules {
     pub addresses: ClientAddressPolicy,
+    pub countries: Option<CountryRules>,
     max_head_bytes: usize,
     information: Vec<u8>,
 }
@@ -44,12 +46,16 @@ pub enum Answer {
 }
 
 impl HandshakeRules {
-    pub fn new(config: &Config) -> Result<Self, serde_json::Error> {
+    pub fn new(
+        config: &Config,
+        countries: Option<CountryRules>,
+    ) -> Result<Self, serde_json::Error> {
         Ok(Self {
             addresses: ClientAddressPolicy::new(
                 &config.server.client_ip_header,
                 &config.server.trusted_proxies,
             ),
+            countries,
             max_head_bytes: config.limits.max_http_head_bytes,
             information: relay_information(config)?,
         })
@@ -95,6 +101,12 @@ impl HandshakeRules {
                 return finished(write_refusal(out, 400, &[CLOSE]));
             }
         };
+        if let Some(countries) = &self.countries
+            && let Err(refusal) = countries.check(source, self.addresses.trusts(peer), request)
+        {
+            countries.report(refusal, source);
+            return finished(write_refusal(out, 403, &[CLOSE]));
+        }
         if request.path() != "/" {
             return finished(write_refusal(out, 404, &[CLOSE]));
         }
@@ -164,12 +176,18 @@ mod tests {
     use std::net::IpAddr;
 
     use super::*;
+    use crate::test_support::country;
 
     const UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
+    fn rules(config: &Config) -> HandshakeRules {
+        config.validate().unwrap();
+        HandshakeRules::new(config, CountryRules::load(&config.access).unwrap()).unwrap()
+    }
+
     fn exchange(config: &Config, request: &str) -> (Option<Answer>, String) {
-        let rules = HandshakeRules::new(config).unwrap();
+        let rules = rules(config);
         let mut out = Vec::new();
         let peer = IpAddr::from([127, 0, 0, 1]).into();
         let answer = rules.answer(request.as_bytes(), peer, |_| true, &mut out);
@@ -309,7 +327,7 @@ mod tests {
             assert_readable_from_browsers(&response);
         }
 
-        let rules = HandshakeRules::new(&config).unwrap();
+        let rules = rules(&config);
         let mut out = Vec::new();
         let mut seen = None;
         let answer = rules.answer(
@@ -325,5 +343,72 @@ mod tests {
         assert_eq!(seen, Some(IpAddr::from([192, 0, 2, 1]).into()));
         assert!(out.starts_with(b"HTTP/1.1 429 "));
         assert_readable_from_browsers(std::str::from_utf8(&out).unwrap());
+    }
+
+    fn only_japan() -> Config {
+        let mut config = Config::default();
+        config.server.client_ip_header = "x-real-ip".to_owned();
+        config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
+        config.access.allowed_countries = vec![country("JP")];
+        config.access.country_header = "x-country".to_owned();
+        config
+    }
+
+    #[test]
+    fn 受け入れない国からの要求は_種類によらず_403_で断る() {
+        let config = only_japan();
+        let from = |country: &str, line: &str, more: &str| {
+            let request = format!(
+                "{line} HTTP/1.1\r\nHost: relay.example\r\nX-Real-IP: 192.0.2.1\r\n\
+                 X-Country: {country}\r\n{more}\r\n"
+            );
+            let (answer, response) = exchange(&config, &request);
+            assert!(answer.is_some());
+            let status = response.split(' ').nth(1).unwrap().to_owned();
+            if status != "101" {
+                assert_readable_from_browsers(&response);
+                assert!(response.contains("\r\nConnection: close\r\n") || status == "426");
+            }
+            status
+        };
+        let nostr_json = "Accept: application/nostr+json\r\n";
+        for (line, more, status_in_japan) in [
+            ("GET /", UPGRADE, "101"),
+            ("GET /", nostr_json, "200"),
+            ("HEAD /", nostr_json, "200"),
+            ("GET /", "", "426"),
+            ("GET /other", "", "404"),
+            ("GET /other", UPGRADE, "404"),
+            ("OPTIONS /", "", "204"),
+            ("POST /", "", "405"),
+        ] {
+            assert_eq!(from("JP", line, more), status_in_japan, "{line} {more}");
+            assert_eq!(from("US", line, more), "403", "{line} {more}");
+            assert_eq!(from("XX", line, more), "403", "{line} {more}");
+        }
+    }
+
+    #[test]
+    fn 国による制限は_接続元を決めたあと_接続元ごとの数に入れる前に確認する() {
+        let rules = rules(&only_japan());
+        let answer = |lines: &str| {
+            let request = format!("GET / HTTP/1.1\r\nHost: relay.example\r\n{UPGRADE}{lines}\r\n");
+            let mut out = Vec::new();
+            let mut is_counted = false;
+            let admit = |_| {
+                is_counted = true;
+                true
+            };
+            let peer = IpAddr::from([127, 0, 0, 1]).into();
+            rules.answer(request.as_bytes(), peer, admit, &mut out);
+            let response = String::from_utf8(out).unwrap();
+            (response.split(' ').nth(1).unwrap().to_owned(), is_counted)
+        };
+        let accepted = answer("X-Real-IP: 192.0.2.1\r\nX-Country: JP\r\n");
+        assert_eq!(accepted, ("101".to_owned(), true));
+        let refused = answer("X-Real-IP: 192.0.2.1\r\nX-Country: US\r\n");
+        assert_eq!(refused, ("403".to_owned(), false));
+        let without_source = answer("X-Country: US\r\n");
+        assert_eq!(without_source, ("400".to_owned(), false));
     }
 }
