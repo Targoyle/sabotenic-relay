@@ -14,6 +14,7 @@ use crate::flow::{
     Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult, WriterTask,
 };
 use crate::free_space::{FreeSpace, SpaceWarnings};
+use crate::metrics;
 use crate::moderation::Moderation;
 use crate::refused_events::EventRefusal;
 use crate::repeated::RepeatedReports;
@@ -213,13 +214,13 @@ impl Writer {
     }
 
     fn write_waiting(&mut self, now: u64) -> Backlog {
-        let started_at = Instant::now();
         while let Ok(task) = self.tasks.try_recv() {
             match task {
                 WriterTask::Store(incoming) => self.enqueue(incoming),
                 WriterTask::Erase(order) => self.erase(order),
             }
         }
+        let started_at = Instant::now();
         let batch = || self.waiting.iter().take(MAX_WAITING_EVENTS);
         let refusals: Vec<Option<EventRefusal>> =
             batch().map(|incoming| self.refuse(incoming)).collect();
@@ -242,7 +243,9 @@ impl Writer {
                 (vec![WriteResult::Failed], Backlog::Cleared)
             }
         };
-        self.announce(in_order_of_arrival(refusals, written));
+        let results = in_order_of_arrival(refusals, written);
+        metrics::observe_commit(started_at.elapsed(), results.len());
+        self.announce(results);
         self.pace.note_write(started_at, self.waiting.len());
         backlog
     }
@@ -284,6 +287,7 @@ impl Writer {
                 matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast());
             match incoming.submitter {
                 Submitter::Client { client, charge } => {
+                    metrics::count_event(result.into());
                     if let Some(log) = &self.access_log {
                         log.event(client, event, result.into());
                     }
@@ -421,6 +425,7 @@ mod tests {
     use crate::erasure::{Banned, Eraser};
     use crate::flow::{Client, EventBody, EventBudget};
     use crate::memory::MemoryTotal;
+    use crate::metrics::{Metrics, RefusalReason};
     use crate::moderation::Decision;
     use crate::quota::{Quota, StorageCost, Usage, UsageLimits};
     use crate::test_support::{TemporaryDir, temporary_store};
@@ -439,6 +444,7 @@ mod tests {
         writer: Writer,
         tasks: std::sync::mpsc::Sender<WriterTask>,
         moderation: Arc<Moderation>,
+        metrics: Metrics,
     }
 
     struct Running {
@@ -486,6 +492,7 @@ mod tests {
             inboxes,
             tasks,
             moderation,
+            metrics: Metrics::default(),
         }
     }
 
@@ -547,7 +554,9 @@ mod tests {
                 writer,
                 tasks,
                 moderation,
+                metrics,
             } = self;
+            let recorder = metrics.recorder();
             let mut others = inboxes.pop().unwrap();
             Running {
                 store,
@@ -556,7 +565,10 @@ mod tests {
                 inbox: inboxes.pop().unwrap(),
                 tasks,
                 moderation,
-                writer: std::thread::spawn(move || writer.run()),
+                writer: std::thread::spawn(move || {
+                    recorder.count_on_this_thread();
+                    writer.run();
+                }),
                 other_worker: std::thread::spawn(move || while others.blocking_recv().is_some() {}),
             }
         }
@@ -1132,7 +1144,7 @@ mod tests {
         of_relay.submitter = Submitter::Relay;
         let id_of_relay = of_relay.live.event.id;
         bench.tasks.send(WriterTask::Store(of_relay)).unwrap();
-        let store = bench.store.clone();
+        let (store, metrics) = (bench.store.clone(), bench.metrics.clone());
         let (results, _dir) = bench.run_to_end();
         assert_eq!(
             results,
@@ -1146,6 +1158,11 @@ mod tests {
         let stored = events.map(|event| store.contains(&event.id).unwrap());
         assert_eq!(stored, [false, false, true, false]);
         assert!(store.contains(&id_of_relay).unwrap());
+        let totals = metrics.totals();
+        let refused = |reason: RefusalReason| totals.refused_events[reason as usize];
+        assert_eq!(refused(RefusalReason::EventBanned), 1);
+        assert_eq!(refused(RefusalReason::PubkeyBanned), 2);
+        assert_eq!(totals.writes_decided, [5]);
     }
 
     #[test]

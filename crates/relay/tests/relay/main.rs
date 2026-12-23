@@ -9,10 +9,12 @@ mod lifecycle;
 mod limits;
 mod management;
 mod messages;
+mod metrics;
 mod nips;
 mod policy;
 #[cfg(unix)]
 mod process;
+mod prometheus;
 mod rates;
 mod relay_key;
 mod restricted_reads;

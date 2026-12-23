@@ -10,6 +10,7 @@ use sabotenic_store::{Progress, Query, Record, Store, StoreError};
 use sabotenic_ws::{OpCode, encode_header};
 
 use crate::config::Config;
+use crate::metrics::SyncRefusalReason;
 use crate::sync_memory::{MemoryFull, SyncMemory, SyncShare};
 
 #[derive(Debug)]
@@ -36,47 +37,49 @@ impl SyncRules {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    pub reason: String,
-    pub max_records: Option<u64>,
-}
-
-impl From<String> for Refusal {
-    fn from(reason: String) -> Self {
-        Self {
-            reason,
-            max_records: None,
-        }
-    }
-}
-
-impl From<&str> for Refusal {
-    fn from(reason: &str) -> Self {
-        reason.to_owned().into()
-    }
+    pub reason: SyncRefusalReason,
+    message: String,
+    max_records: Option<u64>,
 }
 
 impl From<MemoryFull> for Refusal {
     fn from(full: MemoryFull) -> Self {
         match full {
-            MemoryFull::OfRelay => "error: open syncs on this relay use too much memory",
-            MemoryFull::OfSource => "error: open syncs from your address use too much memory",
+            MemoryFull::OfRelay => Self::new(
+                SyncRefusalReason::MemoryFull,
+                "error: open syncs on this relay use too much memory",
+            ),
+            MemoryFull::OfSource => Self::new(
+                SyncRefusalReason::SourceMemoryFull,
+                "error: open syncs from your address use too much memory",
+            ),
         }
-        .into()
     }
 }
 
 impl Refusal {
+    pub fn new(reason: SyncRefusalReason, message: impl Into<String>) -> Self {
+        Self {
+            reason,
+            message: message.into(),
+            max_records: None,
+        }
+    }
+
     fn too_many_records(max: usize) -> Self {
         Self {
-            reason: "blocked: this query is too big".to_owned(),
             max_records: u64::try_from(max).ok(),
+            ..Self::new(
+                SyncRefusalReason::TooManyRecords,
+                "blocked: this query is too big",
+            )
         }
     }
 
     pub fn as_reply_to<'a>(&'a self, id: &'a str) -> RelayMessage<'a> {
         RelayMessage::NegErr {
             subscription_id: id,
-            message: &self.reason,
+            message: &self.message,
             max_records: self.max_records,
         }
     }
@@ -109,6 +112,7 @@ pub struct SyncJob {
     query_bytes: usize,
     frame_limit: FrameLimit,
     memory: SyncShare,
+    refused_for: Option<SyncRefusalReason>,
 }
 
 impl SyncJob {
@@ -131,6 +135,7 @@ impl SyncJob {
             query_bytes,
             frame_limit: rules.frame_limit,
             memory,
+            refused_for: None,
         }
     }
 
@@ -139,8 +144,8 @@ impl SyncJob {
         self.count_memory()
     }
 
-    pub fn is_open(&self) -> bool {
-        matches!(self.stage, Stage::Open(_))
+    pub fn refused_for(&self) -> Option<SyncRefusalReason> {
+        self.refused_for
     }
 
     pub fn effort(&self) -> u64 {
@@ -167,6 +172,7 @@ impl SyncJob {
             ),
             Err(Stop::Refused(refusal)) => {
                 self.stage = Stage::Refused;
+                self.refused_for = Some(refusal.reason);
                 write_frame(refusal.as_reply_to(self.id.as_str()), frames);
             }
             Err(Stop::Broken(error)) => return Err(error),
@@ -192,12 +198,17 @@ impl SyncJob {
                 items.build()
             }
             Stage::Open(items) => items,
-            Stage::Refused => return Err("error: this sync is closed".into()),
+            Stage::Refused => {
+                let closed = "error: this sync is closed";
+                return Err(Refusal::new(SyncRefusalReason::NotOpen, closed).into());
+            }
         };
         let message = std::mem::take(&mut self.message);
         let response = Server::new(&items, self.frame_limit)
             .respond(&message)
-            .map_err(|error| format!("invalid: {error}"))?;
+            .map_err(|error| {
+                Refusal::new(SyncRefusalReason::Malformed, format!("invalid: {error}"))
+            })?;
         self.stage = Stage::Open(items);
         self.count_memory()?;
         Ok(response)
@@ -339,7 +350,6 @@ mod tests {
         for budget in [6, usize::MAX] {
             let rules = rules(|_| {});
             let mut job = job(&rules, first_message(&own));
-            assert!(!job.is_open());
             let (reply, slices) = run(&store, &mut job, budget);
             assert_eq!(needed(&own, &reply), ids);
             assert!(if budget == 6 {
@@ -347,7 +357,7 @@ mod tests {
             } else {
                 slices == 2
             });
-            assert!(job.is_open());
+            assert_eq!(job.refused_for(), None);
             for _ in 0..2 {
                 job.receive(first_message(&own)).unwrap();
                 let (reply, slices) = run(&store, &mut job, budget);
@@ -357,7 +367,7 @@ mod tests {
             let (reply, _) = run(&store, &mut job, budget);
             assert_eq!(reply[0], "NEG-ERR");
             assert!(reply[2].as_str().unwrap().starts_with("invalid: "));
-            assert!(!job.is_open());
+            assert_eq!(job.refused_for(), Some(SyncRefusalReason::Malformed));
         }
     }
 
@@ -396,7 +406,8 @@ mod tests {
             let rules = rules(|sync| sync.max_records = max_records);
             let mut job = job(&rules, first_message(&nothing()));
             let (reply, _) = run(&store, &mut job, 8);
-            assert_eq!(job.is_open(), max_records == 30);
+            let too_many = (max_records == 29).then_some(SyncRefusalReason::TooManyRecords);
+            assert_eq!(job.refused_for(), too_many);
             if max_records == 29 {
                 let expected = json!(["NEG-ERR", "s", "blocked: this query is too big", 29]);
                 assert_eq!(reply, expected);

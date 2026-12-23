@@ -17,6 +17,7 @@ use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
 use crate::erasure::Eraser;
+use crate::metrics::ManagementResult;
 use crate::moderation::{ChangeError, Key, Moderation};
 use crate::repeated::RepeatedReports;
 
@@ -77,26 +78,29 @@ pub struct ChangeRecord {
 pub struct Outcome {
     pub status: u16,
     pub json: Vec<u8>,
+    pub counted_as: ManagementResult,
     pub change: Option<ChangeRecord>,
     pub has_blocked_a_source: bool,
 }
 
 impl Outcome {
-    fn new(status: u16, json: Vec<u8>) -> Self {
+    fn new(status: u16, counted_as: ManagementResult, json: Vec<u8>) -> Self {
         Self {
             status,
             json,
+            counted_as,
             change: None,
             has_blocked_a_source: false,
         }
     }
 
-    fn result(value: &Value) -> Self {
-        Self::new(200, json!({ "result": value }).to_string().into_bytes())
+    fn result(counted_as: ManagementResult, value: &Value) -> Self {
+        let json = json!({ "result": value }).to_string().into_bytes();
+        Self::new(200, counted_as, json)
     }
 
-    fn error(status: u16, message: &str) -> Self {
-        Self::new(status, error_json(message))
+    fn error(status: u16, counted_as: ManagementResult, message: &str) -> Self {
+        Self::new(status, counted_as, error_json(message))
     }
 }
 
@@ -161,22 +165,24 @@ impl Management {
         let authorization = &call.authorization;
         if let Err(error) = self.use_authorization(authorization, body, now) {
             let refusal = self.refuse(error, source);
-            return Outcome::error(refusal.status(), &refusal.to_string());
+            return Outcome::error(refusal.status(), refusal.into(), &refusal.to_string());
         }
         let Ok(request) = serde_json::from_slice::<Request>(body) else {
-            return Outcome::error(400, NOT_A_REQUEST);
+            return Outcome::error(400, ManagementResult::Invalid, NOT_A_REQUEST);
         };
         match request.call() {
-            Ok(Call::SupportedMethods) => Outcome::result(&supported_methods()),
+            Ok(Call::SupportedMethods) => {
+                Outcome::result(ManagementResult::Answered, &supported_methods())
+            }
             Ok(Call::List(list)) => {
                 let configured_kinds = self.moderation.configured_kinds();
                 let listed = self.moderation.read(|state| list(state, configured_kinds));
-                Outcome::result(&listed)
+                Outcome::result(ManagementResult::Answered, &listed)
             }
             Ok(Call::Change(method, change)) => {
                 self.change(method, change, authorization, source, eraser)
             }
-            Err(error) => Outcome::error(200, &error.to_string()),
+            Err(error) => Outcome::error(200, ManagementResult::Invalid, &error.to_string()),
         }
     }
 
@@ -236,11 +242,17 @@ impl Management {
                 })
         };
         let (result, mut outcome) = match changed {
-            Ok(()) => (ChangeResult::Done, Outcome::result(&Value::Bool(true))),
-            Err((ChangeResult::Refused, message)) => {
-                (ChangeResult::Refused, Outcome::error(200, &message))
+            Ok(()) => {
+                let done = ChangeResult::Done;
+                (done, Outcome::result(done.into(), &Value::Bool(true)))
             }
-            Err((result, message)) => (result, Outcome::error(500, &message)),
+            Err((result, message)) => {
+                let status = match result {
+                    ChangeResult::NotSaved | ChangeResult::NotErased => 500,
+                    ChangeResult::Done | ChangeResult::Refused => 200,
+                };
+                (result, Outcome::error(status, result.into(), &message))
+            }
         };
         let admin = authorization.admin;
         tracing::info!(%admin, %source, method, ?target, ?result, "change by the management API");

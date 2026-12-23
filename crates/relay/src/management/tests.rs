@@ -196,7 +196,8 @@ fn 正しく認証した要求を受け付ける() {
     let call = stage.accept(&signed).unwrap();
     assert_eq!(call.body_len, LIST.len());
     let outcome = stage.answer(&call, LIST);
-    assert_eq!(outcome, Outcome::new(200, br#"{"result":[]}"#.to_vec()));
+    let json = br#"{"result":[]}"#.to_vec();
+    assert_eq!(outcome, Outcome::new(200, ManagementResult::Answered, json));
 }
 
 #[test]

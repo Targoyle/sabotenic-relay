@@ -8,6 +8,7 @@ use sabotenic_relay::config::Config;
 use serde_json::{Value, json};
 
 use crate::common::*;
+use crate::metrics::{page_where, read_metrics, serve_metrics};
 
 const MOST_ROUND_TRIPS: usize = 2_000;
 const EMPTY_SET: &str = "6100000200";
@@ -474,4 +475,68 @@ fn 多数の接続が集合を構築している間も_req_に応答する() {
         }
         assert_eq!(answered.len(), SYNCS);
     }
+}
+
+#[test]
+fn 同期の開始と終了と_拒否の理由と_使用中のメモリを計測値に出す() {
+    let relay = start(|config| {
+        serve_metrics(config);
+        config.sync.max_records = 3;
+    });
+    publish_all(&relay, &notes(1, 2, |n| n));
+    let mut client = relay.connect();
+    open_empty(&mut client, "a", &json!({}));
+    assert_eq!(client.recv()[0], "NEG-MSG");
+    let page = read_metrics(&relay);
+    assert_eq!(page.value("sabotenic_syncs_open"), 1.0);
+    assert!(page.labeled("sabotenic_memory_bytes", "syncs") > 0.0);
+    client.send(json!(["NEG-CLOSE", "a"]));
+    let page = page_where(&relay, "NEG-CLOSE で終わる", |page| {
+        page.value("sabotenic_syncs_open") == 0.0
+    });
+    assert_eq!(page.value("sabotenic_syncs_finished_total"), 1.0);
+    assert_eq!(page.labeled("sabotenic_memory_bytes", "syncs"), 0.0);
+
+    open_empty(&mut client, "b", &json!({}));
+    assert_eq!(client.recv()[0], "NEG-MSG");
+    publish_all(&relay, &notes(2, 2, |n| n));
+    open_empty(&mut client, "c", &json!({}));
+    expect_refusal(&mut client, "c", "blocked: ");
+    client.send(json!(["NEG-MSG", "unknown", EMPTY_SET]));
+    expect_refusal(&mut client, "unknown", "closed: ");
+    client.send(json!(["NEG-MSG", "b", "00"]));
+    expect_refusal(&mut client, "b", "invalid: ");
+    open_empty(&mut client, "d", &json!({"kinds": "x"}));
+    expect_refusal(&mut client, "d", "invalid: ");
+    open_empty(&mut client, "e", &json!({"search": "x"}));
+    expect_refusal(&mut client, "e", "unsupported: ");
+    client.send(json!(["NEG-CLOSE", "unknown"]));
+    open_empty(&mut client, "f", &json!({"limit": 1}));
+    assert_eq!(client.recv()[0], "NEG-MSG");
+
+    let page = read_metrics(&relay);
+    let refused = |reason| page.labeled("sabotenic_syncs_refused_total", reason);
+    assert_eq!(refused("too_many_records"), 1.0);
+    assert_eq!(refused("not_open"), 1.0);
+    assert_eq!(refused("malformed"), 2.0);
+    assert_eq!(refused("unsupported"), 1.0);
+    assert_eq!(page.sum("sabotenic_syncs_refused_total"), 5.0);
+    assert_eq!(page.sum("sabotenic_requests_closed_total"), 0.0);
+    assert_eq!(page.value("sabotenic_syncs_opened_total"), 4.0);
+    assert_eq!(page.value("sabotenic_syncs_finished_total"), 1.0);
+    assert_eq!(page.value("sabotenic_syncs_open"), 1.0);
+    let messages = |of| page.labeled("sabotenic_messages_received_total", of);
+    assert_eq!(
+        (
+            messages("NEG-OPEN"),
+            messages("NEG-MSG"),
+            messages("NEG-CLOSE")
+        ),
+        (6.0, 2.0, 2.0)
+    );
+    drop(client);
+    let page = page_where(&relay, "切断で終わる", |page| {
+        page.value("sabotenic_syncs_open") == 0.0
+    });
+    assert_eq!(page.value("sabotenic_syncs_finished_total"), 1.0);
 }
