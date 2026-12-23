@@ -3,16 +3,16 @@ use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest as _, Sha256};
 
 const PAGE: &str = include_str!("../assets/search.html");
+const END_OF_HEAD: &str = "</head>";
 const MAX_HOST_NAME_BYTES: usize = 253;
 
 #[derive(Debug)]
 pub struct SearchPage {
+    body: String,
     policy_without_hosts: String,
 }
 
 impl SearchPage {
-    pub const BODY: &[u8] = PAGE.as_bytes();
-
     pub const HEADERS: [(&str, &str); 5] = [
         ("Content-Type", "text/html; charset=utf-8"),
         ("X-Content-Type-Options", "nosniff"),
@@ -21,15 +21,27 @@ impl SearchPage {
         ("Cache-Control", "private, max-age=300"),
     ];
 
-    pub fn new() -> Self {
+    pub fn new(icon_path: Option<&str>) -> Self {
         let scripts = hash_sources(PAGE, "script");
         let styles = hash_sources(PAGE, "style");
+        let (icon_link, images) = match icon_path {
+            Some(path) => (
+                format!("<link rel=\"icon\" href=\"{path}\">\n"),
+                "img-src 'self'; ",
+            ),
+            None => (String::new(), ""),
+        };
         Self {
+            body: PAGE.replacen(END_OF_HEAD, &(icon_link + END_OF_HEAD), 1),
             policy_without_hosts: format!(
-                "default-src 'none'; script-src{scripts}; style-src{styles}; img-src 'self'; \
+                "default-src 'none'; script-src{scripts}; style-src{styles}; {images}\
                  base-uri 'none'; form-action 'none'; frame-ancestors 'none'; connect-src 'self'"
             ),
         }
+    }
+
+    pub fn body(&self) -> &[u8] {
+        self.body.as_bytes()
     }
 
     pub fn content_security_policy(&self, host: Option<&[u8]>) -> String {
@@ -82,7 +94,6 @@ mod tests {
     use super::*;
 
     const MAX_PAGE_BYTES: usize = 45 * 1024;
-    const FAVICON: &str = "<link rel=\"icon\" href=\"favicon.ico\">";
 
     #[test]
     fn ページは小さく_改行は_lf_だけで_スクリプトとスタイルを_1_つずつ持つ() {
@@ -96,8 +107,7 @@ mod tests {
 
     #[test]
     fn ページは_外部リソースも_許可されない書き方も使わない() {
-        assert_eq!(PAGE.matches(FAVICON).count(), 1);
-        let page = PAGE.replace(FAVICON, "").to_ascii_lowercase();
+        let page = PAGE.to_ascii_lowercase();
         for unwanted in [
             " src=",
             "<link",
@@ -123,6 +133,28 @@ mod tests {
     }
 
     #[test]
+    fn アイコンのパスがあるときだけ_それを指す要素を足し_同じホストの画像を許可する() {
+        let without_icon = SearchPage::new(None);
+        assert_eq!(without_icon.body(), PAGE.as_bytes());
+        assert!(!without_icon.content_security_policy(None).contains("img-"));
+
+        let with_icon = SearchPage::new(Some("/icon.png"));
+        let page = std::str::from_utf8(with_icon.body()).unwrap();
+        let link = "<link rel=\"icon\" href=\"/icon.png\">\n";
+        let (before, after) = page.split_once(link).unwrap();
+        assert_eq!([before, after].concat(), PAGE);
+        assert!(after.starts_with("</head>\n<body"));
+        assert_eq!(
+            with_icon
+                .content_security_policy(None)
+                .replace(" img-src 'self';", ""),
+            without_icon.content_security_policy(None)
+        );
+        assert_eq!(hash_sources(page, "script"), hash_sources(PAGE, "script"));
+        assert_eq!(hash_sources(page, "style"), hash_sources(PAGE, "style"));
+    }
+
+    #[test]
     fn 要素の中身のハッシュを_許可する値にする() {
         let page = "<style>a</style><script>abc</script><p>b</p><script></script>";
         assert_eq!(inline_texts(page, "script"), ["abc", ""]);
@@ -136,7 +168,7 @@ mod tests {
 
     #[test]
     fn 接続先に足すのは_名前とポートだけの_host_に限る() {
-        let page = SearchPage::new();
+        let page = SearchPage::new(None);
         let sources = |host: Option<&[u8]>| {
             let policy = page.content_security_policy(host);
             let (_, sources) = policy.split_once("; connect-src ").unwrap();

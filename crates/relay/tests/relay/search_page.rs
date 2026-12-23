@@ -60,7 +60,6 @@ fn ブラウザーで開くと_検索のページを_中身に合う制限と一
         ("default-src", "'none'"),
         ("script-src", script.as_str()),
         ("style-src", style.as_str()),
-        ("img-src", "'self'"),
         ("base-uri", "'none'"),
         ("form-action", "'none'"),
         ("frame-ancestors", "'none'"),
