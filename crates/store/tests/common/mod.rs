@@ -154,6 +154,15 @@ pub fn clean_all(store: &Store, now: u64, budget: usize) -> Cleaned {
 }
 
 pub fn query_ids(store: &Store, filters: Vec<Filter>, now: u64, budget: usize) -> Vec<Id> {
+    finished_query(store, filters, now, budget).0
+}
+
+pub fn finished_query(
+    store: &Store,
+    filters: Vec<Filter>,
+    now: u64,
+    budget: usize,
+) -> (Vec<Id>, Query) {
     let mut query = Query::new(filters, now);
     let mut ids = Vec::new();
     loop {
@@ -165,7 +174,7 @@ pub fn query_ids(store: &Store, filters: Vec<Filter>, now: u64, budget: usize) -
             .unwrap();
         assert_eq!(progress == Progress::Done, query.is_done());
         if progress == Progress::Done {
-            return ids;
+            return (ids, query);
         }
     }
 }

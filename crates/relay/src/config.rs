@@ -2,6 +2,7 @@ mod access;
 mod access_log;
 mod info;
 mod limits;
+mod link;
 mod log;
 mod nips;
 mod public_url;
@@ -110,6 +111,8 @@ impl Config {
         [
             self.server_warnings(),
             self.access_warnings(),
+            self.limits_warnings(),
+            self.info_warnings(),
             self.access_log_warnings(),
         ]
         .concat()

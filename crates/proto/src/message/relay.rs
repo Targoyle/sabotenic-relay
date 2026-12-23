@@ -3,6 +3,21 @@ use crate::hyperloglog::HyperLogLog;
 use crate::json::{Controls, write_hex, write_string, write_uint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EoseHint {
+    Finish,
+    More,
+}
+
+impl EoseHint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Finish => "finish",
+            Self::More => "more",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayMessage<'a> {
     Event {
         subscription_id: &'a str,
@@ -16,6 +31,7 @@ pub enum RelayMessage<'a> {
     },
     Eose {
         subscription_id: &'a str,
+        hints: &'a [EoseHint],
     },
     Closed {
         subscription_id: &'a str,
@@ -61,9 +77,13 @@ impl RelayMessage<'_> {
                 write_params(params, out);
                 out.push(b']');
             }
-            Self::Eose { subscription_id } => {
+            Self::Eose {
+                subscription_id,
+                hints,
+            } => {
                 out.extend_from_slice(b"[\"EOSE\",");
                 write_text(subscription_id, out);
+                write_hints(hints, out);
                 out.push(b']');
             }
             Self::Closed {
@@ -123,6 +143,16 @@ fn write_params(params: Option<&str>, out: &mut Vec<u8>) {
     if let Some(params) = params {
         out.push(b',');
         write_text(params, out);
+    }
+}
+
+fn write_hints(hints: &[EoseHint], out: &mut Vec<u8>) {
+    for (index, hint) in hints.iter().enumerate() {
+        out.extend_from_slice(if index == 0 { b",[" } else { b"," });
+        write_text(hint.as_str(), out);
+    }
+    if !hints.is_empty() {
+        out.push(b']');
     }
 }
 

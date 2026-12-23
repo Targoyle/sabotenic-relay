@@ -257,6 +257,27 @@ def test_protected_events_are_refused(tags, expected):
     assert stored(store) == ([] if expected else [1])
 
 
+@pytest.mark.parametrize(
+    ("kind", "content", "expected"),
+    [
+        (6, '{"tags":[["-"]]}', True),
+        (16, '{"kind":1,"tags":[["t","x"],["-","extra"]]}', True),
+        (1, '{"tags":[["-"]]}', False),
+        (6, "", False),
+        (6, "[" * 100_000, False),
+        (6, '{"tags":[["t","-"],[],"-",["--"]]}', False),
+        (6, '{"tags":"-"}', False),
+        (6, '[["-"]]', False),
+        (6, "1" * 5000, False),
+    ],
+)
+def test_reposts_embedding_protected_events_are_refused(kind, content, expected):
+    store = Store()
+    result = add(store, {**unsigned_event(1, kind=kind), "content": content})[0]
+    assert result.accepted is not expected
+    assert result.message.startswith("blocked:") is expected
+
+
 def test_matches_tags_by_name_and_first_value():
     target = unsigned_event(1, tags=[["t", "a", "b"], ["T", "c"], ["p"]])
 
