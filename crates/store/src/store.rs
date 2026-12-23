@@ -1,5 +1,4 @@
 use std::convert::Infallible;
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -13,7 +12,7 @@ use sabotenic_proto::Id;
 use crate::keys::{Index, Slot, short};
 use crate::optional_db::OptionalDb;
 use crate::vanish::{ErasingKeys, SharedErasingKeys};
-use crate::writer_lock::lock_for_writing;
+use crate::writer_lock::{WriterLock, lock_for_writing};
 use crate::{Result, StoreError};
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
@@ -82,7 +81,7 @@ pub struct Store {
     pub(crate) erasing: Arc<SharedErasingKeys>,
     pub(crate) rules: Rules,
     access: Access,
-    _writer_lock: Option<Arc<File>>,
+    _writer_lock: Option<Arc<WriterLock>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,7 +328,7 @@ impl Store {
         dbs: Dbs,
         options: &StoreOptions,
         access: Access,
-        writer_lock: Option<File>,
+        writer_lock: Option<WriterLock>,
     ) -> Result<Self> {
         let (page_size, erasing) = {
             let txn = env.read_txn()?;

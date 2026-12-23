@@ -189,7 +189,7 @@ fn ほかのプロセスが書き込み用に開いていれば_書き込み用�
     lock.lock().unwrap();
     let opened = Store::open(dir.path(), &options());
     assert!(matches!(opened, Err(StoreError::InUse)));
-    drop(lock);
+    lock.unlock().unwrap();
     Store::open(dir.path(), &options()).unwrap();
 }
 
