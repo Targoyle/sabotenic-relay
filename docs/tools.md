@@ -479,6 +479,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 | `--query-count`       | 0    | 件数を決めて流すときの `REQ` の数。0 は `--duration` で決める        |
 | `--query-sample`      | 100  | 返ったイベントの何件に 1 件を確認するか。1 は全件、0 は確認しない    |
 | `--query-seed`        | 0    | フィルターを生成するシード。同じシードと同じ条件ファイルなら n 番目は同じになる |
+| `--home-window`       | 14400 | `home` の `since` を、データセットの最新時刻（`--dataset` の `created_at`）から何秒前にするか |
 
 `--query-rate` を指定すると、n 番目の問い合わせを、開始から n / `--query-rate` 秒後に送る。
 `--query-in-flight` の空きが無ければ、遅れて送る。空きを待てないまま `--duration` を過ぎたら打ち切る。
@@ -488,6 +489,8 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 フィルターの種類は次のとおり。割合は `mix` の値である。
 割合を省いて種類だけを書くと、どれも同じ割合になる。
+`home` は `mix` に含まれず、`--queries home` や `--queries home=1,author=1` のように指定したときだけ使う。
+`mix` の内訳を変えないのは、これまでの計測値と比較できるようにするためである。
 
 | 種類       | 割合 | フィルター                                                                     |
 | ---------- | ---- | ------------------------------------------------------------------------------ |
@@ -497,6 +500,12 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 | `ids`      | 15   | `ids` 10 から 100 個。埋めたイベントから最大 20,000 件を選んで、そこから取る   |
 | `range`    | 10   | `kinds` 1 個、`since`、`until`（幅は散らした範囲の 100 分の 1）、`limit` 100   |
 | `miss`     | 5    | 何にも当たらない。存在しない `authors` 1 個か、存在しない `ids` 10 個          |
+| `home`     | なし | `authors` 100 から 500 個（公開鍵の数が上限）、`kinds` はデータセットの全部、`since`、`limit` 20 |
+
+`home` は、クライアントのフォロー中タイムラインと同じ形のクエリである。
+`since` はデータセットの最新時刻の `--home-window` 秒前（0 未満にはしない）で、現在時刻を基準にしない。
+`until` は指定しないので、`--with-publish` で投稿した新しいイベントも、条件に合えば結果に含まれる。
+`since` で対象を絞るには、`--home-window` より大きい `--created-at-spread` を指定してデータを投入する。
 
 `EVENT` が `limit`（`ids` では個数）を超えないことは、全件で確認する。
 フィルターに合うかは、`--query-sample` 件に 1 件を取っておき、計測が終わってから確認する。

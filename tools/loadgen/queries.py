@@ -20,7 +20,7 @@ from .events import event_id
 from .pacing import reserve_slot
 from .stats import summarize_ms
 
-QUERY_TYPES = ("author", "timeline", "tag", "ids", "range", "miss")
+QUERY_TYPES = ("author", "timeline", "tag", "ids", "range", "miss", "home")
 DEFAULT_WEIGHTS = (
     ("author", 30.0),
     ("timeline", 25.0),
@@ -37,6 +37,9 @@ IDS_PER_QUERY = (10, 100)
 IDS_PER_MISS = 10
 RANGE_LIMIT = 100
 RANGE_PARTS = 100
+HOME_AUTHORS = (100, 500)
+HOME_LIMIT = 20
+DEFAULT_HOME_WINDOW = 14400
 ID_POOL_SIZE = 20_000
 MAX_SAMPLES = 10_000
 MAX_REASON_CHARS = 200
@@ -78,10 +81,15 @@ class QueryFactory:
     ids: tuple[str, ...]
     oldest: int
     newest: int
+    home_window: int = DEFAULT_HOME_WINDOW
 
     @classmethod
     def from_dataset(
-        cls, dataset: Dataset, weights: tuple[tuple[str, float], ...], seed: int
+        cls,
+        dataset: Dataset,
+        weights: tuple[tuple[str, float], ...],
+        seed: int,
+        home_window: int = DEFAULT_HOME_WINDOW,
     ) -> "QueryFactory":
         spec = dataset.spec()
         numbers: Iterable[int] = ()
@@ -97,6 +105,7 @@ class QueryFactory:
             ids=tuple(event_id(spec, number) for number in numbers),
             oldest=max(0, dataset.created_at - dataset.created_at_spread),
             newest=dataset.created_at,
+            home_window=home_window,
         )
 
     def build(self, number: int) -> Query:
@@ -132,6 +141,14 @@ class QueryFactory:
                     filter_ = {"authors": [_random_hex(rng)], "limit": AUTHOR_LIMIT}
                 else:
                     filter_ = {"ids": [_random_hex(rng) for _ in range(IDS_PER_MISS)]}
+            case "home":
+                authors = min(len(self.pubkeys), rng.randint(*HOME_AUTHORS))
+                filter_ = {
+                    "authors": rng.sample(self.pubkeys, authors),
+                    "kinds": sorted(set(self.kinds)),
+                    "limit": HOME_LIMIT,
+                    "since": max(0, self.newest - self.home_window),
+                }
         limit = filter_.get("limit", len(filter_.get("ids", ())))
         return Query(kind_of, filter_, limit)
 

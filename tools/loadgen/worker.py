@@ -15,6 +15,7 @@ from .errors import SetupError
 from .events import Prepared, Spec
 from .pacing import reserve_slot
 from .queries import (
+    DEFAULT_HOME_WINDOW,
     Pace,
     Querier,
     QueryFactory,
@@ -61,6 +62,7 @@ class Config:
     query_count: int = 0
     query_sample: int = 100
     query_seed: int = 0
+    home_window: int = DEFAULT_HOME_WINDOW
 
     @property
     def publishing(self) -> bool:

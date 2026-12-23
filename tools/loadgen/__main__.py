@@ -157,6 +157,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="受信イベントを何件に 1 件検証するか（0 の場合は検証しない）",
     )
     add("--query-seed", type=int, default=defaults.query_seed, help="クエリ生成の乱数シード")
+    add(
+        "--home-window",
+        type=_not_negative_int,
+        default=defaults.home_window,
+        help="home クエリの since を、データセットの最新時刻から何秒前にするか",
+    )
     add("--output", type=Path, help="結果 JSON の出力先ファイル（省略時は標準出力）")
     add(
         "--allow-remote",
