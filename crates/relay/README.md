@@ -26,6 +26,10 @@ cargo run --release -p sabotenic-relay -- --config config/relay.local.toml
 SABOTENIC_RELAY_BUILD_ID=$(git rev-parse --short HEAD) cargo build --release -p sabotenic-relay
 ```
 
+命令セットの指定（`-C target-cpu`、`-C target-feature`、C の依存ライブラリへの `-march`）は付けずにビルドする。
+x86-64-v3 を指定してもリレー全体の CPU 時間は変わらず、`+sha` や AVX-512 の指定は CPU によって大幅に遅くなる（`docs/benchmarks.md` の「コンパイル時の命令セット指定」）。
+SHA 拡張命令は、指定しなくても実行時に検出して使用する。
+
 設定項目と既定値は `config/relay.example.toml` にある。
 
 Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
