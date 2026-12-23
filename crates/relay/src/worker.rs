@@ -1999,6 +1999,52 @@ mod tests {
     }
 
     #[test]
+    fn レート制限を超えた_req_ではインデックスを整理せず_前の購読を終えて_closed_を返す() {
+        const VALUES_OF_REPLACED: usize = 100;
+        let stage = stage(|config| {
+            config.limits.max_subscription_memory_mib = 1;
+            config.limits.req_rate_per_sec = 1;
+            config.limits.req_burst = 1;
+        });
+        let worker = &stage.worker;
+        let caller = Caller::join(&stage);
+        let few = json!(["REQ", "s", many_topics(0, VALUES_OF_REPLACED)]);
+        caller.send(&stage, &few);
+        caller.finish_queries(&stage);
+        assert_eq!(caller.received(), ["EOSE"]);
+        let ended = SubKey {
+            conn: caller.registration.conn.client.conn,
+            slot: 99,
+        };
+        let topics = (0..40_000).map(|n| format!("{n}").into_bytes()).collect();
+        let topics = TagFilter {
+            name: b't',
+            values: topics,
+        };
+        worker.subscribe(
+            ended,
+            &[Filter {
+                tags: vec![topics],
+                ..Filter::default()
+            }],
+        );
+        worker.unsubscribe(ended);
+        let before = worker.subscription_memory().used();
+        assert!(before > worker.shared.config.max_subscription_memory());
+
+        let unsupported = json!(["COUNT", "uses up the burst", {"search": "x"}]);
+        let limited = json!(["REQ", "s", many_topics(0, 2000)]);
+        for message in [unsupported, limited] {
+            caller.send(&stage, &message);
+        }
+        assert_eq!(caller.received(), ["CLOSED", "CLOSED"]);
+        assert!(worker.subs.borrow().is_empty());
+        assert_eq!(caller.load.used(), Load::default());
+        let freed = before.saturating_sub(worker.subscription_memory().used());
+        assert!(freed <= VALUES_OF_REPLACED * 160, "{freed}");
+    }
+
+    #[test]
     fn 分割登録の途中で接続が終わっても_購読も負荷もメモリも残さない() {
         let stage = stage(|_| {});
         let worker = &stage.worker;
