@@ -54,12 +54,17 @@ impl Session {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
-        if !is_vanish_request && !self.is_worth_storing(worker, &event) {
+        if !is_vanish_request && self.refuse_little_work(worker, &event) {
             return None;
         }
-        if let Err(error) = event.verify_signature_of_claimed_id() {
-            self.note_event(worker, &event, error.into());
-            self.reply_ok(&event, false, &format!("invalid: {error}"));
+        let is_readable = self.viewer.can_read(&event);
+        if !is_readable && self.refuse_wrong_signature(worker, &event) {
+            return None;
+        }
+        if !is_vanish_request && self.refuse_stored(worker, &event) {
+            return None;
+        }
+        if is_readable && self.refuse_wrong_signature(worker, &event) {
             return None;
         }
 
@@ -79,14 +84,18 @@ impl Session {
         })
     }
 
-    fn is_worth_storing(&mut self, worker: &Worker, event: &Event) -> bool {
-        if let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, event) {
-            self.note_event(worker, event, EventResult::TOO_LITTLE_WORK);
-            self.reply_ok(event, false, &reason);
+    fn refuse_little_work(&mut self, worker: &Worker, event: &Event) -> bool {
+        let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, event) else {
             return false;
-        }
+        };
+        self.note_event(worker, event, EventResult::TOO_LITTLE_WORK);
+        self.reply_ok(event, false, &reason);
+        true
+    }
+
+    fn refuse_stored(&mut self, worker: &Worker, event: &Event) -> bool {
         let result = match worker.store().contains(&event.id) {
-            Ok(false) => return true,
+            Ok(false) => return false,
             Ok(true) => WriteResult::Decided(WriteOutcome::Duplicate),
             Err(error) => {
                 tracing::error!(%error, "cannot check whether the event is already stored");
@@ -95,7 +104,16 @@ impl Session {
         };
         self.note_event(worker, event, result.into());
         self.reply_outcome(&event.id, result);
-        false
+        true
+    }
+
+    fn refuse_wrong_signature(&mut self, worker: &Worker, event: &Event) -> bool {
+        let Err(error) = event.verify_signature_of_claimed_id() else {
+            return false;
+        };
+        self.note_event(worker, event, error.into());
+        self.reply_ok(event, false, &format!("invalid: {error}"));
+        true
     }
 
     fn charge_for_storing(

@@ -176,14 +176,15 @@ fn ほとんど一致しないクエリはコスト上限で打ち切り_通常�
     let mut publisher = relay.connect();
     let base = now() - EVENTS;
     let events: Vec<_> = (0..EVENTS).map(|i| note(1, base + i, "x")).collect();
-    for event in &events {
-        publisher.send_text(event_message(event));
-    }
-    for _ in &events {
-        assert_eq!(publisher.recv()[2], true);
-    }
-
     let mut client = relay.connect();
+    client.receive_all_published(events.len(), || {
+        for event in &events {
+            publisher.send_text(event_message(event));
+        }
+        for _ in &events {
+            assert_eq!(publisher.recv()[2], true);
+        }
+    });
     let everyone = json!({"authors": [author(&events[0])]});
     let hopeless = json!({"authors": [author(&events[0])], "#t": ["none"]});
     assert_eq!(client.query("fine", everyone.clone()).len(), 50);
