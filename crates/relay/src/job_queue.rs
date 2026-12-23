@@ -89,15 +89,6 @@ impl<T> JobSender<T> {
     }
 }
 
-impl<T> Debug for JobSender<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let queue = Arc::clone(&self.0.0);
-        f.debug_tuple("JobSender")
-            .field(&WaitingJobs(queue))
-            .finish()
-    }
-}
-
 pub struct JobReceiver<T>(Arc<Queue<T>>);
 
 impl<T> Clone for JobReceiver<T> {
@@ -140,25 +131,11 @@ impl<T> JobReceiver<T> {
     }
 }
 
-impl<T> Debug for JobReceiver<T> {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("JobReceiver")
-            .field(&self.waiting_jobs())
-            .finish()
-    }
-}
-
 pub struct WaitingJobs<T>(Arc<Queue<T>>);
 
 impl<T> WaitingJobs<T> {
     pub fn count(&self) -> usize {
         self.0.state().jobs.len()
-    }
-}
-
-impl<T> Clone for WaitingJobs<T> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
     }
 }
 
@@ -244,7 +221,7 @@ mod tests {
         sender.try_send(1).unwrap();
         sender.try_send(2).unwrap();
         assert_eq!(waiting.count(), 2);
-        assert_eq!(format!("{sender:?}"), "JobSender(WaitingJobs(2))");
+        assert_eq!(format!("{waiting:?}"), "WaitingJobs(2)");
         drop(sender);
         assert_eq!([receiver.recv(), receiver.recv()], [Some(1), Some(2)]);
         assert_eq!((receiver.recv(), waiting.count()), (None, 0));

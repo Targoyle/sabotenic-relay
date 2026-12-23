@@ -2,15 +2,17 @@ use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ops::{Bound, ControlFlow};
+use std::sync::Arc;
 use std::vec;
 
 use heed::types::Bytes;
 use heed::{RoRange, RoTxn};
-use sabotenic_proto::{EventView, Filter, HyperLogLog, Id};
+use sabotenic_proto::{EventView, Filter, HyperLogLog, Id, KIND_GIFT_WRAP};
 
 use crate::keys::{Index, Prefix, Short, Slot, Tail, short, tag_key};
 use crate::record::Record;
 use crate::store::{BYTES_PER_UNIT, Dbs, Store, parse_slot};
+use crate::vanish::ErasingKeys;
 use crate::viewer::{Range, Viewer};
 use crate::{Result, StoreError};
 
@@ -288,7 +290,7 @@ impl Engine {
         purpose: Purpose,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<()> {
-        let txn = store.env.read_txn()?;
+        let (erasing, txn) = store.begin_reading()?;
         let has_removing = !store.dbs.removing.is_empty(&txn)?;
         while meter.left > 0 {
             if !self.is_scanning() {
@@ -308,6 +310,7 @@ impl Engine {
                 now: self.now,
                 viewer: &self.viewer,
                 has_removing,
+                erasing: erasing.as_ref(),
                 purpose,
                 earlier,
             };
@@ -325,6 +328,7 @@ struct Context<'a, 't, 'e> {
     now: u64,
     viewer: &'a Viewer,
     has_removing: bool,
+    erasing: Option<&'a Arc<ErasingKeys>>,
     purpose: Purpose,
     earlier: &'a [Scan],
 }
@@ -332,6 +336,16 @@ struct Context<'a, 't, 'e> {
 impl<'t> Context<'_, 't, '_> {
     fn is_removed(&self, slot: Slot) -> Result<bool> {
         Ok(self.has_removing && self.dbs.is_removed(self.txn, slot)?)
+    }
+
+    fn is_erased(&self, rec: &Record<'_>, slot: Slot, meter: &mut Meter) -> bool {
+        let Some(erasing) = self.erasing else {
+            return false;
+        };
+        if rec.kind() == KIND_GIFT_WRAP {
+            meter.spend(rec.tag_count() / COMPARISONS_PER_UNIT);
+        }
+        erasing.hides(rec, slot)
     }
 
     fn read_record(&self, slot: Slot) -> Result<Option<Record<'t>>> {
@@ -914,7 +928,8 @@ impl Scan {
         if ctx.is_removed(slot)? {
             return Ok(ControlFlow::Continue(()));
         }
-        let settled_by_index = self.plan.settled_by_index && !slot.expires();
+        let settled_by_index =
+            self.plan.settled_by_index && !slot.expires() && ctx.erasing.is_none();
         if settled_by_index && ctx.earlier.is_empty() {
             match ctx.purpose {
                 Purpose::Return => {}
@@ -945,7 +960,7 @@ impl Scan {
             comparisons = comparisons.saturating_add(ctx.viewer.comparisons(&rec));
         }
         meter.spend(comparisons / COMPARISONS_PER_UNIT);
-        if !self.accepts(&rec, ctx.now, ctx.viewer)? {
+        if ctx.is_erased(&rec, slot, meter) || !self.accepts(&rec, ctx.now, ctx.viewer)? {
             return Ok(ControlFlow::Continue(()));
         }
 

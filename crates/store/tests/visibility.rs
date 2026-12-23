@@ -8,8 +8,10 @@ use common::*;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
-use sabotenic_proto::{Event, EventView, Filter, HyperLogLog, Id, Pubkey};
-use sabotenic_store::{Completeness, Count, Query, ReadRules, Readers, Store, Viewer};
+use sabotenic_proto::{Event, EventView, Filter, HyperLogLog, Id, KIND_VANISH, Pubkey};
+use sabotenic_store::{
+    Completeness, Count, Query, ReadRules, Readers, Store, Viewer, WriteOutcome,
+};
 
 const ALICE: u8 = 0xa1;
 const BOB: u8 = 0xb2;
@@ -613,5 +615,35 @@ proptest! {
         prop_assert_eq!(found.count, matched.len() as u64);
         let authors = matched.iter().map(|event| &event.pubkey);
         prop_assert_eq!(found.hll, registers_of(&filters, authors));
+    }
+
+    #[test]
+    fn 消去の途中と完了後とで_どの公開鍵で認証しても見え方が変わらない(
+        events in events(),
+        raw in raw_filters(),
+        people in vec(select(PEOPLE.to_vec()), 0..3),
+        (asker, until) in (select(PEOPLE.to_vec()), select(TIMES.to_vec())),
+        budget in 1..40usize,
+    ) {
+        let filters: Vec<Filter> = raw
+            .into_iter()
+            .map(|raw| build_filter(raw, &events))
+            .collect();
+        let t = TestStore::new();
+        t.write_many(&events);
+        let request = event(250, asker, KIND_VANISH, until, &[&["relay", "ALL_RELAYS"]]);
+        prop_assert_eq!(t.vanish(&request, 0).0, WriteOutcome::Stored);
+        prop_assert_eq!(t.store.stats().unwrap().vanishing, 1);
+        let unfinished = answer(&t.store, &filters, &viewer(&people), budget);
+        t.clean_all(NOW);
+        prop_assert_eq!(t.store.stats().unwrap().vanishing, 0);
+        let finished = answer(&t.store, &filters, &viewer(&people), budget);
+
+        if unfinished.completeness != Completeness::Unknown {
+            prop_assert_eq!(unfinished.completeness, finished.completeness);
+        }
+        prop_assert_eq!(unfinished.ids, finished.ids);
+        prop_assert_eq!(unfinished.count, finished.count);
+        prop_assert_eq!(unfinished.hll, finished.hll);
     }
 }

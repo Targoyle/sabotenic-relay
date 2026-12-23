@@ -118,7 +118,7 @@ impl Config {
         if server.workers > MAX_WORKERS {
             return invalid(format!("server.workers must be at most {MAX_WORKERS}"));
         }
-        self.validate_socket_path()?;
+        check_socket_path("server.listen", &server.listen)?;
         if has_only_key_digits(&server.secret_key_file) {
             return invalid(
                 "server.secret_key_file must be the path of a file with the secret key, not the key itself; if this was the real key, make a new one",
@@ -143,28 +143,6 @@ impl Config {
         Ok(())
     }
 
-    #[cfg(unix)]
-    fn validate_socket_path(&self) -> Result<(), ConfigError> {
-        if let ListenAddress::Unix(path) = &self.server.listen
-            && let Err(error) = std::os::unix::net::SocketAddr::from_pathname(path)
-        {
-            return invalid(format!(
-                "path in server.listen cannot be used for a Unix domain socket: {error}"
-            ));
-        }
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    fn validate_socket_path(&self) -> Result<(), ConfigError> {
-        match self.server.listen {
-            ListenAddress::Tcp(_) => Ok(()),
-            ListenAddress::Unix(_) => invalid(format!(
-                "{UNIX_SOCKET_PREFIX} (Unix domain socket) in server.listen is only available on Unix-like systems"
-            )),
-        }
-    }
-
     pub(super) fn listens_on_port(&self) -> bool {
         matches!(self.server.listen, ListenAddress::Tcp(_))
     }
@@ -182,6 +160,7 @@ impl Config {
         let counts_the_proxy_as_everyone = self.cannot_tell_clients_apart()
             && (limits.max_connections_per_ip != 0
                 || limits.max_filter_values_per_ip != 0
+                || limits.max_subscription_memory_percent_per_ip != 0
                 || limits.write_cost_per_sec_per_ip != 0
                 || limits.max_stored_mib_per_day_per_ip != 0);
         let counts_the_proxy_as_everyone = counts_the_proxy_as_everyone.then_some(
@@ -201,6 +180,28 @@ impl Config {
             0 => std::thread::available_parallelism().map_or(1, usize::from),
             n => n,
         }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn check_socket_path(name: &str, address: &ListenAddress) -> Result<(), ConfigError> {
+    if let ListenAddress::Unix(path) = address
+        && let Err(error) = std::os::unix::net::SocketAddr::from_pathname(path)
+    {
+        return invalid(format!(
+            "path in {name} cannot be used for a Unix domain socket: {error}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub(super) fn check_socket_path(name: &str, address: &ListenAddress) -> Result<(), ConfigError> {
+    match address {
+        ListenAddress::Tcp(_) => Ok(()),
+        ListenAddress::Unix(_) => invalid(format!(
+            "{UNIX_SOCKET_PREFIX} (Unix domain socket) in {name} is only available on Unix-like systems"
+        )),
     }
 }
 
@@ -268,6 +269,7 @@ mod tests {
         let unlimited = [
             "max_connections_per_ip = 0\n",
             "max_filter_values_per_ip = 0\n",
+            "max_subscription_memory_percent_per_ip = 0\n",
             "write_cost_per_sec_per_ip = 0\nwrite_cost_burst_per_ip = 0\n",
             "max_stored_mib_per_day_per_ip = 0\n",
         ];

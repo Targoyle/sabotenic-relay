@@ -22,6 +22,7 @@ use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::{ListenAddress, Server, SocketMode};
 use crate::connection::{finish_writing, serve};
 use crate::handshake::{REFUSAL_FOR_SOURCE, REFUSAL_WHEN_FULL, Visit, status_of};
+use crate::metrics::{self, ConnectionRefusal};
 use crate::repeated::RepeatedReports;
 use crate::stream::{DetachedStream, Stream};
 #[cfg(unix)]
@@ -68,7 +69,7 @@ pub enum BoundListener {
     },
 }
 
-enum Listener {
+pub enum Listener {
     Tcp(TcpListener),
     #[cfg(unix)]
     Unix {
@@ -93,7 +94,7 @@ impl TryFrom<BoundListener> for Listener {
 }
 
 impl Listener {
-    async fn accept(&self) -> io::Result<(Stream, Source)> {
+    pub async fn accept(&self) -> io::Result<(Stream, Source)> {
         match self {
             Self::Tcp(listener) => {
                 let (stream, peer) = listener.accept().await?;
@@ -154,14 +155,25 @@ impl<'a> Reception<'a> {
                 return None;
             }
         };
+        metrics::count_accepted_connection();
         let Some(mut permit) = self.admission.enter() else {
             tracing::debug!(%peer, "refused a connection over the total limit");
-            self.refuse(stream, peer, REFUSAL_WHEN_FULL);
+            self.refuse(
+                stream,
+                peer,
+                ConnectionRefusal::RelayFull,
+                REFUSAL_WHEN_FULL,
+            );
             return None;
         };
         if self.addresses.trusted_header(peer).is_none() && !permit.count_against(peer) {
             tracing::debug!(%peer, "refused a connection over the per-source limit");
-            self.refuse(stream, peer, REFUSAL_FOR_SOURCE);
+            self.refuse(
+                stream,
+                peer,
+                ConnectionRefusal::SourceFull,
+                REFUSAL_FOR_SOURCE,
+            );
             return None;
         }
         Some(Accepted {
@@ -171,7 +183,15 @@ impl<'a> Reception<'a> {
         })
     }
 
-    fn refuse(&self, stream: Stream, peer: Source, response: &'static [u8]) {
+    fn refuse(
+        &self,
+        stream: Stream,
+        peer: Source,
+        reason: ConnectionRefusal,
+        response: &'static [u8],
+    ) {
+        metrics::count_refused_connection(reason);
+        metrics::count_http_response(status_of(response));
         if let Some(log) = self.access_log
             && let Some(status) = status_of(response)
         {
@@ -207,6 +227,32 @@ async fn refuse(mut stream: Stream, response: &[u8]) {
     if stream.write_all(response).await.is_ok() {
         finish_writing(stream).await;
     }
+}
+
+pub fn bind_alone(
+    address: &ListenAddress,
+    unix_socket_mode: SocketMode,
+) -> io::Result<(ListenAddress, BoundListener)> {
+    match address {
+        ListenAddress::Tcp(address) => {
+            let listener = bind_port(*address, Port::Exclusive)?;
+            let bound = listener.local_addr()?;
+            Ok((ListenAddress::Tcp(bound), BoundListener::Tcp(listener)))
+        }
+        ListenAddress::Unix(path) => bind_unix_socket(path, unix_socket_mode),
+    }
+}
+
+#[cfg(unix)]
+fn bind_unix_socket(path: &Path, mode: SocketMode) -> io::Result<(ListenAddress, BoundListener)> {
+    let (file, listener) = unix_socket::bind(path, mode)?;
+    let address = ListenAddress::Unix(path.to_owned());
+    Ok((address, BoundListener::Unix { file, listener }))
+}
+
+#[cfg(not(unix))]
+fn bind_unix_socket(_: &Path, _: SocketMode) -> io::Result<(ListenAddress, BoundListener)> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 #[derive(Debug)]

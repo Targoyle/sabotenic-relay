@@ -42,6 +42,8 @@ pub enum EventRefusal {
     DataUrl,
     #[error("invalid: event has expired")]
     Expired,
+    #[error("invalid: no relay tag of the request to vanish names this relay or ALL_RELAYS")]
+    NotForThisRelay,
 }
 
 impl EventRefusal {
@@ -63,6 +65,7 @@ impl EventRefusal {
             Self::ContentTooLong { .. } => "content_too_long",
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
+            Self::NotForThisRelay => "not_for_this_relay",
         }
     }
 
@@ -116,10 +119,11 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::metrics::RefusalReason;
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 16] = [
+    const ALL: [EventRefusal; 17] = [
         EventRefusal::AuthRequired,
         EventRefusal::TooOld,
         EventRefusal::TooNew,
@@ -136,6 +140,7 @@ mod tests {
         too_long(11),
         EventRefusal::DataUrl,
         EventRefusal::Expired,
+        EventRefusal::NotForThisRelay,
     ];
 
     const fn too_long(characters: usize) -> EventRefusal {
@@ -184,6 +189,13 @@ mod tests {
         for (line, refusal) in lines.iter().zip(ALL) {
             let reason = format!("reason={} ", refusal.name_in_log());
             assert!(line.contains(&reason), "{line}");
+        }
+    }
+
+    #[test]
+    fn ログの理由の名前は_計測値とアクセスログの理由の名前と一致する() {
+        for refusal in ALL {
+            assert_eq!(refusal.name_in_log(), RefusalReason::from(&refusal).name());
         }
     }
 

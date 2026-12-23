@@ -2,14 +2,17 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use sabotenic_store::{Cleaned, Store, WriteOutcome};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 
 use crate::access_log::AccessLog;
 use crate::admission::SourceKey;
 use crate::clock::unix_now;
 use crate::fair_queue::FairQueue;
-use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult};
+use crate::flow::{
+    Delivery, EventReservation, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult,
+};
 use crate::free_space::{FreeSpace, SpaceWarnings};
+use crate::metrics;
 use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
@@ -33,6 +36,7 @@ pub struct Writer {
     waiting: FairQueue<QueuedFor, IncomingEvent>,
     pace: CommitPace,
     is_refusing: bool,
+    vanish_limit_reports: RepeatedReports<()>,
     refusal_reports: RepeatedReports<bool>,
     space_warnings: SpaceWarnings,
 }
@@ -112,6 +116,7 @@ impl Writer {
             waiting: FairQueue::default(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
+            vanish_limit_reports: RepeatedReports::default(),
             refusal_reports: RepeatedReports::default(),
             space_warnings: SpaceWarnings::default(),
         }
@@ -190,7 +195,7 @@ impl Writer {
             .waiting
             .iter()
             .take(MAX_WAITING_EVENTS)
-            .map(|incoming| (&incoming.live.event, incoming.live.body.json()));
+            .map(IncomingEvent::to_write);
         let (results, backlog) = match self.store.write_batch(items, now, self.options.budget) {
             Ok(written) => {
                 self.note_outcomes(&written.outcomes);
@@ -206,6 +211,7 @@ impl Writer {
                 (vec![WriteResult::Failed], Backlog::Cleared)
             }
         };
+        metrics::observe_commit(started_at.elapsed(), results.len());
         self.announce(results);
         self.pace.note_write(started_at, self.waiting.len());
         backlog
@@ -214,7 +220,7 @@ impl Writer {
     fn announce(&mut self, results: Vec<WriteResult>) {
         let mut receipts: Vec<Vec<Receipt>> = self.inboxes.iter().map(|_| Vec::new()).collect();
         let mut events: Vec<LiveEvent> = Vec::new();
-        let mut budget: Option<OwnedSemaphorePermit> = None;
+        let mut reservations: Vec<EventReservation> = Vec::new();
         for result in results {
             let Some(incoming) = self.waiting.pop() else {
                 break;
@@ -224,6 +230,7 @@ impl Writer {
                 matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast());
             match incoming.submitter {
                 Submitter::Client { client, charge } => {
+                    metrics::count_event(result.into());
                     if let Some(log) = &self.access_log {
                         log.event(client, event, result.into());
                     }
@@ -234,7 +241,7 @@ impl Writer {
                             result,
                         });
                     }
-                    if matches!(result, WriteResult::Decided(outcome) if outcome.is_stored()) {
+                    if matches!(result, WriteResult::Decided(outcome) if has_used_quota(outcome)) {
                         charge.keep();
                     }
                 }
@@ -251,13 +258,10 @@ impl Writer {
             }
             if is_accepted {
                 events.push(incoming.live);
-                match &mut budget {
-                    Some(budget) => budget.merge(incoming.budget),
-                    None => budget = Some(incoming.budget),
-                }
+                reservations.push(incoming.reservation);
             }
         }
-        let delivery = budget.map(|budget| Delivery::new(events, budget));
+        let delivery = (!events.is_empty()).then(|| Delivery::new(events, reservations));
         for (inbox, receipts) in self.inboxes.iter().zip(receipts) {
             if receipts.is_empty() && delivery.is_none() {
                 continue;
@@ -305,6 +309,16 @@ impl Writer {
     }
 
     fn note_outcomes(&mut self, outcomes: &[WriteOutcome]) {
+        if outcomes.contains(&WriteOutcome::VanishLimitReached)
+            && let Some(unreported) = self
+                .vanish_limit_reports
+                .due((), tokio::time::Instant::now())
+        {
+            tracing::error!(
+                unreported,
+                "refusing requests to vanish; storage.max_vanish_marks is reached"
+            );
+        }
         let is_refusing = if outcomes.contains(&WriteOutcome::Full) {
             true
         } else if outcomes.iter().any(|outcome| outcome.is_stored()) {
@@ -326,6 +340,10 @@ impl Writer {
             tracing::info!(unreported, "events can be stored again");
         }
     }
+}
+
+fn has_used_quota(outcome: WriteOutcome) -> bool {
+    outcome.is_stored() || outcome == WriteOutcome::VanishLimitReached
 }
 
 #[cfg(test)]
@@ -441,7 +459,8 @@ mod tests {
                     )
                     .unwrap(),
             },
-            budget: budget.try_reserve(&live).unwrap(),
+            asks_to_vanish: false,
+            reservation: Quota::unlimited().try_reserve(budget, &live).unwrap(),
             live,
         }
     }
@@ -904,7 +923,7 @@ mod tests {
             ..Limits::default()
         };
         let now = tokio::time::Instant::now();
-        let limits = Arc::new(UsageLimits::per_source(&limits));
+        let limits = Arc::new(UsageLimits::per_source(&limits, usize::MAX));
         let quota = Quota::new(Arc::new(Usage::new(limits, now)), None);
         let bench = bench(8 * 1024 * 1024, 4096);
         let event = note(1, "a".to_owned());

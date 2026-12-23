@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::common::*;
+use crate::metrics::{read_metrics, serve_metrics};
 
 const ADMIN: u64 = 100;
 const URL: &str = "wss://relay.example/";
@@ -153,6 +154,36 @@ fn 禁止した公開鍵の投稿を拒否し_解除すると受け付ける() {
     );
     assert_eq!(admin.call(&relay, "unbanpubkey", &reason), TRUE);
     client.publish_accepted(&banned);
+}
+
+#[test]
+fn 禁止した公開鍵からの消去依頼も受け付け_本人のイベントを消す() {
+    let relay = TestRelay::start(|config| {
+        with_management(config);
+        config.nips.nip62 = true;
+        config.management.only_allowed_pubkeys_can_write = true;
+    });
+    let mut admin = Admin::new();
+    let mut client = relay.connect();
+    let old = note(1, now() - 100, "old");
+    let pubkey = json!([author(&old)]);
+    assert_eq!(admin.call(&relay, "allowpubkey", &pubkey), TRUE);
+    client.publish_accepted(&old);
+
+    let names_every_relay = vec!["relay".to_owned(), "ALL_RELAYS".to_owned()];
+    let ask = SigningKey::from_seed(1).sign_event(now(), 62, vec![names_every_relay], "");
+    assert_eq!(admin.call(&relay, "banpubkey", &pubkey), TRUE);
+    for (method, target) in [
+        ("disallowkind", json!([62])),
+        ("banevent", json!([hex_id(&ask)])),
+    ] {
+        assert_eq!(admin.call(&relay, method, &target), TRUE);
+    }
+    assert!(!client.publish(&note(1, now(), "banned")).0);
+    client.publish_accepted(&ask);
+    let left = client.query("s", json!({"authors": [author(&old)]}));
+    let left: Vec<&Value> = left.iter().map(|event| &event["id"]).collect();
+    assert_eq!(left, [&json!(hex_id(&ask))]);
 }
 
 #[test]
@@ -379,7 +410,10 @@ fn 上限までの本文を受け付け_超える本文は読まずに拒否す�
 
 #[test]
 fn 禁止した接続元の接続を切り_新しい接続も拒否する() {
-    let relay = TestRelay::start(behind_proxy);
+    let relay = TestRelay::start(|config| {
+        behind_proxy(config);
+        serve_metrics(config);
+    });
     let mut admin = Admin::new();
     let from = |address| [("X-Real-IP", address)];
     let connect = |address| relay.try_connect_with(&from(address));
@@ -400,6 +434,10 @@ fn 禁止した接続元の接続を切り_新しい接続も拒否する() {
     other.publish_accepted(&note(1, now(), ""));
     assert_eq!(connect("192.0.2.1").err(), Some(403));
     assert!(connect("192.0.2.9").is_ok());
+    let refused = "sabotenic_connections_refused_total";
+    let page = read_metrics(&relay);
+    assert_eq!(page.labeled(refused, "source_blocked"), 1.0);
+    assert_eq!(page.sum(refused), 1.0);
 
     let unblock = admin.request_from(admin_address, "unblockip", &json!(["192.0.2.1"]));
     assert_eq!(result_of(&send(&relay, &unblock)), TRUE);
@@ -473,4 +511,53 @@ fn 変更と_http_の要求をアクセスログに記録する() {
         .collect();
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 200, 401]);
+}
+
+#[test]
+fn 呼び出しを_結果ごとに計測値に数える() {
+    let relay = TestRelay::start(|config| {
+        with_management(config);
+        serve_metrics(config);
+    });
+    let mut admin = Admin::new();
+    let banned = note(1, now(), "");
+    for method in ["supportedmethods", "listbannedpubkeys"] {
+        admin.call(&relay, method, &json!([]));
+    }
+    assert_eq!(
+        admin.call(&relay, "banpubkey", &json!([author(&banned)])),
+        TRUE
+    );
+    for (method, params) in [
+        ("blockip", json!(["127.0.0.1"])),
+        ("secretmethod", json!([])),
+        ("banpubkey", json!(["secret"])),
+    ] {
+        let response = send(&relay, &admin.request(method, &params));
+        assert!(response.contains(r#""result":null"#), "{response}");
+    }
+    let body = br#"{"method":"listbannedpubkeys","params":[]}"#;
+    let by_stranger = request(&authorization(1, now(), body), body);
+    let for_another_body = request(&authorization(ADMIN, now(), b"{}"), body);
+    for refused in [by_stranger, for_another_body] {
+        assert_eq!(status_of(&send(&relay, &refused)), "401");
+    }
+    let of_unknown_type = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(status_of(&relay.http(of_unknown_type)), "415");
+
+    let page = read_metrics(&relay);
+    let calls = |result| page.labeled("sabotenic_management_calls_total", result);
+    assert_eq!(calls("answered"), 2.0);
+    assert_eq!(calls("changed"), 1.0);
+    assert_eq!(calls("change_refused"), 1.0);
+    assert_eq!(calls("change_not_saved"), 0.0);
+    assert_eq!(calls("invalid"), 3.0);
+    assert_eq!(calls("unauthorized"), 2.0);
+    assert_eq!(page.sum("sabotenic_management_calls_total"), 9.0);
+    let responses = |status| page.labeled("sabotenic_http_responses_total", status);
+    assert_eq!(
+        (responses("200"), responses("401"), responses("415")),
+        (6.0, 2.0, 1.0)
+    );
+    assert_eq!(page.sum("sabotenic_http_responses_total"), 9.0);
 }
