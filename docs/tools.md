@@ -25,6 +25,15 @@ uv run ruff format --check tools
 `tools/tests/test_no_comments.py` がこれを検証する。
 説明は名前、型注釈、テスト名で表現し、不足分はこの文書に書く。
 
+`tools/tests/test_docs.py` は、文書どうしの参照と、文書に書いた設定項目を検証する。
+
+- ファイル名（省略すると同じ文書）と、かぎ括弧で囲んだ節名で参照している節が存在する。節名は一部だけでもよい。
+- 設定の節と項目名をつないだ表記（`limits.allowed_kinds` など）の項目が、`config/relay.example.toml` に存在する。廃止した項目を説明するときは、テストの `REMOVED_KEYS` に加える。
+- 項目名の直後に書いた既定値が、`config/relay.example.toml` の値と一致する。
+
+`HANDOFF.md` は対象に含めない。作業の途中の記録であり、節名が変わるたびに書き換える文書ではないためである。
+設定サンプルとコードの既定値の照合と、NIP の表の照合は、`sabotenic-relay` の `config` のテストが行う。
+
 ## 共通部品
 
 署名と検証（`schnorr.py`）には、libsecp256k1 のバインディングである `btclib-libsecp256k1` を使う。
@@ -57,6 +66,7 @@ NIP-11 のリクエストには、ブラウザーと同様に `Origin` ヘッダ
 | ファイル        | 対象   | 内容                                                                              |
 | --------------- | ------ | --------------------------------------------------------------------------------- |
 | `nip42.py`      | NIP-42 | kind 22242 の作成と検証、理由文の `auth-required:` と `restricted:` の判別         |
+| `nip43.py`      | NIP-43 | 参加と離脱の申請の作成、リレーの公開鍵（`self`）との照合、メンバー一覧とロールの読み取り |
 | `hll.py`        | NIP-45 | `hll` の復元、結合、推定。フィルターからの `offset` の計算と、公開鍵からのレジスターの計算 |
 | `nip59.py`      | NIP-59 | gift wrap（kind 1059）の外側のイベントの作成。`content` は暗号文ではなく固定の文字列 |
 | `nip62.py`      | NIP-62 | kind 62 の作成と、`relay` タグが対象リレーを指すかの判定                          |
@@ -198,6 +208,10 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 そのため、データを永続化するリレーにも繰り返し実行できる。
 書き込んだイベントは残る。
 
+失敗したテストの出力には、そのテストの全接続が送受信したメッセージの一覧を、時刻と接続の番号を付けて載せる（`Captured 送受信したメッセージ call`）。
+イベントは ID の先頭、kind、`created_at` だけに、長いメッセージは先頭の 300 文字だけに短縮する。
+一覧は新しい順に数えて 5,000 件までとし、それより古いものは件数だけを載せる。
+
 「届かない」ことは、同じイベントが届くはずの別の購読に届いた後、少し待っても来ないことで確認する。
 非同期テスト 1 件は 30 秒でタイムアウトする。
 
@@ -220,17 +234,19 @@ uv run python -m tools.refrelay --port 7000 --auth-required
 uv run pytest tools/conformance/test_nip42.py --relay-url ws://127.0.0.1:7000
 ```
 
-管理 API（NIP-86）のテストには、対象リレーの `management.admins` にある公開鍵の秘密鍵が必要である。
+管理 API（NIP-86）と、招待コードまたはロールを使うメンバー管理（NIP-43）のテストには、対象リレーの `management.admins` にある公開鍵の秘密鍵が必要である。
 環境変数 `RELAY_ADMIN_SECRET` に 16 進数で渡す。未設定なら、認証が無い場合の拒否を除いてスキップする。
 テスト専用のリレーに、テスト専用の鍵を設定して実行する。運用中のリレーの管理者の鍵は使わない。
 
 ```sh
 uv run python -c "from tools.nostr.event import Key; k = Key.random(); print(k.secret.hex(), k.pubkey)"
-RELAY_ADMIN_SECRET=<1 つ目の値> uv run pytest tools/conformance/test_nip86.py --relay-url ws://127.0.0.1:7000 --service-url ws://relay.example/
+RELAY_ADMIN_SECRET=<1 つ目の値> uv run pytest tools/conformance/test_nip86.py tools/conformance/test_nip43.py --relay-url ws://127.0.0.1:7000 --service-url ws://relay.example/
 ```
 
 `--service-url` には `server.public_url` に設定した値を渡す。
 テストは、公開鍵、イベント、IP アドレスの禁止を取り除き、リレーの名前などを元の値に戻して終わる。kind 9321 は許可の一覧に残る。
+NIP-43 のテストは、作った招待コード、ロール、メンバーを消して終わる。発行された kind 8000 と 8001 のイベントは残る。
+このリレーは招待コードの誤りの回数を接続元ごとに制限する。同じリレーに 10 分間に 10 回より多く続けて実行すると、参加のテストが `rate-limited:` で失敗する。
 
 ### 根拠と強さ
 
@@ -383,7 +399,7 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_cors_allows_any_origin` | 11 | 決まらない | `Access-Control-Allow-Origin` を `*` にする。本文は値を決めていない。 |
 | `test_content_type` | 11 | 決まらない | 応答の `Content-Type` を `application/nostr+json` にする。 |
 | `test_field_types` | 11 | 定義 | どの項目も省ける。あるものは決められた型にする。`self` は 32 バイトの 16 進数（MUST）、`software` は URL（MUST）。 |
-| `test_supported_nips` | 11 | 決まらない | フェーズ 2 の NIP を公表する（`docs/architecture.md` の「対応する NIP」）。 |
+| `test_supported_nips` | 11 | 決まらない | 既定で有効な NIP のうち、01、09、11、40、45 を公表する（`docs/architecture.md` の「対応する NIP」）。 |
 | `test_same_uri_serves_websocket` | 11 | 定義 | 情報の文書と WebSocket は、同じ URI で受ける。 |
 
 ### `tools/conformance/test_nip40.py`
@@ -413,6 +429,25 @@ NIP-11 の `supported_nips` に 42 が無いリレーではすべてスキップ
 | `test_auth_required_is_not_answered_after_auth` | 42 | 定義 | `auth-required:` は、まだ認証していないクライアントに使う。認証後は、接続が続く間、同じ要求に使わない。`restricted:` で拒否するのは構わない。 |
 | `test_all_authenticated_pubkeys_count` | 42 | MUST | 1 つの接続で複数の公開鍵が認証したら、すべてを認証済みとして扱う。2 つの鍵で認証した接続の結果が、それぞれの鍵だけで認証した接続の結果と同じになることを調べる。 |
 | `test_auth_event_is_never_sent_to_clients` | 42 | MUST | kind 22242 をどのクライアントにも配信しない。`AUTH` で送ったものと `EVENT` で送ったものの両方を調べる。 |
+
+### `tools/conformance/test_nip43.py`
+
+`supported_nips` に 43 が無いリレーではすべてスキップする。
+招待コードかロールを使うテストは、`supported_nips` に 86 が無いリレーと、管理者の秘密鍵を渡していない場合もスキップする。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_published_events_are_signed_by_self` | 43 | MUST | kind 13534、33534、8000、8001 は、NIP-11 の `self` の公開鍵で署名し、`-` タグを付ける。 |
+| `test_member_joins_and_leaves` | 43 | 定義 | 正しい招待コードで参加し、離脱できる。メンバー一覧の更新は SHOULD、8000 と 8001 の発行は MAY だが、このリレーは必ず行う。 |
+| `test_repeated_requests_are_duplicates` | 43 | 決まらない | 参加済みの公開鍵の申請に true と `duplicate:` を返すのは、本文の例にあるだけである。離脱にも同じ形を使う（`docs/interop.md`）。 |
+| `test_wrong_claim_is_restricted` | 43 | SHOULD | 誤った招待コードは `restricted: ` で拒否する。一覧に載せない。 |
+| `test_request_with_a_wrong_time_is_refused` | 43 | MUST | `created_at` は現在の前後数分とする。前後 1 時間ずらしたものを拒否する。 |
+| `test_request_without_a_required_tag_is_refused` | 43 | MUST | 参加の申請には `claim` タグ、離脱の申請には `-` タグが必要である。 |
+| `test_request_needs_authentication_of_its_author` | 43 | 決まらない | 申請した公開鍵の認証を求める（`docs/interop.md`）。 |
+| `test_requests_are_not_shown_to_others` | 43 | 決まらない | 招待コードを含む申請を、保存も配信もしない（`docs/interop.md`）。 |
+| `test_kinds_of_the_relay_are_refused_from_users` | 43 | 決まらない | リレーが発行する kind を利用者から受け付けない（`docs/interop.md`）。 |
+| `test_roles_are_defined_and_assigned` | 43、86 | 定義 | 管理 API で作ったロールの定義を発行し、割り当てをメンバー一覧に載せる。 |
+| `test_claims_are_listed_until_deleted` | 86 | 定義 | 招待コードを追加し、一覧に載せ、消す。 |
 
 ### `tools/conformance/test_nip45.py`
 
@@ -825,6 +860,7 @@ Python が Unix ドメインソケットに接続できない環境（Windows �
 - `test_client.py` は、`OK` と `CLOSED` に追加要素を付けて返すモックリレーでクライアントが読めることを検証する。challenge の保持と `NEG-ERR` の扱いも、決まったメッセージを送るモックリレーで検証する。
 - `test_negentropy.py` は、`Varint`、フィンガープリント、メッセージの形式を本文から手で組み立てた値と比較する。クライアント側とサーバー側を直接つなぎ、固定シードで生成した集合の差分が求まることを、メッセージの大きさの上限を変えて検証する。
 - `test_hll.py` は、NIP-45 の本文の例と、固定シードで生成した公開鍵を使う。推定値は標準誤差（約 6.5%）の 3 倍まで許す。
+- `test_nip43.py` は、本文の例と同じ形のタグと、固定の名前から作った鍵を使う。別の鍵で署名した一覧や、`-` タグの無い一覧を拒否することも検証する。
 - `test_http_auth.py` は、NIP-98 の本文の例と、NIP-98 のヘッダーを検証する小さな HTTP サーバーを使う。
 - `test_refrelay.py` は、起動オプションを変えた参照実装リレーを対象に、認証、消去の依頼、同期を検証する。
 - `test_search_page.py` は、リレー本体の検索ページ（`crates/relay/assets/search.html`）から DOM を使用しない関数を取り出し、`node` で実行して検証する。

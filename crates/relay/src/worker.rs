@@ -17,15 +17,17 @@ use crate::access_log::{AccessLog, Visitor};
 use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
+use crate::erasure::Eraser;
 use crate::flow::{
     Client, ConnId, Delivery, EventBudget, EventReservation, Inbox, IncomingEvent, LiveEvent,
-    Submitter, WorkerIndex,
+    Submitter, WorkerIndex, WriterTask,
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::job_queue::JobSender;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
+use crate::membership::Application;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::metrics::{self, ConnectionEnd};
 use crate::moderation::Moderation;
@@ -66,6 +68,7 @@ pub struct Shared {
     pub syncs: SyncRules,
     pub refused_events: RefusedEvents,
     pub access_log: Option<AccessLog>,
+    pub membership_requests: Option<std::sync::mpsc::Sender<Application>>,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
 
@@ -100,7 +103,7 @@ pub struct Seat {
     pub shared: Arc<Shared>,
     pub inbox: mpsc::Receiver<Inbox>,
     pub source: ConnectionSource,
-    pub writer: std::sync::mpsc::Sender<IncomingEvent>,
+    pub writer: std::sync::mpsc::Sender<WriterTask>,
     pub queries: JobSender<QueryJob>,
 }
 
@@ -113,7 +116,7 @@ struct Turn {
 pub struct Worker {
     index: WorkerIndex,
     shared: Arc<Shared>,
-    writer: std::sync::mpsc::Sender<IncomingEvent>,
+    writer: std::sync::mpsc::Sender<WriterTask>,
     queries: JobSender<QueryJob>,
     read_buffer: RefCell<Box<[u8]>>,
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
@@ -178,7 +181,7 @@ impl Worker {
     fn new(
         index: WorkerIndex,
         shared: Arc<Shared>,
-        writer: std::sync::mpsc::Sender<IncomingEvent>,
+        writer: std::sync::mpsc::Sender<WriterTask>,
         queries: JobSender<QueryJob>,
     ) -> Self {
         Self {
@@ -229,6 +232,10 @@ impl Worker {
 
     pub fn moderation(&self) -> &Moderation {
         &self.shared.rules.moderation
+    }
+
+    pub fn eraser(&self) -> Eraser {
+        Eraser::new(self.writer.clone())
     }
 
     pub fn close_if_blocked(&self, conn: &Conn) {
@@ -573,11 +580,23 @@ impl Worker {
                     asks_to_vanish,
                     reservation,
                 };
-                match self.writer.send(incoming) {
+                match self.writer.send(incoming.into()) {
                     Ok(()) => metrics::count_requested_write(),
                     Err(_) => {
                         tracing::error!("cannot store an event because the writer has stopped");
                     }
+                }
+                Ok(())
+            }
+            Submission::Membership(live) => {
+                let application = Application {
+                    client,
+                    live,
+                    reservation,
+                };
+                let desk = self.shared.membership_requests.as_ref();
+                if desk.is_none_or(|desk| desk.send(application).is_err()) {
+                    tracing::error!("cannot answer a request to join or leave the relay");
                 }
                 Ok(())
             }
@@ -705,7 +724,7 @@ mod tests {
     struct Stage {
         worker: Rc<Worker>,
         inbox: mpsc::Receiver<Inbox>,
-        writer: std::sync::mpsc::Receiver<IncomingEvent>,
+        writer: std::sync::mpsc::Receiver<WriterTask>,
         queries: JobReceiver<QueryJob>,
         budget_of_others: EventBudget,
         _dir: TemporaryDir,
@@ -744,6 +763,7 @@ mod tests {
             syncs: SyncRules::new(&config).unwrap(),
             refused_events: RefusedEvents::default(),
             access_log: None,
+            membership_requests: None,
             inboxes: vec![inbox_sender],
             config,
         });
@@ -822,10 +842,17 @@ mod tests {
                 .unwrap();
         }
 
-        async fn next_for_writer(&self) -> IncomingEvent {
+        fn received_by_writer(&self) -> Option<Box<IncomingEvent>> {
+            match self.writer.try_recv().ok()? {
+                WriterTask::Store(incoming) => Some(incoming),
+                WriterTask::Erase(order) => panic!("消去の依頼は届かないはず: {order:?}"),
+            }
+        }
+
+        async fn next_for_writer(&self) -> Box<IncomingEvent> {
             let mut arrived = None;
             self.until("ライターへ届く", |stage| {
-                arrived = stage.writer.try_recv().ok();
+                arrived = stage.received_by_writer();
                 arrived.is_some()
             })
             .await;
@@ -1224,14 +1251,8 @@ mod tests {
             }
             assert!(stage.writer.try_recv().is_err());
             drop(taken);
-            let mut arrived = None;
-            stage
-                .until("ライターへ届く", |stage| {
-                    arrived = stage.writer.try_recv().ok();
-                    arrived.is_some()
-                })
-                .await;
-            assert_eq!(arrived.unwrap().live.event.id, mine.id);
+            let arrived = stage.next_for_writer().await;
+            assert_eq!(arrived.live.event.id, mine.id);
         });
     }
 
@@ -1262,7 +1283,7 @@ mod tests {
             for (n, event) in mine.iter().enumerate() {
                 busy[n % 2].publish(event).await;
                 sleep(Duration::from_millis(50)).await;
-                queued.extend(stage.writer.try_recv());
+                queued.extend(stage.received_by_writer());
             }
             assert_eq!(queued.len(), 1);
 
@@ -1981,6 +2002,52 @@ mod tests {
         assert_eq!(caller.received(), ["CLOSED"]);
         assert_eq!(caller.load.used().values, 1000);
         assert_eq!(stage.worker.subs.borrow().len(), 1);
+    }
+
+    #[test]
+    fn レート制限を超えた_req_ではインデックスを整理せず_前の購読を終えて_closed_を返す() {
+        const VALUES_OF_REPLACED: usize = 100;
+        let stage = stage(|config| {
+            config.limits.max_subscription_memory_mib = 1;
+            config.limits.req_rate_per_sec = 1;
+            config.limits.req_burst = 1;
+        });
+        let worker = &stage.worker;
+        let caller = Caller::join(&stage);
+        let few = json!(["REQ", "s", many_topics(0, VALUES_OF_REPLACED)]);
+        caller.send(&stage, &few);
+        caller.finish_queries(&stage);
+        assert_eq!(caller.received(), ["EOSE"]);
+        let ended = SubKey {
+            conn: caller.registration.conn.client.conn,
+            slot: 99,
+        };
+        let topics = (0..40_000).map(|n| format!("{n}").into_bytes()).collect();
+        let topics = TagFilter {
+            name: b't',
+            values: topics,
+        };
+        worker.subscribe(
+            ended,
+            &[Filter {
+                tags: vec![topics],
+                ..Filter::default()
+            }],
+        );
+        worker.unsubscribe(ended);
+        let before = worker.subscription_memory().used();
+        assert!(before > worker.shared.config.max_subscription_memory());
+
+        let unsupported = json!(["COUNT", "uses up the burst", {"search": "x"}]);
+        let limited = json!(["REQ", "s", many_topics(0, 2000)]);
+        for message in [unsupported, limited] {
+            caller.send(&stage, &message);
+        }
+        assert_eq!(caller.received(), ["CLOSED", "CLOSED"]);
+        assert!(worker.subs.borrow().is_empty());
+        assert_eq!(caller.load.used(), Load::default());
+        let freed = before.saturating_sub(worker.subscription_memory().used());
+        assert!(freed <= VALUES_OF_REPLACED * 160, "{freed}");
     }
 
     #[test]

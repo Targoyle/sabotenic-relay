@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod ban;
 mod cleanup;
 mod error;
 mod export;
@@ -10,6 +11,7 @@ mod optional_db;
 mod query;
 mod read_only;
 mod record;
+mod scan;
 mod size;
 mod snapshot;
 mod store;

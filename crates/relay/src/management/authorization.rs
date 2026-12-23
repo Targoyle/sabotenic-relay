@@ -52,6 +52,17 @@ pub enum AuthorizationError {
     Body,
     #[error("authorization event was already used, or may have been used")]
     Used,
+    #[error("too many authorizations from this source failed")]
+    TooManyFailures,
+}
+
+impl AuthorizationError {
+    pub fn is_found_by_hashing_or_verifying(self) -> bool {
+        matches!(
+            self,
+            Self::Id | Self::Signature | Self::NotAnAdmin | Self::Body | Self::Used
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -10,6 +10,7 @@ pub fn log_summary(earlier: &Snapshot, now: &Snapshot, elapsed: Duration) {
     let recent = now.totals.since(&earlier.totals);
     let sum = |counts: &[u64]| -> u64 { counts.iter().sum() };
     let events = |outcome: EventOutcome| recent.events.get(outcome as usize).copied();
+    let events_if_any = |outcome| events(outcome).filter(|count| *count > 0);
     let messages = |message: MessageType| recent.messages.get(message as usize).copied();
     let milliseconds = |of: &HistogramTotal, percent| {
         let at_most = of.percentile(percent);
@@ -33,6 +34,8 @@ pub fn log_summary(earlier: &Snapshot, now: &Snapshot, elapsed: Duration) {
         broadcast = events(EventOutcome::Broadcast),
         refused_events = events(EventOutcome::Refused),
         failed = events(EventOutcome::Failed),
+        joined = events_if_any(EventOutcome::Joined),
+        left = events_if_any(EventOutcome::Left),
         deliveries = sum(&recent.deliveries),
         sent_mib = sum(&recent.sent_bytes) / MIB,
         subscriptions = now.totals.open_subscriptions(),
@@ -104,6 +107,7 @@ mod tests {
         let earlier = snapshot(&thread, None);
         thread.connections_opened.add(0, 1);
         thread.events.add(EventOutcome::Stored as usize, 7);
+        thread.events.add(EventOutcome::Joined as usize, 1);
         thread.messages.add(MessageType::Event as usize, 8);
         thread.sent_bytes.add(0, 9 << 20);
         for millis in [1, 1, 40] {
@@ -119,7 +123,7 @@ mod tests {
             [
                 "INFO relay status secs=600 connections=7 opened=1 closed=0 refused=0 \
                  events=8 stored=7 replaced=0 duplicate=0 broadcast=0 refused_events=0 failed=0 \
-                 deliveries=0 sent_mib=9 subscriptions=0 reqs=0 closed_requests=0 \
+                 joined=1 deliveries=0 sent_mib=9 subscriptions=0 reqs=0 closed_requests=0 \
                  ok_ms_p50=1 ok_ms_p99=50 commit_ms_p99=inf write_queue=0 query_queue=2 \
                  send_mib=3 subscription_mib=5 database_events=42 database_used_percent=25"
             ]

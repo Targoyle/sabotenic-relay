@@ -306,6 +306,10 @@ impl Terms {
     pub(crate) fn free_bytes(&self) -> usize {
         self.terms.free_bytes() + self.table.free_bytes()
     }
+
+    pub(crate) fn free_mark_bytes(&self) -> usize {
+        self.marks.free_bytes(self.terms.len())
+    }
 }
 
 #[cfg(test)]

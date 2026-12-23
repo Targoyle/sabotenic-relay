@@ -30,7 +30,7 @@ fn request(seed: u64, created_at: u64, relay: &str) -> Event {
 
 fn remaining(client: &mut Client) -> Vec<String> {
     let events = client.query("remaining", json!({"limit": 500}));
-    client.send(json!(["CLOSE", "remaining"]));
+    client.close_subscription("remaining");
     let mut ids: Vec<String> = events
         .iter()
         .map(|event| event["id"].as_str().unwrap().to_owned())
@@ -346,7 +346,7 @@ fn assert_only_visible(client: &mut Client, visible: &[&Event]) {
     };
     for filter in [json!({"limit": 500}), json!({"kinds": [1, 62, 1059]})] {
         let found = client.query("found", filter.clone());
-        client.send(json!(["CLOSE", "found"]));
+        client.close_subscription("found");
         assert_eq!(found.len(), visible.len(), "{filter}");
         assert_eq!(count(client, filter), visible.len() as u64);
     }
