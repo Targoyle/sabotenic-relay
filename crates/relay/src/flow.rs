@@ -6,6 +6,7 @@ use sabotenic_store::{WriteItem, WriteOutcome};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client_address::Source;
+use crate::membership::MembershipAnswer;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
 use crate::quota::StorageCharge;
@@ -200,6 +201,7 @@ impl Delivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteResult {
     Decided(WriteOutcome),
+    Membership(MembershipAnswer),
     Failed,
 }
 

@@ -38,10 +38,12 @@ impl From<Source> for SourceKey {
 
 impl SourceKey {
     pub fn of_network(source: Source) -> Option<Self> {
-        match source {
-            Source::Address(IpAddr::V6(address)) => {
-                Some(Self::V6First48Bits((address.to_bits() >> 80) as u64))
-            }
+        Self::from(source).network()
+    }
+
+    pub fn network(self) -> Option<Self> {
+        match self {
+            Self::V6First64Bits(bits) => Some(Self::V6First48Bits(bits >> 16)),
             _ => None,
         }
     }
