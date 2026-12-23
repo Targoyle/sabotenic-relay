@@ -2,6 +2,7 @@ use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
 use sabotenic_proto::{Event, KIND_AUTHENTICATION, Pubkey, RelayMessage, VerifyError, hex};
+use sabotenic_store::Viewer;
 use tokio::time::Instant;
 
 use super::Session;
@@ -173,7 +174,11 @@ impl Session {
         let result_in_log = result.map_err(AuthRefusal::name_in_log);
         self.note_auth(worker, Some(&event.pubkey), result_in_log);
         match result {
-            Ok(()) => self.reply_ok(event, true, ""),
+            Ok(()) => {
+                self.viewer =
+                    Viewer::new(worker.read_rules().clone(), self.authenticated_pubkeys());
+                self.reply_ok(event, true, "");
+            }
             Err(refusal) => self.reply_ok(event, false, &refusal.to_string()),
         }
     }

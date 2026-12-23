@@ -9,9 +9,12 @@ use crate::common::*;
 
 const ALICE: u64 = 1;
 const BOB: u64 = 2;
+const CAROL: u64 = 3;
 const ONE_TIME_KEY: u64 = 90;
 const AUTH_REQUIRED: &str =
     "auth-required: events of the requested kinds are only served to their authors or recipients";
+const RESTRICTED: &str =
+    "restricted: events of the requested kinds are only served to their authors or recipients";
 
 fn restrict_everything(config: &mut Config) {
     config.nips.nip04 = true;
@@ -239,4 +242,105 @@ fn フラグが無効な_nip_の_kind_は_誰にでも返す() {
     assert_eq!(counted(&mut client, &filter), kinds.len() as u64);
     let gift_wraps = [json!({"kinds": [1059]})];
     assert_closed(&mut client, "REQ", &gift_wraps, AUTH_REQUIRED);
+}
+
+#[test]
+fn 認証した接続には_本人が読めるイベントだけを返す() {
+    let relay = start(restrict_everything);
+    let published = Published::to(&relay);
+    for person in [ALICE, BOB, CAROL] {
+        let mut client = challenged_client(&relay, &[person]);
+        let expected = ids(&published.visible_to(Some(person)));
+        for filter in filters_matching_everything(&published) {
+            assert_eq!(queried(&mut client, &filter), expected, "{person} {filter}");
+            let count = expected.len() as u64;
+            assert_eq!(counted(&mut client, &filter), count, "{person} {filter}");
+        }
+    }
+    let mut both = challenged_client(&relay, &[ALICE, BOB]);
+    let everything = ids(&published.newest_first());
+    assert_eq!(queried(&mut both, &json!({})), everything);
+    assert_eq!(counted(&mut both, &json!({})), 6);
+
+    let mut bob = challenged_client(&relay, &[BOB]);
+    let own = json!({"kinds": [4, 1059], "#p": [pubkey(BOB)]});
+    let expected = ids(&[&published.gift_wrap, &published.direct_message]);
+    assert_eq!(queried(&mut bob, &own), expected);
+    assert_eq!(counted(&mut bob, &own), 2);
+}
+
+#[test]
+fn 認証済みでも_読めないと確定した要求は_restricted_で拒否し_確定しなければ_0_件で返す() {
+    let relay = start(restrict_everything);
+    Published::to(&relay);
+    let mut carol = challenged_client(&relay, &[CAROL]);
+    let by_alice = json!({"kinds": [78, 31234], "authors": [pubkey(ALICE)]});
+    for label in ["REQ", "COUNT"] {
+        assert_closed(
+            &mut carol,
+            label,
+            std::slice::from_ref(&by_alice),
+            RESTRICTED,
+        );
+    }
+    for unreadable in [
+        json!({"kinds": [1059], "#p": [pubkey(BOB)]}),
+        json!({"kinds": [4], "#p": [pubkey(BOB)], "authors": [pubkey(ALICE)]}),
+        json!({"kinds": [30078], "#d": ["settings"]}),
+    ] {
+        assert!(queried(&mut carol, &unreadable).is_empty(), "{unreadable}");
+        assert_eq!(counted(&mut carol, &unreadable), 0, "{unreadable}");
+    }
+}
+
+#[test]
+fn 新しく届いたイベントは_読める人の購読にだけ渡す() {
+    let relay = start(restrict_everything);
+    let mut clients = [ALICE, BOB, CAROL].map(|person| {
+        let mut client = challenged_client(&relay, &[person]);
+        assert!(client.query("all", json!({})).is_empty());
+        client
+    });
+    let bob = pubkey(BOB);
+    let to_bob = [["p", &bob[..]]];
+    let events = [
+        signed(ALICE, now(), 4, &to_bob),
+        signed(ALICE, now(), 78, &to_bob),
+        signed(ONE_TIME_KEY, now(), 1059, &to_bob),
+        signed(ONE_TIME_KEY, now(), 21059, &to_bob),
+        signed(ALICE, now(), 1, &to_bob),
+    ];
+    let mut publisher = challenged_client(&relay, &[CAROL]);
+    for event in &events {
+        publisher.publish_accepted(event);
+    }
+    let received = [&[4, 78, 1][..], &[4, 1059, 21059, 1], &[1]];
+    for (client, kinds) in clients.iter_mut().zip(received) {
+        let mut seen: Vec<u64> = kinds
+            .iter()
+            .map(|_| client.recv()[2]["kind"].as_u64().unwrap())
+            .collect();
+        let mut expected: Vec<u64> = kinds.to_vec();
+        seen.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+        client.expect_silence();
+    }
+}
+
+#[test]
+fn 購読したあとに認証しても_新着には認証の結果を使う() {
+    let relay = start(restrict_everything);
+    let mut client = relay.connect();
+    let challenge = client.recv();
+    assert!(client.query("all", json!({})).is_empty());
+    let bob = pubkey(BOB);
+    let gift_wrap = |created_at| signed(ONE_TIME_KEY, created_at, 1059, &[["p", &bob]]);
+    let mut publisher = challenged_client(&relay, &[]);
+    publisher.publish_accepted(&gift_wrap(now() - 1));
+    client.expect_silence();
+    authenticate_as(&mut client, BOB, challenge[1].as_str().unwrap());
+    let after = gift_wrap(now());
+    publisher.publish_accepted(&after);
+    assert_eq!(client.recv()[2]["id"], hex_id(&after));
 }
