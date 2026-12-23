@@ -36,6 +36,8 @@ struct Limitation {
     default_limit: u64,
     max_subid_length: usize,
     max_event_tags: usize,
+    #[serde(skip_serializing_if = "is_unlimited")]
+    max_content_length: usize,
     min_pow_difficulty: u32,
     auth_required: bool,
     payment_required: bool,
@@ -46,8 +48,8 @@ struct Limitation {
     created_at_upper_limit: u64,
 }
 
-fn is_unlimited(limit: &u64) -> bool {
-    *limit == 0
+fn is_unlimited<T: Default + PartialEq>(limit: &T) -> bool {
+    *limit == T::default()
 }
 
 fn requires_work(limits: &Limits) -> bool {
@@ -86,6 +88,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
             default_limit: limits.default_limit,
             max_subid_length: limits.max_subid_length,
             max_event_tags: limits.max_event_tags,
+            max_content_length: limits.max_content_length,
             min_pow_difficulty: limits.min_pow_difficulty,
             auth_required: false,
             payment_required: false,
@@ -177,5 +180,20 @@ mod tests {
         let limitation = &document(&config)["limitation"];
         assert_eq!(limitation["restricted_writes"], true);
         assert_eq!(limitation["min_pow_difficulty"], 0);
+    }
+
+    #[test]
+    fn 本文の長さは_すべての_kind_に効く上限だけを載せ_条件には数えない() {
+        let mut config = Config::default();
+        config.limits.max_content_length_by_kind = [(1, 280)].into();
+        config.limits.refuse_data_urls = true;
+        let limitation = &document(&config)["limitation"];
+        assert!(limitation.get("max_content_length").is_none());
+        assert_eq!(limitation["restricted_writes"], false);
+
+        config.limits.max_content_length = 5000;
+        let limitation = &document(&config)["limitation"];
+        assert_eq!(limitation["max_content_length"], 5000);
+        assert_eq!(limitation["restricted_writes"], false);
     }
 }

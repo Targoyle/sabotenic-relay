@@ -85,3 +85,58 @@ fn 許可した_kind_だけを受け_問い合わせと保存済みのイベン�
     client.send(json!(["COUNT", "c", {"kinds": [7, 20002]}]));
     assert_eq!(client.recv(), json!(["COUNT", "c", {"count": 1}]));
 }
+
+#[test]
+fn 長い本文と_data_url_を断り_問い合わせと保存済みのイベントは変えない() {
+    const TOO_LONG: &str = "invalid: event content is longer than 100 characters";
+    const HAS_DATA_URL: &str = "blocked: this relay does not accept events with base64 data URLs";
+    let mut relay = TestRelay::start(|_| {});
+    let limitation = &information(&relay)["limitation"];
+    assert!(limitation.get("max_content_length").is_none());
+    let sign = |seed: u64, kind: u16, content: &str| {
+        SigningKey::from_seed(seed).sign_event(now(), kind, vec![], content)
+    };
+    let picture = format!("data:image/png;base64,{}", "A".repeat(64));
+    let long = "長".repeat(101);
+    let stored_before = [sign(1, 1, &long), sign(1, 1, &picture)];
+    for event in &stored_before {
+        relay.connect().publish_accepted(event);
+    }
+
+    relay.adjust(|config| {
+        config.limits.max_content_length = 100;
+        config.limits.max_content_length_by_kind = [(7, 3), (30023, 0)].into();
+        config.limits.refuse_data_urls = true;
+    });
+    relay.restart();
+    let limitation = &information(&relay)["limitation"];
+    assert_eq!(limitation["max_content_length"], 100);
+
+    let mut reader = relay.connect();
+    assert_eq!(reader.query("s", json!({"limit": 500})).len(), 2);
+    let mut client = relay.connect();
+    for (event, reason) in [
+        (&stored_before[0], TOO_LONG),
+        (&stored_before[1], HAS_DATA_URL),
+        (&sign(2, 20001, &long), TOO_LONG),
+        (&sign(2, 20001, &picture), HAS_DATA_URL),
+        (&event_of(1, &[&["image", &picture]]), HAS_DATA_URL),
+        (
+            &sign(2, 7, "いいね！"),
+            "invalid: event content is longer than 3 characters",
+        ),
+    ] {
+        assert_eq!(client.publish(event), (false, reason.to_owned()));
+    }
+    for event in [
+        sign(2, 1, &"長".repeat(100)),
+        sign(2, 20001, &"🌵".repeat(100)),
+        sign(2, 30023, &long),
+    ] {
+        client.publish_accepted(&event);
+        assert_eq!(reader.recv()[2]["id"], hex_id(&event));
+    }
+    reader.expect_silence();
+    client.send(json!(["COUNT", "c", {"limit": 500}]));
+    assert_eq!(client.recv(), json!(["COUNT", "c", {"count": 4}]));
+}

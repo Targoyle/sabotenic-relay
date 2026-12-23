@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ const MAX_SEARCH_QUERY_BYTES: usize = 4096;
 const OWNER_CAN_CONNECT: u32 = 0o600;
 const MAX_HEADER_NAME_BYTES: usize = 64;
 const MAX_ALLOWED_KINDS: usize = 256;
+const MAX_KINDS_WITH_OWN_CONTENT_LENGTH: usize = 256;
 pub const COUNTRY_NOT_KNOWN: &str = "XX";
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -224,6 +226,10 @@ pub struct Limits {
     pub created_at_future_secs: u64,
     #[serde(deserialize_with = "distinct_kinds")]
     pub allowed_kinds: Vec<u16>,
+    pub max_content_length: usize,
+    #[serde(deserialize_with = "limits_by_kind")]
+    pub max_content_length_by_kind: BTreeMap<u16, usize>,
+    pub refuse_data_urls: bool,
     pub min_pow_difficulty: u32,
     pub send_buffer_bytes: usize,
     pub send_buffer_grace_secs: u64,
@@ -239,6 +245,37 @@ fn distinct_kinds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u16>
     kinds.sort_unstable();
     kinds.dedup();
     Ok(kinds)
+}
+
+fn limits_by_kind<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<u16, usize>, D::Error> {
+    BTreeMap::<String, usize>::deserialize(deserializer)?
+        .into_iter()
+        .map(|(key, limit)| {
+            key.parse::<u16>()
+                .ok()
+                .filter(|kind| kind.to_string() == key)
+                .map(|kind| (kind, limit))
+                .ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "each key must be an event kind, an integer from 0 to {}: {key:?}",
+                        u16::MAX
+                    ))
+                })
+        })
+        .collect()
+}
+
+impl Limits {
+    pub fn max_content_length_of(&self, kind: u16) -> Option<usize> {
+        let max = self
+            .max_content_length_by_kind
+            .get(&kind)
+            .copied()
+            .unwrap_or(self.max_content_length);
+        (max != 0).then_some(max)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -347,6 +384,9 @@ impl Default for Limits {
             created_at_past_secs: 0,
             created_at_future_secs: 900,
             allowed_kinds: Vec::new(),
+            max_content_length: 0,
+            max_content_length_by_kind: BTreeMap::new(),
+            refuse_data_urls: false,
             min_pow_difficulty: 0,
             send_buffer_bytes: 2 * 1024 * 1024,
             send_buffer_grace_secs: 5,
@@ -578,6 +618,11 @@ impl Config {
                 "limits.allowed_kinds は {MAX_ALLOWED_KINDS} 個以下にする"
             )));
         }
+        if l.max_content_length_by_kind.len() > MAX_KINDS_WITH_OWN_CONTENT_LENGTH {
+            return Err(ConfigError::Invalid(format!(
+                "limits.max_content_length_by_kind must not have more than {MAX_KINDS_WITH_OWN_CONTENT_LENGTH} entries"
+            )));
+        }
         if l.min_pow_difficulty > ID_BITS {
             return Err(ConfigError::Invalid(format!(
                 "limits.min_pow_difficulty は {ID_BITS} 以下にする"
@@ -793,7 +838,7 @@ mod tests {
         assert_eq!(count("server"), 6);
         assert_eq!(count("access"), 4);
         assert_eq!(count("storage"), 14);
-        assert_eq!(count("limits"), 30);
+        assert_eq!(count("limits"), 33);
         assert_eq!(count("search"), 6);
         assert_eq!(count("info"), 7);
         assert_eq!(count("web"), 2);
@@ -918,6 +963,59 @@ mod tests {
         assert_eq!(allowed(&first(MAX_ALLOWED_KINDS)).len(), MAX_ALLOWED_KINDS);
         assert!(matches!(
             read(&first(MAX_ALLOWED_KINDS + 1)),
+            Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn 本文の長さの上限は_kind_ごとの値が_全体の値を置き換え_0_なら無制限になる() {
+        let limits = Config::from_toml(
+            "[limits]\nmax_content_length = 50\n[limits.max_content_length_by_kind]\n0 = 0\n1 = 10\n65535 = 70\n",
+        )
+        .unwrap()
+        .limits;
+        for (kind, max) in [
+            (0, None),
+            (1, Some(10)),
+            (65535, Some(70)),
+            (2, Some(50)),
+            (30023, Some(50)),
+        ] {
+            assert_eq!(limits.max_content_length_of(kind), max, "{kind}");
+        }
+        assert_eq!(Limits::default().max_content_length_of(1), None);
+    }
+
+    #[test]
+    fn 本文の長さの上限の表は_キーの書き方と範囲と数を確認する() {
+        let read = |entries: &str| {
+            Config::from_toml(&format!("[limits.max_content_length_by_kind]\n{entries}\n"))
+        };
+        let table = |entries: &str| read(entries).unwrap().limits.max_content_length_by_kind;
+        assert!(table("").is_empty());
+        assert_eq!(table("7 = 3\n\"1\" = 2"), [(1, 2), (7, 3)].into());
+        for bad in [
+            "65536 = 1",
+            "-1 = 1",
+            "01 = 1",
+            "\"+1\" = 1",
+            "\" 1\" = 1",
+            "\"\" = 1",
+            "1.5 = 1",
+            "note = 1",
+            "allowed_kinds = 1",
+            "1 = -1",
+            "1 = 1.0",
+            "1 = \"1\"",
+            "1 = 1\n1 = 2",
+        ] {
+            assert!(matches!(read(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
+        let first = |count: usize| -> String { (0..count).map(|i| format!("{i} = 1\n")).collect() };
+        let most = MAX_KINDS_WITH_OWN_CONTENT_LENGTH;
+        assert_eq!(table(&first(most)).len(), most);
+        assert!(matches!(
+            read(&first(most + 1)),
             Err(ConfigError::Invalid(_))
         ));
     }

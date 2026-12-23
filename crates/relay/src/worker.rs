@@ -20,6 +20,7 @@ use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::QueryJob;
+use crate::refused_events::RefusedEvents;
 use crate::search::SearchIndex;
 use crate::session::{Session, Submission};
 
@@ -44,6 +45,7 @@ pub struct Shared {
     pub event_budget: EventBudget,
     pub send_memory: MemoryTotal,
     pub subscription_memory: MemoryTotal,
+    pub refused_events: RefusedEvents,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
 
@@ -600,6 +602,7 @@ mod tests {
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
+            refused_events: RefusedEvents::default(),
             inboxes: vec![inbox_sender],
             config,
         });

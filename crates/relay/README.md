@@ -64,6 +64,8 @@ Ctrl-C と、Unix の SIGTERM、Windows の Ctrl-Break で終わる。
 | `connection`     | 接続 1 本の入出力と時間切れ                                            |
 | `session`        | 接続 1 本のプロトコルの状態。購読、送信待ち、メッセージへの答え。入出力はしない |
 | `policy`         | 設定の上限を、イベントと要求に当てはめる                               |
+| `data_url`       | 文字列の中の、base64 の data URL を見つける                            |
+| `refused_events` | `policy` がイベントを断る理由。返す文言と、間引いて出すログ            |
 | `proof_of_work`  | イベントの Proof of Work を確認する（NIP-13）                          |
 | `rate`           | 頻度の上限（トークンバケット）                                         |
 | `outbox`         | 送信待ち。共有の本文を写さずに持ち、応答、配信、問い合わせの結果を分けて数える |
@@ -88,6 +90,8 @@ Ctrl-C と、Unix の SIGTERM、Windows の Ctrl-Break で終わる。
 | 削除済み                                     | `OK` の false、`blocked:`                         |
 | 期限切れ、時刻の範囲の外、ID か署名の誤り    | `OK` の false、`invalid:`                         |
 | 受け取らない kind（`limits.allowed_kinds`）、保護されたイベント（NIP-70） | `OK` の false、`blocked:` |
+| 長すぎる本文（`limits.max_content_length`）  | `OK` の false、`invalid:` と上限の文字数          |
+| base64 の data URL（`limits.refuse_data_urls`） | `OK` の false、`blocked:`                      |
 | Proof of Work が足りない                     | `OK` の false、`pow:`                             |
 | 頻度の上限（`EVENT`、`REQ`、`COUNT`）        | `OK` の false か `CLOSED`、`rate-limited:` と待つ時間（ミリ秒） |
 | 頻度の上限（`AUTH`、読めないメッセージ）     | `NOTICE`、`rate-limited:`                         |
@@ -132,6 +136,48 @@ Ctrl-C と、Unix の SIGTERM、Windows の Ctrl-Break で終わる。
 どちらも、時刻の範囲の次に、kind、保護の印の順に確認する。
 ID と署名を確認する前なので、ID の誤ったイベントでも、理由は `blocked:` になる。
 
+### 本文の長さと、文字列にした画像
+
+`limits.max_content_length` を 1 以上にすると、`content` がそれより長いイベントを断る。
+`limits.max_content_length_by_kind` に kind を書くと、その kind では、書いた値を代わりに使う。どちらも 0 は無制限である。
+
+- 長さは、文字の数（Unicode のスカラー値の数）で数える。NIP-11 の `max_content_length` が、文字の数と定めているためである。
+  日本語の 1 文字は 1 と数える。いくつかの絵文字をつないだ、見た目が 1 文字のものは、つないだ数だけ数える。
+- リポスト（kind 6 と 16）の `content` は、元のイベントの JSON である。特別に扱わず、JSON の全体を同じ決まりで数える。
+  短い投稿のリポストも、ID、公開鍵、署名、タグの分だけ長くなるので、すべての kind に効く値を小さくすると断ることになる。
+- NIP-11 の文書には、`max_content_length` が 0 でないときだけ、`limitation.max_content_length` として載せる。
+  kind ごとの値は、NIP-11 に書く場所が無いので載せない。書いた kind では、文書の値と実際の上限が違う。
+  表だけを使うと、文書には何も載らず、クライアントは、断られたときの理由文で上限を知る。
+- 表のキーは、余分な `0` や `+` の付かない 10 進数で書く。それ以外は、設定の誤りになる。書ける数は 256 個までである。
+
+`limits.refuse_data_urls` を true にすると、`content` か、タグの要素のどれかに、base64 の data URL があるイベントを断る。
+
+- data URL とみなすのは、`data:` のあと、ASCII の空白を挟まずに 128 バイト以内で `;base64,` が始まり、
+  その直後に base64 の文字（英数字、`+`、`/`、`=`、`-`、`_`）が 64 文字以上続く並びである。
+  `data:` と `;base64,` は、大文字と小文字を区別しない。
+- 64 文字の下限は、data URL の書き方を説明しているだけの文を断らないためにある。
+  暗号文やインボイスのような長い英数字の並びは、`data:` と `;base64,` が無いので当てはまらない。
+- 画像に限らず、base64 の data URL ならどの種類でも断る。
+  base64 でない data URL（`data:image/svg+xml,` など）、`data:` の付かない base64、暗号文の中の画像は見つけない。
+
+どちらも、保護の印の次に、長さ、data URL の順に確認し、そのあとに期限を確認する。
+保存しない kind にも、削除の依頼にも当てはめる。`REQ` と `COUNT` は変わらず、すでに保存してあるイベントも消さない。
+
+### 断ったイベントのログ
+
+時刻、kind、保護の印、本文の長さ、data URL、期限のどれかで断ると、`info` のログに `refusing events` の行を出す。
+
+```text
+INFO sabotenic_relay::refused_events: refusing events reason=content_too_long kind=1 characters=6120 max_characters=5000 unreported=37
+```
+
+- 出すのは、理由（`reason`）ごとに 60 秒に 1 行までで、`unreported` は、同じ理由の前の行のあとに省いた数である。
+  断った数は、行の数と `unreported` の合計になる。最後の行のあとに省いた分は、次の行が出るまで分からず、リレーを止めると失われる。
+- `kind`、`characters`（本文の文字数）、`max_characters`（上限）は、その行を出すきっかけになった 1 件のもので、省いた分の内訳ではない。
+- 本文、ID、公開鍵、接続元は出さない。同じイベントが何度も届けば、そのたびに数える。
+- `reason` は、`created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`content_too_long`、`data_url`、`expired` のどれかである。
+  ID か署名の誤り、Proof of Work、頻度の上限で断ったものは数えない。
+
 ### Proof of Work の下限（NIP-13）
 
 `limits.min_pow_difficulty` を 1 以上にすると、難しさ（ID の先頭に並ぶ 0 のビットの数）がこれより少ないイベントを断る。
@@ -162,6 +208,8 @@ NIP-11 の文書には、次のように載せる（`limits.allowed_kinds` が�
 - `restricted_writes` は、受け付けに条件があるかを表し、NIP-11 が、その条件の例に `min_pow_difficulty` を挙げている。
   特定の kind だけを受け取ることも条件に当たるので、`limits.allowed_kinds` が空でなければ、下限によらず true にする。
   保護されたイベントを断ることは、NIP-70 の既定の動作なので、条件に数えない。
+  本文の長さの上限と、data URL を断ることも数えない。
+  NIP-11 は、書く前に方針を知っておく必要があるときだけ true にすると定めていて、ふつうの投稿は、どちらにも当たらないためである。
 
 ### HTTP の要求への答え
 

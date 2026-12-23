@@ -221,8 +221,9 @@ impl Session {
             });
             return None;
         }
-        if let Some(reason) = policy::refuse_event(&self.limits, &event, unix_now()) {
-            self.reply_ok(&event, false, reason);
+        if let Some(refusal) = policy::refuse_event(&self.limits, &event, unix_now()) {
+            worker.shared().refused_events.report(&refusal, event.kind);
+            self.reply_ok(&event, false, &refusal.to_string());
             return None;
         }
         let mut json = Vec::with_capacity(message_len);
