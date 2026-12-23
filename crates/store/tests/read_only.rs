@@ -43,7 +43,7 @@ fn データベースが無ければ_エラーを返して何も作らない() {
 }
 
 #[test]
-fn 読み取り専用で開いて全機能を使っても_データファイルを変えない() {
+fn 書き込めないデータファイルでも開けて_全機能を使っても内容を変えない() {
     let t = TestStore::new();
     let events: Vec<_> = (1..=50)
         .map(|n| event(n, n % 3, 1, u64::from(n), &[&["t", "x"]]))
@@ -52,8 +52,13 @@ fn 読み取り専用で開いて全機能を使っても_データファイル�
     t.write(&request_for(60, 1, &events[..5]));
     let map_size = t.store.stats().unwrap().map_size;
     let dir = close(t);
-    let read = || std::fs::read(dir.path().join("data.mdb")).unwrap();
+    let data_file = dir.path().join("data.mdb");
+    let read = || std::fs::read(&data_file).unwrap();
     let before = read();
+    let writable = std::fs::metadata(&data_file).unwrap().permissions();
+    let mut not_writable = writable.clone();
+    not_writable.set_readonly(true);
+    std::fs::set_permissions(&data_file, not_writable).unwrap();
 
     for other_map_size in [MAP_SIZE / 4, MAP_SIZE * 4] {
         let options = StoreOptions {
@@ -74,6 +79,7 @@ fn 読み取り専用で開いて全機能を使っても_データファイル�
         assert!(ids.contains(&60) && !ids.contains(&1));
     }
     assert!(read() == before, "データファイルの内容が変わった");
+    std::fs::set_permissions(&data_file, writable).unwrap();
 }
 
 #[test]

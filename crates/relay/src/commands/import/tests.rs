@@ -262,6 +262,22 @@ fn 置き換えで空いた領域を再利用して_容量を超える量を取�
 }
 
 #[test]
+fn 容量が足りなくなったら_削除予定のイベントをすべて消してから_もう一度保存する() {
+    let small = "x".repeat(3_000);
+    let large = "x".repeat(30_000);
+    let mut events: Vec<Event> = (0..300).map(|n| signed(1, 1, n, &[], &small)).collect();
+    let targets: Vec<String> = events.iter().map(|event| hex::encode(&event.id)).collect();
+    let tags: Vec<[&str; 2]> = targets.iter().map(|id| ["e", id.as_str()]).collect();
+    let tags: Vec<&[&str]> = tags.iter().map(|tag| &tag[..]).collect();
+    events.push(signed(1, 5, 300, &tags, ""));
+    events.extend((301..331).map(|n| signed(1, 1, n, &[], &large)));
+    let (store, _dir) = temporary_store(2 * 1024 * 1024);
+    let (tally, _) = run_with(small_import(), &store, lines(&events));
+    assert_eq!(tally.stored, 331);
+    assert_eq!(query(&store, Filter::default()).len(), 31);
+}
+
+#[test]
 fn 入力を読み取れなければ_読み取れた分を保存してからエラーになる() {
     struct Broken;
     impl io::Read for Broken {

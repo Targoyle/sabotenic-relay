@@ -38,7 +38,7 @@ exit status: 0 on success, 1 on failure, 2 for wrong arguments or configuration,
 ";
 
 const LEAST_MAX_LINE_BYTES: usize = 1024 * 1024;
-const MAX_BUDGET: usize = 8192;
+const MAX_BUDGET: usize = 32_768;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {

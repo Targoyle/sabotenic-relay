@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use sabotenic_store::{Store, StoreError, WriteOutcome};
 
 use super::check::{Checked, ValidEvent};
@@ -10,7 +12,7 @@ pub struct Saver<'s> {
     store: &'s Store,
     budget: usize,
     now: u64,
-    waiting: Vec<ValidEvent>,
+    waiting: VecDeque<ValidEvent>,
     waiting_bytes: usize,
 }
 
@@ -20,7 +22,7 @@ impl<'s> Saver<'s> {
             store,
             budget,
             now,
-            waiting: Vec::new(),
+            waiting: VecDeque::new(),
             waiting_bytes: 0,
         }
     }
@@ -33,8 +35,8 @@ impl<'s> Saver<'s> {
     ) -> Result<(), ImportError> {
         match checked {
             Checked::Valid(event) => {
-                self.waiting_bytes += event.json.len();
-                self.waiting.push(event);
+                self.waiting_bytes = self.waiting_bytes.saturating_add(event.json.len());
+                self.waiting.push_back(event);
             }
             Checked::AlreadyStored => tally.already_stored += 1,
             Checked::RefusedByLimits => tally.refused_by_limits += 1,
@@ -43,8 +45,8 @@ impl<'s> Saver<'s> {
                 report(line, &reason);
             }
         }
-        if self.waiting.len() >= MAX_WAITING_EVENTS || self.waiting_bytes >= MAX_WAITING_BYTES {
-            self.save_waiting(tally, report)?;
+        while self.waiting.len() >= MAX_WAITING_EVENTS || self.waiting_bytes >= MAX_WAITING_BYTES {
+            self.save_one_batch(tally, report)?;
         }
         Ok(())
     }
@@ -54,66 +56,70 @@ impl<'s> Saver<'s> {
         tally: &mut Tally,
         report: &mut impl FnMut(u64, &str),
     ) -> Result<(), ImportError> {
-        self.save_waiting(tally, report)?;
+        while !self.waiting.is_empty() {
+            self.save_one_batch(tally, report)?;
+        }
         self.clean_up_all()?;
         Ok(self.store.sync()?)
     }
 
-    fn save_waiting(
+    fn save_one_batch(
         &mut self,
         tally: &mut Tally,
         report: &mut impl FnMut(u64, &str),
     ) -> Result<(), ImportError> {
-        self.waiting_bytes = 0;
-        let waiting = std::mem::take(&mut self.waiting);
-        let waiting: Vec<&ValidEvent> = waiting.iter().collect();
-        let without_space = self.save(&waiting, tally, report)?;
-        if without_space.is_empty() {
-            return Ok(());
-        }
-        self.clean_up_all()?;
-        match self.save(&without_space, tally, report)?.is_empty() {
-            true => Ok(()),
-            false => Err(ImportError::Full),
-        }
-    }
-
-    fn save<'e>(
-        &self,
-        events: &[&'e ValidEvent],
-        tally: &mut Tally,
-        report: &mut impl FnMut(u64, &str),
-    ) -> Result<Vec<&'e ValidEvent>, ImportError> {
-        let mut without_space = Vec::new();
-        let mut rest = events;
-        while let Some((first, others)) = rest.split_first() {
-            let items = rest.iter().map(|valid| (&valid.event, &valid.json[..]));
-            let written = match self.store.write_batch(items, self.now, self.budget) {
-                Err(error @ StoreError::TooLarge) => {
+        let items = self.waiting.iter();
+        let items = items.map(|valid| (&valid.event, &valid.json[..]));
+        let written = match self.store.write_batch(items, self.now, self.budget) {
+            Err(error @ StoreError::TooLarge) => {
+                if let Some(first) = self.next_waiting() {
                     tally.invalid += 1;
                     report(first.line, &error.to_string());
-                    rest = others;
-                    continue;
                 }
-                written => written?,
-            };
-            for (event, outcome) in rest.iter().zip(&written.outcomes) {
-                match outcome {
-                    WriteOutcome::Full => without_space.push(*event),
-                    outcome => tally.add(*outcome),
-                }
+                return Ok(());
             }
-            rest = rest.get(written.outcomes.len()..).unwrap_or_default();
+            written => written?,
+        };
+        let mut without_space = Vec::new();
+        for outcome in written.outcomes {
+            let event = self.next_waiting();
+            match outcome {
+                WriteOutcome::Full => without_space.extend(event),
+                outcome => tally.add(outcome),
+            }
+        }
+        if without_space.is_empty() {
             if written.cleaned.has_backlog {
                 self.store.clean_up(self.now, self.budget)?;
             }
+            return Ok(());
         }
-        Ok(without_space)
+        let removed = written.cleaned.removed + self.clean_up_all()?;
+        if removed == 0 {
+            return Err(ImportError::Full);
+        }
+        for event in without_space.into_iter().rev() {
+            self.waiting_bytes = self.waiting_bytes.saturating_add(event.json.len());
+            self.waiting.push_front(event);
+        }
+        Ok(())
     }
 
-    fn clean_up_all(&self) -> Result<(), ImportError> {
-        while self.store.clean_up(self.now, self.budget)?.has_backlog {}
-        Ok(())
+    fn next_waiting(&mut self) -> Option<ValidEvent> {
+        let event = self.waiting.pop_front()?;
+        self.waiting_bytes = self.waiting_bytes.saturating_sub(event.json.len());
+        Some(event)
+    }
+
+    fn clean_up_all(&self) -> Result<u64, ImportError> {
+        let mut removed = 0;
+        loop {
+            let cleaned = self.store.clean_up(self.now, self.budget)?;
+            removed += cleaned.removed;
+            if !cleaned.has_backlog {
+                return Ok(removed);
+            }
+        }
     }
 }
 
