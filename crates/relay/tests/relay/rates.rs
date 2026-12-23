@@ -72,3 +72,32 @@ fn close_は計上せず_レート制限で拒否した不正_req_は既存購�
     relay.connect().publish_accepted(&event);
     assert_eq!(client.recv()[1], "s");
 }
+
+#[test]
+fn 対応しない_count_は_レート制限を超えても_closed_で拒否する() {
+    for (nip45, nip50, filter) in [
+        (false, false, json!({"kinds": [1]})),
+        (true, true, json!({"search": "nostr"})),
+    ] {
+        let relay = TestRelay::start(|config| {
+            config.nips.nip45 = nip45;
+            config.nips.nip50 = nip50;
+            config.limits.req_rate_per_sec = 1;
+            config.limits.req_burst = 1;
+        });
+        let mut client = relay.connect();
+        let count = Message::text(json!(["COUNT", "c", filter]).to_string());
+        send_all(&mut client, &vec![count; BURST]);
+        let replies: Vec<_> = (0..BURST).map(|_| client.recv()).collect();
+        for reply in &replies {
+            assert_eq!((&reply[0], &reply[1]), (&json!("CLOSED"), &json!("c")));
+        }
+        let reason = |reply: &Value| reply[2].as_str().unwrap().to_owned();
+        assert!(reason(&replies[0]).starts_with("unsupported: "));
+        assert!(
+            replies
+                .iter()
+                .any(|reply| reason(reply).starts_with("rate-limited: "))
+        );
+    }
+}

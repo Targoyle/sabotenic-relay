@@ -99,7 +99,7 @@ impl Session {
             true => has_search.then_some(COUNT_OF_SEARCH),
         };
         if let Some(reason) = unsupported {
-            if self.passes_request_rate() {
+            if self.is_within_rate_or_closed(&request.id) {
                 self.reply_closed(&request.id, reason);
             }
             return;
@@ -156,13 +156,20 @@ impl Session {
         }
     }
 
+    fn is_within_rate_or_closed(&mut self, id: &SubscriptionId) -> bool {
+        let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) else {
+            return true;
+        };
+        self.outbox.push_message(RelayMessage::Closed {
+            subscription_id: id.as_str(),
+            message: "rate-limited: too many requests",
+            params: Some(&wait.to_string()),
+        });
+        false
+    }
+
     fn admits(&mut self, worker: &Worker, id: &SubscriptionId, weight: Weight) -> bool {
-        if let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) {
-            self.outbox.push_message(RelayMessage::Closed {
-                subscription_id: id.as_str(),
-                message: "rate-limited: too many requests",
-                params: Some(&wait.to_string()),
-            });
+        if !self.is_within_rate_or_closed(id) {
             return false;
         }
         let refusal = policy::refuse_subscription_id(&self.limits, id)
