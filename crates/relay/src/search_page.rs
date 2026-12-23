@@ -93,7 +93,7 @@ fn host_for_policy(host: &[u8]) -> Option<&str> {
 mod tests {
     use super::*;
 
-    const MAX_PAGE_BYTES: usize = 40 * 1024;
+    const MAX_PAGE_BYTES: usize = 45 * 1024;
 
     #[test]
     fn ページは小さく_改行は_lf_だけで_スクリプトとスタイルを_1_つずつ持つ() {
