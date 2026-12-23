@@ -1,3 +1,4 @@
+use std::fmt;
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Write};
 use std::ops::Range;
@@ -5,9 +6,53 @@ use std::path::{Path, PathBuf};
 
 const LOCK: &str = "lock";
 const SETTINGS: &str = "settings";
+const INSPECTIONS: &str = "inspections";
 const SEGMENT: &str = "segment";
 const UNFINISHED: &str = "unfinished";
 const LEAST_WRITE_BYTES: usize = 1024 * 1024;
+const MOST_INSPECTIONS_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SegmentName {
+    pub serials: Range<u64>,
+    pub revision: u32,
+}
+
+impl SegmentName {
+    pub fn first(serials: Range<u64>) -> Self {
+        Self {
+            serials,
+            revision: 0,
+        }
+    }
+
+    pub fn next_revision(&self) -> Self {
+        Self {
+            serials: self.serials.clone(),
+            revision: self.revision.saturating_add(1),
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        let mut numbers = (name.strip_suffix(SEGMENT)?.strip_suffix('.')?).split('-');
+        let serials = numbers.next()?.parse().ok()?..numbers.next()?.parse().ok()?;
+        let revision = numbers.next().map_or(Some(0), |found| found.parse().ok())?;
+        let found = Self { serials, revision };
+        let is_usable = found.serials.start < found.serials.end && revision < u32::MAX;
+        (is_usable && found.to_string() == name).then_some(found)
+    }
+}
+
+impl fmt::Display for SegmentName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self { serials, revision } = self;
+        write!(f, "{:020}-{:020}", serials.start, serials.end)?;
+        if *revision > 0 {
+            write!(f, "-{revision}")?;
+        }
+        write!(f, ".{SEGMENT}")
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum FolderError {
@@ -51,16 +96,8 @@ impl Folder {
         &self.path
     }
 
-    fn file_names(&self) -> io::Result<Vec<String>> {
-        let mut names = Vec::new();
-        for entry in std::fs::read_dir(&self.path)? {
-            names.extend(entry?.file_name().into_string());
-        }
-        Ok(names)
-    }
-
     fn remove_unfinished(&self) -> io::Result<()> {
-        for name in self.file_names()? {
+        for name in file_names(&self.path)? {
             if name
                 .strip_suffix(UNFINISHED)
                 .is_some_and(|stem| stem.ends_with('.'))
@@ -76,29 +113,44 @@ impl Folder {
         if has_exactly(&self.path.join(SETTINGS), wanted.as_bytes())? {
             return Ok(());
         }
-        for serials in self.segments()? {
-            self.remove(&serials)?;
+        for name in self.segments()? {
+            self.remove(&name)?;
         }
         let mut settings = self.create(SETTINGS.to_owned())?;
         settings.write(wanted.as_bytes())?;
         settings.finish()
     }
 
-    pub fn segments(&self) -> io::Result<Vec<Range<u64>>> {
-        let names = self.file_names()?;
-        Ok(names.iter().filter_map(|name| parse_name(name)).collect())
+    pub fn segments(&self) -> io::Result<Vec<SegmentName>> {
+        Ok(segments_among(&file_names(&self.path)?))
     }
 
-    pub fn path_of(&self, serials: &Range<u64>) -> PathBuf {
-        self.path.join(name_of(serials))
+    pub fn path_of(&self, name: &SegmentName) -> PathBuf {
+        self.path.join(name.to_string())
     }
 
-    pub fn remove(&self, serials: &Range<u64>) -> io::Result<()> {
-        std::fs::remove_file(self.path_of(serials))
+    pub fn remove(&self, name: &SegmentName) -> io::Result<()> {
+        std::fs::remove_file(self.path_of(name))
     }
 
-    pub fn create_segment(&self, serials: &Range<u64>) -> io::Result<NewFile> {
-        self.create(name_of(serials))
+    pub fn create_segment(&self, name: &SegmentName) -> io::Result<NewFile> {
+        self.create(name.to_string())
+    }
+
+    pub fn read_inspections(&self) -> io::Result<String> {
+        let file = match File::open(self.path.join(INSPECTIONS)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+            Err(error) => return Err(error),
+        };
+        let mut text = String::new();
+        file.take(MOST_INSPECTIONS_BYTES)
+            .read_to_string(&mut text)?;
+        Ok(text)
+    }
+
+    pub fn create_inspections(&self) -> io::Result<NewFile> {
+        self.create(INSPECTIONS.to_owned())
     }
 
     fn create(&self, name: String) -> io::Result<NewFile> {
@@ -110,6 +162,14 @@ impl Folder {
             finished: self.path.join(name),
         })
     }
+}
+
+fn file_names(folder: &Path) -> io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        names.extend(entry?.file_name().into_string());
+    }
+    Ok(names)
 }
 
 fn has_exactly(path: &Path, wanted: &[u8]) -> io::Result<bool> {
@@ -124,31 +184,18 @@ fn has_exactly(path: &Path, wanted: &[u8]) -> io::Result<bool> {
     Ok(found == wanted)
 }
 
-fn name_of(serials: &Range<u64>) -> String {
-    format!("{:020}-{:020}.{SEGMENT}", serials.start, serials.end)
+fn segments_among(names: &[String]) -> Vec<SegmentName> {
+    (names.iter())
+        .filter_map(|name| SegmentName::parse(name))
+        .collect()
 }
 
 pub fn has_segments(folder: &Path) -> io::Result<bool> {
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        if entry?.file_name().to_str().and_then(parse_name).is_some() {
-            return Ok(true);
-        }
+    match file_names(folder) {
+        Ok(names) => Ok(!segments_among(&names).is_empty()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
-    Ok(false)
-}
-
-fn parse_name(name: &str) -> Option<Range<u64>> {
-    let (start, end) = name
-        .strip_suffix(SEGMENT)?
-        .strip_suffix('.')?
-        .split_once('-')?;
-    let serials = start.parse().ok()?..end.parse().ok()?;
-    (serials.start < serials.end && name_of(&serials) == name).then_some(serials)
 }
 
 #[derive(Debug)]
@@ -221,7 +268,7 @@ mod tests {
     }
 
     fn write(folder: &Folder, serials: Range<u64>, bytes: &[u8]) {
-        let mut file = folder.create_segment(&serials).unwrap();
+        let mut file = folder.create_segment(&SegmentName::first(serials)).unwrap();
         file.write(bytes).unwrap();
         file.finish().unwrap();
     }
@@ -230,14 +277,15 @@ mod tests {
     fn 書き込み完了後にリネームしたものだけがセグメントとして見える() {
         let dir = temporary_dir();
         let folder = Folder::open(dir.path(), &[1]).unwrap();
-        let mut file = folder.create_segment(&(1..5)).unwrap();
+        let name = SegmentName::first(1..5);
+        let mut file = folder.create_segment(&name).unwrap();
         file.write(b"abc").unwrap();
         assert!(folder.segments().unwrap().is_empty());
         file.write(&vec![b'x'; LEAST_WRITE_BYTES]).unwrap();
         file.write(b"end").unwrap();
         file.finish().unwrap();
-        assert!(folder.segments().unwrap().iter().eq([&(1..5)]));
-        let written = std::fs::read(folder.path_of(&(1..5))).unwrap();
+        assert_eq!(folder.segments().unwrap(), std::slice::from_ref(&name));
+        let written = std::fs::read(folder.path_of(&name)).unwrap();
         assert_eq!(written.len(), LEAST_WRITE_BYTES + 6);
         assert!(written.starts_with(b"abcx") && written.ends_with(b"xend"));
     }
@@ -247,7 +295,7 @@ mod tests {
         let dir = temporary_dir();
         let folder = Folder::open(dir.path(), &[1]).unwrap();
         write(&folder, 1..5, b"kept");
-        let file = folder.create_segment(&(5..9)).unwrap();
+        let file = (folder.create_segment(&SegmentName::first(5..9))).unwrap();
         drop((file, folder));
         let strangers = [
             "5-1.segment",
@@ -261,7 +309,7 @@ mod tests {
         }
 
         let folder = Folder::open(dir.path(), &[1]).unwrap();
-        assert!(folder.segments().unwrap().iter().eq([&(1..5)]));
+        assert_eq!(folder.segments().unwrap(), [SegmentName::first(1..5)]);
         let names = names(dir.path());
         assert_eq!(names.len(), 3 + strangers.len(), "{names:?}");
     }
@@ -300,10 +348,64 @@ mod tests {
     }
 
     #[test]
+    fn ファイル名から範囲と書き直しの回数を読み戻せて_ほかの書き方は認めない() {
+        let start = "00000000000000000001";
+        let end = "00000000000000000005";
+        let first = SegmentName::first(1..5);
+        assert_eq!(first.to_string(), format!("{start}-{end}.segment"));
+        let second = first.next_revision();
+        assert_eq!(second.to_string(), format!("{start}-{end}-1.segment"));
+        for name in [&first, &second, &second.next_revision()] {
+            assert_eq!(SegmentName::parse(&name.to_string()).as_ref(), Some(name));
+        }
+        for wrong in [
+            format!("{end}-{start}.segment"),
+            format!("{start}-{end}-0.segment"),
+            format!("{start}-{end}-01.segment"),
+            format!("{start}-{end}-1-1.segment"),
+            format!("{start}-{end}-{}.segment", u32::MAX),
+            format!("{start}-{end}-.segment"),
+            format!("{start}-{end}-1.segment.unfinished"),
+            format!("{start}.segment"),
+            "1-5.segment".to_owned(),
+            INSPECTIONS.to_owned(),
+        ] {
+            assert_eq!(SegmentName::parse(&wrong), None, "{wrong}");
+        }
+    }
+
+    #[test]
+    fn セグメントが残っているかを_使い始めずに調べられる() {
+        let dir = temporary_dir();
+        let path = dir.path().join("search");
+        assert!(!has_segments(&path).unwrap());
+        let folder = Folder::open(&path, &[1]).unwrap();
+        assert!(!has_segments(&path).unwrap());
+        write(&folder, 1..5, b"x");
+        assert!(has_segments(&path).unwrap());
+    }
+
+    #[test]
+    fn 検査の記録は上限の大きさまで読み_無ければ空とみなす() {
+        let dir = temporary_dir();
+        let folder = Folder::open(dir.path(), &[1]).unwrap();
+        assert_eq!(folder.read_inspections().unwrap(), "");
+        let mut file = folder.create_inspections().unwrap();
+        file.write(b"abc").unwrap();
+        file.finish().unwrap();
+        assert_eq!(folder.read_inspections().unwrap(), "abc");
+        let most = usize::try_from(MOST_INSPECTIONS_BYTES).unwrap();
+        std::fs::write(dir.path().join(INSPECTIONS), vec![b'x'; most + 1]).unwrap();
+        assert_eq!(folder.read_inspections().unwrap().len(), most);
+        std::fs::write(dir.path().join(INSPECTIONS), b"\xFF").unwrap();
+        assert!(folder.read_inspections().is_err());
+    }
+
+    #[test]
     fn 書くのをやめたら_ファイルを残さない() {
         let dir = temporary_dir();
         let folder = Folder::open(dir.path(), &[1]).unwrap();
-        let mut file = folder.create_segment(&(1..5)).unwrap();
+        let mut file = (folder.create_segment(&SegmentName::first(1..5))).unwrap();
         file.write(b"abc").unwrap();
         file.discard();
         assert_eq!(names(dir.path()), [LOCK, SETTINGS]);
