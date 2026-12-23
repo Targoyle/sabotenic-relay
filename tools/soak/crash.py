@@ -29,7 +29,7 @@ PATIENCE_SECONDS = 30.0
 STOP_SECONDS = 20.0
 SEARCH_READY = re.compile(r"opened the search index")
 WAITING_FOR_REMOVAL = "events waiting for removal"
-VANISHING = "public keys being vanished"
+VANISHING = "public keys whose events are being erased"
 UNFINISHED_SEGMENTS = "search/*.unfinished"
 SEGMENTS = "search/*.segment"
 WRITERS = 4
@@ -156,7 +156,7 @@ class Crasher:
         figures = self.relay.database_figures()
         self.failures += ledger_problems(self.relay, self.ledger)
         unfinished = len(list(self.database.glob(UNFINISHED_SEGMENTS)))
-        waiting = figures[WAITING_FOR_REMOVAL] + figures.get(VANISHING, 0)
+        waiting = figures[WAITING_FOR_REMOVAL] + figures[VANISHING]
         self.seen["kills with removals left"] += waiting > 0
         self.seen["kills with an unfinished segment"] += unfinished > 0
         return {
@@ -230,7 +230,7 @@ class Crasher:
         started_at = time.monotonic()
         while time.monotonic() < started_at + PATIENCE_SECONDS:
             figures = await asyncio.to_thread(self.relay.database_figures)
-            if figures[WAITING_FOR_REMOVAL] + figures.get(VANISHING, 0) == 0:
+            if figures[WAITING_FOR_REMOVAL] + figures[VANISHING] == 0:
                 return time.monotonic() - started_at
             await asyncio.sleep(0.1)
         self.failures.append("removals did not finish after the restart")
