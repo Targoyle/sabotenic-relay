@@ -6,6 +6,7 @@ from ..refrelay.store import (
     Store,
     classify,
     is_expired,
+    is_gift_wrap_for,
     is_protected,
     parse_address,
 )
@@ -159,6 +160,69 @@ def test_deletion_by_address():
 )
 def test_parse_address(value, expected):
     assert parse_address(value) == expected
+
+
+RELAY = "wss://relay.example"
+
+
+def vanish(number, *relays, pubkey=ALICE, created_at=200):
+    tags = [["relay", relay] for relay in relays]
+    return unsigned_event(number, pubkey=pubkey, kind=62, created_at=created_at, tags=tags)
+
+
+@pytest.mark.parametrize("relay", ["ALL_RELAYS", RELAY, "wss://Relay.Example:443/"])
+def test_vanish_removes_everything_the_author_wrote_until_then(relay):
+    store = Store([RELAY])
+    old = [unsigned_event(1), unsigned_event(2, kind=0), deletion(3, 9, created_at=150)]
+    add(store, *old, unsigned_event(4, created_at=201), unsigned_event(5, pubkey=BOB))
+    assert add(store, vanish(6, "wss://other.example", relay))[0].accepted
+    assert stored(store) == [4, 6, 5]
+    assert not any(result.accepted for result in add(store, *old, unsigned_event(9)))
+    assert not add(store, unsigned_event(7, created_at=200))[0].accepted
+    assert add(store, unsigned_event(8, created_at=202))[0].accepted
+
+
+@pytest.mark.parametrize("relay", ["wss://other.example", "all_relays", "relay.example", ""])
+def test_vanish_from_another_relay_has_no_effect(relay):
+    store = Store([RELAY])
+    add(store, unsigned_event(1))
+    assert add(store, vanish(2, relay))[0].accepted
+    assert stored(store, kinds=[1]) == [1]
+
+
+def test_vanish_without_relay_tag_is_refused():
+    store = Store([RELAY])
+    add(store, unsigned_event(1))
+    result = add(store, vanish(2))[0]
+    assert not result.accepted and result.message.startswith("invalid:")
+    assert stored(store) == [1]
+
+
+def test_older_vanish_does_not_shorten_a_newer_one():
+    store = Store([RELAY])
+    add(store, vanish(1, RELAY, created_at=300), vanish(2, RELAY, created_at=100))
+    assert not add(store, unsigned_event(3, created_at=250))[0].accepted
+
+
+def test_vanish_is_not_undone_by_a_deletion_request():
+    store = Store([RELAY])
+    add(store, unsigned_event(1), vanish(2, RELAY), deletion(3, 2, created_at=300))
+    assert stored(store) == [3, 2]
+    assert not add(store, unsigned_event(1))[0].accepted
+
+
+def test_vanish_removes_gift_wraps_addressed_to_the_author():
+    def wrap(number, recipient, created_at):
+        tags = [["p", recipient]]
+        return unsigned_event(number, pubkey="c" * 64, kind=1059, created_at=created_at, tags=tags)
+
+    to_alice, future, to_bob = wrap(1, ALICE, 100), wrap(2, ALICE, 900), wrap(3, BOB, 100)
+    assert is_gift_wrap_for(to_alice, ALICE) and not is_gift_wrap_for(to_bob, ALICE)
+    store = Store([RELAY])
+    add(store, to_alice, future, to_bob, vanish(4, RELAY))
+    assert stored(store, kinds=[1059]) == [3]
+    assert not any(result.accepted for result in add(store, to_alice, future))
+    assert add(store, wrap(5, ALICE, 100))[0].accepted
 
 
 def test_expiration():
