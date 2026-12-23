@@ -228,10 +228,12 @@ max_candidates = 10000
 
 [info]
 # NIP-11 リレー情報として返す項目。空の項目は出力しない。
+# contact は連絡先の URI。例："mailto:admin@relay.example"、"https://relay.example/contact"。
 # software は動作ソフトウェアのホームページ URL。設定する場合は URL 形式にする（NIP-11 仕様）。
 # icon は画像 URL（正方形推奨）。指定した値をそのまま返す。
 # リレー自身に画像を配信させる場合は、web.icon にファイルパスを設定し、ここに "https://<公開ドメイン>/icon.png" と指定する。
 # terms_of_service は利用規約を書いたテキストファイルの URL。
+# software、icon、banner、terms_of_service が http または https の URL でない場合と、contact が URI でない場合は、起動時に警告する。
 name = "sabotenic-relay"
 description = ""
 pubkey = ""
