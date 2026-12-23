@@ -12,20 +12,26 @@ mod connection;
 mod country_database;
 mod country_rules;
 mod data_url;
+mod fair_queue;
 mod flow;
+mod free_space;
 mod handshake;
 mod icon;
 mod info;
 mod listen;
 mod load;
+mod management;
 mod memory;
+mod moderation;
 #[cfg(target_os = "linux")]
 mod open_files;
 mod outbox;
 mod policy;
 mod proof_of_work;
 mod query;
+mod quota;
 mod rate;
+mod read_rules;
 mod refused_events;
 mod relay;
 mod repeated;
@@ -34,6 +40,8 @@ mod search_page;
 mod session;
 pub mod signal;
 mod stream;
+mod sync;
+mod sync_memory;
 #[cfg(test)]
 mod test_support;
 #[cfg(unix)]

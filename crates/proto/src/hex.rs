@@ -12,6 +12,12 @@ pub fn decode<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
     all_digits.then_some(out)
 }
 
+pub fn decode_either_case(text: &[u8]) -> Option<Vec<u8>> {
+    let (pairs, rest) = text.as_chunks::<2>();
+    let is_hex = rest.is_empty() && text.iter().all(u8::is_ascii_hexdigit);
+    is_hex.then(|| pairs.iter().copied().map(value_of_digits).collect())
+}
+
 pub fn write(bytes: &[u8], out: &mut Vec<u8>) {
     let start = out.len();
     out.resize(start + bytes.len() * 2, 0);
@@ -67,6 +73,23 @@ mod tests {
         assert_eq!(decode::<2>(b"010203"), None);
         assert_eq!(decode::<2>(b""), None);
         assert_eq!(decode::<0>(b""), Some([]));
+    }
+
+    #[test]
+    fn 長さが決まっていない_16_進文字列は_大文字でも小文字でもデコードする() {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let text = encode(&bytes);
+        for text in [text.to_ascii_uppercase(), text] {
+            assert_eq!(decode_either_case(text.as_bytes()), Some(bytes.clone()));
+        }
+        assert_eq!(decode_either_case(b""), Some(vec![]));
+        assert_eq!(decode_either_case(b"0"), None);
+        assert_eq!(decode_either_case(b"012"), None);
+        for byte in 0..=255u8 {
+            let ok = byte.is_ascii_hexdigit();
+            assert_eq!(decode_either_case(&[byte, b'0']).is_some(), ok, "{byte:#x}");
+            assert_eq!(decode_either_case(&[b'0', byte]).is_some(), ok, "{byte:#x}");
+        }
     }
 
     #[test]
