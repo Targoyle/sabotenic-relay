@@ -268,7 +268,7 @@ impl PublisherThread {
             reservation: EventReservation::of_relay(in_total),
             live,
         };
-        match self.writer.send(WriterTask::Store(incoming)) {
+        match self.writer.send(incoming.into()) {
             Ok(()) => metrics::count_requested_write(),
             Err(_) => {
                 tracing::error!(
@@ -391,11 +391,9 @@ mod tests {
 
     fn event_of_the_relay(task: WriterTask) -> Event {
         match task {
-            WriterTask::Store(IncomingEvent {
-                submitter: Submitter::Relay,
-                live,
-                ..
-            }) => live.event,
+            WriterTask::Store(incoming) if matches!(incoming.submitter, Submitter::Relay) => {
+                incoming.live.event
+            }
             other => panic!("リレーのイベントが届くはず: {other:?}"),
         }
     }

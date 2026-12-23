@@ -39,7 +39,7 @@ pub struct Writer {
     free_space: FreeSpace,
     access_log: Option<AccessLog>,
     moderation: Arc<Moderation>,
-    waiting: FairQueue<QueuedFor, IncomingEvent>,
+    waiting: FairQueue<QueuedFor, Box<IncomingEvent>>,
     pace: CommitPace,
     is_refusing: bool,
     vanish_limit_reports: RepeatedReports<()>,
@@ -180,7 +180,7 @@ impl Writer {
         }
     }
 
-    fn enqueue(&mut self, incoming: IncomingEvent) {
+    fn enqueue(&mut self, incoming: Box<IncomingEvent>) {
         let (queued_for, cost) = match &incoming.submitter {
             Submitter::Client { client, charge } => {
                 (QueuedFor::Client(client.source.into()), charge.units())
@@ -540,7 +540,7 @@ mod tests {
     impl Bench {
         fn send(&self, worker: usize, conn: u64, event: Event) {
             let incoming = incoming_event(&self.budget, worker, conn, event);
-            self.tasks.send(WriterTask::Store(incoming)).unwrap();
+            self.tasks.send(incoming.into()).unwrap();
         }
 
         fn start(self) -> Running {
@@ -580,7 +580,7 @@ mod tests {
     impl Running {
         fn send(&self, event: &Event) {
             let incoming = incoming_event(&self.budget, 0, 1, event.clone());
-            self.tasks.send(WriterTask::Store(incoming)).unwrap();
+            self.tasks.send(incoming.into()).unwrap();
         }
 
         fn next_message_within(&mut self, limit: Duration) -> Option<Vec<WriteResult>> {
@@ -953,7 +953,7 @@ mod tests {
         }
         for event in [&post, &deletion] {
             let incoming = incoming_event_from([192, 0, 2, 2], &bench.budget, 0, 2, event.clone());
-            bench.tasks.send(WriterTask::Store(incoming)).unwrap();
+            bench.tasks.send(incoming.into()).unwrap();
         }
         let store = bench.store.clone();
         let receipts = receipts_in_order(bench);
@@ -979,7 +979,7 @@ mod tests {
         for event in &of_relay {
             let mut incoming = incoming_event(&bench.budget, 0, 1, event.clone());
             incoming.submitter = Submitter::Relay;
-            bench.tasks.send(WriterTask::Store(incoming)).unwrap();
+            bench.tasks.send(incoming.into()).unwrap();
         }
         while let Ok(WriterTask::Store(incoming)) = bench.writer.tasks.try_recv() {
             bench.writer.enqueue(incoming);
@@ -1014,7 +1014,7 @@ mod tests {
                 panic!("利用者のイベントのはず");
             };
             *charge = quota.charge(cost, None, now).unwrap();
-            bench.tasks.send(WriterTask::Store(incoming)).unwrap();
+            bench.tasks.send(incoming.into()).unwrap();
         }
         assert_eq!(receipts_in_order(bench).len(), 100);
         let mut left = 0;
@@ -1141,7 +1141,7 @@ mod tests {
         let mut of_relay = incoming_event(&bench.budget, 0, 1, note_by(2, "e"));
         of_relay.submitter = Submitter::Relay;
         let id_of_relay = of_relay.live.event.id;
-        bench.tasks.send(WriterTask::Store(of_relay)).unwrap();
+        bench.tasks.send(of_relay.into()).unwrap();
         let (store, metrics) = (bench.store.clone(), bench.metrics.clone());
         let (results, _dir) = bench.run_to_end();
         assert_eq!(

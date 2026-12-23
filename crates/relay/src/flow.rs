@@ -186,8 +186,14 @@ impl IncomingEvent {
 
 #[derive(Debug)]
 pub enum WriterTask {
-    Store(IncomingEvent),
+    Store(Box<IncomingEvent>),
     Erase(EraseOrder),
+}
+
+impl From<IncomingEvent> for WriterTask {
+    fn from(incoming: IncomingEvent) -> Self {
+        Self::Store(Box::new(incoming))
+    }
 }
 
 #[derive(Debug)]
