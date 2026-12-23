@@ -8,6 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::client_address::Source;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
+use crate::quota::StorageCharge;
 
 const EVENT_OVERHEAD_BYTES: usize = 512;
 const TAG_ELEMENT_OVERHEAD_BYTES: usize = 64;
@@ -114,6 +115,7 @@ pub struct IncomingEvent {
     pub client: Client,
     pub live: LiveEvent,
     pub budget: OwnedSemaphorePermit,
+    pub charge: StorageCharge,
 }
 
 #[derive(Debug)]

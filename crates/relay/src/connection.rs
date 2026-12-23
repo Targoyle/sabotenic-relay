@@ -56,7 +56,12 @@ pub async fn serve(
         source,
         visitor,
     } = opened;
-    let registration = worker.register(source, permit.source_load(), visitor.as_ref());
+    let registration = worker.register(
+        source,
+        permit.source_load(),
+        permit.quota(),
+        visitor.as_ref(),
+    );
     drop(visitor);
     let conn = registration.conn.client.conn;
     tracing::debug!(%peer, conn, "connection opened");

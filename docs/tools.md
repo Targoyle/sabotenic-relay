@@ -696,7 +696,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 #### 測るときの注意
 
-- リレー本体は既定設定で接続ごとのレート制限と接続元ごとの量制限を持つ。
+- リレー本体は既定設定で接続ごとと接続元ごとのレート制限、接続元ごとの量制限（書き込みコストと 1 日の保存量を含む）を持つ。
   超過分は `rate-limited:` や `error:` の理由が付いて返りエラーになる。ベンチマーク時はリレー側で外す。
 
   ```toml
@@ -707,7 +707,12 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
   event_burst = 0
   req_rate_per_sec = 0
   req_burst = 0
+  write_cost_per_sec_per_ip = 0
+  write_cost_burst_per_ip = 0
+  max_stored_mib_per_day_per_ip = 0
   ```
+
+  データベースの残量が 2 割を下回ると、これらを 0 にしても接続元ごとに受け付けを絞る。計測に使う量に対して余裕のある `storage.map_size_mib` を設定する。
 
 - 接続 1 本が同時に持てる購読は、既定で 20 個である。`--query-in-flight` はそれ以下にする。
 - 生成側の 1 プロセスが受けられるのは、Windows で優先度を通常以下にした目安で、毎秒 8 万件ほどのイベントか、0 件の問い合わせで毎秒 8,000 件ほどである。

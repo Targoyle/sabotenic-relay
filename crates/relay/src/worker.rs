@@ -19,11 +19,13 @@ use crate::config::{Config, Limits, Nips};
 use crate::flow::{
     Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
 };
+use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::QueryJob;
+use crate::quota::Quota;
 use crate::refused_events::RefusedEvents;
 use crate::search::SearchIndex;
 use crate::session::{Session, Submission};
@@ -48,6 +50,7 @@ pub struct Shared {
     pub search: Option<Arc<SearchIndex>>,
     pub admission: Arc<Admission>,
     pub event_budget: EventBudget,
+    pub free_space: FreeSpace,
     pub send_memory: MemoryTotal,
     pub subscription_memory: MemoryTotal,
     pub refused_events: RefusedEvents,
@@ -283,6 +286,7 @@ impl Worker {
         self: &Rc<Self>,
         source: Source,
         source_load: SourceLoad,
+        quota: Quota,
         visitor: Option<&Visitor>,
     ) -> Registration {
         let id = self.next_conn.get();
@@ -298,6 +302,7 @@ impl Worker {
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
             source_load,
+            quota,
         );
         let conn = Rc::new(Conn {
             client,
@@ -447,7 +452,7 @@ impl Worker {
     }
 
     pub fn try_submit(&self, client: Client, submission: Submission) -> Result<(), Blocked> {
-        let (Submission::Write(live) | Submission::Broadcast(live)) = &submission;
+        let (Submission::Write(live, _) | Submission::Broadcast(live)) = &submission;
         match self.shared.event_budget.try_reserve(live) {
             Some(budget) => self.launch(client, submission, budget),
             None => Err(Blocked::OnBudget(Box::new(submission))),
@@ -458,7 +463,7 @@ impl Worker {
         let undelivered = match blocked {
             Blocked::OnInboxes(undelivered) => undelivered,
             Blocked::OnBudget(submission) => {
-                let (Submission::Write(live) | Submission::Broadcast(live)) = &*submission;
+                let (Submission::Write(live, _) | Submission::Broadcast(live)) = &*submission;
                 let Some(budget) = self.shared.event_budget.reserve(live).await else {
                     return;
                 };
@@ -484,11 +489,12 @@ impl Worker {
         budget: OwnedSemaphorePermit,
     ) -> Result<(), Blocked> {
         match submission {
-            Submission::Write(live) => {
+            Submission::Write(live, charge) => {
                 let incoming = IncomingEvent {
                     client,
                     live,
                     budget,
+                    charge,
                 };
                 if self.writer.send(incoming).is_err() {
                     tracing::error!("cannot store an event because the writer has stopped");
@@ -644,6 +650,7 @@ mod tests {
             search: None,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
             refused_events: RefusedEvents::default(),
