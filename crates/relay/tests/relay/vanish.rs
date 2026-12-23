@@ -28,7 +28,7 @@ fn request(seed: u64, created_at: u64, relay: &str) -> Event {
 
 fn remaining(client: &mut Client) -> Vec<String> {
     let events = client.query("remaining", json!({"limit": 500}));
-    client.send(json!(["CLOSE", "remaining"]));
+    client.close_subscription("remaining");
     let mut ids: Vec<String> = events
         .iter()
         .map(|event| event["id"].as_str().unwrap().to_owned())

@@ -10,6 +10,7 @@ fn stored(client: &mut Client, filters: &[Value]) -> (usize, Value) {
     loop {
         let message = client.recv();
         if message[0] != "EVENT" {
+            client.close_subscription("s");
             return (events, message);
         }
         events += 1;
@@ -138,9 +139,14 @@ fn 検索を含む購読には何も付けない() {
 fn finish_を付けた購読にも_新しいイベントを配信する() {
     let relay = TestRelay::start(|_| {});
     let mut client = relay.connect();
-    let (author, start) = publish_notes(&mut client, 1, 1);
-    let end = stored(&mut client, &[json!({"authors": [author]})]);
-    assert_eq!(end, (1, finished()));
+    let start = now() - 1000;
+    let first = note(1, start, "保存済み");
+    client.watch_for_delivery_of(&first);
+    client.publish_accepted(&first);
+    client.wait_for_watched_delivery();
+    client.send(json!(["REQ", "s", {"authors": [author(&first)]}]));
+    assert_eq!(client.recv()[2]["id"], hex_id(&first));
+    assert_eq!(client.recv(), finished());
     let live = note(1, start + 10, "新しい投稿");
     relay.connect().publish_accepted(&live);
     let delivered = client.recv();
