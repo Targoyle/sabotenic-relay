@@ -57,7 +57,7 @@
 
 ### 動作確認済み
 
-- Linux で `cargo test --workspace --all-features`（1597 件）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all --check` が通過する。
+- Linux で `cargo test --workspace --all-features`（1599 件）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all --check` が通過する。
 - Windows 向けは `cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings` が通過する。テストの実行は 2026-12-23 が最後である。
 - 適合性テストが Rust リレーに対して通過する（Linux）。既定の設定で 329 件通過、123 件対象外。NIP-13 と NIP-29 以外をすべて有効にして 434 件通過、18 件対象外。NIP-29 も有効にして 447 件通過、5 件対象外。
 - `uv run pytest tools/tests`（776 件通過、59 件対象外）、`uv run ruff check tools`、`uv run ruff format --check tools` が通過する。
@@ -67,6 +67,7 @@
   NIP-29 を有効にした場合も、グループの削除の片付けの途中で強制終了して確認した（`docs/benchmarks.md` の「混合負荷と強制終了の試験（`tools.soak`）」）。検索、同期、新着の配信と組み合わせた強制終了は試していない。
 - 不正な入力（WebSocket のフレーム、JSON、HTTP、管理 API）約 11 万ケースで、異常終了と応答停止が無かった。
 - `4ed63c8` と比べて、投稿、配信、ホームタイムライン、ID 指定、検索の命令数は 0.95 倍から 1.03 倍、待機中の接続 1 本あたりのメモリは 3.4 KiB から 2.6 KiB になった（`docs/benchmarks.md`）。
+  その後の `02b2f07` までの変更（NIP-29、先読み、クリーンアップの処理量の制限）を加えても、既定の設定での命令数は 1.00 倍から 1.03 倍で、ほぼ変わらない。
 - 検索ページの表示と検索は、Chromium で確認した。
 
 ### 未解決
