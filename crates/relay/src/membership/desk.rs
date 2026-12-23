@@ -6,7 +6,7 @@ use sabotenic_proto::Event;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::quota::{Quota, QuotaLimit, WhenFull};
+use super::quota::{Quota, QuotaLimit, SourceQuota, WhenFull};
 use super::{MembershipAnswer, MembershipRequest, claim_of, join, leave, standing};
 use crate::access_log::AccessLog;
 use crate::admission::SourceKey;
@@ -14,6 +14,7 @@ use crate::client_address::Source;
 use crate::flow::{Client, EventReservation, Inbox, LiveEvent, Receipt, WriteResult};
 use crate::metrics;
 use crate::moderation::{ChangeError, Key, Moderation};
+use crate::quota::StorageCharge;
 
 const WRONG_CLAIMS: QuotaLimit = QuotaLimit {
     uses: 10,
@@ -22,6 +23,14 @@ const WRONG_CLAIMS: QuotaLimit = QuotaLimit {
     keys_per_network: 128,
     when_full: WhenFull::RefuseNewKeys,
 };
+const JOINS: QuotaLimit = QuotaLimit {
+    uses: 10,
+    window: Duration::from_secs(10 * 60),
+    keys: 1_024,
+    keys_per_network: 1_024,
+    when_full: WhenFull::ForgetOldestKey,
+};
+const JOINING_SOURCES_PER_NETWORK: u32 = 8;
 const CHANGES: QuotaLimit = QuotaLimit {
     uses: 4,
     window: Duration::from_secs(10 * 60),
@@ -34,6 +43,7 @@ const CHANGES: QuotaLimit = QuotaLimit {
 pub struct Application {
     pub client: Client,
     pub live: LiveEvent,
+    pub charge: StorageCharge,
     pub reservation: EventReservation,
 }
 
@@ -49,6 +59,7 @@ pub struct DeskParts {
 pub struct Desk {
     parts: DeskParts,
     wrong_claims: Quota<SourceKey>,
+    joins: SourceQuota,
     changes: Quota<Key>,
 }
 
@@ -57,6 +68,7 @@ impl Desk {
         Self {
             parts,
             wrong_claims: Quota::new(WRONG_CLAIMS),
+            joins: SourceQuota::new(JOINS, JOINING_SOURCES_PER_NETWORK),
             changes: Quota::new(CHANGES),
         }
     }
@@ -65,10 +77,15 @@ impl Desk {
         while let Ok(Application {
             client,
             live,
+            charge,
             reservation: _until_answered,
         }) = self.parts.requests.recv()
         {
             let answer = self.answer(client.source, &live.event, Instant::now());
+            match answer {
+                Some(answer) if answer.has_changed_members() => charge.keep(),
+                _ => drop(charge),
+            }
             if let Some(answer) = answer {
                 self.reply(client, &live.event, answer);
             }
@@ -97,6 +114,9 @@ impl Desk {
         self.wrong_claims
             .check(&source, now)
             .map_err(MembershipAnswer::TooManyWrongClaims)?;
+        self.joins
+            .check(&source, now)
+            .map_err(MembershipAnswer::TooManyJoins)?;
         if !moderation.read(|state| state.membership.accepts(claim)) {
             self.wrong_claims.spend(source, now);
             return Err(MembershipAnswer::WrongClaim);
@@ -107,6 +127,7 @@ impl Desk {
         moderation
             .change(|state| join(state, applicant, claim))
             .map_err(refusal)?;
+        self.joins.spend(source, now);
         self.changes.spend(applicant, now);
         Ok(MembershipAnswer::Joined)
     }
@@ -116,9 +137,6 @@ impl Desk {
         if !moderation.read(|state| state.has_member(&member)) {
             return Err(MembershipAnswer::NotAMember);
         }
-        self.changes
-            .check(&member, now)
-            .map_err(MembershipAnswer::TooManyChanges)?;
         moderation
             .change(|state| leave(state, member))
             .map_err(refusal)?;
@@ -163,7 +181,7 @@ mod tests {
 
     use super::*;
     use crate::config::Config;
-    use crate::moderation::{Claim, Decision};
+    use crate::moderation::{Claim, Decision, State};
     use crate::rate::WaitMillis;
     use crate::test_support::{TemporaryDir, temporary_dir};
 
@@ -173,6 +191,14 @@ mod tests {
         desk: Desk,
         now: Instant,
         dir: TemporaryDir,
+    }
+
+    fn key(seed: u64) -> Key {
+        Key::from(SigningKey::from_seed(seed).pubkey())
+    }
+
+    fn source(address: &str) -> SourceKey {
+        SourceKey::from(Source::from(address.parse::<IpAddr>().unwrap()))
     }
 
     fn stage() -> Stage {
@@ -215,8 +241,14 @@ mod tests {
             self.ask("192.0.2.1", seed, &["-"])
         }
 
+        fn allow(&self, seed: u64) {
+            let allow =
+                |state: &mut State| state.decide_pubkey(Decision::Allow, key(seed), String::new());
+            self.desk.parts.moderation.change(allow).unwrap();
+        }
+
         fn has_member(&self, seed: u64) -> bool {
-            let key = Key::from(SigningKey::from_seed(seed).pubkey());
+            let key = key(seed);
             self.desk
                 .parts
                 .moderation
@@ -276,11 +308,78 @@ mod tests {
     }
 
     #[test]
-    fn 正しいコードでの参加は_接続元が同じでも回数に数えない() {
+    fn 参加の成功が上限に達した接続元からは_コードが正しくても誤っていても_一定時間は同じ応答で断る()
+     {
         let mut stage = stage();
-        for seed in 0..u64::from(WRONG_CLAIMS.uses) + 5 {
+        for seed in 0..u64::from(JOINS.uses) {
             let answer = stage.join("192.0.2.1", seed, CODE);
             assert_eq!(answer, MembershipAnswer::Joined, "{seed}");
+        }
+        for code in [CODE, "wrong-code"] {
+            let answer = stage.join("192.0.2.1", 100, code);
+            let expected = MembershipAnswer::TooManyJoins(WaitMillis(600_000));
+            assert_eq!(answer, expected, "{code}");
+        }
+        assert!(!stage.has_member(100));
+        let member = stage.join("192.0.2.1", 0, CODE);
+        assert_eq!(member, MembershipAnswer::AlreadyMember);
+        assert_eq!(stage.join("192.0.2.2", 100, CODE), MembershipAnswer::Joined);
+        stage.now += JOINS.window;
+        assert_eq!(stage.join("192.0.2.1", 101, CODE), MembershipAnswer::Joined);
+    }
+
+    #[test]
+    fn 参加しなかった申請と離脱は_接続元の参加の回数に数えない() {
+        let mut stage = stage();
+        for _ in 1..WRONG_CLAIMS.uses {
+            stage.join("192.0.2.1", 0, "wrong-code");
+        }
+        for seed in 0..u64::from(JOINS.uses) {
+            assert_eq!(stage.leave(seed), MembershipAnswer::NotAMember);
+            let answers = [CODE, CODE].map(|code| stage.join("192.0.2.1", seed, code));
+            let expected = [MembershipAnswer::Joined, MembershipAnswer::AlreadyMember];
+            assert_eq!(answers, expected, "{seed}");
+            assert_eq!(stage.leave(seed), MembershipAnswer::Left);
+        }
+    }
+
+    #[test]
+    fn 先頭_48_ビットが同じ接続元の参加の合計にも上限がある() {
+        let mut stage = stage();
+        let now = stage.now;
+        for subnet in 0..JOINING_SOURCES_PER_NETWORK {
+            let source = source(&format!("2001:db8:0:{subnet:x}::1"));
+            for _ in 0..JOINS.uses {
+                stage.desk.joins.spend(source, now);
+            }
+        }
+        let refused = stage.join("2001:db8:0:ff::1", 1, CODE);
+        assert!(matches!(refused, MembershipAnswer::TooManyJoins(_)));
+        for (seed, elsewhere) in [(1, "2001:db8:1::1"), (2, "192.0.2.1")] {
+            let answer = stage.join(elsewhere, seed, CODE);
+            assert_eq!(answer, MembershipAnswer::Joined, "{elsewhere}");
+        }
+    }
+
+    #[test]
+    fn 離脱は_公開鍵の回数を使い切っていても_回数の記録が埋まっていても受け付ける() {
+        let mut stage = stage();
+        let now = stage.now;
+        stage.allow(1);
+        stage.allow(2);
+        for _ in 0..CHANGES.uses {
+            stage.desk.changes.spend(key(1), now);
+        }
+        for number in 0..CHANGES.keys {
+            let mut other = [0; 32];
+            other[..8].copy_from_slice(&(number as u64).to_le_bytes());
+            stage.desk.changes.spend(other.into(), now);
+        }
+        let refused = stage.join("192.0.2.1", 3, CODE);
+        assert!(matches!(refused, MembershipAnswer::TooManyChanges(_)));
+        for member in [1, 2] {
+            assert_eq!(stage.leave(member), MembershipAnswer::Left, "{member}");
+            assert!(!stage.has_member(member));
         }
     }
 

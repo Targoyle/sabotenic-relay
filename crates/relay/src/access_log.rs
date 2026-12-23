@@ -137,9 +137,9 @@ impl From<MembershipAnswer> for EventResult {
             MembershipAnswer::WrongClaim => Self::Refused(RefusalReason::WrongClaim),
             MembershipAnswer::Banned => Self::Refused(RefusalReason::PubkeyBanned),
             MembershipAnswer::Full => Self::Refused(RefusalReason::MemberListFull),
-            MembershipAnswer::TooManyWrongClaims(_) | MembershipAnswer::TooManyChanges(_) => {
-                Self::RATE_LIMITED
-            }
+            MembershipAnswer::TooManyWrongClaims(_)
+            | MembershipAnswer::TooManyJoins(_)
+            | MembershipAnswer::TooManyChanges(_) => Self::RATE_LIMITED,
             MembershipAnswer::NotSaved => Self::Failed,
         }
     }
