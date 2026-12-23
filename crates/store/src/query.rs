@@ -29,6 +29,13 @@ pub enum Progress {
     Done,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Completeness {
+    Complete,
+    HasMore,
+    Unknown,
+}
+
 #[derive(Debug)]
 pub struct Query(Engine);
 
@@ -113,6 +120,29 @@ impl Store {
         Ok(())
     }
 
+    pub fn completeness(&self, query: &Query) -> Result<Completeness> {
+        let engine = &query.0;
+        if !engine.is_done() {
+            return Ok(Completeness::Unknown);
+        }
+        if engine.has_returned_everything() {
+            return Ok(Completeness::Complete);
+        }
+        let Some((scan, slot)) = engine.first_unread_entry() else {
+            return Ok(Completeness::Unknown);
+        };
+        let snapshot = self.snapshot()?;
+        let Some(rec) = snapshot.record(slot.serial())? else {
+            return Ok(Completeness::Unknown);
+        };
+        let is_left = scan.accepts(&rec, engine.now)? && !query.has_returned(&rec);
+        Ok(if is_left {
+            Completeness::HasMore
+        } else {
+            Completeness::Unknown
+        })
+    }
+
     pub fn count_step(&self, count: &mut Count, budget: usize) -> Result<Progress> {
         let total = &mut count.total;
         count.engine.step(self, budget, true, |_| {
@@ -154,11 +184,13 @@ struct Engine {
     scans: Vec<Scan>,
     now: u64,
     effort: u64,
+    may_have_left_out: bool,
 }
 
 impl Engine {
     fn new(filters: Vec<Filter>, now: u64) -> Self {
         Self {
+            may_have_left_out: filters.iter().any(is_skipped_by_limit),
             waiting: filters.into_iter(),
             scans: Vec::new(),
             now,
@@ -174,6 +206,18 @@ impl Engine {
         self.scans.last().is_some_and(|scan| scan.end.is_none())
     }
 
+    fn has_returned_everything(&self) -> bool {
+        let reached_the_end = |scan: &Scan| matches!(scan.unread, Unread::Nothing);
+        !self.may_have_left_out && self.scans.iter().all(reached_the_end)
+    }
+
+    fn first_unread_entry(&self) -> Option<(&Scan, Slot)> {
+        self.scans.iter().find_map(|scan| match scan.unread {
+            Unread::Entry(slot) => Some((scan, slot)),
+            Unread::Nothing | Unread::Unknown => None,
+        })
+    }
+
     fn step(
         &mut self,
         store: &Store,
@@ -184,6 +228,7 @@ impl Engine {
         let mut meter = Meter::new(budget);
         let result = self.advance(store, &mut meter, index_only, &mut sink);
         self.effort = self.effort.saturating_add(meter.spent);
+        self.may_have_left_out |= result.is_err();
         result?;
         Ok(if self.is_done() {
             Progress::Done
@@ -266,6 +311,7 @@ struct Scan {
     heads: BinaryHeap<Reverse<Head>>,
     pending: VecDeque<Slot>,
     end: Option<End>,
+    unread: Unread,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -279,6 +325,13 @@ struct Head {
 enum End {
     All,
     At { created_at: u64, id: Id },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Unread {
+    Unknown,
+    Nothing,
+    Entry(Slot),
 }
 
 #[derive(Debug)]
@@ -440,6 +493,7 @@ impl Scan {
             heads: BinaryHeap::new(),
             pending: VecDeque::new(),
             end: None,
+            unread: Unread::Unknown,
         }
     }
 
@@ -480,10 +534,27 @@ impl Scan {
 
     fn finish(&mut self, end: End) {
         self.end = Some(end);
+        self.unread = self.next_unread();
         self.probe = None;
         self.tag_keys = Vec::new();
         self.heads = BinaryHeap::new();
         self.pending = VecDeque::new();
+    }
+
+    fn next_unread(&self) -> Unread {
+        if self.opened < self.plan.source_count {
+            return Unread::Unknown;
+        }
+        if self.pending.is_empty() && self.heads.is_empty() {
+            return Unread::Nothing;
+        }
+        let next_head = || {
+            let heads = self.heads.iter().map(|Reverse(head)| head);
+            let next = heads.filter(|head| !head.skip).min();
+            next.map(|head| head.tail.slot)
+        };
+        let next = self.pending.front().copied().or_else(next_head);
+        next.map_or(Unread::Unknown, Unread::Entry)
     }
 
     fn leaves_unpromising_probe(&mut self) -> bool {
@@ -777,7 +848,7 @@ impl Scan {
             meter.spend(1);
         }
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
-        if rec.is_expired(ctx.now) || !rec.matches(&self.filter)? {
+        if !self.accepts(&rec, ctx.now)? {
             return Ok(ControlFlow::Continue(()));
         }
 
@@ -802,6 +873,10 @@ impl Scan {
             meter.spend(rec.json().len() / BYTES_PER_UNIT);
         }
         Ok(sink(Some(&rec)))
+    }
+
+    fn accepts(&self, rec: &Record<'_>, now: u64) -> Result<bool> {
+        Ok(!rec.is_expired(now) && rec.matches(&self.filter)?)
     }
 
     fn lists_author_of(&self, rec: &Record<'_>) -> bool {
@@ -911,6 +986,10 @@ fn has_separate_sources(sorted: &Filter, plan: &Plan) -> bool {
 
 fn returns_nothing(filter: &Filter) -> bool {
     filter.is_empty_set() || filter.limit == Some(0)
+}
+
+fn is_skipped_by_limit(filter: &Filter) -> bool {
+    filter.limit == Some(0) && !filter.is_empty_set()
 }
 
 fn count_sources(filter: &Filter) -> usize {

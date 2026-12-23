@@ -2,8 +2,8 @@ use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
-use sabotenic_proto::{Filter, RelayMessage, SubscriptionId};
-use sabotenic_store::{Count, Progress, Query, Record, Store, StoreError};
+use sabotenic_proto::{EoseHint, Filter, RelayMessage, SubscriptionId};
+use sabotenic_store::{Completeness, Count, Progress, Query, Record, Store, StoreError};
 use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
 
@@ -36,6 +36,7 @@ pub struct StoredQuery {
     event_prefix: Box<[u8]>,
     query: Query,
     search: Option<SearchQuery>,
+    reports_completeness: bool,
     _memory: MemoryShare,
 }
 
@@ -58,11 +59,29 @@ impl StoredQuery {
             ),
             query: Query::new(filters, now),
             search,
+            reports_completeness: false,
+        }
+    }
+
+    pub fn reporting_completeness(self, is_wanted: bool) -> Self {
+        Self {
+            reports_completeness: is_wanted && self.search.is_none(),
+            ..self
         }
     }
 
     pub fn is_done(&self) -> bool {
         self.query.is_done() && self.search.as_ref().is_none_or(SearchQuery::is_done)
+    }
+
+    pub fn completeness(&self, store: &Store) -> Completeness {
+        if !self.reports_completeness {
+            return Completeness::Unknown;
+        }
+        store.completeness(&self.query).unwrap_or_else(|error| {
+            tracing::error!(%error, "cannot tell whether all the stored events were sent");
+            Completeness::Unknown
+        })
     }
 
     fn effort(&self) -> u64 {
@@ -157,6 +176,14 @@ fn value_bytes(filter: &Filter) -> usize {
         + tags
 }
 
+pub fn eose_hints(completeness: Completeness) -> &'static [EoseHint] {
+    match completeness {
+        Completeness::Complete => &[EoseHint::Finish],
+        Completeness::HasMore => &[EoseHint::More],
+        Completeness::Unknown => &[],
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliceEnd {
     More,
@@ -170,6 +197,7 @@ pub struct Slice {
     pub job: QueryJob,
     pub frames: Bytes,
     pub end: SliceEnd,
+    pub completeness: Completeness,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,11 +257,16 @@ fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
             SliceEnd::Failed
         }
     };
+    let completeness = match &job.work {
+        Work::Stored(stored) if end == SliceEnd::Done => stored.completeness(store),
+        _ => Completeness::Unknown,
+    };
     frames.shrink_to_fit();
     Slice {
         job,
         frames: Bytes::from(frames),
         end,
+        completeness,
     }
 }
 
@@ -249,11 +282,14 @@ fn write_event_frame(prefix: &[u8], json: &[u8], out: &mut Vec<u8>) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use sabotenic_proto::TagFilter;
     use sabotenic_proto::signing::SigningKey;
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role};
 
     use super::*;
+    use crate::search::SearchIndex;
     use crate::test_support::{TemporaryDir, temporary_store};
 
     const EVENTS: u64 = 30;
@@ -333,6 +369,7 @@ mod tests {
                 job: stored_job(),
                 frames,
                 end,
+                completeness: slice.completeness,
             });
             if end == SliceEnd::Done {
                 let count = slices.len();
@@ -363,6 +400,46 @@ mod tests {
             assert!(all[0].starts_with(r#"["EVENT","s",{"id":""#));
             assert!(all[0].contains("note 29") && all[0].ends_with("\"}]"));
             assert!(all.last().unwrap().contains("note 0"));
+        }
+    }
+
+    #[test]
+    fn 全件を送ったかは最後のスライスだけが示し_求めないか検索があれば示さない() {
+        let (store, _dir) = filled_store();
+        let limits = SliceLimits {
+            budget: 4,
+            bytes: usize::MAX,
+            max_effort: u64::MAX,
+        };
+        let index = Arc::new(SearchIndex::new(vec![1], 10));
+        let reported = |limit, is_wanted, has_search: bool| {
+            let filters = vec![Filter {
+                limit: Some(limit),
+                ..Filter::default()
+            }];
+            let weight = Weight::of_req(&filters);
+            let search =
+                has_search.then(|| SearchQuery::new(&index, vec![], 2000, &mut Vec::new()));
+            let memory = MemoryTotal::default();
+            let stored =
+                StoredQuery::new(1, Box::default(), filters, search, weight, 2000, &memory)
+                    .reporting_completeness(is_wanted);
+            let mut job = stored_job();
+            job.work = Work::Stored(stored);
+            let (mut slices, _) = run_to_end(&store, limits, job);
+            let last = slices.pop().unwrap();
+            assert!(slices.len() > 3);
+            for slice in slices {
+                assert_eq!(slice.completeness, Completeness::Unknown);
+            }
+            eose_hints(last.completeness)
+        };
+        assert_eq!(reported(EVENTS + 1, true, false), [EoseHint::Finish]);
+        assert_eq!(reported(EVENTS, true, false), [EoseHint::Finish]);
+        assert_eq!(reported(EVENTS - 1, true, false), [EoseHint::More]);
+        for limit in [EVENTS, EVENTS - 1] {
+            assert_eq!(reported(limit, false, false), []);
+            assert_eq!(reported(limit, true, true), []);
         }
     }
 

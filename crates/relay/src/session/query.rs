@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, Request, RequestKind, SubscriptionId};
+use sabotenic_store::Completeness;
 use tokio::time::Instant;
 
 use super::{Phase, Session};
@@ -7,7 +8,7 @@ use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::flow::EventBody;
 use crate::policy::{self, Weight};
-use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
+use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work, eose_hints};
 use crate::rate::WaitMillis;
 use crate::search::SearchQuery;
 use crate::worker::{SubKey, Worker};
@@ -69,7 +70,8 @@ impl Session {
             weight,
             now,
             worker.subscription_memory(),
-        );
+        )
+        .reporting_completeness(worker.nips().nip67);
         let subscription = Subscription {
             id,
             serial,
@@ -81,7 +83,7 @@ impl Session {
             *place = Some(subscription);
         }
         if stored.is_done() {
-            self.finish_stored_events(slot);
+            self.finish_stored_events(slot, stored.completeness(worker.store()));
         } else {
             self.waiting_jobs.push_back(QueryJob {
                 worker: worker.index(),
@@ -287,7 +289,12 @@ impl Session {
         if self.phase != Phase::Open {
             return;
         }
-        let Slice { job, frames, end } = slice;
+        let Slice {
+            job,
+            frames,
+            end,
+            completeness,
+        } = slice;
         match &job.work {
             Work::Stored(stored) => {
                 let serial = stored.subscription_serial;
@@ -301,7 +308,7 @@ impl Session {
                 self.outbox.push_query_frames(frames);
                 match end {
                     SliceEnd::More => self.waiting_jobs.push_back(job),
-                    SliceEnd::Done => self.finish_stored_events(slot),
+                    SliceEnd::Done => self.finish_stored_events(slot, completeness),
                     SliceEnd::TooMuchWork => self.close_slot(worker, slot, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
                         self.close_slot(worker, slot, "error: could not read the stored events");
@@ -327,12 +334,13 @@ impl Session {
         }
     }
 
-    fn finish_stored_events(&mut self, slot: usize) {
+    fn finish_stored_events(&mut self, slot: usize, completeness: Completeness) {
         let Some(Some(subscription)) = self.subscriptions.get_mut(slot) else {
             return;
         };
         self.outbox.push_message(RelayMessage::Eose {
             subscription_id: subscription.id.as_str(),
+            hints: eose_hints(completeness),
         });
         let load_while_running = subscription.load();
         let held_until_eose = subscription.held_until_eose.take();

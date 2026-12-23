@@ -20,6 +20,9 @@ nip45 = true
 # 全文検索（フィルターの `search`）。false の場合は `search` を含むリクエストを CLOSED で拒否する。
 # 有効にして初回起動すると保存済みイベントからインデックスを構築する。詳細は [search] で設定する。
 nip50 = false
+# `EOSE` のヒント。保存済みイベントをすべて送ったか（"finish"）、まだ残っているか（"more"）を `EOSE` の 3 番目の要素で伝える。
+# false の場合は付けない。
+nip67 = true
 # 保護されたイベント（`["-"]` タグ）。false の場合も拒否は続け、supported_nips に 70 を載せなくなるだけである。
 nip70 = true
 

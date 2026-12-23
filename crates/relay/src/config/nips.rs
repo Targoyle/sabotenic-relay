@@ -77,6 +77,7 @@ define_nips! {
     nip40: 40 = true;
     nip45: 45 = true;
     nip50: 50 = false;
+    nip67: 67 = true;
     nip70: 70 = true;
 }
 

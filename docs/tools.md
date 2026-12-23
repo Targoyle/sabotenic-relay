@@ -449,6 +449,19 @@ NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップ
 | `test_deleting_the_request_does_not_undo_it` | 62 | 定義 | 依頼を kind 5 で指しても効果は無い。 |
 | `test_gift_wraps_for_the_author_are_removed` | 59、62 | SHOULD | その公開鍵を `p` タグで指す gift wrap を削除する。ほかの宛先のものは残す。可能なら宛先の鍵で認証してから読む。gift wrap を受け付けないリレーではスキップする。 |
 
+### `tools/conformance/test_nip67.py`
+
+NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップする。参照実装リレーも対応していない。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_finish_is_sent_only_with_every_match` | 67 | 定義 | `finish` は一致する保存済みイベントをすべて送ったこと、`more` は送っていないものがあることを表す。省略は許す。 |
+| `test_finish_is_sent_when_matches_are_fewer_than_limit` | 67 | 決まらない | 一致が `limit` より少なければ `finish` を付ける。本文はヒントを付けることを MAY としている。 |
+| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。 |
+| `test_capped_limit_is_not_finished` | 67 | 定義 | 要求した `limit` をリレーの上限で切り詰めたときに `finish` を付けない。`until` でさかのぼり、`finish` までに全件が届くことも調べる。NIP-11 の `max_limit` が無いか 1,000 を超えるリレーではスキップする。 |
+| `test_limit_zero_is_not_finished_while_events_are_stored` | 67 | 定義 | `limit: 0` では一致する保存済みイベントを送らないので、`finish` を付けない。 |
+| `test_hint_does_not_stop_delivery` | 01、67 | 定義 | ヒントは保存済みイベントだけを対象とし、新しいイベントの配信に影響しない。 |
+
 ### `tools/conformance/test_nip70.py`
 
 テストは認証を行わないため、NIP-42 認証に対応するリレーでも保護されたイベントは拒否されるはずである。
