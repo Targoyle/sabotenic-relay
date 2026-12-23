@@ -20,6 +20,10 @@ const MAX_COMMIT_INTERVAL_MS: u64 = 1000;
 const ID_BITS: u32 = 256;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
 const UNIX_SOCKET_PREFIX: &str = "unix:";
+const SEARCH_FOLDER: &str = "search";
+const INDEXER_READERS: usize = 1;
+const MAX_SEARCH_MEMORY_MIB: usize = 1024;
+const MAX_SEARCH_QUERY_BYTES: usize = 4096;
 const OWNER_CAN_CONNECT: u32 = 0o600;
 const MAX_HEADER_NAME_BYTES: usize = 64;
 pub const COUNTRY_NOT_KNOWN: &str = "XX";
@@ -31,6 +35,7 @@ pub struct Config {
     pub access: Access,
     pub storage: Storage,
     pub limits: Limits,
+    pub search: Search,
     pub info: Info,
     pub log: Log,
 }
@@ -226,6 +231,17 @@ pub struct Limits {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct Search {
+    pub enabled: bool,
+    pub path: PathBuf,
+    pub kinds: Vec<u16>,
+    pub memory_mib: usize,
+    pub max_query_bytes: usize,
+    pub max_candidates: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Info {
     pub name: String,
     pub description: String,
@@ -322,6 +338,19 @@ impl Default for Limits {
     }
 }
 
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: PathBuf::new(),
+            kinds: vec![1, 30023],
+            memory_mib: 16,
+            max_query_bytes: 256,
+            max_candidates: 10_000,
+        }
+    }
+}
+
 impl Default for Info {
     fn default() -> Self {
         Self {
@@ -405,12 +434,17 @@ impl Config {
         if s.query_threads == 0 || s.query_threads > 256 {
             return invalid("storage.query_threads は 1 以上 256 以下にする");
         }
-        let readers_in_use = self.worker_count() + s.query_threads + WRITER_READERS;
+        let other_readers = match self.search.enabled {
+            true => WRITER_READERS + INDEXER_READERS,
+            false => WRITER_READERS,
+        };
+        let readers_in_use = self.worker_count() + s.query_threads + other_readers;
         if usize::try_from(s.max_readers).is_ok_and(|max| max < readers_in_use) {
             return Err(ConfigError::Invalid(format!(
-                "storage.max_readers は、ワーカーの数と storage.query_threads の合計に {WRITER_READERS} を足した数（{readers_in_use}）以上にする"
+                "storage.max_readers は、ワーカーの数と storage.query_threads の合計に {other_readers} を足した数（{readers_in_use}）以上にする"
             )));
         }
+        self.validate_search()?;
         if s.reserved_size_mib > s.map_size_mib / 2 {
             return invalid("storage.reserved_size_mib は storage.map_size_mib の半分以下にする");
         }
@@ -580,6 +614,32 @@ impl Config {
         Ok(())
     }
 
+    fn validate_search(&self) -> Result<(), ConfigError> {
+        let search = &self.search;
+        let is_in_range = |value: usize, most: usize| (1..=most).contains(&value);
+        if search.kinds.is_empty() {
+            return Err(ConfigError::Invalid(
+                "search.kinds は 1 つ以上書く".to_owned(),
+            ));
+        }
+        if !is_in_range(search.memory_mib, MAX_SEARCH_MEMORY_MIB) {
+            return Err(ConfigError::Invalid(format!(
+                "search.memory_mib は 1 以上 {MAX_SEARCH_MEMORY_MIB} 以下にする"
+            )));
+        }
+        if !is_in_range(search.max_query_bytes, MAX_SEARCH_QUERY_BYTES) {
+            return Err(ConfigError::Invalid(format!(
+                "search.max_query_bytes は 1 以上 {MAX_SEARCH_QUERY_BYTES} 以下にする"
+            )));
+        }
+        if search.max_candidates == 0 {
+            return Err(ConfigError::Invalid(
+                "search.max_candidates は 1 以上にする".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn validate_socket_path(&self) -> Result<(), ConfigError> {
         if let ListenAddress::Unix(path) = &self.server.listen
@@ -638,6 +698,18 @@ impl Config {
         self.limits.max_send_memory_mib.saturating_mul(MIB)
     }
 
+    pub fn search_path(&self) -> PathBuf {
+        if self.search.path.as_os_str().is_empty() {
+            self.storage.path.join(SEARCH_FOLDER)
+        } else {
+            self.search.path.clone()
+        }
+    }
+
+    pub fn search_memory(&self) -> usize {
+        self.search.memory_mib.saturating_mul(MIB)
+    }
+
     pub fn map_size(&self) -> usize {
         self.storage.map_size_mib.saturating_mul(MIB)
     }
@@ -688,6 +760,7 @@ mod tests {
         assert_eq!(count("access"), 4);
         assert_eq!(count("storage"), 14);
         assert_eq!(count("limits"), 29);
+        assert_eq!(count("search"), 6);
         assert_eq!(count("info"), 6);
         assert_eq!(count("log"), 1);
     }
@@ -758,6 +831,13 @@ mod tests {
             "[access]\nallowed_countries = [\"JP\"]\ncountry_header = \"x-country\"\n",
             "[access]\ncountry_header = \"x-country\"\n",
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n[access]\ncountry_header = \"X-Country\"\n",
+            "[search]\nkinds = []\n",
+            "[search]\nmemory_mib = 0\n",
+            "[search]\nmemory_mib = 1025\n",
+            "[search]\nmax_query_bytes = 0\n",
+            "[search]\nmax_query_bytes = 4097\n",
+            "[search]\nmax_candidates = 0\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n[search]\nenabled = true\n",
         ];
         for text in bad {
             assert!(
@@ -782,6 +862,8 @@ mod tests {
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n[access]\nallowed_countries = [\"JP\"]\ncountry_header = \"x-country\"\n",
             "[access]\nallowed_countries = [\"JP\", \"US\"]\ngeoip_database = \"country.mmdb\"\nunknown_country = \"allow\"\n",
             "[access]\ngeoip_database = \"country.mmdb\"\n",
+            "[search]\nmemory_mib = 1\nmax_query_bytes = 4096\nkinds = [1]\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n[search]\nenabled = true\n",
         ];
         for text in good {
             Config::from_toml(text).unwrap_or_else(|e| panic!("読めるはず: {text:?}: {e}"));
@@ -937,6 +1019,15 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn 検索の索引の場所は_空ならデータベースのフォルダの中になる() {
+        let mut config = Config::default();
+        config.storage.path = PathBuf::from("data/other");
+        assert_eq!(config.search_path(), Path::new("data/other/search"));
+        config.search.path = PathBuf::from("data/index");
+        assert_eq!(config.search_path(), Path::new("data/index"));
     }
 
     #[test]

@@ -11,11 +11,15 @@ use crate::hex;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterLimits {
     pub max_values: usize,
+    pub max_search_bytes: Option<usize>,
 }
 
 impl Default for FilterLimits {
     fn default() -> Self {
-        Self { max_values: 2_000 }
+        Self {
+            max_values: 2_000,
+            max_search_bytes: None,
+        }
     }
 }
 
@@ -27,6 +31,7 @@ pub enum FilterField {
     Since,
     Until,
     Limit,
+    Search,
     Tag(u8),
 }
 
@@ -39,6 +44,7 @@ impl fmt::Display for FilterField {
             Self::Since => "since",
             Self::Until => "until",
             Self::Limit => "limit",
+            Self::Search => "search",
             Self::Tag(name) => return write!(f, "#{}", char::from(*name)),
         })
     }
@@ -62,6 +68,8 @@ pub enum FilterError {
     TooManyTotalValues { max: usize },
     #[error("filter contains `search`")]
     SearchNotSupported,
+    #[error("filter has a `search` longer than {max} bytes")]
+    SearchTooLong { max: usize },
     #[error("filter contains unknown elements")]
     UnknownField,
 }
@@ -128,7 +136,6 @@ impl FilterState {
 
 enum Key {
     Field(FilterField),
-    Search,
     Unknown,
 }
 
@@ -157,7 +164,7 @@ impl Visitor<'_> for KeySeed {
             b"since" => Key::Field(FilterField::Since),
             b"until" => Key::Field(FilterField::Until),
             b"limit" => Key::Field(FilterField::Limit),
-            b"search" => Key::Search,
+            b"search" => Key::Field(FilterField::Search),
             [b'#', name] if name.is_ascii_alphabetic() => Key::Field(FilterField::Tag(*name)),
             _ => Key::Unknown,
         })
@@ -194,7 +201,6 @@ impl<'de> Visitor<'de> for FilterSeed<'_> {
         while let Some(key) = map.next_key_seed(KeySeed)? {
             let field = match key {
                 Key::Field(field) => field,
-                Key::Search => return Err(state.error.fail(FilterError::SearchNotSupported)),
                 Key::Unknown => return Err(state.error.fail(FilterError::UnknownField)),
             };
             state.field.set(field);
@@ -205,6 +211,7 @@ impl<'de> Visitor<'de> for FilterSeed<'_> {
                 FilterField::Since => filter.since.is_some(),
                 FilterField::Until => filter.until.is_some(),
                 FilterField::Limit => filter.limit.is_some(),
+                FilterField::Search => filter.search.is_some(),
                 FilterField::Tag(name) => filter.tags.iter().any(|tag| tag.name == name),
             };
             if seen {
@@ -224,6 +231,12 @@ impl<'de> Visitor<'de> for FilterSeed<'_> {
                 FilterField::Since => filter.since = Some(map.next_value_seed(self.uint)?),
                 FilterField::Until => filter.until = Some(map.next_value_seed(self.uint)?),
                 FilterField::Limit => filter.limit = Some(map.next_value_seed(self.uint)?),
+                FilterField::Search => {
+                    let Some(max) = self.limits.max_search_bytes else {
+                        return Err(state.error.fail(FilterError::SearchNotSupported));
+                    };
+                    filter.search = Some(map.next_value_seed(SearchSeed { max, state })?);
+                }
                 FilterField::Tag(name) => {
                     let element = TagValueSeed {
                         must_be_hex_32: matches!(name, b'e' | b'p'),
@@ -302,6 +315,35 @@ where
             values.shrink_to_fit();
         }
         Ok(values)
+    }
+}
+
+struct SearchSeed<'a> {
+    max: usize,
+    state: &'a FilterState,
+}
+
+impl<'de> DeserializeSeed<'de> for SearchSeed<'_> {
+    type Value = String;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<String, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for SearchSeed<'_> {
+    type Value = String;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a string")
+    }
+
+    fn visit_str<E: de::Error>(self, text: &str) -> Result<String, E> {
+        let max = self.max;
+        if text.len() > max {
+            return Err(self.state.error.fail(FilterError::SearchTooLong { max }));
+        }
+        Ok(text.to_owned())
     }
 }
 

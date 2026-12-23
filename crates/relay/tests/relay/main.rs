@@ -7,5 +7,6 @@ mod messages;
 #[cfg(unix)]
 mod process;
 mod rates;
+mod search;
 #[cfg(unix)]
 mod unix_socket;

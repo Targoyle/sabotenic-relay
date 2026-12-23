@@ -244,7 +244,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_bad_filter_gets_eose_or_closed` | 01、45 | MUST | `REQ` や `COUNT` を断るときは `CLOSED` を返す。型の違うフィルターを断るかは問わない。 |
 | `test_bad_filter_is_refused` | 01 | 決まらない | 型や範囲の違うフィルターと、64 文字の小文字の 16 進数でない `ids`、`authors`、`#e`、`#p` の値は、`CLOSED` で断り、購読を作らない。 |
 | `test_refused_req_ends_previous_subscription` | 01 | 決まらない | 断った `REQ` と同じ ID の前の購読は終わる。`CLOSED` を受けた側は閉じたと扱うため。 |
-| `test_unknown_filter_element_is_refused` | 01 | 決まらない | 知らない条件（未知の項目、`search`、2 文字以上のタグ名）を含むフィルターは `CLOSED` で断る（`docs/architecture.md` の「問い合わせの流れ」）。 |
+| `test_unknown_filter_element_is_refused` | 01 | 決まらない | 知らない条件（未知の項目、`search`、2 文字以上のタグ名）を含むフィルターは `CLOSED` で断る（`docs/architecture.md` の「問い合わせの流れ」）。`search` の場合は、`supported_nips` に 50 があるリレーでは飛ばす。 |
 | `test_uppercase_hex_in_filter_is_refused` | 01 | 決まらない | フィルターの値は小文字の 16 進数と定められる。大文字の値は `CLOSED` で断る（`docs/architecture.md` の「問い合わせの流れ」）。 |
 | `test_oversized_message_does_not_stop_relay` | 01 | 決まらない | 大きすぎるメッセージは、断るか接続を閉じる。そのあとも新しい接続は使える。 |
 | `test_other_path_is_not_accepted` | 01 | MUST | パスで動きが変わらないリレーは、1 つの入り口だけで接続を受ける。どのパスを入り口にするかと、断り方は問わない。 |
@@ -306,6 +306,25 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_count_excludes_replaced_and_deleted` | 09、45 | 決まらない | 置き換えや削除で公開をやめたイベントは数えない。NIP-45 は置き換えと削除に触れていない。 |
 | `test_count_does_not_subscribe` | 45 | 決まらない | `COUNT` は購読を作らない。 |
 | `test_bad_count_is_closed` | 45 | 決まらない | 型の違うフィルターの `COUNT` を断る。断るときに `CLOSED` を使うのは MUST。 |
+
+### `tools/conformance/test_nip50.py`
+
+NIP-11 の `supported_nips` に 50 が無いリレーでは、すべて飛ばす。参照用のリレーも対応していない。
+索引に入るまでの遅れを許すため、投稿したイベントが見つかるまで、5 秒を限度に待ってから調べる。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_search_matches_content` | 50 | SHOULD | 検索の文字列を、イベントの `content` と照合する。 |
+| `test_search_combines_with_other_conditions` | 50 | 定義 | `kinds`、`ids` などと一緒に使える。すべての条件に合うものだけを返すのは、NIP-01 のフィルターの定義。 |
+| `test_unsupported_extension_is_ignored` | 50 | SHOULD | 対応していない `key:value` の拡張は無視する。 |
+| `test_all_words_are_required_as_substrings` | 50 | 決まらない | 空白（全角を含む）で区切った語を、すべて部分文字列として含むものが一致する（`docs/architecture.md` の「全文検索」）。 |
+| `test_width_case_and_combining_marks_are_folded` | 50 | 決まらない | 大文字と小文字、全角と半角、濁点の結合の違いを区別しない。 |
+| `test_limit_keeps_last_stored_first` | 50 | 決まらない | 保存の新しい順に返し、`limit` もその順に数える。本文は、一致の良さの順を SHOULD とし、良さの決め方は実装に任せている。 |
+| `test_search_does_not_deliver_new_events` | 50 | 決まらない | `EOSE` のあとに届いたイベントは、検索のフィルターに一致しても配信しない。混ざっているほかのフィルターは配信する（`docs/interop.md`）。 |
+| `test_deleted_event_is_not_found` | 09、50 | 決まらない | 削除で公開をやめたイベントは、検索でも返さない。NIP-50 は削除に触れていない。 |
+| `test_search_without_words_applies_other_conditions` | 50 | 決まらない | 語の無い検索は、検索の条件が無いものとして扱う。 |
+| `test_count_with_search_is_closed` | 45、50 | 決まらない | `COUNT` と `search` の組み合わせは断る。断るときに `CLOSED` を使うのは MUST。 |
+| `test_bad_search_is_closed` | 50 | 決まらない | 文字列でない `search` と、長すぎる `search` は `CLOSED` で断る。 |
 
 ## 負荷の生成
 

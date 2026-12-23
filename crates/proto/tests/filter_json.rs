@@ -31,6 +31,7 @@ fn すべての項目を読む() {
             since: Some(1),
             until: Some(2),
             limit: Some(3),
+            search: None,
         }
     );
     assert_eq!(filter("{}"), Filter::default());
@@ -229,7 +230,10 @@ fn 同じ項目が二回あれば断る() {
 
 #[test]
 fn 要素の数の上限() {
-    let limits = FilterLimits { max_values: 2 };
+    let limits = FilterLimits {
+        max_values: 2,
+        ..FilterLimits::default()
+    };
     let parse = |json: &str| Filter::from_json(json.as_bytes(), &limits).map(drop);
     assert_eq!(parse(r##"{"kinds":[1,2],"#t":["a","b"]}"##), Ok(()));
     assert_eq!(
@@ -241,6 +245,66 @@ fn 要素の数の上限() {
     );
     let error = parse(r##"{"#t":["a","a","a"]}"##).unwrap_err();
     assert_eq!(error.to_string(), "filter has more than 2 values in `#t`");
+}
+
+#[test]
+fn 検索の文字列は_長さの上限を決めたときだけ_そのまま読む() {
+    let limits = FilterLimits {
+        max_search_bytes: Some(9),
+        ..FilterLimits::default()
+    };
+    let parse = |json: &str| Filter::from_json(json.as_bytes(), &limits);
+    let search = |json: &str| parse(json).unwrap().search;
+    assert_eq!(search("{}"), None);
+    assert_eq!(search(r#"{"search":""}"#).as_deref(), Some(""));
+    assert_eq!(
+        search(r#"{"search":" a\u3042\n:x"}"#).as_deref(),
+        Some(" aあ\n:x")
+    );
+    assert_eq!(search(r#"{"search":"三文字"}"#).as_deref(), Some("三文字"));
+    assert_eq!(
+        parse(r#"{"kinds":[1],"search":"三文字x"}"#),
+        Err(FilterError::SearchTooLong { max: 9 })
+    );
+    for value in ["null", "1", "[\"x\"]", "{}"] {
+        assert_eq!(
+            parse(&format!("{{\"search\":{value}}}")),
+            Err(FilterError::InvalidField(FilterField::Search)),
+            "{value}"
+        );
+    }
+    assert_eq!(
+        parse(r#"{"search":"x","search":"x"}"#),
+        Err(FilterError::DuplicateField(FilterField::Search))
+    );
+    for json in [
+        r#"{"search":"x"#,
+        r#"{"search":}"#,
+        r#"{"search":"\ud800"}"#,
+    ] {
+        assert_eq!(parse(json), Err(FilterError::InvalidJson), "{json}");
+    }
+}
+
+#[test]
+fn 検索の文字列は_一致の判定にも値の数にも影響しない() {
+    let event = Event {
+        id: [1; 32],
+        pubkey: [2; 32],
+        created_at: 1,
+        kind: 1,
+        tags: vec![],
+        content: "cactus".to_owned(),
+        sig: [0; 64],
+    };
+    let filter = Filter {
+        kinds: Some(vec![1]),
+        search: Some("absent".to_owned()),
+        ..Filter::default()
+    };
+    assert!(filter.matches(&event));
+    assert_eq!(filter.value_count(), 1);
+    assert!(!filter.is_empty_set());
 }
 
 #[test]

@@ -218,6 +218,8 @@ UNKNOWN_ELEMENTS = {
 @pytest.mark.unspecified
 @pytest.mark.parametrize("element", UNKNOWN_ELEMENTS.values(), ids=UNKNOWN_ELEMENTS.keys())
 async def test_unknown_filter_element_is_refused(relay_url, key, element):
+    if "search" in element and 50 in fetch_relay_info(relay_url).get("supported_nips", []):
+        pytest.skip("相手のリレーは検索に対応している")
     async with await open_relay(relay_url) as client:
         await client.send(["REQ", "u", {"authors": [key.pubkey], **element}])
         reply = await client.recv(lambda m: is_for(m, "u", "EOSE", "CLOSED"))

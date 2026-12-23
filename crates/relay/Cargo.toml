@@ -13,11 +13,14 @@ workspace = true
 [dependencies]
 sabotenic-geoip.workspace = true
 sabotenic-proto.workspace = true
+sabotenic-search.workspace = true
 sabotenic-store.workspace = true
 sabotenic-subs.workspace = true
 sabotenic-ws.workspace = true
 
 bytes.workspace = true
+# 検索の索引の区分を、ヒープに読み込まず、ページキャッシュに任せて読む。
+memmap2 = "0.9.12"
 serde.workspace = true
 serde_json.workspace = true
 # `all` は SO_REUSEPORT のため。
@@ -38,3 +41,8 @@ sabotenic-proto = { workspace = true, features = ["signing"] }
 tempfile.workspace = true
 # 結合のテストで、クライアントとして使う。
 tungstenite = "0.30"
+
+# リレーを通した検索の時間と、索引を作る速さ。
+[[bench]]
+name = "search"
+harness = false

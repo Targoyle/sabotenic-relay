@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use sabotenic_proto::{
-    ClientMessage, Event, KindClass, RelayMessage, Request, SubscriptionId, classify,
+    ClientMessage, Event, Filter, KindClass, RelayMessage, Request, SubscriptionId, classify,
 };
 use sabotenic_store::WriteOutcome;
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
@@ -19,11 +19,13 @@ use crate::policy::{self, Weight};
 use crate::proof_of_work::refuse_too_little_work;
 use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
 use crate::rate::{RateLimit, TokenBucket, WaitMillis};
+use crate::search::SearchQuery;
 use crate::worker::{SubKey, Worker};
 
 const MAX_UNREAD_REPLY_BYTES: usize = 64 * 1024;
 const RECEIPT_BYTES_ESTIMATE: usize = 256;
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
+const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,13 +316,22 @@ impl Session {
         self.next_serial += 1;
 
         let slot = self.free_slot();
-        worker.subscribe(self.key(slot), &filters);
+        let searches: Vec<Filter> = filters
+            .extract_if(.., |filter| filter.search.is_some())
+            .collect();
+        if !filters.is_empty() {
+            worker.subscribe(self.key(slot), &filters);
+        }
+        let now = unix_now();
+        let search = (worker.search().filter(|_| !searches.is_empty()))
+            .map(|index| SearchQuery::new(index, searches, now, &mut filters));
         let stored = StoredQuery::new(
             serial,
             event_prefix.clone(),
             filters,
+            search,
             weight,
-            unix_now(),
+            now,
             worker.subscription_memory(),
         );
         let subscription = Subscription {
@@ -345,6 +356,12 @@ impl Session {
     }
 
     fn on_count(&mut self, worker: &Worker, request: Request) {
+        if request.filters.iter().any(|filter| filter.search.is_some()) {
+            if self.passes_request_rate() {
+                self.reply_closed(&request.id, COUNT_OF_SEARCH);
+            }
+            return;
+        }
         let weight = Weight::of_count(&request.filters);
         if !self.admits(worker, &request.id, weight) {
             return;

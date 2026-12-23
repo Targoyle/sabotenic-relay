@@ -69,7 +69,11 @@ NIP-42 の条件（kind、`challenge`、`relay`）も、呼び出し側が確認
   名前の大文字と小文字は区別する。
 - `limit` は、保存済みのイベントを返す件数の上限である。
   `Filter::matches` は見ない。
-- `Filter::value_count` は、`ids`、`authors`、`kinds`、タグの条件の値の総数を返す。
+- `search` は、NIP-50 の検索の文字列を、受け取ったまま持つ。
+  `Filter::matches` は見ない。
+  正規化と照合の規則はこのクレートに無いので、`search` があるフィルターの `matches` は「ほかの条件に合う」ことしか示さない。
+  検索語との照合は、呼び出す側が `sabotenic-search` で行う。
+- `Filter::value_count` は、`ids`、`authors`、`kinds`、タグの条件の値の総数を返す（`search` は数えない）。
   `Request::value_count` は、その要求のすべてのフィルターの合計を返す。
   接続ごとの上限を数えるのに使う。
 - `Filter::is_empty_set` は、決して一致しないフィルターを見分ける。
@@ -174,6 +178,7 @@ NIP-01 が範囲を決めていない kind は、`Regular` として扱う。
 | `EventLimits::max_tag_elements` | タグ 1 つの要素の数（名前を含む） | 256 |
 | `EventLimits::max_total_tag_elements` | イベント 1 つの、タグの要素の総数（名前を含む） | 16,000 |
 | `FilterLimits::max_values` | 配列 1 つの要素の数 | 2,000 |
+| `FilterLimits::max_search_bytes` | `search` の文字列のバイト数。`None` なら `search` を断る | `None` |
 
 - 大きさは、UTF-8 の確認より先に見る。
 - メッセージの中のイベントの大きさには、前後の空白を数えない。
@@ -191,6 +196,7 @@ NIP-01 が範囲を決めていない kind は、`Regular` として扱う。
 - `Filter::from_json` は入力の長さを確認しない。
   確保するメモリは入力の長さに比例するので、長さは呼び出し側が制限する。
   メッセージの中のフィルターは、`MessageLimits::max_bytes` に収まっている。
+- `max_search_bytes` は、JSON のエスケープを解いたあとの、UTF-8 のバイト数で数える。
 - 読み飛ばす値がどれだけ深く入れ子になっていても、スタックは使わない。
 
 ## 解析の決まり
@@ -211,7 +217,9 @@ NIP-01 が範囲を決めていない kind は、`Regular` として扱う。
 - 知らないキーがあれば `FilterError::UnknownField` で断る。
   `#emoji` のような、英字 1 文字ではないタグの条件も同じである。
   黙って読み飛ばすと、頼まれたより広い結果を返すことになる。
-- `search`（NIP-50）は `FilterError::SearchNotSupported` で断る。
+- `search`（NIP-50）は、既定では `FilterError::SearchNotSupported` で断る。
+  検索に対応する呼び出し側は、`FilterLimits::max_search_bytes` で長さの上限を決める。
+  決めたときは、文字列だけを受け付ける。長すぎれば `FilterError::SearchTooLong` で断る。
 - 配列の値は、昇順に並べ替えて重複を除く。
 - 空の配列は「どれにも一致しない」を表す。
   キーが無い場合の「条件なし」とは違う。
@@ -247,7 +255,7 @@ NIP-01 が範囲を決めていない kind は、`Regular` として扱う。
   応答は、受け取ったメッセージと同じくらいの長さになりうる。
   送信待ちの量には、実際のバイト数を数える。
 - `reason` は、`invalid: ` から始まる理由文を返す。
-  知らない条件と `search` だけは `unsupported: ` から始まる。
+  知らない条件と、対応していない `search` だけは `unsupported: ` から始まる。
   入力の内容は含めない。
 - 壊れたイベントの ID は、失敗したときだけ、もう一度先頭から読んで探す。
   途中で JSON が壊れていても、そこまでに ID があれば見つかる。

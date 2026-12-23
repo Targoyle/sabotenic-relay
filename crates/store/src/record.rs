@@ -70,7 +70,7 @@ impl<'a> Record<'a> {
         self.expiration
     }
 
-    pub(crate) fn is_expired(&self, now: u64) -> bool {
+    pub fn is_expired(&self, now: u64) -> bool {
         self.expiration.is_some_and(|at| at <= now)
     }
 
@@ -96,7 +96,7 @@ impl<'a> Record<'a> {
         Ok(())
     }
 
-    pub(crate) fn matches(&self, filter: &Filter) -> Result<bool> {
+    pub fn matches(&self, filter: &Filter) -> Result<bool> {
         if !filter.tags.is_empty() {
             self.check_tags()?;
         }

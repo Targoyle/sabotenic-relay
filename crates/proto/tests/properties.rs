@@ -69,6 +69,7 @@ prop_compose! {
     ) -> Filter {
         Filter {
             ids, authors, kinds, since, until, limit,
+            search: None,
             tags: tags
                 .into_iter()
                 .map(|(name, values)| TagFilter {
@@ -137,6 +138,7 @@ fn normalized(filter: &Filter) -> Filter {
         authors: filter.authors.as_deref().map(list),
         kinds: filter.kinds.as_deref().map(list),
         tags,
+        search: filter.search.clone(),
         ..*filter
     }
 }
@@ -308,10 +310,16 @@ fn edits() -> impl Strategy<Value = Vec<Edit>> {
 }
 
 fn parse_everything(bytes: &[u8]) {
-    let limits = MessageLimits::default();
+    parse_with(bytes, &MessageLimits::default());
+    let mut with_search = MessageLimits::default();
+    with_search.filter.max_search_bytes = Some(3);
+    parse_with(bytes, &with_search);
+}
+
+fn parse_with(bytes: &[u8], limits: &MessageLimits) {
     let event = Event::from_json(bytes, &limits.event);
     let filter = Filter::from_json(bytes, &limits.filter);
-    let message = ClientMessage::parse(bytes, &limits);
+    let message = ClientMessage::parse(bytes, limits);
     if let Err(error) = &message {
         let mut out = Vec::new();
         error.write_reply(&mut out);
@@ -320,7 +328,7 @@ fn parse_everything(bytes: &[u8]) {
     if let Ok(text) = std::str::from_utf8(bytes) {
         assert_eq!(Event::from_json_str(text, &limits.event), event);
         assert_eq!(Filter::from_json_str(text, &limits.filter), filter);
-        assert_eq!(ClientMessage::parse_str(text, &limits), message);
+        assert_eq!(ClientMessage::parse_str(text, limits), message);
     }
 }
 

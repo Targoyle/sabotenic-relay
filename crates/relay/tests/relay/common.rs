@@ -20,7 +20,7 @@ const QUIET: Duration = Duration::from_millis(300);
 pub struct TestRelay {
     relay: Option<Relay>,
     config: Config,
-    _dir: TempDir,
+    dir: TempDir,
 }
 
 impl TestRelay {
@@ -31,7 +31,7 @@ impl TestRelay {
         Self {
             relay: Some(Relay::start(config.clone()).unwrap()),
             config,
-            _dir: dir,
+            dir,
         }
     }
 
@@ -55,6 +55,14 @@ impl TestRelay {
             self.stop();
         }
         self.relay = Some(Relay::start(self.config.clone()).unwrap());
+    }
+
+    pub fn adjust(&mut self, adjust: impl FnOnce(&mut Config)) {
+        adjust(&mut self.config);
+    }
+
+    pub fn folder(&self) -> &Path {
+        self.dir.path()
     }
 
     pub fn dial(&self) -> TcpStream {

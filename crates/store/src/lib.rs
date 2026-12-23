@@ -5,6 +5,7 @@ mod error;
 mod keys;
 mod query;
 mod record;
+mod snapshot;
 mod store;
 mod verify;
 mod write;
@@ -13,6 +14,7 @@ pub use cleanup::Cleaned;
 pub use error::StoreError;
 pub use query::{Count, Progress, Query};
 pub use record::Record;
+pub use snapshot::Snapshot;
 pub use store::{DatabaseStats, Durability, Stats, Store, StoreOptions};
 pub use write::{WriteOutcome, Written};
 

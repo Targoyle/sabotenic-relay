@@ -1,4 +1,4 @@
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod admission;
 #[cfg(target_os = "linux")]
@@ -25,6 +25,7 @@ mod query;
 mod rate;
 mod relay;
 mod repeated;
+mod search;
 mod session;
 pub mod signal;
 mod stream;

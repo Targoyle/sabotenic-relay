@@ -3,6 +3,7 @@ use serde::Serialize;
 use crate::config::{Config, Limits};
 
 const PROOF_OF_WORK: u16 = 13;
+const SEARCH: u16 = 50;
 const NIPS_ALWAYS_IN_EFFECT: [u16; 5] = [1, 9, 11, 40, 45];
 
 #[derive(Serialize)]
@@ -50,9 +51,10 @@ fn requires_work(limits: &Limits) -> bool {
     limits.min_pow_difficulty > 0
 }
 
-fn supported_nips(limits: &Limits) -> Vec<u16> {
+fn supported_nips(config: &Config) -> Vec<u16> {
     let mut nips = NIPS_ALWAYS_IN_EFFECT.to_vec();
-    nips.extend(requires_work(limits).then_some(PROOF_OF_WORK));
+    nips.extend(requires_work(&config.limits).then_some(PROOF_OF_WORK));
+    nips.extend(config.search.enabled.then_some(SEARCH));
     nips.sort_unstable();
     nips
 }
@@ -67,7 +69,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
         icon: &info.icon,
         pubkey: &info.pubkey,
         contact: &info.contact,
-        supported_nips: supported_nips(limits),
+        supported_nips: supported_nips(config),
         version: env!("CARGO_PKG_VERSION"),
         limitation: Limitation {
             max_message_length: limits.max_message_bytes,
@@ -125,6 +127,16 @@ mod tests {
         );
         assert_eq!(document["limitation"]["min_pow_difficulty"], 0);
         assert_eq!(document["limitation"]["restricted_writes"], false);
+    }
+
+    #[test]
+    fn 検索を有効にしたときだけ_対応していると示す() {
+        let mut config = Config::default();
+        config.search.enabled = true;
+        assert_eq!(
+            document(&config)["supported_nips"],
+            serde_json::json!([1, 9, 11, 40, 45, 50])
+        );
     }
 
     #[test]

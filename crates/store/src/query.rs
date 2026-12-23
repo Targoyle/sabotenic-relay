@@ -44,6 +44,10 @@ impl Query {
     pub fn effort(&self) -> u64 {
         self.0.effort
     }
+
+    pub fn has_returned(&self, record: &Record<'_>) -> bool {
+        self.0.scans.iter().any(|scan| scan.has_returned(record))
+    }
 }
 
 #[derive(Debug)]

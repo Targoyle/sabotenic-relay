@@ -71,6 +71,7 @@ fn filters() -> impl Strategy<Value = Vec<Filter>> {
         since,
         until,
         limit,
+        search: None,
     };
     vec(filter.prop_map(to_filter), 0..5)
 }
