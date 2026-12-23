@@ -10,6 +10,7 @@ use sabotenic_relay::Relay;
 use sabotenic_relay::config::{Config, ListenAddress};
 use sabotenic_store::{Durability, Store, StoreOptions};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tungstenite::{Message, WebSocket};
 
 const MAP_SIZE_MIB: usize = 4096;
@@ -23,7 +24,8 @@ const ROUNDS: usize = 500;
 const BUSY_CONNECTIONS: [usize; 4] = [0, 1, 8, 32];
 const EMPTY_SET: &str = "6100000200";
 const LARGEST_REQUEST: usize = 65_000;
-const FINGERPRINT_RANGE: [u8; 19] = [2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+const EVENTS_PER_SECOND: u64 = 2;
+const RANGES_IN_LARGEST_REQUEST: u64 = 3_200;
 
 struct Client {
     socket: WebSocket<TcpStream>,
@@ -84,7 +86,7 @@ fn event(n: u64) -> Event {
     Event {
         id: bytes32(n),
         pubkey: bytes32(u64::MAX - n * 7 % AUTHORS),
-        created_at: OLDEST + n / 2,
+        created_at: OLDEST + n / EVENTS_PER_SECOND,
         kind: 1,
         tags: vec![],
         content: "x".repeat(CONTENT_BYTES),
@@ -162,16 +164,54 @@ fn timed<T>(run: impl FnOnce() -> T) -> (T, Duration) {
 fn collected(records: u64) -> ItemSetBuilder {
     let mut items = ItemSetBuilder::new(records as usize);
     for n in (0..records).rev() {
-        let event_time = OLDEST + n / 2;
-        items.add(event_time, bytes32(n)).expect("追加できる");
+        let created_at = OLDEST + n / EVENTS_PER_SECOND;
+        items.add(created_at, bytes32(n)).expect("追加できる");
     }
     items
 }
 
-fn costliest_request() -> Vec<u8> {
+fn varint(n: u64) -> Vec<u8> {
+    let mut digits = vec![(n % 128) as u8];
+    let mut rest = n / 128;
+    while rest > 0 {
+        digits.push((rest % 128) as u8 | 0x80);
+        rest /= 128;
+    }
+    digits.reverse();
+    digits
+}
+
+fn fingerprint(numbers: std::ops::Range<u64>) -> Vec<u8> {
+    let mut sum = [0_u8; 32];
+    for n in numbers.clone() {
+        let mut carry = 0;
+        for (total, byte) in sum.iter_mut().zip(bytes32(n)) {
+            let digit = u16::from(*total) + u16::from(byte) + carry;
+            *total = digit as u8;
+            carry = digit >> 8;
+        }
+    }
+    let count = varint(numbers.end - numbers.start);
+    let digest = Sha256::new().chain_update(sum).chain_update(count);
+    digest.finalize()[..16].to_vec()
+}
+
+fn costliest_request(records: u64) -> Vec<u8> {
+    let seconds = (records / EVENTS_PER_SECOND).div_ceil(RANGES_IN_LARGEST_REQUEST);
+    let step = seconds * EVENTS_PER_SECOND;
     let mut message = vec![0x61];
-    while message.len() + FINGERPRINT_RANGE.len() <= LARGEST_REQUEST {
-        message.extend_from_slice(&FINGERPRINT_RANGE);
+    let mut last_bound = 0;
+    for start in (0..records).step_by(step as usize) {
+        let end = (start + step).min(records);
+        let bound = OLDEST + (end - 1) / EVENTS_PER_SECOND + 1;
+        let mut range = varint(bound - last_bound + 1);
+        range.extend([0, 1]);
+        range.extend(fingerprint(start..end));
+        if message.len() + range.len() > LARGEST_REQUEST {
+            break;
+        }
+        message.extend(range);
+        last_bound = bound;
     }
     message
 }
@@ -189,13 +229,16 @@ fn measure_parts(records: u64) -> ItemSet {
     let server = Server::new(&set, limit);
     let empty = ItemSetBuilder::new(0).build();
     let first = Negentropy::new(&empty, limit).initiate();
+    let costliest = costliest_request(records);
+    assert_eq!(server.respond(&costliest), Ok(vec![0x61]));
+    println!("  計算の最も多い要求：{} バイト", costliest.len());
     for (name, request) in [
         (
             "respond：差分の無い要求",
             Negentropy::new(&set, limit).initiate(),
         ),
         ("respond：全件が足りない要求", first),
-        ("respond：計算の多い 65 KB の要求", costliest_request()),
+        ("respond：計算の最も多い要求", costliest),
     ] {
         let respond = || timed(|| black_box(server.respond(&request))).1;
         repeat(name, ROUNDS, respond);
@@ -203,7 +246,7 @@ fn measure_parts(records: u64) -> ItemSet {
     set
 }
 
-fn measure_syncs(relay: &Relay, set: &ItemSet) {
+fn measure_syncs(relay: &Relay, set: &ItemSet, records: u64) {
     let mut client = Client::connect(relay);
     let latest = json!(["REQ", "r", {"limit": 1}]);
     repeat("REQ（limit 1）", ROUNDS, || {
@@ -211,7 +254,7 @@ fn measure_syncs(relay: &Relay, set: &ItemSet) {
     });
     let limit = FrameLimit::new(60_000).expect("下限以上");
     let same = hex::encode(&Negentropy::new(set, limit).initiate());
-    let costly = hex::encode(&costliest_request());
+    let costly = hex::encode(&costliest_request(records));
     let open = json!(["NEG-OPEN", "s", {}, same]);
     repeat("NEG-OPEN（全件）", BUILDS, || {
         client.time_of(&open, "[\"NEG-MSG\"")
@@ -219,7 +262,7 @@ fn measure_syncs(relay: &Relay, set: &ItemSet) {
     for (name, message) in [
         ("NEG-MSG：差分の無い要求", &same[..]),
         ("NEG-MSG：全件が足りない要求", EMPTY_SET),
-        ("NEG-MSG：計算の多い 65 KB の要求", &costly),
+        ("NEG-MSG：計算の最も多い要求", &costly),
     ] {
         let message = json!(["NEG-MSG", "s", message]);
         repeat(name, ROUNDS, || client.time_of(&message, "[\"NEG-MSG\""));
@@ -281,7 +324,7 @@ fn main() {
         println!("{:<36} {:>9} {:>9} {:>9}", "ms", "p50", "p99", "最長");
         let set = measure_parts(records);
         let relay = Relay::start(config(dir.path(), records)).expect("リレーを起動できる");
-        measure_syncs(&relay, &set);
+        measure_syncs(&relay, &set, records);
         measure_requests_while_syncing(&relay);
         relay.stop().expect("リレーを停止できる");
     }
