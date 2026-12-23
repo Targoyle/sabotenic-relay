@@ -7,6 +7,7 @@ use sabotenic_subs::count_values;
 
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
+use crate::membership::is_published_only_by_the_relay;
 use crate::moderation::Moderation;
 use crate::read_rules::APP_DATA;
 use crate::refused_events::EventRefusal;
@@ -84,6 +85,9 @@ pub fn refuse_event(
     }
     if event.kind == KIND_AUTHENTICATION {
         return Some(EventRefusal::AuthEvent);
+    }
+    if nips.nip43 && is_published_only_by_the_relay(event.kind) {
+        return Some(EventRefusal::OnlyFromTheRelay);
     }
     if let Some(refusal) = moderation.refuse(&limits.allowed_kinds, event) {
         return Some(refusal);

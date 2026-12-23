@@ -91,6 +91,7 @@ define_nips! {
     nip37: 37 = false, requires nip42;
     nip40: 40 = true;
     nip42: 42 = false, needs server.public_url;
+    nip43: 43 = false, requires nip42;
     nip45: 45 = true;
     nip50: 50 = false;
     nip59: 17, 59 = false, requires nip42;
@@ -103,8 +104,49 @@ define_nips! {
 }
 
 impl Config {
+    fn validate_membership(&self) -> Result<(), ConfigError> {
+        if !self.nips.nip43 {
+            return Ok(());
+        }
+        let missing = [
+            (
+                !self.nips.nip70,
+                "nips.nip70 is false; set nips.nip70 to true",
+            ),
+            (
+                self.server.secret_key_file.as_os_str().is_empty(),
+                "server.secret_key_file is empty, so the relay cannot sign the member list; set server.secret_key_file",
+            ),
+            (
+                self.management.state_file.as_os_str().is_empty(),
+                "management.state_file, which has the members, is empty; set management.state_file",
+            ),
+        ];
+        match missing.into_iter().find(|(is_missing, _)| *is_missing) {
+            Some((_, problem)) => invalid(format!(
+                "nips.nip43 is true but {problem}, or set nips.nip43 to false"
+            )),
+            None => Ok(()),
+        }
+    }
+
+    pub(super) fn membership_warnings(&self) -> Vec<&'static str> {
+        let cannot_be_managed = (!self.nips.nip86).then_some(
+            "nips.nip43 is true but nips.nip86 is false; invite codes and roles can only be changed by editing management.state_file while the relay is stopped",
+        );
+        let keeps_deleted_roles = (!self.nips.nip09).then_some(
+            "nips.nip43 is true but nips.nip09 is false; the definitions of deleted roles stay stored",
+        );
+        [cannot_be_managed, keeps_deleted_roles]
+            .into_iter()
+            .flatten()
+            .filter(|_| self.nips.nip43)
+            .collect()
+    }
+
     pub(super) fn validate_nips(&self) -> Result<(), ConfigError> {
         self.needs_of_nips().into_iter().try_for_each(Need::check)?;
+        self.validate_membership()?;
         match (self.nips.nip13, self.limits.min_pow_difficulty) {
             (true, 0) => invalid(
                 "nips.nip13 is true but limits.min_pow_difficulty is 0, so no work is required; set limits.min_pow_difficulty to at least 1, or set nips.nip13 to false",
@@ -176,6 +218,50 @@ mod tests {
             "invalid configuration value: nips.nip98 is true but server.public_url is empty; \
              set server.public_url, or set nips.nip98 to false"
         );
+    }
+
+    #[test]
+    fn メンバー管理は_認証と保護と鍵と状態のファイルがそろわなければ有効にできない() {
+        let complete = [
+            ("server", "public_url = \"wss://relay.example\""),
+            ("server", "secret_key_file = \"relay.key\""),
+            ("management", "state_file = \"state.json\""),
+            ("nips", "nip42 = true"),
+            ("nips", "nip70 = true"),
+        ];
+        let text = |items: &[(&str, &str)]| {
+            let mut text = String::new();
+            for section in ["server", "management", "nips"] {
+                text += &format!("[{section}]\n");
+                for (_, item) in items.iter().filter(|(of, _)| *of == section) {
+                    text += &format!("{item}\n");
+                }
+            }
+            text + "nip43 = true\n"
+        };
+        assert_valid(&[&text(&complete)]);
+        for missing in 0..complete.len() - 1 {
+            let mut items = complete.to_vec();
+            items.remove(missing);
+            assert_invalid(&[&text(&items)]);
+        }
+        let mut without_protection = complete.to_vec();
+        without_protection[4] = ("nips", "nip70 = false");
+        assert_invalid(&[&text(&without_protection)]);
+    }
+
+    #[test]
+    fn 管理_api_か削除依頼が無効なら_メンバー管理について警告する() {
+        let warnings = |nip43, others| {
+            let mut config = Config::default();
+            config.nips.nip43 = nip43;
+            config.nips.nip86 = others;
+            config.nips.nip09 = others;
+            config.membership_warnings().len()
+        };
+        assert_eq!(warnings(true, true), 0);
+        assert_eq!(warnings(true, false), 2);
+        assert_eq!(warnings(false, false), 0);
     }
 
     #[test]

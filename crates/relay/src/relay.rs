@@ -5,7 +5,6 @@ use std::time::Duration;
 
 use sabotenic_negentropy::FrameLimitError;
 use sabotenic_proto::hex;
-use sabotenic_proto::signing::SigningKey;
 use sabotenic_store::{Durability as StoreDurability, Store, StoreError, StoreOptions};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -13,7 +12,7 @@ use tokio::task::LocalSet;
 
 use crate::access_log::{AccessLog, AccessLogError};
 use crate::admission::Admission;
-use crate::clock::Clock;
+use crate::clock::{Clock, unix_now};
 use crate::config::{Config, ConfigError, Durability, ListenAddress};
 use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
@@ -23,9 +22,10 @@ use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::job_queue::job_queue;
 use crate::listen::{Listening, bind_alone};
+use crate::membership::{Desk, DeskParts};
 use crate::memory::MemoryTotal;
 use crate::metrics::{Exporter, Metrics, Readings};
-use crate::moderation::{Moderation, ModerationError};
+use crate::moderation::{Identity, Moderation, ModerationError};
 use crate::policy;
 use crate::publisher::{Draft, Publisher, PublisherParts};
 use crate::query::{SliceLimits, run_query_thread};
@@ -99,8 +99,6 @@ impl Relay {
         let icon = Icon::load(&config.web).map_err(ConfigError::from)?;
         let countries = CountryRules::load(&config.access)?;
         let key = relay_key::load(&config.server).map_err(ConfigError::from)?;
-        let pubkey = key.as_ref().map(SigningKey::pubkey);
-        let moderation = Arc::new(Moderation::open(&config, pubkey)?);
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
@@ -147,23 +145,47 @@ impl Relay {
             stop_exporting: None,
             publisher: None,
         };
+        let event_budget = EventBudget::new(config.storage.write_queue_bytes);
+        let send_memory = MemoryTotal::default();
         let (writer_sender, incoming) = std::sync::mpsc::channel();
+        let (identity, publishing) = key
+            .map(|key| {
+                let pubkey = key.pubkey();
+                tracing::info!(pubkey = %hex::encode(&pubkey), "loaded the key of the relay");
+                let (publisher, publishing) = Publisher::new(PublisherParts {
+                    key,
+                    store: store.clone(),
+                    clock: Clock::of_system(),
+                    event_budget: event_budget.clone(),
+                    send_memory: send_memory.clone(),
+                    writer: writer_sender.clone(),
+                });
+                (Identity { pubkey, publisher }, publishing)
+            })
+            .unzip();
+        relay.publisher = identity
+            .as_ref()
+            .map(|identity: &Identity| identity.publisher.clone());
+        let moderation = Arc::new(Moderation::open(&config, identity)?);
+        let (membership_requests, requests) =
+            config.nips.nip43.then(std::sync::mpsc::channel).unzip();
         let (queries, jobs) = job_queue(QUERY_QUEUE_JOBS);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
             read_rules: read_rules(&config.nips),
-            rules: HandshakeRules::new(&config, moderation, countries, icon),
+            rules: HandshakeRules::new(&config, Arc::clone(&moderation), countries, icon),
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits, config.storage.write_queue_bytes),
-            event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            event_budget,
             free_space: FreeSpace::default(),
-            send_memory: MemoryTotal::default(),
+            send_memory,
             subscription_memory: MemoryTotal::default(),
             syncs: SyncRules::new(&config)?,
             refused_events: RefusedEvents::default(),
             access_log,
+            membership_requests,
             inboxes: inboxes.clone(),
             config,
         });
@@ -181,18 +203,18 @@ impl Relay {
             relay.spawn("access-log".to_owned(), move || recorder.run())?;
         }
         relay.spawn("writer".to_owned(), move || writer.run())?;
-        if let Some(key) = key {
-            tracing::info!(pubkey = %hex::encode(&key.pubkey()), "loaded the key of the relay");
-            let (publisher, thread) = Publisher::new(PublisherParts {
-                key,
-                store: store.clone(),
-                clock: Clock::of_system(),
-                event_budget: shared.event_budget.clone(),
-                send_memory: shared.send_memory.clone(),
-                writer: writer_sender.clone(),
+        if let Some(publishing) = publishing {
+            relay.spawn("publisher".to_owned(), move || publishing.run())?;
+            moderation.announce_at_start(&store, unix_now())?;
+        }
+        if let Some(requests) = requests {
+            let desk = Desk::new(DeskParts {
+                requests,
+                moderation,
+                inboxes: inboxes.clone(),
+                access_log: shared.access_log.clone(),
             });
-            relay.publisher = Some(publisher);
-            relay.spawn("publisher".to_owned(), move || thread.run())?;
+            relay.spawn("membership".to_owned(), move || desk.run())?;
         }
 
         if let Some(indexer) = indexer {

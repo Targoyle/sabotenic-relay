@@ -16,6 +16,8 @@ use tungstenite::{Error, HandshakeError, Message, WebSocket};
 
 pub const PATIENCE: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(300);
+const WATCH: &str = "watch";
+const AFTER_CLOSE: &str = "after close";
 
 pub struct TestRelay {
     relay: Option<Relay>,
@@ -181,17 +183,6 @@ impl<S: Dialed> Client<S> {
         assert_eq!(self.publish(event), (true, String::new()));
     }
 
-    pub fn receive_all_published(&mut self, count: usize, publish: impl FnOnce()) {
-        assert!(self.query("published", json!({"limit": 0})).is_empty());
-        publish();
-        for _ in 0..count {
-            let message = self.recv();
-            assert_eq!(message[0], "EVENT", "{message}");
-            assert_eq!(message[1], "published", "{message}");
-        }
-        self.send(json!(["CLOSE", "published"]));
-    }
-
     pub fn query(&mut self, id: &str, filter: Value) -> Vec<Value> {
         self.send(json!(["REQ", id, filter]));
         let mut events = Vec::new();
@@ -203,6 +194,37 @@ impl<S: Dialed> Client<S> {
                 "EOSE" => return events,
                 _ => panic!("EVENT か EOSE のはず: {message}"),
             }
+        }
+    }
+
+    pub fn watch_for_delivery_of(&mut self, event: &Event) {
+        let only_this = json!({"ids": [hex_id(event)], "limit": 0});
+        assert!(self.query(WATCH, only_this).is_empty());
+    }
+
+    pub fn wait_for_watched_delivery(&mut self) {
+        let delivered = self.recv();
+        assert_eq!(
+            (&delivered[0], &delivered[1]),
+            (&json!("EVENT"), &json!(WATCH)),
+            "{delivered}"
+        );
+        self.close_subscription(WATCH);
+    }
+
+    pub fn close_subscription(&mut self, id: &str) {
+        self.send(json!(["CLOSE", id]));
+        self.send(json!(["COUNT", AFTER_CLOSE, {"ids": ["0".repeat(64)]}]));
+        loop {
+            let message = self.recv();
+            if message[1] == AFTER_CLOSE {
+                return;
+            }
+            assert_eq!(
+                (&message[0], &message[1]),
+                (&json!("EVENT"), &json!(id)),
+                "{message}"
+            );
         }
     }
 

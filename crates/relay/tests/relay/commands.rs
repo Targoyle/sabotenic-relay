@@ -304,6 +304,82 @@ fn 書き出したファイルから復元したリレーは_元のリレーと�
     assert!(!accepted && reason.starts_with("blocked: "), "{reason}");
 }
 
+fn event_counts(folder: &Path) -> Vec<String> {
+    let output = succeeded(run(folder, &["database-stats"]));
+    let printed = text(&output.stdout);
+    let lines = printed.lines();
+    let counts = lines.filter(|line| line.starts_with("events: ") || line.contains(" of kind "));
+    counts.map(str::to_owned).collect()
+}
+
+#[test]
+fn 復元の手順どおりに_書き出し_取り込み_検査_件数の比較をすると_元のデータベースと一致する() {
+    let created_at = now() - 100;
+    let signed = |seed: u64, kind: u16, after: u64, tags: &[&[&str]]| {
+        let tags = tags
+            .iter()
+            .map(|tag| tag.iter().map(|&part| part.to_owned()).collect());
+        SigningKey::from_seed(seed).sign_event(created_at + after, kind, tags.collect(), "")
+    };
+    let deleted = note(1, created_at, "消す");
+    let events = [
+        deleted.clone(),
+        signed(1, 0, 0, &[]),
+        signed(1, 0, 1, &[]),
+        deletion_of(1, created_at + 2, &deleted),
+        note(2, created_at, "消去する"),
+        signed(2, 62, 1, &[&["relay", "wss://relay.example"]]),
+        note(2, created_at + 2, "依頼より新しい"),
+        note(3, created_at, "残す"),
+        note(3, created_at + 1, "残す"),
+    ];
+    let dir = temporary_dir();
+    let folder = dir.path();
+    let settings = SETTINGS.replace(
+        "[storage]",
+        "public_url = \"wss://relay.example/\"\n[nips]\nnip62 = true\n[storage]",
+    );
+    std::fs::write(folder.join("relay.toml"), settings).unwrap();
+    std::fs::write(folder.join("received.jsonl"), json_lines(&events)).unwrap();
+    succeeded(run(folder, &["import", "--input", "received.jsonl"]));
+
+    succeeded(run(folder, &["export", "--output", "backup.jsonl"]));
+    let counts = event_counts(folder);
+    assert_eq!(
+        counts,
+        [
+            "events: 6",
+            "events of kind 0: 1",
+            "events of kind 1: 3",
+            "events of kind 5: 1",
+            "events of kind 62: 1",
+        ]
+    );
+    std::fs::rename(folder.join("db"), folder.join("db.old")).unwrap();
+
+    let imported = succeeded(run(folder, &["import", "--input", "backup.jsonl"]));
+    assert!(text(&imported.stdout).starts_with("stored: 6\n"));
+    let checked = succeeded(run(folder, &["check-database"]));
+    assert_eq!(text(&checked.stdout), "events: 6\nno problem was found\n");
+    assert_eq!(event_counts(folder), counts);
+    let exported = succeeded(run(folder, &["export"]));
+    let backup = std::fs::read(folder.join("backup.jsonl")).unwrap();
+    assert_eq!(text(&exported.stdout), text(&backup));
+
+    let again = succeeded(run(folder, &["import", "--input", "received.jsonl"]));
+    let printed = text(&again.stdout);
+    for expected in [
+        "stored: 0",
+        "already stored: 6",
+        "older than a stored version: 1",
+        "deleted by a deletion request: 1",
+        "erased by a request to vanish: 1",
+    ] {
+        assert!(printed.lines().any(|line| line == expected), "{printed}");
+    }
+    assert_eq!(event_counts(folder), counts);
+}
+
 #[cfg(unix)]
 mod while_running {
     use std::collections::HashSet;

@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv6Addr};
 use serde::{Deserialize, Serialize};
 
 use super::key::Key;
+use super::membership::{MAX_CLAIMS, MAX_ROLES, Membership};
 
 pub const MAX_ENTRIES_PER_LIST: usize = 10_000;
 pub const MAX_REASON_BYTES: usize = 512;
@@ -29,6 +30,16 @@ pub enum InvalidState {
     TooManyEntries,
     #[error("a text is too long or has control characters")]
     Text,
+    #[error(
+        "`membership` has more than {MAX_ROLES} roles, or a role has an invalid id, label, description, or color"
+    )]
+    Roles,
+    #[error("`membership` has more than {MAX_CLAIMS} invite codes")]
+    Claims,
+    #[error(
+        "`membership` gives {0} too many roles, unknown roles, or roles without being in `pubkeys.allowed`"
+    )]
+    Assignment(Key),
     #[error("blocked address {0} must be written as {network}", network = blocked_as(*.0))]
     Address(IpAddr),
 }
@@ -60,6 +71,8 @@ pub struct State {
     pub events: Decisions<Key>,
     pub kinds: Decisions<u16>,
     pub blocked_ips: Reasons<IpAddr>,
+    #[serde(default, skip_serializing_if = "Membership::is_empty")]
+    pub membership: Membership,
 }
 
 impl Default for State {
@@ -74,6 +87,7 @@ impl Default for State {
             events: Decisions::default(),
             kinds: Decisions::default(),
             blocked_ips: Reasons::new(),
+            membership: Membership::default(),
         }
     }
 }
@@ -137,6 +151,7 @@ impl State {
         self.events.check("events")?;
         self.kinds.check("kinds")?;
         check_reasons(&self.blocked_ips)?;
+        self.membership.check(&self.pubkeys.allowed)?;
         if let Some(ip) = self.blocked_ips.keys().find(|ip| blocked_as(**ip) != **ip) {
             return Err(InvalidState::Address(*ip));
         }

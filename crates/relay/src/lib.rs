@@ -23,6 +23,7 @@ mod job_queue;
 mod listen;
 mod load;
 mod management;
+mod membership;
 mod memory;
 mod metrics;
 mod moderation;

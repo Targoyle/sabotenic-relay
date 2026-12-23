@@ -26,6 +26,7 @@ use crate::handshake::HandshakeRules;
 use crate::job_queue::JobSender;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
+use crate::membership::Application;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::metrics::{self, ConnectionEnd};
 use crate::moderation::Moderation;
@@ -66,6 +67,7 @@ pub struct Shared {
     pub syncs: SyncRules,
     pub refused_events: RefusedEvents,
     pub access_log: Option<AccessLog>,
+    pub membership_requests: Option<std::sync::mpsc::Sender<Application>>,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
 
@@ -581,6 +583,18 @@ impl Worker {
                 }
                 Ok(())
             }
+            Submission::Membership(live) => {
+                let application = Application {
+                    client,
+                    live,
+                    reservation,
+                };
+                let desk = self.shared.membership_requests.as_ref();
+                if desk.is_none_or(|desk| desk.send(application).is_err()) {
+                    tracing::error!("cannot answer a request to join or leave the relay");
+                }
+                Ok(())
+            }
             Submission::Broadcast(live) => self.broadcast(live, reservation),
         }
     }
@@ -744,6 +758,7 @@ mod tests {
             syncs: SyncRules::new(&config).unwrap(),
             refused_events: RefusedEvents::default(),
             access_log: None,
+            membership_requests: None,
             inboxes: vec![inbox_sender],
             config,
         });
@@ -1981,6 +1996,52 @@ mod tests {
         assert_eq!(caller.received(), ["CLOSED"]);
         assert_eq!(caller.load.used().values, 1000);
         assert_eq!(stage.worker.subs.borrow().len(), 1);
+    }
+
+    #[test]
+    fn レート制限を超えた_req_ではインデックスを整理せず_前の購読を終えて_closed_を返す() {
+        const VALUES_OF_REPLACED: usize = 100;
+        let stage = stage(|config| {
+            config.limits.max_subscription_memory_mib = 1;
+            config.limits.req_rate_per_sec = 1;
+            config.limits.req_burst = 1;
+        });
+        let worker = &stage.worker;
+        let caller = Caller::join(&stage);
+        let few = json!(["REQ", "s", many_topics(0, VALUES_OF_REPLACED)]);
+        caller.send(&stage, &few);
+        caller.finish_queries(&stage);
+        assert_eq!(caller.received(), ["EOSE"]);
+        let ended = SubKey {
+            conn: caller.registration.conn.client.conn,
+            slot: 99,
+        };
+        let topics = (0..40_000).map(|n| format!("{n}").into_bytes()).collect();
+        let topics = TagFilter {
+            name: b't',
+            values: topics,
+        };
+        worker.subscribe(
+            ended,
+            &[Filter {
+                tags: vec![topics],
+                ..Filter::default()
+            }],
+        );
+        worker.unsubscribe(ended);
+        let before = worker.subscription_memory().used();
+        assert!(before > worker.shared.config.max_subscription_memory());
+
+        let unsupported = json!(["COUNT", "uses up the burst", {"search": "x"}]);
+        let limited = json!(["REQ", "s", many_topics(0, 2000)]);
+        for message in [unsupported, limited] {
+            caller.send(&stage, &message);
+        }
+        assert_eq!(caller.received(), ["CLOSED", "CLOSED"]);
+        assert!(worker.subs.borrow().is_empty());
+        assert_eq!(caller.load.used(), Load::default());
+        let freed = before.saturating_sub(worker.subscription_memory().used());
+        assert!(freed <= VALUES_OF_REPLACED * 160, "{freed}");
     }
 
     #[test]

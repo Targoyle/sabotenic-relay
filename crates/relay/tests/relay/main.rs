@@ -9,6 +9,7 @@ mod icon;
 mod lifecycle;
 mod limits;
 mod management;
+mod membership;
 mod messages;
 mod metrics;
 mod nips;
