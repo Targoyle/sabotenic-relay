@@ -7,7 +7,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 use crate::access_log::AccessLog;
 use crate::clock::unix_now;
-use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult};
+use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult};
 
 const MAX_WAITING_EVENTS: usize = 1024;
 
@@ -175,17 +175,34 @@ impl Writer {
         let mut budget: Option<OwnedSemaphorePermit> = None;
         let decided = results.len().min(self.waiting.len());
         for (incoming, result) in self.waiting.drain(..decided).zip(results) {
-            if let Some(log) = &self.access_log {
-                log.event(incoming.client, &incoming.live.event, result.into());
+            let event = &incoming.live.event;
+            let is_accepted =
+                matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast());
+            match incoming.submitter {
+                Submitter::Client(client) => {
+                    if let Some(log) = &self.access_log {
+                        log.event(client, event, result.into());
+                    }
+                    if let Some(receipts) = receipts.get_mut(client.worker) {
+                        receipts.push(Receipt {
+                            conn: client.conn,
+                            event_id: event.id,
+                            result,
+                        });
+                    }
+                }
+                Submitter::Relay if is_accepted => {
+                    tracing::debug!(kind = event.kind, "stored an event of the relay");
+                }
+                Submitter::Relay => {
+                    tracing::error!(
+                        kind = event.kind,
+                        ?result,
+                        "cannot store an event of the relay"
+                    );
+                }
             }
-            if let Some(receipts) = receipts.get_mut(incoming.client.worker) {
-                receipts.push(Receipt {
-                    conn: incoming.client.conn,
-                    event_id: incoming.live.event.id,
-                    result,
-                });
-            }
-            if matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast()) {
+            if is_accepted {
                 events.push(incoming.live);
                 match &mut budget {
                     Some(budget) => budget.merge(incoming.budget),
@@ -336,11 +353,11 @@ mod tests {
             body: EventBody::from_json(json, &MemoryTotal::default()),
         };
         IncomingEvent {
-            client: Client {
+            submitter: Submitter::Client(Client {
                 worker,
                 conn,
                 source: IpAddr::from([192, 0, 2, 1]).into(),
-            },
+            }),
             budget: budget.try_reserve(&live).unwrap(),
             live,
         }

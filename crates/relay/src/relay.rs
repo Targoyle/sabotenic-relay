@@ -3,6 +3,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use sabotenic_proto::hex;
+use sabotenic_proto::signing::SigningKey;
 use sabotenic_store::{Durability as StoreDurability, Store, StoreError, StoreOptions};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -20,8 +22,10 @@ use crate::icon::Icon;
 use crate::listen::Listening;
 use crate::memory::MemoryTotal;
 use crate::policy;
+use crate::publisher::{Draft, Publisher, PublisherParts};
 use crate::query::{SliceLimits, run_query_thread};
 use crate::refused_events::RefusedEvents;
+use crate::relay_key;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
 use crate::worker::{Seat, Shared, run_worker};
 use crate::writer::{Writer, WriterOptions};
@@ -59,6 +63,10 @@ pub struct StopError {
     names: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the relay cannot sign events because server.secret_key_file is empty")]
+pub struct NoSecretKey;
+
 #[derive(Debug)]
 pub struct Relay {
     local_addr: ListenAddress,
@@ -67,6 +75,7 @@ pub struct Relay {
     stop_accepting: Option<oneshot::Sender<()>>,
     stop_updating_countries: Option<std::sync::mpsc::Sender<()>>,
     stop_indexing: Option<std::sync::mpsc::Sender<()>>,
+    publisher: Option<Publisher>,
 }
 
 impl Relay {
@@ -77,6 +86,8 @@ impl Relay {
         let workers = config.worker_count();
         let icon = Icon::load(&config.web).map_err(ConfigError::from)?;
         let countries = CountryRules::load(&config.access)?;
+        let key = relay_key::load(&config.server).map_err(ConfigError::from)?;
+        let pubkey = key.as_ref().map(SigningKey::pubkey);
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
@@ -104,13 +115,14 @@ impl Relay {
             stop_accepting: None,
             stop_updating_countries: None,
             stop_indexing: Some(stop_indexing),
+            publisher: None,
         };
         let (writer_sender, incoming) = std::sync::mpsc::channel();
         let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, countries, icon)?,
+            rules: HandshakeRules::new(&config, pubkey.as_ref(), countries, icon)?,
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits),
@@ -135,6 +147,19 @@ impl Relay {
             relay.spawn("access-log".to_owned(), move || recorder.run())?;
         }
         relay.spawn("writer".to_owned(), move || writer.run())?;
+        if let Some(key) = key {
+            tracing::info!(pubkey = %hex::encode(&key.pubkey()), "loaded the key of the relay");
+            let (publisher, thread) = Publisher::new(PublisherParts {
+                key,
+                store: store.clone(),
+                clock: Clock::of_system(),
+                event_budget: shared.event_budget.clone(),
+                send_memory: shared.send_memory.clone(),
+                writer: writer_sender.clone(),
+            });
+            relay.publisher = Some(publisher);
+            relay.spawn("publisher".to_owned(), move || thread.run())?;
+        }
 
         if let Some(indexer) = indexer {
             relay.spawn("search-index".to_owned(), move || indexer.run())?;
@@ -207,6 +232,11 @@ impl Relay {
         &self.local_addr
     }
 
+    pub fn publish(&self, draft: Draft) -> Result<(), NoSecretKey> {
+        self.publisher.as_ref().ok_or(NoSecretKey)?.publish(draft);
+        Ok(())
+    }
+
     pub fn stop(mut self) -> Result<(), StopError> {
         let names = self.stop_and_join();
         if names.is_empty() {
@@ -228,6 +258,7 @@ impl Relay {
         }
         self.stop_updating_countries = None;
         self.stop_indexing = None;
+        self.publisher = None;
         for inbox in std::mem::take(&mut self.inboxes) {
             let _ = inbox.blocking_send(Inbox::Shutdown);
         }

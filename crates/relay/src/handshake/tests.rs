@@ -12,6 +12,7 @@ fn rules(config: &Config) -> HandshakeRules {
     config.validate().unwrap();
     HandshakeRules::new(
         config,
+        None,
         CountryRules::load(&config.access).unwrap(),
         Icon::load(&config.web).unwrap(),
     )

@@ -1,3 +1,4 @@
+use sabotenic_proto::Pubkey;
 use sabotenic_ws::{Request, ResponseError, write_response, write_response_head};
 
 use super::response::{CLOSE, NOSTR_JSON, VARY, answer_without_body, with_cors};
@@ -16,9 +17,13 @@ pub(super) struct RootPages {
 }
 
 impl RootPages {
-    pub(super) fn new(config: &Config, icon_path: Option<&str>) -> Result<Self, serde_json::Error> {
+    pub(super) fn new(
+        config: &Config,
+        relay_pubkey: Option<&Pubkey>,
+        icon_path: Option<&str>,
+    ) -> Result<Self, serde_json::Error> {
         Ok(Self {
-            information: relay_information(config)?,
+            information: relay_information(config, relay_pubkey)?,
             search_page: config.web.search_page.then(|| SearchPage::new(icon_path)),
         })
     }

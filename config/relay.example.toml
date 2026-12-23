@@ -58,6 +58,11 @@ pin_workers = false
 # limits の max_connections_per_ip と max_filter_values_per_ip がリレー全体の上限として機能する。
 client_ip_header = ""
 trusted_proxies = []
+# リレー自身の秘密鍵を書いたファイルのパス。空なら鍵を使わない。鍵の値は、このファイル（設定）には書けない。
+# 設定すると、NIP-11 リレー情報の `self` に公開鍵を載せ、リレーがイベントに署名できるようになる。
+# ファイルの内容は、小文字の 16 進数 64 文字か `nsec1...` の 1 行だけにする。`sabotenic-relay generate-key <ファイル>` で作成できる。
+# 所有者以外が読めないようにする（Unix では権限を 600 にする。ほかの利用者が読み書きできると、起動時に警告する）。
+secret_key_file = ""
 
 [access]
 # 許可する国コードの一覧。ISO 3166-1 の大文字 2 文字で指定する（例：["JP"]）。空なら国による制限を行わない。

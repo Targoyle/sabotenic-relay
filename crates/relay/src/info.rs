@@ -1,3 +1,4 @@
+use sabotenic_proto::{Pubkey, hex};
 use serde::Serialize;
 
 use crate::config::{Config, Limits};
@@ -15,6 +16,8 @@ struct RelayInformation<'a> {
     icon: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     pubkey: &'a str,
+    #[serde(rename = "self", skip_serializing_if = "Option::is_none")]
+    relay_pubkey: Option<String>,
     #[serde(skip_serializing_if = "str::is_empty")]
     contact: &'a str,
     supported_nips: Vec<u16>,
@@ -58,7 +61,10 @@ fn restricts_writes(config: &Config) -> bool {
     config.info.restricted_writes || requires_work(&config.limits)
 }
 
-pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> {
+pub fn relay_information(
+    config: &Config,
+    relay_pubkey: Option<&Pubkey>,
+) -> Result<Vec<u8>, serde_json::Error> {
     let info = &config.info;
     let limits = &config.limits;
     serde_json::to_vec(&RelayInformation {
@@ -67,6 +73,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
         banner: &info.banner,
         icon: &info.icon,
         pubkey: &info.pubkey,
+        relay_pubkey: relay_pubkey.map(|pubkey| hex::encode(pubkey)),
         contact: &info.contact,
         supported_nips: config.nips.supported(),
         software: &info.software,
@@ -97,7 +104,7 @@ mod tests {
     use super::*;
 
     fn document(config: &Config) -> Value {
-        serde_json::from_slice(&relay_information(config).unwrap()).unwrap()
+        serde_json::from_slice(&relay_information(config, None).unwrap()).unwrap()
     }
 
     #[test]
@@ -107,6 +114,7 @@ mod tests {
         for name in [
             "description",
             "pubkey",
+            "self",
             "contact",
             "software",
             "icon",
@@ -121,6 +129,16 @@ mod tests {
                 .is_none()
         );
         assert_eq!(document["limitation"]["created_at_upper_limit"], 900);
+    }
+
+    #[test]
+    fn リレー自身の公開鍵は_管理者の公開鍵とは別の項目で示す() {
+        let mut config = Config::default();
+        config.info.pubkey = "0a".repeat(32);
+        let json = relay_information(&config, Some(&[0x0b; 32])).unwrap();
+        let document: Value = serde_json::from_slice(&json).unwrap();
+        assert_eq!(document["pubkey"], "0a".repeat(32));
+        assert_eq!(document["self"], "0b".repeat(32));
     }
 
     #[test]

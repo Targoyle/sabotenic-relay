@@ -5,6 +5,7 @@ mod root;
 mod tests;
 
 use sabotenic_geoip::CountryCode;
+use sabotenic_proto::Pubkey;
 use sabotenic_ws::{Request, ResponseError, parse_request};
 
 use self::response::{CLOSE, write_refusal};
@@ -82,6 +83,7 @@ pub struct Reply<'r, 'b> {
 impl HandshakeRules {
     pub fn new(
         config: &Config,
+        relay_pubkey: Option<&Pubkey>,
         countries: Option<CountryRules>,
         icon: Option<Icon>,
     ) -> Result<Self, serde_json::Error> {
@@ -92,7 +94,7 @@ impl HandshakeRules {
             ),
             countries,
             max_head_bytes: config.limits.max_http_head_bytes,
-            root: RootPages::new(config, icon.is_some().then_some(ICON_PATH))?,
+            root: RootPages::new(config, relay_pubkey, icon.is_some().then_some(ICON_PATH))?,
             icon,
         })
     }

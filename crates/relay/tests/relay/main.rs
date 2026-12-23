@@ -13,6 +13,7 @@ mod policy;
 #[cfg(unix)]
 mod process;
 mod rates;
+mod relay_key;
 mod search;
 mod search_page;
 #[cfg(unix)]

@@ -12,7 +12,8 @@ workspace = true
 
 [dependencies]
 sabotenic-geoip.workspace = true
-sabotenic-proto.workspace = true
+# `signing`：リレー自身の鍵でイベントに署名する。
+sabotenic-proto = { workspace = true, features = ["signing"] }
 sabotenic-search.workspace = true
 sabotenic-store.workspace = true
 sabotenic-subs.workspace = true
@@ -20,7 +21,7 @@ sabotenic-ws.workspace = true
 
 base64.workspace = true
 bytes.workspace = true
-# 認証（NIP-42）の challenge に使う乱数を OS から取得する。
+# 認証（NIP-42）の challenge、リレーの鍵の作成、署名の補助乱数に使う乱数を OS から取得する。
 getrandom = "0.4"
 # 検索インデックスのセグメントをヒープに読み込まず、ページキャッシュに任せて読む。
 memmap2 = "0.9.12"
@@ -41,7 +42,6 @@ rustix = { version = "1", features = ["process", "thread"] }
 
 [dev-dependencies]
 sabotenic-geoip = { workspace = true, features = ["compose"] }
-sabotenic-proto = { workspace = true, features = ["signing"] }
 proptest.workspace = true
 tempfile.workspace = true
 # 結合テストでクライアントとして使用する。

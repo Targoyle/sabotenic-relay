@@ -17,7 +17,7 @@ use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
 use crate::flow::{
-    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
+    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, Submitter, WorkerIndex,
 };
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
@@ -491,7 +491,7 @@ impl Worker {
         match submission {
             Submission::Write(live) => {
                 let incoming = IncomingEvent {
-                    client,
+                    submitter: Submitter::Client(client),
                     live,
                     budget,
                 };
@@ -643,8 +643,13 @@ mod tests {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, CountryRules::load(&config.access).unwrap(), None)
-                .unwrap(),
+            rules: HandshakeRules::new(
+                &config,
+                None,
+                CountryRules::load(&config.access).unwrap(),
+                None,
+            )
+            .unwrap(),
             store,
             search: None,
             admission: Admission::new(&config.limits),
