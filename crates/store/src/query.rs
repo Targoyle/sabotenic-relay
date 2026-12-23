@@ -19,7 +19,7 @@ const MIN_ADDED_HEADS: usize = 4;
 const PROBE_MIN_SOURCES: usize = 8;
 const REPLACED_SOURCES_PER_PROBED_SOURCE: usize = 4;
 const PROBED_ENTRIES_PER_SOURCE: usize = 2;
-const PROBE_SECTIONS: usize = 4;
+const PROBE_FIRST_JUDGEMENT_DIVISOR: usize = 8;
 const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("malformed index entry");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,7 +285,7 @@ struct Probe {
     fallback: Plan,
     examined: usize,
     matched: usize,
-    judged_sections: usize,
+    next_judgement: usize,
     passed: Option<Passed>,
 }
 
@@ -308,7 +308,7 @@ impl Probe {
             fallback,
             examined: 0,
             matched: 0,
-            judged_sections: 0,
+            next_judgement: (fallback.source_count / PROBE_FIRST_JUDGEMENT_DIVISOR).max(1),
             passed: None,
         };
         let replaced = fallback.source_count;
@@ -348,12 +348,12 @@ impl Probe {
         if self.examined >= most {
             return false;
         }
-        let section = (most / PROBE_SECTIONS).max(1);
-        let sections = (self.examined / section).min(PROBE_SECTIONS - 1);
-        if sections <= self.judged_sections {
+        if self.examined < self.next_judgement {
             return true;
         }
-        self.judged_sections = sections;
+        while self.next_judgement <= self.examined {
+            self.next_judgement = self.next_judgement.saturating_mul(2);
+        }
         let secs_before = |at| passed.started_at.saturating_sub(at);
         Outlook {
             examined: self.examined,
@@ -379,14 +379,15 @@ struct Outlook {
 
 impl Outlook {
     fn expects_completion(self) -> bool {
-        let [examined, most, matched] =
-            [self.examined, self.most, self.matched].map(|entries| entries as u128);
+        let product = |entries: usize, factor: u64| entries as u128 * u128::from(factor);
         let reaches_limit = self.remaining.is_some_and(|remaining| {
-            matched > 0
-                && u128::from(remaining) * examined <= matched * most.saturating_sub(examined)
+            let most_matched = self.matched as u128 + 2 * self.matched.isqrt() as u128 + 2;
+            let left = self.most.saturating_sub(self.examined) as u128;
+            product(self.examined, remaining) <= most_matched.saturating_mul(left)
         });
         let reaches_since = self.total_secs.is_some_and(|total_secs| {
-            examined * u128::from(total_secs) <= most * u128::from(self.covered_secs)
+            let fewest_examined = self.examined.saturating_sub(2 * self.examined.isqrt());
+            product(fewest_examined, total_secs) <= product(self.most, self.covered_secs)
         });
         reaches_limit || reaches_since
     }
@@ -1077,7 +1078,7 @@ mod tests {
     };
 
     #[test]
-    fn 残り件数を残りの候補で満たせる割合で一致していれば見込みがある() {
+    fn 一致した件数に余裕を足した割合で残り件数を満たせれば見込みがある() {
         let expects = |examined, matched, remaining| {
             let outlook = Outlook {
                 examined,
@@ -1088,11 +1089,15 @@ mod tests {
             outlook.expects_completion()
         };
         assert!(!HOPELESS.expects_completion());
-        assert!(!expects(10, 0, 1));
-        assert!(expects(10, 1, 3));
-        assert!(!expects(10, 1, 4));
-        assert!(expects(39, 39, 1));
-        assert!(!expects(39, 38, 1));
+        assert!(expects(10, 0, 6));
+        assert!(!expects(10, 0, 7));
+        assert!(expects(10, 1, 15));
+        assert!(!expects(10, 1, 16));
+        assert!(expects(10, 8, 42));
+        assert!(!expects(10, 8, 43));
+        assert!(!expects(39, 0, 1));
+        assert!(!expects(39, 26, 1));
+        assert!(expects(39, 27, 1));
         assert!(!expects(40, 40, 1));
         assert!(!expects(41, 41, 1));
 
@@ -1104,7 +1109,7 @@ mod tests {
     }
 
     #[test]
-    fn 期間を読んだ割合が上限件数を使った割合以上なら見込みがある() {
+    fn 調べた件数から余裕を引いた密度で期間を読み切れれば見込みがある() {
         let expects = |examined, covered_secs, total_secs| {
             let outlook = Outlook {
                 examined,
@@ -1114,13 +1119,17 @@ mod tests {
             };
             outlook.expects_completion()
         };
-        assert!(expects(10, 25, 100));
-        assert!(!expects(10, 24, 100));
+        assert!(expects(10, 10, 100));
+        assert!(!expects(10, 9, 100));
         assert!(!expects(10, 0, 1));
         assert!(expects(10, 0, 0));
-        assert!(expects(39, 100, 100));
-        assert!(expects(39, 98, 100));
-        assert!(!expects(39, 97, 100));
+        assert!(expects(39, 68, 100));
+        assert!(!expects(39, 67, 100));
+        for too_few_to_judge in [1, 2, 4] {
+            assert!(expects(too_few_to_judge, 0, u64::MAX));
+        }
+        assert!(!expects(3, 0, 1));
+        assert!(!expects(5, 0, 1));
     }
 
     #[test]
@@ -1144,41 +1153,58 @@ mod tests {
             ..too_slow
         };
         assert!(few_left.expects_completion());
+        let most_left = Outlook {
+            examined: 1,
+            matched: usize::MAX,
+            ..too_slow
+        };
+        assert!(most_left.expects_completion());
+    }
+
+    fn passed_from_100_to_50(authors: u8) -> Probe {
+        let filter = by_authors(authors, Some(1));
+        let (_, mut probe) = Probe::new(&filter, Plan::new(&filter)).unwrap();
+        assert!(probe.should_continue(None, None));
+        for created_at in [100, 50] {
+            probe.pass_group(Tail::new(created_at, &[0; 32], Slot::new(1, false)));
+        }
+        probe
     }
 
     #[test]
-    fn 見込みは上限件数の_4_分の_1_ごとに_1_回だけ判定する() {
-        let filter = by_authors(9, Some(1));
-        let (_, mut probe) = Probe::new(&filter, Plan::new(&filter)).unwrap();
-        assert_eq!(probe.most_entries(), 18);
-        let pass_from_100_to_50 = |probe: &mut Probe| {
-            for created_at in [100, 50] {
-                probe.pass_group(Tail::new(created_at, &[0; 32], Slot::new(1, false)));
-            }
-        };
-        assert!(probe.should_continue(Some(0), None));
-        pass_from_100_to_50(&mut probe);
-        let mut judged_at = Vec::new();
-        for examined in 1..=18 {
-            probe.examined = examined;
-            for _ in 0..2 {
-                if !probe.should_continue(Some(0), None) {
-                    judged_at.push(examined);
+    fn 見込みは範囲数の_8_分の_1_から_2_倍ごとに_1_回だけ判定する() {
+        for (authors, expected) in [
+            (40, vec![5, 10, 20, 40, 80, 80]),
+            (9, vec![1, 2, 4, 8, 16, 18, 18]),
+        ] {
+            let mut probe = passed_from_100_to_50(authors);
+            let mut stopped_at = Vec::new();
+            for examined in 1..=probe.most_entries() {
+                probe.examined = examined;
+                for _ in 0..2 {
+                    if !probe.should_continue(None, None) {
+                        stopped_at.push(examined);
+                    }
                 }
             }
+            assert_eq!(stopped_at, expected);
         }
-        assert_eq!(judged_at, [12, 18, 18]);
+    }
 
-        let (_, mut probe) = Probe::new(&filter, Plan::new(&filter)).unwrap();
-        pass_from_100_to_50(&mut probe);
-        let mut hopeless_at = Vec::new();
-        for examined in [3, 4, 5, 9, 13, 14, 16, 17, 18] {
+    #[test]
+    fn 複数の区切りを一度に越えたら判定は_1_回だけで次の区切りは調べた件数より後になる() {
+        let mut probe = passed_from_100_to_50(40);
+        let mut stops_at = |examined| {
             probe.examined = examined;
-            if !probe.should_continue(None, None) {
-                hopeless_at.push(examined);
-            }
-        }
-        assert_eq!(hopeless_at, [4, 9, 13, 18]);
+            !probe.should_continue(None, None)
+        };
+        assert!(!stops_at(4));
+        assert!(stops_at(23));
+        assert!(!stops_at(23));
+        assert!(!stops_at(39));
+        assert!(stops_at(41));
+        assert!(!stops_at(79));
+        assert!(stops_at(85));
     }
 
     #[test]

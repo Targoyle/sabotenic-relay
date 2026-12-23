@@ -222,19 +222,39 @@ fn 見込みがあっても上限件数に達したら従来の方法で続き�
 }
 
 #[test]
-fn 見込みが無いフィルターは上限件数の_4_分の_1_で従来の方法に切り替わる() {
-    let events = timeline((1..=60).map(|n| (n, if n % 20 == 0 { 3 } else { STRANGER })));
-    let authors = || followed(1..=20, &[KIND]);
-    let most_examined = 20 * 2u64;
-    let examined = most_examined / 4;
-    let by_switching = |found_later: u64| 1 + 2 * examined + 20 + 2 * found_later;
+fn 見込みが無いフィルターは範囲数の_8_分の_1_を調べた時点で従来の方法に切り替わる() {
+    let author = |created_at| if created_at % 20 == 10 { 3 } else { STRANGER };
+    let events = timeline((941..=1_000).map(|created_at| (created_at, author(created_at))));
+    let sources = 40;
+    let authors = || followed(1..=sources, &[KIND]);
+    let nobody = || followed(sources + 1..=sources * 2, &[KIND]);
+    let sources = u64::from(sources);
+    let by_switching =
+        |examined: u64, found_later: u64| 1 + 2 * examined + sources + 2 * found_later;
 
-    assert_eq!(effort(&events, limit(authors(), 40)), by_switching(2));
-    assert_eq!(effort(&events, since(authors(), 1)), by_switching(2));
-    let nobody = limit(followed(21..=40, &[KIND]), 1);
-    assert_eq!(effort(&events, nobody.clone()), by_switching(0));
-    assert_eq!(effort(&events, since(nobody, 1)), by_switching(0));
-    assert!(by_switching(2) < 1 + 2 * most_examined);
+    let first = sources / 8;
+    assert_eq!(
+        effort(&events, limit(authors(), 80)),
+        by_switching(first, 3)
+    );
+    assert_eq!(effort(&events, since(authors(), 1)), by_switching(first, 3));
+    let both = since(limit(nobody(), 80), 1);
+    assert_eq!(effort(&events, both), by_switching(first, 0));
+
+    assert_eq!(effort(&events, limit(nobody(), 31)), by_switching(first, 0));
+    let second = 2 * first;
+    assert_eq!(
+        effort(&events, limit(nobody(), 30)),
+        by_switching(second, 0)
+    );
+}
+
+#[test]
+fn 最初の区切りまでに一致が無くても残り件数が少なければ先行走査を続けて完了する() {
+    let author = |created_at| if created_at <= 52 { 3 } else { STRANGER };
+    let events = timeline((1..=60).map(|created_at| (created_at, author(created_at))));
+    let latest_3 = limit(followed(1..=40, &[KIND]), 3);
+    assert_eq!(effort(&events, latest_3), 1 + 2 * 11);
 }
 
 #[test]
@@ -283,7 +303,7 @@ fn 複数の_kind_と_kind_の無いフィルターでも切り替えの前後�
 fn 切り替えの境界に同じ時刻と同じ_id_先頭のイベントがあっても重複も欠落もしない() {
     for before in 0..6 {
         let mut events =
-            timeline((0..before).map(|n| (900 - n, if n == 1 { 1 } else { STRANGER })));
+            timeline((0..before).map(|n| (510 - n, if n == 1 { 1 } else { STRANGER })));
         for n in 0..5u8 {
             let author = if n % 2 == 0 { n + 1 } else { STRANGER };
             let mut same_head = event(100, author, KIND, 500, &[]);
@@ -304,8 +324,14 @@ fn 切り替えの境界に同じ時刻と同じ_id_先頭のイベントがあ�
         assert_eq!(ids.len(), events.len());
 
         let filter = since(followed(1..=8, &[KIND]), 1);
-        let switched = 1 + 2 * 4 + 8;
-        assert!(effort(&events, filter.clone()) > switched);
+        let same_order = 6;
+        let examined = 8.max(before as usize + 1 + same_order);
+        let mut newest_first: Vec<&Event> = events.iter().collect();
+        newest_first.sort_by_key(|ev| order(ev));
+        let later = newest_first[examined..].iter();
+        let found_later = later.filter(|ev| filter.matches(**ev)).count();
+        let expected = 1 + 2 * examined + same_order + 8 + 2 * found_later;
+        assert_eq!(effort(&events, filter.clone()), expected as u64);
         for most in 1..=16 {
             effort(&events, limit(filter.clone(), most));
         }
@@ -430,8 +456,9 @@ fn ステップの間に書き込みがあっても同じイベントを_2_回�
 
 #[test]
 fn 切り替えの直前に返したイベントを同じ_id_で保存し直しても_2_回返さない() {
+    const EXAMINED: u64 = 8;
     let t = TestStore::new();
-    for n in 1..=3u8 {
+    for n in 1..EXAMINED as u8 {
         t.write(&event(
             n,
             STRANGER + n,
@@ -453,7 +480,7 @@ fn 切り替えの直前に返したイベントを同じ_id_で保存し直し�
     });
     assert_eq!(step.unwrap(), Progress::More);
     assert_eq!(got, [last_probed.id]);
-    assert_eq!(query.effort(), 1 + 2 * 4);
+    assert_eq!(query.effort(), 1 + 2 * EXAMINED);
 
     let newer = event(51, 1, REPLACEABLE_KIND, 850, &[]);
     assert_eq!(t.write(&newer), Replaced);
@@ -471,7 +498,7 @@ fn 切り替えの直前に返したイベントを同じ_id_で保存し直し�
         step.unwrap();
     }
     assert!(
-        query.effort() > 1 + 2 * 4 + 8,
+        query.effort() > 1 + 2 * EXAMINED + 8,
         "従来の方法に切り替わっていない"
     );
     assert_eq!(got, [last_probed.id, older.id]);
