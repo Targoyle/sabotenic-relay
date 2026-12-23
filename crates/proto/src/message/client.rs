@@ -3,6 +3,7 @@ use std::fmt;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, SeqAccess, Visitor};
 
+use super::plain::read_plain_request;
 use super::{InvalidSubscriptionId, RelayMessage, SubscriptionId};
 use crate::de::{Slot, UintSeed};
 use crate::event::{Event, EventError, EventLimits, Id, salvage_id};
@@ -199,8 +200,9 @@ impl ClientMessage {
         check_size(message.len(), limits)?;
         let (label, rest) = split_label(message)?;
         let by_id = |after_id| parse_after_label(message, after_id, limits);
-        let request = |kind| {
-            by_id(AfterId::Filters(kind)).map(|(id, Rest { filters, .. })| Request { id, filters })
+        let request = |kind| match read_plain_request(rest, limits) {
+            Some(request) => Ok(request),
+            None => parse_request_with_serde(message, kind, limits),
         };
         match label {
             "EVENT" => parse_event(rest, limits).map(Self::Event),
@@ -296,6 +298,15 @@ impl AfterId {
 struct Rest {
     filters: Vec<Filter>,
     sync_message: Vec<u8>,
+}
+
+pub(super) fn parse_request_with_serde(
+    message: &str,
+    kind: RequestKind,
+    limits: &MessageLimits,
+) -> Result<Request, ClientMessageError> {
+    let (id, Rest { filters, .. }) = parse_after_label(message, AfterId::Filters(kind), limits)?;
+    Ok(Request { id, filters })
 }
 
 fn parse_after_label(
