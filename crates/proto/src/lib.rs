@@ -24,4 +24,5 @@ pub use kind::{
 pub use message::{
     ClientMessage, ClientMessageError, EoseHint, ErrorReply, InvalidSubscriptionId,
     MessageErrorKind, MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
+    SyncMessage, SyncRequest,
 };

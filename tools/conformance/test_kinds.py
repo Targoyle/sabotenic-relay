@@ -3,6 +3,7 @@ import pytest
 from ..nostr.event import make_event
 from .helpers import (
     assert_reason_prefix,
+    authenticate_if_challenged,
     ids,
     ids_still_returned,
     open_relay,
@@ -15,6 +16,7 @@ REPLACEABLE = [0, 3, 10000, 19999]
 ADDRESSABLE = [30000, 39999]
 EPHEMERAL = [20000, 29999]
 REGULAR = [1, 2, 4, 44, 1000, 9999]
+PRIVATE = [4]
 
 
 def _tags(kind):
@@ -33,10 +35,12 @@ def _version(key, kind, offset):
 
 @pytest.mark.nip("01", level="DEFINITION")
 @pytest.mark.parametrize("kind", REGULAR)
-async def test_regular_events_are_all_stored(relay_url, key, kind):
+async def test_regular_events_are_all_stored(relay_url, service_url, key, kind):
     first = make_event(key, kind=kind, content="1", created_at=recent_past_timestamp())
     second = make_event(key, kind=kind, content="2", created_at=recent_past_timestamp() + 1)
     async with await open_relay(relay_url) as client:
+        if kind in PRIVATE:
+            await authenticate_if_challenged(client, service_url, key)
         await publish_accepted(client, first, second)
         got = await query_once(client, {"authors": [key.pubkey], "kinds": [kind]})
     assert set(ids(got)) == {first["id"], second["id"]}

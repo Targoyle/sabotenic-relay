@@ -11,7 +11,7 @@ use crate::flow::EventBody;
 use crate::memory::MemoryShare;
 use crate::policy::{self, Weight};
 use crate::query::{
-    CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work, eose_hints, memory_estimate,
+    CountQuery, QueryJob, Reading, Slice, SliceEnd, StoredQuery, Work, eose_hints, memory_estimate,
 };
 use crate::rate::WaitMillis;
 use crate::search::SearchQuery;
@@ -20,6 +20,8 @@ use crate::worker::{SubKey, Worker};
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
 const COUNT_TURNED_OFF: &str = "unsupported: this relay does not support COUNT";
 const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
+const ONLY_FOR_INVOLVED: &str =
+    "events of the requested kinds are only served to their authors or recipients";
 const SEARCH_FOR_NEW_EVENTS: &str =
     "unsupported: `search` returns stored events only, so it cannot be combined with `limit` 0";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
@@ -79,7 +81,7 @@ impl Session {
             self.refuse_unsupported(&id, SEARCH_FOR_NEW_EVENTS);
             false
         } else {
-            self.admits(worker, &id, weight)
+            self.admits(worker, &id, &filters, weight)
         };
         if !is_admitted {
             if let Some(slot) = superseded_slot {
@@ -152,17 +154,21 @@ impl Session {
         self.next_serial += 1;
         let now = unix_now();
         let search = (worker.search().filter(|_| !searches.is_empty()))
-            .map(|index| SearchQuery::new(index, searches, now, &mut filters));
+            .map(|index| SearchQuery::new(index, searches, self.viewer.clone(), now, &mut filters));
+        let reading = Reading {
+            viewer: self.viewer.clone(),
+            filters,
+            weight,
+            now,
+        };
         let stored = StoredQuery::new(
             serial,
             event_prefix.clone(),
-            filters,
+            reading,
             search,
-            weight,
-            now,
             worker.subscription_memory(),
         )
-        .reporting_completeness(worker.nips().nip67);
+        .sending_hints(worker.nips().nip67);
         let subscription = Subscription {
             id,
             serial,
@@ -175,7 +181,8 @@ impl Session {
             *place = Some(subscription);
         }
         if stored.is_done() {
-            self.finish_stored_events(slot, stored.completeness(worker.store()));
+            let completeness = stored.completeness(worker.store());
+            self.finish_stored_events(worker, slot, &stored, completeness);
         } else {
             self.waiting_jobs.push_back(QueryJob {
                 worker: worker.index(),
@@ -196,21 +203,22 @@ impl Session {
             return self.refuse_unsupported(&request.id, reason);
         }
         let weight = Weight::of_count(&request.filters);
-        if !self.admits(worker, &request.id, weight) {
+        if !self.admits(worker, &request.id, &request.filters, weight) {
             return;
         }
         let Request { id, filters } = request;
+        let reading = Reading {
+            viewer: self.viewer.clone(),
+            filters,
+            weight,
+            now: unix_now(),
+        };
+        let count = CountQuery::new(id, reading, worker.subscription_memory());
         self.pending_counts += 1;
         self.waiting_jobs.push_back(QueryJob {
             worker: worker.index(),
             conn: self.client.conn,
-            work: Work::Count(CountQuery::new(
-                id,
-                filters,
-                weight,
-                unix_now(),
-                worker.subscription_memory(),
-            )),
+            work: Work::Count(count),
         });
     }
 
@@ -265,7 +273,13 @@ impl Session {
         false
     }
 
-    fn admits(&mut self, worker: &Worker, id: &SubscriptionId, weight: Weight) -> bool {
+    fn admits(
+        &mut self,
+        worker: &Worker,
+        id: &SubscriptionId,
+        filters: &[Filter],
+        weight: Weight,
+    ) -> bool {
         if !self.is_within_rate_or_closed(id) {
             return false;
         }
@@ -273,6 +287,7 @@ impl Session {
             .refuse_unauthenticated_reading(worker)
             .or_else(|| policy::refuse_subscription_id(&self.limits, id))
             .or_else(|| policy::refuse_heavy_request(&self.limits, weight))
+            .or_else(|| self.refuse_reading_only_hidden_events(worker, filters))
             .or_else(|| self.refuse_for_open_work(weight))
             .or_else(|| {
                 (!worker.has_room_for_subscriptions())
@@ -285,6 +300,15 @@ impl Session {
         refusal.is_none()
     }
 
+    pub(super) fn refuse_reading_only_hidden_events(
+        &mut self,
+        worker: &Worker,
+        filters: &[Filter],
+    ) -> Option<String> {
+        policy::asks_only_for_hidden_events(&self.viewer, filters)
+            .then(|| self.deny(worker, ONLY_FOR_INVOLVED))
+    }
+
     fn refuse_for_open_work(&self, weight: Weight) -> Option<String> {
         let max_open = self.limits.max_subscriptions;
         let open = self.subscriptions.iter().flatten();
@@ -294,6 +318,10 @@ impl Session {
                 "error: too many open subscriptions (at most {max_open})"
             ));
         }
+        self.refuse_for_filter_values(weight)
+    }
+
+    pub(super) fn refuse_for_filter_values(&self, weight: Weight) -> Option<String> {
         let max_load = self.limits.max_filter_values_per_connection;
         (self.load.used() + weight.while_running() > max_load).then(|| {
             format!(
@@ -302,7 +330,7 @@ impl Session {
         })
     }
 
-    fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
+    pub(super) fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
         let max_load = self.limits.max_filter_values_per_ip;
         (!self.load.try_add(weight.while_running())).then(|| {
             format!(
@@ -418,7 +446,9 @@ impl Session {
                 self.outbox.push_query_frames(frames);
                 match end {
                     SliceEnd::More => self.waiting_jobs.push_back(job),
-                    SliceEnd::Done => self.finish_stored_events(slot, completeness),
+                    SliceEnd::Done => {
+                        self.finish_stored_events(worker, slot, stored, completeness);
+                    }
                     SliceEnd::TooMuchWork => self.close_slot(worker, slot, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
                         self.close_slot(worker, slot, "error: could not read the stored events");
@@ -442,16 +472,24 @@ impl Session {
                 self.pending_counts -= 1;
                 self.load.give_back(count.weight.while_running());
             }
+            Work::Sync(_) => self.on_sync_slice(job, frames, end),
         }
     }
 
-    fn finish_stored_events(&mut self, slot: usize, completeness: Completeness) {
+    fn finish_stored_events(
+        &mut self,
+        worker: &Worker,
+        slot: usize,
+        stored: &StoredQuery,
+        completeness: Completeness,
+    ) {
+        let suggests_auth = stored.suggests_authentication() && self.has_sent_challenge(worker);
         let Some(Some(subscription)) = self.subscriptions.get_mut(slot) else {
             return;
         };
         self.outbox.push_message(RelayMessage::Eose {
             subscription_id: subscription.id.as_str(),
-            hints: eose_hints(completeness),
+            hints: eose_hints(completeness, suggests_auth),
         });
         let load_while_running = subscription.load();
         let held_until_eose = subscription.held_until_eose.take();
