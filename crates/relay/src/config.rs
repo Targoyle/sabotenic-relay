@@ -1,7 +1,9 @@
 mod access;
 mod access_log;
+mod auth;
 mod info;
 mod limits;
+mod link;
 mod log;
 mod nips;
 mod public_url;
@@ -18,6 +20,7 @@ use serde::Deserialize;
 
 pub use self::access::{Access, COUNTRY_NOT_KNOWN, UnknownCountry};
 pub use self::access_log::AccessLog;
+pub use self::auth::Auth;
 pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
@@ -50,6 +53,7 @@ pub struct Config {
     pub nips: Nips,
     pub server: Server,
     pub access: Access,
+    pub auth: Auth,
     pub storage: Storage,
     pub limits: Limits,
     pub search: Search,
@@ -104,6 +108,7 @@ impl Config {
         self.validate_storage()?;
         self.validate_limits()?;
         self.validate_nips()?;
+        self.validate_auth()?;
         self.validate_search()?;
         self.validate_sync()?;
         self.validate_info()?;
@@ -114,6 +119,8 @@ impl Config {
         [
             self.server_warnings(),
             self.access_warnings(),
+            self.limits_warnings(),
+            self.info_warnings(),
             self.access_log_warnings(),
         ]
         .concat()

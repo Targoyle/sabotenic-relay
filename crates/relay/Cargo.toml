@@ -21,6 +21,8 @@ sabotenic-ws.workspace = true
 
 base64.workspace = true
 bytes.workspace = true
+# 認証（NIP-42）の challenge に使う乱数を OS から取得する。
+getrandom = "0.4"
 # 検索インデックスのセグメントをヒープに読み込まず、ページキャッシュに任せて読む。
 memmap2 = "0.9.12"
 serde.workspace = true

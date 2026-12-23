@@ -150,6 +150,8 @@ def structure_error(event: Any) -> str | None:
     tags = event["tags"]
     if not isinstance(tags, list) or not all(isinstance(tag, list) for tag in tags):
         return "tags must be an array of arrays"
+    if not all(tags):
+        return "tags must have at least one element"
     if not all(
         isinstance(value, str) and is_utf8_encodable(value) for tag in tags for value in tag
     ):

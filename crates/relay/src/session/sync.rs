@@ -1,12 +1,9 @@
 use bytes::Bytes;
-use sabotenic_proto::{
-    ClientMessage, ClientMessageError, Filter, RelayMessage, SubscriptionId, SyncMessage,
-    SyncRequest,
-};
+use sabotenic_proto::{Filter, RelayMessage, SubscriptionId, SyncMessage, SyncRequest};
 use sabotenic_store::Query;
 use tokio::time::Instant;
 
-use super::Session;
+use super::{Session, TOO_MANY_REQUESTS};
 use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::policy::{self, Weight};
@@ -17,7 +14,6 @@ use crate::worker::Worker;
 
 const SYNC_TURNED_OFF: &str = "unsupported: this relay does not support NEG-OPEN";
 const SYNC_OF_SEARCH: &str = "unsupported: NEG-OPEN cannot be combined with `search`";
-const TOO_MANY_REQUESTS: &str = "rate-limited: too many requests";
 const NOT_OPEN: &str = "closed: no sync is open with this id";
 const OUT_OF_TURN: &str = "invalid: NEG-MSG arrived before the previous message was answered";
 const TOO_SLOW: &str = "closed: you took too long to respond!";
@@ -78,25 +74,16 @@ impl Session {
         self.end_sync(id.as_str());
     }
 
-    pub(super) fn on_unreadable_sync_message(
+    pub(super) fn on_malformed_sync_message(
         &mut self,
         worker: &Worker,
-        text: &str,
-        error: &ClientMessageError,
+        label: Option<&str>,
         id: &str,
     ) {
-        if ClientMessage::label_of(text) == Some("NEG-OPEN") {
-            self.received.queries += 1;
+        if label == Some("NEG-OPEN") {
             self.note_sync(worker, QueryVerb::NegOpen, id, None);
         }
         self.end_sync(id);
-        if self.takes_token() {
-            self.outbox.push_text(|out| error.write_reply(out));
-        } else if SubscriptionId::new(id).is_ok() {
-            self.reply_neg_err(id, TOO_MANY_REQUESTS);
-        } else {
-            self.reply_notice(TOO_MANY_REQUESTS);
-        }
     }
 
     pub(super) fn on_sync_slice(&mut self, job: QueryJob, frames: Bytes, end: SliceEnd) {
@@ -198,6 +185,9 @@ impl Session {
         }
         if !worker.nips().nip77 {
             return Some(SYNC_TURNED_OFF.into());
+        }
+        if let Some(reason) = self.refuse_unauthenticated_reading(worker) {
+            return Some(reason.into());
         }
         if filters.iter().any(|filter| filter.search.is_some()) {
             return Some(SYNC_OF_SEARCH.into());

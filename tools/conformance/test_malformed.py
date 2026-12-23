@@ -207,6 +207,40 @@ async def test_refused_req_ends_previous_subscription(relay_url, key):
         await client.expect_no_event("s")
 
 
+async def _reply_to(client, target, *types):
+    try:
+        return await client.recv(lambda m: is_for(m, target, *types))
+    except TimeoutError:
+        raise AssertionError(f"ID を付けた応答が返らない: {target}") from None
+
+
+@pytest.mark.nip("01", "45", level="MUST")
+async def test_burst_of_unreadable_messages_is_answered_with_their_ids(relay_url, key):
+    awaited = []
+    messages = []
+    for number in range(60):
+        event = make_event(key, content=str(number))
+        event_without_signature = {name: event[name] for name in event if name != "sig"}
+        messages += [
+            ["REQ", f"req-{number}", {"authors": [key.pubkey], "limit": -1}],
+            ["COUNT", f"count-{number}", {"authors": [key.pubkey], "limit": -1}],
+            ["EVENT", event_without_signature],
+        ]
+        awaited += [
+            (f"req-{number}", "EOSE", "CLOSED"),
+            (f"count-{number}", "COUNT", "CLOSED"),
+            (event["id"], "OK"),
+        ]
+    async with await open_relay(relay_url) as client:
+        for message in messages:
+            await client.send(message)
+        for target, *types in awaited:
+            reply = await _reply_to(client, target, *types)
+            if reply[0] in ("OK", "CLOSED"):
+                reason = reply[3] if reply[0] == "OK" else reply[2]
+                assert REASON_WITH_PREFIX.fullmatch(reason), reply
+
+
 UNKNOWN_ELEMENTS = {
     "unknown-key": {"sabotenic_unknown": True},
     "search": {"search": "x"},

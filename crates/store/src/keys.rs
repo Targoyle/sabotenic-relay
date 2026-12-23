@@ -105,8 +105,12 @@ impl Slot {
         Self(serial << 1 | u64::from(expires))
     }
 
+    pub(crate) fn serial(self) -> u64 {
+        self.0 >> 1
+    }
+
     pub(crate) fn serial_key(self) -> [u8; 8] {
-        (self.0 >> 1).to_be_bytes()
+        self.serial().to_be_bytes()
     }
 
     pub(crate) fn expires(self) -> bool {

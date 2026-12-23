@@ -331,6 +331,7 @@ fn bench_message(c: &mut Criterion) {
             "eose",
             RelayMessage::Eose {
                 subscription_id: "home",
+                hints: &[],
             },
         ),
     ] {
