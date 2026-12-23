@@ -213,6 +213,8 @@ impl Relay {
                     max_send_memory: config.max_send_memory(),
                     subscription_memory: shared.subscription_memory.clone(),
                     max_subscription_memory: config.max_subscription_memory(),
+                    sync_memory: Arc::clone(&shared.syncs.memory),
+                    max_sync_memory: config.max_sync_memory(),
                 },
                 listener: metrics_listener,
                 log_interval: config.metrics.log_interval(),

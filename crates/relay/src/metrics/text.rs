@@ -3,13 +3,13 @@ use std::fmt::{Display, Write};
 use super::histogram::{HistogramTotal, seconds};
 use super::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
-    HttpStatus, Label, MessageType, RefusalReason,
+    HttpStatus, Label, ManagementResult, MessageType, RefusalReason, SyncRefusalReason,
 };
 use super::readings::Snapshot;
 
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 const PREFIX: &str = "sabotenic_";
-const USUAL_BYTES: usize = 16 * 1024;
+const USUAL_BYTES: usize = 24 * 1024;
 
 struct Page(String);
 
@@ -17,6 +17,8 @@ pub fn prometheus_text(snapshot: &Snapshot) -> String {
     let mut page = Page(String::with_capacity(USUAL_BYTES));
     page.connections(snapshot);
     page.messages(snapshot);
+    page.syncs(snapshot);
+    page.management(snapshot);
     page.latencies(snapshot);
     page.queues_and_memory(snapshot);
     page.database(snapshot);
@@ -169,6 +171,38 @@ impl Page {
             "REQ and COUNT requests ended with CLOSED, by reason.",
             "reason",
             &totals.closed_requests,
+        );
+    }
+
+    fn syncs(&mut self, snapshot: &Snapshot) {
+        let totals = &snapshot.totals;
+        self.gauge(
+            "syncs_open",
+            "Syncs (NIP-77) open now.",
+            totals.open_syncs(),
+        );
+        let [opened] = totals.syncs_opened;
+        self.counter("syncs_opened_total", "Syncs opened by NEG-OPEN.", opened);
+        let [finished] = totals.syncs_finished;
+        self.counter(
+            "syncs_finished_total",
+            "Open syncs ended by the client with NEG-CLOSE.",
+            finished,
+        );
+        self.counters::<SyncRefusalReason>(
+            "syncs_refused_total",
+            "NEG-ERR messages sent, by reason.",
+            "reason",
+            &totals.refused_syncs,
+        );
+    }
+
+    fn management(&mut self, snapshot: &Snapshot) {
+        self.counters::<ManagementResult>(
+            "management_calls_total",
+            "Calls of the management API, by result.",
+            "result",
+            &snapshot.totals.management_calls,
         );
     }
 

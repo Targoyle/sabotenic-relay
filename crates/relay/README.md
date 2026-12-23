@@ -1166,6 +1166,32 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 
 - `malformed` は、形式の正しくない `REQ` と `COUNT` のうち購読 ID を読み取れたものを数える。
 
+差分の同期（NIP-77）と管理 API（NIP-86）。どちらもログの 1 行には含めず、HTTP でだけ出力する。
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `syncs_open` | | 現在の同期の数 |
+| `syncs_opened_total` | | `NEG-OPEN` で開始した同期の数。同じ ID での開き直しも 1 件に数える |
+| `syncs_finished_total` | | 開いている同期を、クライアントが `NEG-CLOSE` で終えた数。切断、開き直し、`NEG-ERR` で終わったものは含まない |
+| `syncs_refused_total` | `reason` | `NEG-ERR` を返した数。開始の拒否と、開始後の打ち切りの両方を含む |
+| `management_calls_total` | `result` | 管理 API の呼び出しの数 |
+
+- `syncs_refused_total` の `reason` のうち、`requests_closed_total` と同じ名前のものは意味も同じである。ほかは次のとおり。
+
+  | `reason` | 意味 |
+  | --- | --- |
+  | `too_many_syncs` | `sync.max_syncs_per_connection` |
+  | `memory_full` | `sync.max_memory_mib` |
+  | `source_memory_full` | `sync.max_memory_per_ip_mib` |
+  | `too_many_records` | `sync.max_records` |
+  | `timed_out` | `sync.idle_timeout_secs` |
+  | `not_open` | 開いていない ID への `NEG-MSG` |
+  | `out_of_turn` | 前の `NEG-MSG` に応答する前に届いた `NEG-MSG` |
+
+- `management_calls_total` の `result` は、`answered`（一覧などの読み取り）、`changed`（変更を保存した）、`change_refused`（変更の内容を拒否した）、
+  `change_not_saved`（ファイルに保存できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）である。
+  メソッド名と管理者は出力しない。変更の内容はログとアクセスログに、認証に失敗した理由はログに記録する。
+
 レイテンシ（ヒストグラム。境界は 0.1 ミリ秒から 10 秒までの 16 個で固定）
 
 | 指標 | 意味 |
@@ -1194,7 +1220,7 @@ queue、メモリ、データベース
 | `database_save_limit_bytes` | | 新しいイベントの保存を拒否し始めるサイズ |
 | `database_map_bytes` | | `storage.map_size_mib` |
 
-- `use` は `send`（`limits.max_send_memory_mib`）、`subscriptions_and_queries`（`limits.max_subscription_memory_mib`）、`write_queue`（`storage.write_queue_bytes`）である。
+- `use` は `send`（`limits.max_send_memory_mib`）、`subscriptions_and_queries`（`limits.max_subscription_memory_mib`）、`write_queue`（`storage.write_queue_bytes`）、`syncs`（`sync.max_memory_mib`）である。
   `write_queue` は配信が終わるまで確保するため、`write_queue_events` が 0 でも 0 にならないことがある。
 - `database_*` は読み取るたびにデータベースの統計を取得する。件数に関係なく短時間で終わる。取得に失敗した場合は省略し、ログに警告を出す。
 
@@ -1208,7 +1234,11 @@ queue、メモリ、データベース
 | `connections_refused_total{reason="source_unknown"}` | 0 でない | `server.client_ip_header` とリバースプロキシの設定 |
 | `connections_closed_total{reason="too_slow"}` | 多い | `limits.send_buffer_bytes`、`limits.send_buffer_grace_secs` |
 | `events_refused_total{reason="rate_limited"}`、`requests_closed_total{reason="rate_limited"}` | 多い | `limits.event_rate_per_sec`、`limits.req_rate_per_sec` とそれぞれの `burst` |
-| `requests_closed_total` のほかの `reason` | 多い | 上の表の対応する設定 |
+| `requests_closed_total` と `syncs_refused_total` のほかの `reason` | 多い | 上の表の対応する設定 |
+| `events_refused_total{reason="write_rate_limited"}` | 正規の利用者でも増える | `limits.write_cost_per_sec_per_ip`、`limits.write_cost_burst_per_ip` |
+| `events_refused_total{reason="daily_storage_limited"}` | 正規の利用者でも増える | `limits.max_stored_mib_per_day_per_ip` |
+| `events_refused_total{reason="storage_scarce"}` | 0 でない | 保存に使える領域の残りが 2 割を下回っている。`storage.map_size_mib` を大きくする |
+| `management_calls_total{result="unauthorized"}` | 自分で呼び出していないのに増える | 管理 API を使わない間は `nips.nip86` を無効にする |
 | `memory_bytes` ÷ `memory_limit_bytes` | 1 に近い | `use` に対応する上限。`send` は、読み取りの遅い接続の切断が始まる目安でもある |
 | `event_ok_seconds` と `commit_seconds` の両方 | 遅い | ディスクの書き込みが遅い。`storage.durability` |
 | `event_ok_seconds` だけ | 遅い | `storage.commit_interval_ms` を小さくする。ただし書き込み回数は増える |
@@ -1235,8 +1265,9 @@ histogram_quantile(0.99, rate(sabotenic_event_ok_seconds_bucket[5m]))
 - 現在の接続数と購読数は、開始数から終了数を引いて求める。
 - 割り当ての無いスレッド（単体テストなど）で数えた分は捨てる。
 - 拒否などの理由は列挙型（`metrics/labels.rs`）で、変換は `_` を使わない `match` で書く。
-  `EventRefusal`、`StorageRefusal`、`AuthRefusal`、`VerifyError`、`WriteOutcome`、`ClientMessage` に種類を追加すると、対応するラベルを決めるまでコンパイルできない。
-  `CLOSED` を返す `reply_closed` と `close_slot`、接続を拒否する `Reception::refuse` は、理由を引数で必ず受け取る。
+  `EventRefusal`、`StorageRefusal`、`AuthRefusal`、`VerifyError`、`WriteOutcome`、`ClientMessage`、`CallRefusal`、`ChangeResult` に種類を追加すると、対応するラベルを決めるまでコンパイルできない。
+  `CLOSED` を返す `reply_closed` と `close_slot`、`NEG-ERR` の内容を作る `sync::Refusal::new`、接続を拒否する `Reception::refuse` は、理由を引数で必ず受け取る。
+- 管理 API の処理はブロックしてよいスレッドで実行するため、結果はワーカーに戻ってから数える。
 - 1 メッセージあたりの処理コストは `docs/benchmarks.md` の「計測値の記録コスト」に記録している。
 
 ## デッドロック・ブロッキング防止の規約
@@ -1554,7 +1585,7 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 アクセスログの 32 MiB は、キューの 8,192 行がエスケープで膨らんだ行（約 3 KB）で満杯になり、書き込み失敗分も滞留した場合の値である。
 通常の行なら満杯でも 4 MB 程度であり、書き込みが追いついていればキューはほぼ空である。
 
-計測値のメモリは式に含めない。カウンターは 1 スレッドあたり約 1.5 KiB、HTTP 応答は 1 接続あたり 20 KiB 未満で同時に 4 接続までである。
+計測値のメモリは式に含めない。カウンターは 1 スレッドあたり 2 KiB 未満、HTTP 応答は 1 接続あたり約 24 KiB で同時に 4 接続までである。
 書き込みの結果を待つイベントの受信時刻は、接続 1 本あたり最大 4 KiB である。
 
 既定設定では「待たせるイベント」を除き 4096 × 192 KiB + 256 MiB + 768 MiB + 16 MiB + 24 MiB で約 1.8 GiB になる。

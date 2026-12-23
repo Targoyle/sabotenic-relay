@@ -38,7 +38,7 @@ pub fn read_metrics(relay: &TestRelay) -> Page {
     Page::parse(body)
 }
 
-fn page_where(relay: &TestRelay, what: &str, is_true: impl Fn(&Page) -> bool) -> Page {
+pub fn page_where(relay: &TestRelay, what: &str, is_true: impl Fn(&Page) -> bool) -> Page {
     let mut page = read_metrics(relay);
     wait_until(what, || {
         page = read_metrics(relay);
@@ -285,6 +285,7 @@ fn 公開用の待ち受けは_metrics_に_404_を返し_計測用の待ち受�
         head.contains(&format!("Content-Length: {}", body.len())),
         "{head}"
     );
+    assert!(body.len() < 24 * 1024, "{}", body.len());
     let head_only = ask("HEAD /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
     assert!(head_only.starts_with("HTTP/1.1 200 "), "{head_only}");
     assert!(head_only.ends_with("\r\n\r\n"), "{head_only}");
@@ -367,6 +368,7 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
         ("sabotenic_events_refused_total", Kind::Counter),
         ("sabotenic_events_total", Kind::Counter),
         ("sabotenic_http_responses_total", Kind::Counter),
+        ("sabotenic_management_calls_total", Kind::Counter),
         ("sabotenic_memory_bytes", Kind::Gauge),
         ("sabotenic_memory_limit_bytes", Kind::Gauge),
         ("sabotenic_messages_received_total", Kind::Counter),
@@ -379,6 +381,10 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
         ("sabotenic_subscriptions_open", Kind::Gauge),
         ("sabotenic_subscriptions_opened_total", Kind::Counter),
         ("sabotenic_subscriptions_registering", Kind::Gauge),
+        ("sabotenic_syncs_finished_total", Kind::Counter),
+        ("sabotenic_syncs_open", Kind::Gauge),
+        ("sabotenic_syncs_opened_total", Kind::Counter),
+        ("sabotenic_syncs_refused_total", Kind::Counter),
         ("sabotenic_write_queue_events", Kind::Gauge),
     ];
     assert_eq!(page.kinds(), expected.into_iter().collect());
@@ -389,6 +395,7 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
     assert_eq!(limit("subscriptions_and_queries"), subscriptions);
     let write_queue = config.storage.write_queue_bytes as f64;
     assert_eq!(limit("write_queue"), write_queue);
+    assert_eq!(limit("syncs"), config.max_sync_memory() as f64);
 }
 
 #[test]

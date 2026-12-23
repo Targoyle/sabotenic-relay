@@ -81,6 +81,7 @@ mod tests {
                 gauge(MemoryUse::Send, 3 << 20),
                 gauge(MemoryUse::SubscriptionsAndQueries, 5 << 20),
                 gauge(MemoryUse::WriteQueue, 0),
+                gauge(MemoryUse::Syncs, 0),
             ],
             queries_waiting: 2,
             database,

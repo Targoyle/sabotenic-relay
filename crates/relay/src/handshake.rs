@@ -199,7 +199,10 @@ impl HandshakeRules {
                 Some(management) if request.method() == "POST" => {
                     match management.accept(request, source, unix_now()) {
                         Ok(call) => Ok(Answer::Called(call)),
-                        Err(refusal) => finished(call::write_refusal(out, refusal)),
+                        Err(refusal) => {
+                            metrics::count_management_call(refusal.into());
+                            finished(call::write_refusal(out, refusal))
+                        }
                     }
                 }
                 _ => finished(root.answer(request, &self.moderation, out)),

@@ -22,7 +22,7 @@ use crate::config::Limits;
 use crate::flow::{Client, LiveEvent};
 use crate::load::{ConnectionLoad, SourceLoad};
 use crate::memory::MemoryTotal;
-use crate::metrics::{self, AwaitedReceipts, ClosedReason};
+use crate::metrics::{self, AwaitedReceipts, ClosedReason, OverRate};
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::query::QueryJob;
@@ -196,11 +196,11 @@ impl Session {
                 Some(wait.to_string()),
             ),
         };
-        let closed_for = match params {
-            Some(_) => ClosedReason::RateLimited,
-            None => error.kind.into(),
+        let refused_for = match params {
+            Some(_) => Err(OverRate),
+            None => Ok(error.kind),
         };
-        metrics::count_unreadable_message(text, reply, closed_for);
+        metrics::count_unreadable_message(text, reply, refused_for);
         if let Some(id) = policy::subscription_ended_by(reply) {
             self.end_subscription(worker, id);
         }

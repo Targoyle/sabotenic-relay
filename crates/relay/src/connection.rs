@@ -216,6 +216,7 @@ async fn answer_call(worker: &Worker, mut stream: Stream, called: Called, write_
         }
     };
     metrics::count_http_response(Some(outcome.status));
+    metrics::count_management_call(outcome.counted_as);
     if outcome.has_blocked_a_source {
         worker.close_blocked_connections_everywhere().await;
     }

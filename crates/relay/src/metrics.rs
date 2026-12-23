@@ -11,7 +11,7 @@ use std::cell::OnceCell;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use sabotenic_proto::{ClientMessage, ErrorReply};
+use sabotenic_proto::{ClientMessage, ErrorReply, MessageErrorKind};
 
 pub use self::awaited_receipts::AwaitedReceipts;
 use self::counter::{ThreadCounts, Totals};
@@ -20,7 +20,8 @@ pub use self::exporter::Exporter;
 pub use self::exporter::OPEN_FILES as OPEN_FILES_OF_EXPORTER;
 use self::histogram::whole_nanos;
 pub use self::labels::{
-    AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, RefusalReason,
+    AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, ManagementResult,
+    RefusalReason, SyncRefusalReason,
 };
 use self::labels::{EventOutcome, HttpStatus, MessageType};
 pub use self::readings::Readings;
@@ -110,6 +111,22 @@ impl Drop for OngoingRegistration {
     }
 }
 
+#[derive(Debug)]
+pub struct OngoingSync(());
+
+impl OngoingSync {
+    pub fn begin() -> Self {
+        here(|counts| counts.syncs_opened.add(0, 1));
+        Self(())
+    }
+}
+
+impl Drop for OngoingSync {
+    fn drop(&mut self) {
+        here(|counts| counts.syncs_ended.add(0, 1));
+    }
+}
+
 pub fn count_accepted_connection() {
     here(|counts| counts.connections_accepted.add(0, 1));
 }
@@ -129,16 +146,30 @@ pub fn count_message<E>(message: &Result<ClientMessage, E>) {
     }
 }
 
-pub fn count_unreadable_message(text: &str, reply: &ErrorReply, closed_for: ClosedReason) {
+pub fn count_unreadable_message(
+    text: &str,
+    reply: &ErrorReply,
+    refused_for: Result<MessageErrorKind, OverRate>,
+) {
     let message = MessageType::of_unreadable(ClientMessage::label_of(text));
     count_message_of(message);
     if message == MessageType::Event {
         count_event(EventResult::MALFORMED);
     }
-    if let ErrorReply::Closed { .. } = reply {
-        count_closed_request(closed_for);
+    match reply {
+        ErrorReply::Closed { .. } => count_closed_request(
+            refused_for.map_or_else(|OverRate| ClosedReason::RateLimited, ClosedReason::from),
+        ),
+        ErrorReply::NegErr { .. } => count_refused_sync(refused_for.map_or_else(
+            |OverRate| SyncRefusalReason::RateLimited,
+            SyncRefusalReason::from,
+        )),
+        ErrorReply::Notice | ErrorReply::Ok(_) => {}
     }
 }
+
+#[derive(Debug, Clone, Copy)]
+pub struct OverRate;
 
 pub fn count_binary_message() {
     count_message_of(MessageType::Binary);
@@ -182,6 +213,18 @@ pub fn count_ended_subscription() {
 
 pub fn count_closed_request(reason: ClosedReason) {
     here(|counts| counts.closed_requests.add(reason as usize, 1));
+}
+
+pub fn count_finished_sync() {
+    here(|counts| counts.syncs_finished.add(0, 1));
+}
+
+pub fn count_refused_sync(reason: SyncRefusalReason) {
+    here(|counts| counts.refused_syncs.add(reason as usize, 1));
+}
+
+pub fn count_management_call(result: ManagementResult) {
+    here(|counts| counts.management_calls.add(result as usize, 1));
 }
 
 pub fn note_subscription_index_bytes(bytes: usize) {
@@ -279,6 +322,16 @@ mod tests {
     }
 
     #[test]
+    fn 同期は_どの経路で捨てても_今の数から引く() {
+        let totals = totals_after(|| {
+            drop(OngoingSync::begin());
+            std::mem::forget(OngoingSync::begin());
+        });
+        assert_eq!(totals.syncs_opened, [2]);
+        assert_eq!(totals.open_syncs(), 1);
+    }
+
+    #[test]
     fn 読めないメッセージは_種別と_返した応答の両方で数える() {
         let limits = MessageLimits::default();
         let totals = totals_after(|| {
@@ -291,7 +344,16 @@ mod tests {
                 "x",
             ] {
                 let error = ClientMessage::parse_str(text, &limits).unwrap_err();
-                count_unreadable_message(text, &error.reply, error.kind.into());
+                count_unreadable_message(text, &error.reply, Ok(error.kind));
+            }
+            for (text, refused_for) in [
+                (r#"["NEG-OPEN","s",{"kinds":"x"},"61"]"#, None),
+                (r#"["NEG-OPEN","s",{"search":"x"},"61"]"#, None),
+                (r#"["NEG-MSG","s","zz"]"#, Some(OverRate)),
+            ] {
+                let error = ClientMessage::parse_str(text, &limits).unwrap_err();
+                let refused_for = refused_for.map_or(Ok(error.kind), Err);
+                count_unreadable_message(text, &error.reply, refused_for);
             }
         });
         let messages = |of: MessageType| totals.messages[of as usize];
@@ -304,5 +366,12 @@ mod tests {
         assert_eq!(closed(ClosedReason::Malformed), 1);
         assert_eq!(closed(ClosedReason::Unsupported), 1);
         assert_eq!(totals.closed_requests.iter().sum::<u64>(), 2);
+        assert_eq!(messages(MessageType::NegOpen), 2);
+        assert_eq!(messages(MessageType::NegMsg), 1);
+        let refused = |reason: SyncRefusalReason| totals.refused_syncs[reason as usize];
+        assert_eq!(refused(SyncRefusalReason::Malformed), 1);
+        assert_eq!(refused(SyncRefusalReason::Unsupported), 1);
+        assert_eq!(refused(SyncRefusalReason::RateLimited), 1);
+        assert_eq!(totals.refused_syncs.iter().sum::<u64>(), 3);
     }
 }

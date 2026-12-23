@@ -1,6 +1,7 @@
 use sabotenic_proto::{ClientMessage, MessageErrorKind, VerifyError};
 
 use crate::access_log::EventResult;
+use crate::management::{CallRefusal, ChangeResult};
 use crate::quota::StorageRefusal;
 use crate::refused_events::EventRefusal;
 
@@ -164,10 +165,41 @@ labels! {
         ReadFailed => "read_failed",
     }
 
+    enum SyncRefusalReason {
+        AuthRequired => "auth_required",
+        RateLimited => "rate_limited",
+        Malformed => "malformed",
+        Unsupported => "unsupported",
+        SubscriptionIdTooLong => "subscription_id_too_long",
+        RequestTooHeavy => "request_too_heavy",
+        RestrictedReading => "restricted_reading",
+        TooManySyncs => "too_many_syncs",
+        ConnectionTooHeavy => "connection_too_heavy",
+        SourceTooHeavy => "source_too_heavy",
+        MemoryFull => "memory_full",
+        SourceMemoryFull => "source_memory_full",
+        TooManyRecords => "too_many_records",
+        TooMuchWork => "too_much_work",
+        ReadFailed => "read_failed",
+        NotOpen => "not_open",
+        OutOfTurn => "out_of_turn",
+        TimedOut => "timed_out",
+    }
+
+    enum ManagementResult {
+        Answered => "answered",
+        Changed => "changed",
+        ChangeRefused => "change_refused",
+        ChangeNotSaved => "change_not_saved",
+        Invalid => "invalid",
+        Unauthorized => "unauthorized",
+    }
+
     enum MemoryUse {
         Send => "send",
         SubscriptionsAndQueries => "subscriptions_and_queries",
         WriteQueue => "write_queue",
+        Syncs => "syncs",
     }
 }
 
@@ -226,6 +258,36 @@ impl From<MessageErrorKind> for ClosedReason {
         match kind.is_unsupported() {
             true => Self::Unsupported,
             false => Self::Malformed,
+        }
+    }
+}
+
+impl From<MessageErrorKind> for SyncRefusalReason {
+    fn from(kind: MessageErrorKind) -> Self {
+        match kind.is_unsupported() {
+            true => Self::Unsupported,
+            false => Self::Malformed,
+        }
+    }
+}
+
+impl From<ChangeResult> for ManagementResult {
+    fn from(result: ChangeResult) -> Self {
+        match result {
+            ChangeResult::Done => Self::Changed,
+            ChangeResult::Refused => Self::ChangeRefused,
+            ChangeResult::NotSaved => Self::ChangeNotSaved,
+        }
+    }
+}
+
+impl From<CallRefusal> for ManagementResult {
+    fn from(refusal: CallRefusal) -> Self {
+        match refusal {
+            CallRefusal::ContentType | CallRefusal::BodyLength(_) | CallRefusal::TooLarge => {
+                Self::Invalid
+            }
+            CallRefusal::Unauthorized => Self::Unauthorized,
         }
     }
 }
@@ -319,6 +381,8 @@ mod tests {
             names::<RefusalReason>(),
             names::<AuthenticationFailure>(),
             names::<ClosedReason>(),
+            names::<SyncRefusalReason>(),
+            names::<ManagementResult>(),
             names::<MemoryUse>(),
         ] {
             assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len());

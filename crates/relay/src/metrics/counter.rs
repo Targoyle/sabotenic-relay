@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::histogram::{Histogram, HistogramTotal};
 use super::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
-    HttpStatus, MessageType, RefusalReason,
+    HttpStatus, ManagementResult, MessageType, RefusalReason, SyncRefusalReason,
 };
 
 #[derive(Debug)]
@@ -108,6 +108,11 @@ thread_counts! {
         registrations_ended: 1,
         subscription_index_bytes: 1,
         closed_requests: ClosedReason::COUNT,
+        syncs_opened: 1,
+        syncs_finished: 1,
+        syncs_ended: 1,
+        refused_syncs: SyncRefusalReason::COUNT,
+        management_calls: ManagementResult::COUNT,
         writes_requested: 1,
         writes_decided: 1,
         query_nanos: 1,
@@ -138,6 +143,10 @@ impl Totals {
 
     pub fn ongoing_registrations(&self) -> u64 {
         still_open(&self.registrations_begun, &self.registrations_ended)
+    }
+
+    pub fn open_syncs(&self) -> u64 {
+        still_open(&self.syncs_opened, &self.syncs_ended)
     }
 
     pub fn writes_in_queue(&self) -> u64 {
@@ -194,6 +203,7 @@ mod tests {
         const PAIR_OF_CACHE_LINES: usize = 128;
         assert_eq!(align_of::<ThreadCounts>(), PAIR_OF_CACHE_LINES);
         assert_eq!(size_of::<ThreadCounts>() % PAIR_OF_CACHE_LINES, 0);
+        assert!(size_of::<ThreadCounts>() < 2048);
         let threads: Vec<Arc<ThreadCounts>> = (0..4).map(|_| Arc::default()).collect();
         for thread in &threads {
             assert_eq!(Arc::as_ptr(thread).addr() % PAIR_OF_CACHE_LINES, 0);
