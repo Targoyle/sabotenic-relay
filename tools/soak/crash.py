@@ -82,7 +82,11 @@ class Crasher:
                 self.searchable.update({plan.id: word for plan, word in notes})
 
     def check_accepted(self, answers: list[tuple[Plan, Any]]) -> None:
+        now = time.time()
         for plan, ok in answers:
+            if not ok.accepted and plan.expires_at is not None and plan.expires_at <= now:
+                self.seen["events expired before they were stored"] += 1
+                continue
             self.seen["events accepted" if ok.accepted else "events refused"] += 1
             if not ok.accepted:
                 self.failures.append(f"kind {plan.event['kind']} was refused: {ok.message}")
