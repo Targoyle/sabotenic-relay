@@ -2,6 +2,7 @@ use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use heed::{RoTxn, WithoutTls};
+use sabotenic_proto::Pubkey;
 
 use crate::Result;
 use crate::StoreError;
@@ -9,13 +10,20 @@ use crate::judge::Stored;
 use crate::keys::{SHORT_LEN, Slot};
 use crate::record::Record;
 use crate::store::{Dbs, Store, read_next_serial};
-use crate::vanish::ErasingKeys;
+use crate::vanish::{ErasingKeys, vanished_until};
 
 pub struct Snapshot<'s> {
     dbs: &'s Dbs,
     txn: RoTxn<'s, WithoutTls>,
     has_removing: bool,
     erasing: Option<Arc<ErasingKeys>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerRow<'a> {
+    pub topic: &'a [u8],
+    pub name: &'a [u8],
+    pub value: &'a [u8],
 }
 
 impl std::fmt::Debug for Snapshot<'_> {
@@ -84,15 +92,18 @@ impl Snapshot<'_> {
         Ok((!is_gone).then_some(record))
     }
 
-    pub fn journal_in_order(&self) -> Result<Vec<&[u8]>> {
-        let entries = self.dbs.journal.iter(&self.txn)?.map(|entry| {
-            let (key, text) = entry?;
-            let serial = key.get(SHORT_LEN..).unwrap_or_default();
-            Ok((parse_serial(serial)?, text))
-        });
-        let mut entries: Vec<(u64, &[u8])> = entries.collect::<Result<_>>()?;
-        entries.sort_by_key(|(serial, _)| *serial);
-        Ok(entries.into_iter().map(|(_, text)| text).collect())
+    pub fn ledger(&self) -> Result<impl Iterator<Item = Result<LedgerRow<'_>>>> {
+        Ok(self.dbs.ledger.iter(&self.txn)?.map(|entry| {
+            let (key, value) = entry?;
+            let (topic, name) = key
+                .split_at_checked(SHORT_LEN)
+                .ok_or(StoreError::Corrupt("wrong length of a ledger key"))?;
+            Ok(LedgerRow { topic, name, value })
+        }))
+    }
+
+    pub fn vanished_until(&self, pubkey: &Pubkey) -> Result<Option<u64>> {
+        vanished_until(self.dbs, &self.txn, pubkey)
     }
 
     pub fn stored(&self) -> Stored<'_, '_> {

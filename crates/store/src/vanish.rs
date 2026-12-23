@@ -62,16 +62,7 @@ impl Writer<'_> {
         if self.dbs.vanishing.is_empty(&self.txn)? {
             return Ok(false);
         }
-        for recipient in gift_wrap_recipients(ev) {
-            let Some(value) = self.dbs.vanishing.get(&self.txn, &recipient)? else {
-                continue;
-            };
-            let found = Erasure::read(&self.dbs, &self.txn, &recipient, value)?;
-            if found.is_some_and(|(_, erasure)| erasure.covers_wrap(ev.created_at, slot)) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        is_wrap_for_vanishing(&self.dbs, &self.txn, ev, slot)
     }
 
     fn would_exceed_vanish_marks(&self, pubkey: &Pubkey) -> Result<bool> {
@@ -311,6 +302,54 @@ impl Writer<'_> {
             spent,
         })
     }
+}
+
+pub(crate) fn is_being_erased<E: EventView>(
+    dbs: &Dbs,
+    txn: &RoTxn<'_>,
+    ev: &E,
+    slot: Slot,
+) -> Result<bool> {
+    if dbs.vanishing.is_empty(txn)? {
+        return Ok(false);
+    }
+    if ev.kind() != KIND_VANISH {
+        let by_author = unfinished_erasure(dbs, txn, ev.pubkey())?;
+        if by_author.is_some_and(|erasure| ev.created_at() <= erasure.until) {
+            return Ok(true);
+        }
+    }
+    is_wrap_for_vanishing(dbs, txn, ev, slot)
+}
+
+fn is_wrap_for_vanishing<E: EventView>(
+    dbs: &Dbs,
+    txn: &RoTxn<'_>,
+    ev: &E,
+    slot: Slot,
+) -> Result<bool> {
+    for recipient in gift_wrap_recipients(ev) {
+        let by_recipient = unfinished_erasure(dbs, txn, &recipient)?;
+        if by_recipient.is_some_and(|erasure| erasure.covers_wrap(ev.created_at(), slot)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn vanished_until(dbs: &Dbs, txn: &RoTxn<'_>, pubkey: &Pubkey) -> Result<Option<u64>> {
+    match VanishMark::read(dbs, txn, pubkey) {
+        Err(StoreError::Corrupt(_)) => Ok(None),
+        mark => Ok(mark?.map(|mark| mark.until)),
+    }
+}
+
+fn unfinished_erasure(dbs: &Dbs, txn: &RoTxn<'_>, pubkey: &Pubkey) -> Result<Option<Erasure>> {
+    let Some(value) = dbs.vanishing.get(txn, pubkey)? else {
+        return Ok(None);
+    };
+    let found = Erasure::read(dbs, txn, pubkey, value)?;
+    Ok(found.map(|(_, erasure)| erasure))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

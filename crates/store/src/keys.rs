@@ -36,14 +36,8 @@ pub(crate) fn address_key(kind: u16, pubkey: &Pubkey, d: &str) -> Option<Short> 
     Some(hash(&[b"a", &kind.to_be_bytes(), pubkey, d.as_bytes()]))
 }
 
-pub(crate) const JOURNAL_KEY_LEN: usize = SHORT_LEN + 8;
-
-pub(crate) fn journal_key(topic: &Short, serial: u64) -> [u8; JOURNAL_KEY_LEN] {
-    let mut key = [0; JOURNAL_KEY_LEN];
-    let (of_topic, of_serial) = key.split_at_mut(SHORT_LEN);
-    of_topic.copy_from_slice(topic);
-    of_serial.copy_from_slice(&serial.to_be_bytes());
-    key
+pub(crate) fn ledger_key(topic: &Short, name: &[u8]) -> Vec<u8> {
+    [topic, name].concat()
 }
 
 pub(crate) const MARK_KEY_LEN: usize = 1 + SHORT_LEN;

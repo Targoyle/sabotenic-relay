@@ -28,7 +28,7 @@ const DEFAULT_MAX_DELETION_MARKS: u64 = 1_000_000;
 const DEFAULT_MAX_VANISH_MARKS: u64 = 100_000;
 const DEFAULT_MAX_VANISHED_WRAPS: u64 = 1_000_000;
 
-const MAX_DATABASES: u32 = 16;
+const MAX_DATABASES: u32 = 32;
 
 pub(crate) type Db = heed::Database<'static, Bytes, Bytes>;
 
@@ -123,7 +123,7 @@ pub(crate) struct Dbs {
     pub(crate) vanished: Db,
     pub(crate) vanishing: Db,
     pub(crate) vanished_wraps: Db,
-    pub(crate) journal: Db,
+    pub(crate) ledger: Db,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -167,7 +167,7 @@ impl Dbs {
             ("vanished", self.vanished),
             ("vanishing", self.vanishing),
             ("vanished_wraps", self.vanished_wraps),
-            ("journal", self.journal),
+            ("ledger", self.ledger),
             ("by_id", self.by_id),
             ("by_time", self.by_time),
             ("by_author", self.by_author),
@@ -246,7 +246,7 @@ impl Store {
                     open_db(opener, txn, "vanished")?,
                     open_db(opener, txn, "vanishing")?,
                     open_db(opener, txn, "vanished_wraps")?,
-                    open_db(opener, txn, "journal")?,
+                    open_db(opener, txn, "ledger")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -267,7 +267,7 @@ impl Store {
                 vanished,
                 vanishing,
                 vanished_wraps,
-                journal,
+                ledger,
                 by_id,
                 by_time,
                 by_author,
@@ -286,7 +286,7 @@ impl Store {
             vanished,
             vanishing,
             vanished_wraps,
-            journal,
+            ledger,
             by_id,
             by_time,
             by_author,

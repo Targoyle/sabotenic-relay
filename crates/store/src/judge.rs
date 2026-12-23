@@ -7,6 +7,7 @@ use crate::Result;
 use crate::keys::{Index, short};
 use crate::record::Record;
 use crate::store::{Dbs, parse_slot};
+use crate::vanish::is_being_erased;
 use crate::write::{WriteItem, read_record, units_of, writing_cost};
 
 const MOST_IDS_WITH_SAME_PREFIX: usize = 64;
@@ -29,15 +30,16 @@ pub trait Judge {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Consequences {
-    pub entries: Vec<JournalEntry>,
+    pub entries: Vec<LedgerEntry>,
     pub additions: Vec<Addition>,
     pub removals: Vec<Removal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct JournalEntry {
+pub struct LedgerEntry {
     pub topic: (u8, Vec<u8>),
-    pub text: Vec<u8>,
+    pub name: Vec<u8>,
+    pub value: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +60,7 @@ pub enum Removal {
 
 impl Consequences {
     pub(crate) fn cost(&self) -> usize {
-        let of_entries = self.entries.iter().map(|entry| units_of(&entry.text));
+        let of_entries = self.entries.iter().map(units_of);
         let additions = self.additions.iter();
         additions
             .map(|addition| writing_cost(&addition.event, &addition.json))
@@ -132,6 +134,8 @@ impl<'a> Stored<'a, '_> {
         if self.dbs.is_removed(self.txn, slot)? {
             return Ok(None);
         }
-        read_record(self.dbs, self.txn, slot).map(Some)
+        let record = read_record(self.dbs, self.txn, slot)?;
+        let is_being_erased = is_being_erased(self.dbs, self.txn, &record, slot)?;
+        Ok((!is_being_erased).then_some(record))
     }
 }

@@ -8,16 +8,16 @@ use sabotenic_proto::{
 
 use crate::cleanup::Cleaned;
 use crate::gift_wrap::{gift_wrap_recipients, is_gift_wrap_for};
-use crate::judge::{AcceptsAll, Consequences, JournalEntry, Judge, Removal, Stored};
+use crate::judge::{AcceptsAll, Consequences, Judge, LedgerEntry, Removal, Stored};
 use crate::keys::{
     Index, Mark, MarkKey, SHORT_LEN, Short, Slot, address_key, address_mark_key, id_mark_key,
-    index_entries, journal_key, short, tag_key,
+    index_entries, ledger_key, short, tag_key,
 };
 use crate::record::{Record, encode};
 use crate::store::{
     BYTES_PER_UNIT, Dbs, Limits, META_NEXT_SERIAL, Rules, Store, parse_slot, read_next_serial,
 };
-use crate::vanish::SharedErasingKeys;
+use crate::vanish::{SharedErasingKeys, is_being_erased};
 use crate::{Result, StoreError};
 
 const FIXED_ENTRIES: usize = 8;
@@ -136,6 +136,12 @@ impl Store {
         result
     }
 
+    pub fn write_ledger(&self, entries: &[LedgerEntry]) -> Result<()> {
+        let mut writer = Writer::begin(self)?;
+        writer.write_ledger(entries)?;
+        writer.commit()
+    }
+
     fn write_until_it_fits<'a, J: Judge>(
         &self,
         items: impl Iterator<Item = WriteItem<'a>> + Clone,
@@ -214,8 +220,8 @@ pub fn writing_cost(ev: &Event, json: &[u8]) -> usize {
     entries + bytes / BYTES_PER_UNIT
 }
 
-pub(crate) fn units_of(journal_text: &[u8]) -> usize {
-    1 + journal_text.len() / BYTES_PER_UNIT
+pub(crate) fn units_of(entry: &LedgerEntry) -> usize {
+    1 + entry.value.as_ref().map_or(0, Vec::len) / BYTES_PER_UNIT
 }
 
 pub(crate) fn deletion_targets(ev: &Event) -> usize {
@@ -317,11 +323,7 @@ impl<'s> Writer<'s> {
     }
 
     fn apply(&mut self, consequences: &Consequences, cause: &Event, now: u64) -> Result<()> {
-        let serial = self.next_serial.saturating_sub(1);
-        for JournalEntry { topic, text } in &consequences.entries {
-            let key = journal_key(&tag_key(topic.0, &topic.1), serial);
-            self.dbs.journal.put(&mut self.txn, &key, text)?;
-        }
+        self.write_ledger(&consequences.entries)?;
         for addition in &consequences.additions {
             let (event, json) = (&addition.event, addition.json.as_slice());
             let cost = writing_cost(event, json);
@@ -349,11 +351,26 @@ impl<'s> Writer<'s> {
         Ok(())
     }
 
+    fn write_ledger(&mut self, entries: &[LedgerEntry]) -> Result<()> {
+        for LedgerEntry { topic, name, value } in entries {
+            let key = ledger_key(&tag_key(topic.0, &topic.1), name);
+            match value {
+                Some(value) => self.dbs.ledger.put(&mut self.txn, &key, value)?,
+                None => {
+                    self.dbs.ledger.delete(&mut self.txn, &key)?;
+                }
+            }
+            self.changed = true;
+        }
+        Ok(())
+    }
+
     fn remove_for_author(&mut self, id: &Id, requested_at: u64) -> Result<()> {
         let Some(slot) = self.find(Index::Id, &short(id))? else {
             return Ok(());
         };
         let author = match read_record(&self.dbs, &self.txn, slot) {
+            Ok(record) if is_being_erased(&self.dbs, &self.txn, &record, slot)? => return Ok(()),
             Ok(record) => *record.pubkey(),
             Err(StoreError::Corrupt(_)) => return Ok(()),
             Err(error) => return Err(error),
