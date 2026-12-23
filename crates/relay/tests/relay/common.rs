@@ -181,6 +181,17 @@ impl<S: Dialed> Client<S> {
         assert_eq!(self.publish(event), (true, String::new()));
     }
 
+    pub fn receive_all_published(&mut self, count: usize, publish: impl FnOnce()) {
+        assert!(self.query("published", json!({"limit": 0})).is_empty());
+        publish();
+        for _ in 0..count {
+            let message = self.recv();
+            assert_eq!(message[0], "EVENT", "{message}");
+            assert_eq!(message[1], "published", "{message}");
+        }
+        self.send(json!(["CLOSE", "published"]));
+    }
+
     pub fn query(&mut self, id: &str, filter: Value) -> Vec<Value> {
         self.send(json!(["REQ", id, filter]));
         let mut events = Vec::new();

@@ -4,10 +4,10 @@ use std::process::{Command, Output, Stdio};
 
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
-use serde_json::{Value, json};
+use serde_json::json;
 use tempfile::TempDir;
 
-use crate::common::{TestRelay, author, event_message, hex_id, note, now, temporary_dir};
+use crate::common::{TestRelay, author, hex_id, note, now, temporary_dir};
 
 const SETTINGS: &str = r#"
 [server]
@@ -75,18 +75,6 @@ fn json_lines<'e>(events: impl IntoIterator<Item = &'e Event>) -> Vec<u8> {
         lines.push(b'\n');
     }
     lines
-}
-
-fn ids(lines: &[u8]) -> Vec<String> {
-    let id_of = |line: &str| {
-        let event: Value = serde_json::from_str(line).unwrap();
-        event["id"].as_str().unwrap().to_owned()
-    };
-    text(lines).lines().map(id_of).collect()
-}
-
-fn hex_ids(events: &[Event]) -> Vec<String> {
-    events.iter().map(hex_id).collect()
 }
 
 fn names(folder: &Path) -> Vec<String> {
@@ -326,8 +314,22 @@ mod while_running {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    use serde_json::Value;
+
     use super::*;
-    use crate::common::{Client, Dialed, PATIENCE};
+    use crate::common::{Client, Dialed, PATIENCE, event_message};
+
+    fn ids(lines: &[u8]) -> Vec<String> {
+        let id_of = |line: &str| {
+            let event: Value = serde_json::from_str(line).unwrap();
+            event["id"].as_str().unwrap().to_owned()
+        };
+        text(lines).lines().map(id_of).collect()
+    }
+
+    fn hex_ids(events: &[Event]) -> Vec<String> {
+        events.iter().map(hex_id).collect()
+    }
 
     struct RunningRelay {
         process: Child,

@@ -201,7 +201,6 @@ impl Scan {
             self.find_candidates(view)?;
             return Ok(None);
         };
-        self.may_check -= 1;
         *cost = 1;
         let Some(record) = snapshot.record(serial)? else {
             return Ok(None);
@@ -210,7 +209,11 @@ impl Scan {
         if !self.filter.tags.is_empty() || viewer.restricts(record.kind()) {
             *cost += units_to_read;
         }
-        if record.is_expired(now) || !record.matches(&self.filter)? || !viewer.can_read(&record) {
+        if !viewer.can_read(&record) {
+            return Ok(None);
+        }
+        self.may_check -= 1;
+        if record.is_expired(now) || !record.matches(&self.filter)? {
             return Ok(None);
         }
         *cost += units_to_read;

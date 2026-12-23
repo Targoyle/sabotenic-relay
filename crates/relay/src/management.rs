@@ -4,6 +4,7 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sabotenic_ws::{BodyLengthError, Request as HttpRequest};
@@ -18,7 +19,7 @@ use crate::client_address::Source;
 use crate::config::Config;
 use crate::erasure::Eraser;
 use crate::metrics::ManagementResult;
-use crate::moderation::{ChangeError, Key, Moderation};
+use crate::moderation::{Key, Moderation};
 use crate::repeated::RepeatedReports;
 
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
@@ -217,42 +218,34 @@ impl Management {
             .is_some_and(|address| change.blocks(address));
         let blocks_a_source = matches!(change, Change::BlockIp(..));
         let to_erase = change.newly_banned().filter(|_| self.erases_banned_events);
-        let changed = if blocks_the_caller {
-            Err((ChangeResult::Refused, BLOCKS_THE_CALLER.to_owned()))
-        } else {
-            self.moderation
-                .change(|state| {
-                    state.last_authorized_at =
-                        state.last_authorized_at.max(authorization.created_at);
-                    change.apply(state)
-                })
-                .map_err(|error| match error {
-                    ChangeError::Refused(error) => (ChangeResult::Refused, error.to_string()),
-                    ChangeError::NotSaved(error) => {
-                        tracing::error!(method, %error, "cannot save a change by the management API");
-                        (ChangeResult::NotSaved, NOT_SAVED.to_owned())
-                    }
-                })
-                .and_then(|()| {
-                    to_erase.map_or(Ok(()), |banned| eraser.erase(banned))
-                        .map_err(|error| {
-                            tracing::error!(method, %error, "cannot confirm that the banned events were erased");
-                            (ChangeResult::NotErased, NOT_ERASED.to_owned())
-                        })
-                })
+        let saved = self.moderation.change(|state| {
+            state.last_authorized_at = state.last_authorized_at.max(authorization.created_at);
+            if blocks_the_caller {
+                return Ok::<_, Infallible>(Err(BLOCKS_THE_CALLER.to_owned()));
+            }
+            let mut changed = state.clone();
+            let applied = change.apply(&mut changed);
+            Ok(applied
+                .map(|()| *state = changed)
+                .map_err(|error| error.to_string()))
+        });
+        let (result, answer) = match saved {
+            Ok(Ok(())) => match to_erase.map_or(Ok(()), |banned| eraser.erase(banned)) {
+                Ok(()) => (ChangeResult::Done, Ok(Value::Bool(true))),
+                Err(error) => {
+                    tracing::error!(method, %error, "cannot confirm that the banned events were erased");
+                    (ChangeResult::NotErased, Err((500, NOT_ERASED.to_owned())))
+                }
+            },
+            Ok(Err(message)) => (ChangeResult::Refused, Err((200, message))),
+            Err(error) => {
+                tracing::error!(method, %error, "cannot save a change by the management API");
+                (ChangeResult::NotSaved, Err((500, NOT_SAVED.to_owned())))
+            }
         };
-        let (result, mut outcome) = match changed {
-            Ok(()) => {
-                let done = ChangeResult::Done;
-                (done, Outcome::result(done.into(), &Value::Bool(true)))
-            }
-            Err((result, message)) => {
-                let status = match result {
-                    ChangeResult::NotSaved | ChangeResult::NotErased => 500,
-                    ChangeResult::Done | ChangeResult::Refused => 200,
-                };
-                (result, Outcome::error(status, result.into(), &message))
-            }
+        let mut outcome = match answer {
+            Ok(value) => Outcome::result(result.into(), &value),
+            Err((status, message)) => Outcome::error(status, result.into(), &message),
         };
         let admin = authorization.admin;
         tracing::info!(%admin, %source, method, ?target, ?result, "change by the management API");

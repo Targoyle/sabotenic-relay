@@ -13,6 +13,7 @@ use sha2::{Digest as _, Sha256};
 use super::*;
 use crate::erasure::Banned;
 use crate::flow::WriterTask;
+use crate::moderation::{Decision, State};
 use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
 const NOW: u64 = 1_798_000_000;
@@ -181,6 +182,15 @@ fn authorization_of(event: &Event) -> String {
         "Authorization: Nostr {}\r\n",
         STANDARD.encode(json_of(event))
     )
+}
+
+fn fill_until_refused(mut add: impl FnMut(Key) -> bool) {
+    let added = (0_u64..).take_while(|n| {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&n.to_be_bytes());
+        add(key.into())
+    });
+    assert!(added.count() > 0);
 }
 
 fn reason_of(refusals: impl FnOnce()) -> String {
@@ -415,6 +425,40 @@ fn 変更に使った認証イベントは再起動しても使えない() {
     assert_eq!(stage.call_at(NOW - 5, "unbanpubkey", &ban).status, 401);
     assert_eq!(stage.call_at(NOW, "banpubkey", &ban).status, 401);
     assert_eq!(stage.call_at(NOW + 1, "unbanpubkey", &ban).status, 200);
+}
+
+#[test]
+fn 拒否した変更に使った認証イベントも再起動しても使えない() {
+    let mut stage = Stage::new();
+    let own_address = json!([caller().address().unwrap().to_string()]);
+    let refused = stage.call_at(NOW, "blockip", &own_address);
+    assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+    stage.restart();
+    assert_eq!(stage.call_at(NOW, "blockip", &own_address).status, 401);
+    let listed = stage.call_at(NOW + 1, "listblockedips", &json!([]));
+    assert_eq!(result_of(&listed), json!([]));
+}
+
+#[test]
+fn 許可の一覧が上限に達して拒否した変更は_禁止の一覧も変えない() {
+    let mut stage = Stage::new();
+    let target = json!([hex::encode(&SigningKey::from_seed(STRANGER).pubkey())]);
+    let banned = json!([{"pubkey": target[0]}]);
+    assert_eq!(stage.call_at(NOW, "banpubkey", &target).status, 200);
+    let fill = |state: &mut State| {
+        let pubkeys = &mut state.pubkeys;
+        fill_until_refused(|key| pubkeys.decide(Decision::Allow, key, String::new()).is_ok());
+        Ok::<_, Infallible>(())
+    };
+    stage.management.moderation.change(fill).unwrap();
+    let refused = stage.call_at(NOW + 1, "allowpubkey", &target);
+    assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+    let listed = |created_at, stage: &Stage| {
+        result_of(&stage.call_at(created_at, "listbannedpubkeys", &json!([])))
+    };
+    assert_eq!(listed(NOW + 2, &stage), banned);
+    stage.restart();
+    assert_eq!(listed(NOW + 3, &stage), banned);
 }
 
 #[test]
@@ -724,6 +768,24 @@ fn 保存できなかった禁止では_消去を依頼しない() {
     let outcome = api.call("banpubkey", &json!(["0a".repeat(32)]));
     assert_eq!(outcome.change.unwrap().result, ChangeResult::NotSaved);
     assert_eq!(api.stage.take_ordered(), []);
+}
+
+#[test]
+fn 一覧が上限に達して拒否した禁止では_消去を依頼しない() {
+    let api = Sequence::new(Stage::new());
+    let fill = |state: &mut State| {
+        for decisions in [&mut state.pubkeys, &mut state.events] {
+            fill_until_refused(|key| decisions.decide(Decision::Ban, key, String::new()).is_ok());
+        }
+        Ok::<_, Infallible>(())
+    };
+    api.stage.management.moderation.change(fill).unwrap();
+    for method in ["banpubkey", "banevent"] {
+        let outcome = api.call(method, &json!(["0a".repeat(32)]));
+        assert_eq!(outcome.status, 200);
+        assert_eq!(outcome.change.unwrap().result, ChangeResult::Refused);
+        assert_eq!(api.stage.take_ordered(), [], "{method}");
+    }
 }
 
 #[test]
