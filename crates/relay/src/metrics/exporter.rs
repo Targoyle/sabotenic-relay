@@ -22,6 +22,7 @@ const MAX_HEAD_BYTES: usize = 4096;
 const HEAD_READ_BYTES: usize = 512;
 const MAX_CONNECTIONS: usize = 4;
 const TIME_PER_CONNECTION: Duration = Duration::from_secs(5);
+const TIME_TO_READ_REQUEST: Duration = Duration::from_secs(1);
 const PAUSE_AFTER_ACCEPT_ERROR: Duration = Duration::from_millis(100);
 #[cfg(target_os = "linux")]
 pub const OPEN_FILES: usize = 1 + MAX_CONNECTIONS;
@@ -99,25 +100,28 @@ async fn serve(listener: Option<BoundListener>, readings: &Arc<Readings>) {
 }
 
 async fn answer(mut stream: Stream, readings: &Readings) -> io::Result<()> {
-    let mut head = Vec::with_capacity(HEAD_READ_BYTES);
+    let head = timeout(TIME_TO_READ_REQUEST, read_head(&mut stream)).await??;
     let mut out = Vec::new();
-    let written = loop {
-        let room = MAX_HEAD_BYTES.saturating_sub(head.len());
-        if stream.read_buf(&mut (&mut head).limit(room)).await? == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        match parse_request(&head, MAX_HEAD_BYTES) {
-            Ok(None) => {}
-            Ok(Some(request)) => break respond(&request, readings, &mut out),
-            Err(error) => {
-                break write_response_head(&mut out, error.status(), error.headers(), 0);
-            }
-        }
+    let written = match parse_request(&head, MAX_HEAD_BYTES) {
+        Ok(Some(request)) => respond(&request, readings, &mut out),
+        Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
+        Err(error) => write_response_head(&mut out, error.status(), error.headers(), 0),
     };
     written.map_err(io::Error::other)?;
     stream.write_all(&out).await?;
     finish_writing(stream).await;
     Ok(())
+}
+
+async fn read_head(stream: &mut Stream) -> io::Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(HEAD_READ_BYTES);
+    while matches!(parse_request(&head, MAX_HEAD_BYTES), Ok(None)) {
+        let room = MAX_HEAD_BYTES.saturating_sub(head.len());
+        if stream.read_buf(&mut (&mut head).limit(room)).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(head)
 }
 
 fn respond(
