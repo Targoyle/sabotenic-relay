@@ -57,3 +57,8 @@ harness = false
 [[bench]]
 name = "sync"
 harness = false
+
+# 禁止による消去の途中の REQ と EVENT のレイテンシのベンチマーク。
+[[bench]]
+name = "erasure"
+harness = false

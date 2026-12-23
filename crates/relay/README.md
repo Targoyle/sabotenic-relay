@@ -2456,6 +2456,14 @@ cargo bench -p sabotenic-relay --bench search
 SYNC_RECORDS=100000,500000 cargo bench -p sabotenic-relay --bench sync
 ```
 
+禁止した公開鍵のイベントを消している間の、ほかの接続の `REQ` と `EVENT` のレイテンシは次のコマンドで計測する。
+消す件数は環境変数 `ERASED_EVENTS`（既定は 100000）、`storage.write_budget` は `WRITE_BUDGETS`（既定は 4096）で変更できる。どちらもコンマ区切りで複数を指定できる。
+`RELAY_BINARY` に別のリレーの実行ファイルを指定すると、同じ条件で変更の前後を比較できる。
+
+```sh
+WRITE_BUDGETS=4096,1024 cargo bench -p sabotenic-relay --bench erasure
+```
+
 同期の適合性テストを実行するには `[nips]` に `nip77 = true` を追加する。未設定なら該当テストはスキップされる。
 
 ## unsafe の前提

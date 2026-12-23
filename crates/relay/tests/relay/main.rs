@@ -4,6 +4,8 @@ mod commands;
 mod common;
 mod completeness;
 mod countries;
+#[cfg(unix)]
+mod erasure;
 mod flow_control;
 mod hostile_input;
 mod icon;
