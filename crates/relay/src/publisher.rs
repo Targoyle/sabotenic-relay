@@ -11,6 +11,7 @@ use sabotenic_store::{Store, StoreError};
 use crate::clock::Clock;
 use crate::flow::{EventBody, EventBudget, IncomingEvent, LiveEvent, Submitter};
 use crate::memory::MemoryTotal;
+use crate::metrics;
 
 const LONGEST_WAIT_SECS: u64 = 2;
 const REMEMBERED_SECS: u64 = 60 * 60;
@@ -265,8 +266,13 @@ impl PublisherThread {
             budget,
             live,
         };
-        if self.writer.send(incoming).is_err() {
-            tracing::error!("cannot store an event of the relay because the writer has stopped");
+        match self.writer.send(incoming) {
+            Ok(()) => metrics::count_requested_write(),
+            Err(_) => {
+                tracing::error!(
+                    "cannot store an event of the relay because the writer has stopped"
+                );
+            }
         }
     }
 
