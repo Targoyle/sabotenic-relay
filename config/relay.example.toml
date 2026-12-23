@@ -47,7 +47,8 @@ pin_workers = false
 # 値が一意に決まらないリクエストは拒否する。
 # TCP ポートで待ち受ける場合は、2 項目を組で設定する。片方のみ設定するとエラーになる。
 # 同一ホストのリバースプロキシやトンネルの背後に置いて空のままにすると、全員が単一の接続元として計上され、
-# limits の max_connections_per_ip と max_filter_values_per_ip がリレー全体の上限として機能する。
+# limits の max_connections_per_ip、max_filter_values_per_ip、max_subscription_memory_percent_per_ip が
+# リレー全体の上限として機能する。
 client_ip_header = ""
 trusted_proxies = []
 
@@ -156,6 +157,10 @@ max_filter_values_per_ip = 100000
 # インデックスは確保量から空き領域を除いた使用量で計上する（解除済み購読の分はクリーンアップ完了まで含む）。確保量は空き領域の分だけこれより多い。
 # 通常は最大 2 倍、大量の購読が解除された直後は最大約 3 倍になる（crates/relay/README.md の「メモリ見積もり」）。
 max_subscription_memory_mib = 256
+# 接続元アドレス 1 つが使えるメモリの上限。max_subscription_memory_mib に対する割合（%、1 から 100）。0 は無制限。
+# 開いている購読と未完了クエリが使うメモリの見積もりを、全接続の合計で計上する。長いタグ値は長さの分も数える。
+# 接続元のまとめ方は max_filter_values_per_ip と同じ。
+max_subscription_memory_percent_per_ip = 12
 # フィルターの limit の上限値と、省略時の既定値。
 max_limit = 500
 default_limit = 500

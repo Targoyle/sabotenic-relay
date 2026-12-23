@@ -26,7 +26,7 @@ use std::{
 
 use sabotenic_proto::{EventView, Filter};
 
-pub use crate::size::count_values;
+pub use crate::size::{count_values, estimate_memory};
 
 use crate::{
     draft::Draft,

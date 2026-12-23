@@ -1,0 +1,99 @@
+use std::net::IpAddr;
+
+use sabotenic_relay::config::Config;
+use serde_json::{Value, json};
+
+use crate::common::{Client, TestRelay, wait_until};
+
+fn behind_proxy(config: &mut Config) {
+    config.server.client_ip_header = "x-real-ip".to_owned();
+    config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
+}
+
+fn connect_from(relay: &TestRelay, address: &str) -> Client {
+    let mut connected = None;
+    wait_until("前の接続のスロットが空く", || {
+        connected = relay.try_connect_with(&[("X-Real-IP", address)]).ok();
+        connected.is_some()
+    });
+    connected.unwrap()
+}
+
+#[test]
+fn 接続元_1_つでは_購読のメモリの全体の上限に届かない() {
+    const CONNECTIONS: usize = 20;
+    const VALUE_BYTES: usize = 120 * 1024;
+    let relay = TestRelay::start(|config| {
+        behind_proxy(config);
+        config.limits.max_connections_per_ip = CONNECTIONS;
+        config.limits.max_subscription_memory_mib = 32;
+    });
+    let mut open = Vec::new();
+    for connection in 0..CONNECTIONS {
+        let mut client = connect_from(&relay, "192.0.2.1");
+        for sub in 0..20 {
+            let value = format!("{connection}-{sub}-{}", "x".repeat(VALUE_BYTES));
+            client.send(json!(["REQ", sub.to_string(), {"#t": [value], "limit": 0}]));
+            client.recv();
+        }
+        open.push(client);
+    }
+    let mut other = connect_from(&relay, "192.0.2.2");
+    other.send(json!(["REQ", "s", {"kinds": [1], "limit": 0}]));
+    let reply: Value = other.recv();
+    assert_eq!(reply, json!(["EOSE", "s"]));
+}
+
+#[test]
+fn 接続元のメモリの上限を超える_req_と_count_は理由を付けて拒否し_購読を終えれば空く() {
+    let relay = TestRelay::start(|config| {
+        config.limits.max_subscription_memory_mib = 10;
+        config.limits.max_subscription_memory_percent_per_ip = 4;
+    });
+    let long_value = |name: &str| json!({"#r": [name.repeat(100_000)], "limit": 0});
+    let mut first = relay.connect();
+    let mut second = relay.connect();
+    for id in ["a", "b", "c"] {
+        first.query(id, long_value(id));
+    }
+    for message in [
+        json!(["REQ", "d", long_value("d")]),
+        json!(["COUNT", "d", {"#r": ["d".repeat(120_000), "e".repeat(5_000)]}]),
+    ] {
+        second.send(message);
+        let closed = second.recv();
+        assert_eq!((&closed[0], &closed[1]), (&json!("CLOSED"), &json!("d")));
+        let reason = closed[2].as_str().unwrap();
+        assert!(
+            reason.starts_with("error: ") && reason.contains("your address need too much memory"),
+            "{reason}"
+        );
+    }
+    second.query(
+        "short",
+        json!({"#r": ["https://relay.example/"], "limit": 0}),
+    );
+    first.send(json!(["CLOSE", "a"]));
+    first.query("b", json!({"kinds": [1], "limit": 0}));
+    second.query("d", long_value("d"));
+}
+
+#[test]
+fn 既定の上限で_フォロー_3000_人のタイムラインを_32_本の接続で開ける() {
+    const FOLLOWS: usize = 3000;
+    const AUTHORS_PER_REQUEST: usize = 1500;
+    let relay = TestRelay::start(|_| {});
+    let follows: Vec<String> = (0..FOLLOWS).map(|n| format!("{n:064x}")).collect();
+    let timeline: Vec<Value> = follows
+        .chunks(AUTHORS_PER_REQUEST)
+        .map(|authors| json!({"authors": authors, "limit": 0}))
+        .collect();
+    let mut open = Vec::new();
+    for _ in 0..32 {
+        let mut client = relay.connect();
+        for (part, filter) in timeline.iter().enumerate() {
+            assert!(client.query(&part.to_string(), filter.clone()).is_empty());
+        }
+        open.push(client);
+    }
+}

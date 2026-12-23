@@ -74,12 +74,9 @@ impl SearchQuery {
                 continue;
             }
             let may_check = index.max_candidates();
-            let most_returned = usize::try_from(may_return).map_or(may_check, |n| n.min(may_check));
             this.memory_estimate = this
                 .memory_estimate
-                .saturating_add(SCAN_BYTES)
-                .saturating_add(text.len().saturating_mul(TERM_BYTES_PER_SEARCH_BYTE))
-                .saturating_add(most_returned.saturating_mul(RETURNED_EVENT_BYTES));
+                .saturating_add(scan_memory_estimate(&text, may_return, may_check));
             this.scans.push_back(Scan {
                 filter,
                 search: Search::new(&query),
@@ -91,6 +88,21 @@ impl SearchQuery {
             });
         }
         this
+    }
+
+    pub fn most_memory(index: &SearchIndex, filters: &[Filter]) -> usize {
+        filters
+            .iter()
+            .filter_map(|filter| {
+                let may_return = filter.limit.unwrap_or(u64::MAX);
+                let text = filter.search.as_deref()?;
+                Some(scan_memory_estimate(
+                    text,
+                    may_return,
+                    index.max_candidates(),
+                ))
+            })
+            .fold(0, usize::saturating_add)
     }
 
     pub fn filters(&self) -> impl Iterator<Item = &Filter> {
@@ -140,6 +152,13 @@ impl SearchQuery {
         }
         Ok(())
     }
+}
+
+fn scan_memory_estimate(text: &str, may_return: u64, may_check: usize) -> usize {
+    let most_returned = usize::try_from(may_return).map_or(may_check, |n| n.min(may_check));
+    SCAN_BYTES
+        .saturating_add(text.len().saturating_mul(TERM_BYTES_PER_SEARCH_BYTE))
+        .saturating_add(most_returned.saturating_mul(RETURNED_EVENT_BYTES))
 }
 
 fn restrict_to_covered_kinds(filter: &mut Filter, index: &SearchIndex) {

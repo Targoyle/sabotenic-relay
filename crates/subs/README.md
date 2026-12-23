@@ -49,7 +49,12 @@ NIP-01 の購読 ID は文字列なので、接続側で番号と対応づける
 | `values: usize` | 登録した購読の値数。 |
 | `replaced_values: Option<usize>` | 置き換えられた購読の値数。置き換えでなければ `None`。 |
 
-ほかに登録前に値数を計算する関数 `count_values(filters: &[Filter]) -> usize` がある。
+ほかに、登録前に使う関数が 2 つある。
+
+| 関数 | 内容 |
+| --- | --- |
+| `count_values(filters: &[Filter]) -> usize` | 値数を計算する。 |
+| `estimate_memory(filters: &[Filter]) -> usize` | 登録で増えるメモリの目安（バイト）を計算する。「上限の決め方」の表の合計であり、実際の増加量はこれより小さい。 |
 
 規約は次のとおり。
 

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::client_address::Source;
 use crate::config::Limits;
-use crate::load::SourceLoad;
+use crate::load::{Load, SourceLoad};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SourceKey {
@@ -39,7 +39,7 @@ struct SourceUse {
 pub struct Admission {
     max_total: usize,
     max_per_source: usize,
-    max_load_per_source: usize,
+    max_load_per_source: Load,
     total: AtomicUsize,
     per_source: Mutex<HashMap<SourceKey, SourceUse>>,
 }
@@ -52,7 +52,7 @@ impl Admission {
                 0 => usize::MAX,
                 max => max,
             },
-            max_load_per_source: limits.max_filter_values_per_ip,
+            max_load_per_source: limits.max_load_per_source(),
             total: AtomicUsize::new(0),
             per_source: Mutex::new(HashMap::new()),
         })
@@ -126,6 +126,15 @@ mod tests {
     use super::*;
     use crate::load::ConnectionLoad;
 
+    const MAX_VALUES: Load = Load {
+        values: 10,
+        bytes: 0,
+    };
+    const ONE_VALUE: Load = Load {
+        values: 1,
+        bytes: 0,
+    };
+
     fn ip(text: &str) -> Source {
         text.parse::<IpAddr>().unwrap().into()
     }
@@ -134,7 +143,7 @@ mod tests {
         Admission::new(&Limits {
             max_connections,
             max_connections_per_ip,
-            max_filter_values_per_ip: 10,
+            max_filter_values_per_ip: MAX_VALUES.values,
             ..Limits::default()
         })
     }
@@ -151,15 +160,15 @@ mod tests {
         let (mut first, first_permit) = load_from("2001:db8:1:2::1");
         let (mut second, second_permit) = load_from("2001:db8:1:2::2");
         let (mut other, _other_permit) = load_from("2001:db8:1:3::1");
-        assert!(first.try_add(10));
-        assert!(!second.try_add(1));
-        assert!(other.try_add(10));
+        assert!(first.try_add(MAX_VALUES).is_ok());
+        assert!(second.try_add(ONE_VALUE).is_err());
+        assert!(other.try_add(MAX_VALUES).is_ok());
         drop((first, first_permit));
-        assert!(second.try_add(10));
+        assert!(second.try_add(MAX_VALUES).is_ok());
         let (mut third, third_permit) = load_from("2001:db8:1:2::3");
-        assert!(!third.try_add(1));
+        assert!(third.try_add(ONE_VALUE).is_err());
         drop((second, second_permit));
-        assert!(third.try_add(10));
+        assert!(third.try_add(MAX_VALUES).is_ok());
         drop((third, third_permit));
         assert_eq!(admission.sources().len(), 1);
     }

@@ -703,6 +703,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
   [limits]
   max_connections_per_ip = 0
   max_filter_values_per_ip = 0
+  max_subscription_memory_percent_per_ip = 0
   event_rate_per_sec = 0
   event_burst = 0
   req_rate_per_sec = 0

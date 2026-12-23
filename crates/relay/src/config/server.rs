@@ -171,10 +171,16 @@ impl Config {
     pub(super) fn server_warnings(&self) -> Vec<&'static str> {
         let limits = &self.limits;
         let counts_the_proxy_as_everyone = self.cannot_tell_clients_apart()
-            && (limits.max_connections_per_ip != 0 || limits.max_filter_values_per_ip != 0);
+            && [
+                limits.max_connections_per_ip,
+                limits.max_filter_values_per_ip,
+                limits.max_subscription_memory_percent_per_ip,
+            ]
+            .iter()
+            .any(|limit| *limit != 0);
         counts_the_proxy_as_everyone
             .then_some(
-                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and limits.max_connections_per_ip and limits.max_filter_values_per_ip become limits for the whole relay",
+                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and limits.max_connections_per_ip, limits.max_filter_values_per_ip and limits.max_subscription_memory_percent_per_ip become limits for the whole relay",
             )
             .into_iter()
             .collect()
@@ -242,11 +248,20 @@ mod tests {
         assert!(warned("[server]\nlisten = \"[::1]:7777\"\n"));
         assert!(warned("[server]\nlisten = \"[::ffff:127.0.0.1]:7777\"\n"));
         assert!(!warned("[server]\nlisten = \"0.0.0.0:7777\"\n"));
-        assert!(warned("[limits]\nmax_connections_per_ip = 0\n"));
-        assert!(warned("[limits]\nmax_filter_values_per_ip = 0\n"));
-        assert!(!warned(
-            "[limits]\nmax_connections_per_ip = 0\nmax_filter_values_per_ip = 0\n"
-        ));
+        let limits_per_source = [
+            "max_connections_per_ip = 0",
+            "max_filter_values_per_ip = 0",
+            "max_subscription_memory_percent_per_ip = 0",
+        ];
+        assert!(!warned(&format!(
+            "[limits]\n{}\n",
+            limits_per_source.join("\n")
+        )));
+        for kept in limits_per_source {
+            let others = limits_per_source.iter().filter(|line| **line != kept);
+            let others: Vec<_> = others.copied().collect();
+            assert!(warned(&format!("[limits]\n{}\n", others.join("\n"))));
+        }
         assert!(!warned(
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
         ));

@@ -216,6 +216,7 @@ fn 購読の索引のメモリに上限があり_購読を終えれば空く() {
     let relay = TestRelay::start(|config| {
         config.server.workers = 1;
         config.limits.max_subscription_memory_mib = 1;
+        config.limits.max_subscription_memory_percent_per_ip = 0;
         config.limits.max_filter_values_per_connection = 100_000;
     });
     let mut client = relay.connect();

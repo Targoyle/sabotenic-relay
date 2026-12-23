@@ -4,18 +4,54 @@ use std::sync::{Mutex, PoisonError};
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, SubscriptionId};
 use sabotenic_store::{Count, Progress, Query, Record, Store, StoreError};
+use sabotenic_subs::estimate_memory;
 use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
 
 use crate::flow::{ConnId, Inbox, WorkerIndex};
+use crate::load::Load;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::policy::Weight;
-use crate::search::{SearchError, SearchQuery};
+use crate::search::{SearchError, SearchIndex, SearchQuery};
 
 const QUERY_BYTES: usize = 2048;
 const FILTER_BYTES: usize = 1024;
 const SOURCE_BYTES: usize = 40;
 const TAG_VALUE_BYTES: usize = size_of::<Vec<u8>>() + 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestLoad {
+    pub while_running: Load,
+    pub after_running: Load,
+}
+
+impl RequestLoad {
+    pub fn of_req(filters: &[Filter], weight: Weight, index: Option<&SearchIndex>) -> Self {
+        let open = Load {
+            values: weight.after_running(),
+            bytes: estimate_memory(filters),
+        };
+        let searches = index.map_or(0, |index| SearchQuery::most_memory(index, filters));
+        let running = memory_estimate(filters, weight).saturating_add(searches);
+        Self {
+            while_running: Load {
+                values: weight.while_running(),
+                bytes: open.bytes.saturating_add(running),
+            },
+            after_running: open,
+        }
+    }
+
+    pub fn of_count(filters: &[Filter], weight: Weight) -> Self {
+        Self {
+            while_running: Load {
+                values: weight.while_running(),
+                bytes: memory_estimate(filters, weight),
+            },
+            after_running: Load::default(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct QueryJob {
@@ -101,7 +137,7 @@ impl StoredQuery {
 #[derive(Debug)]
 pub struct CountQuery {
     pub id: SubscriptionId,
-    pub weight: Weight,
+    pub load: RequestLoad,
     count: Count,
     _memory: MemoryShare,
 }
@@ -110,14 +146,14 @@ impl CountQuery {
     pub fn new(
         id: SubscriptionId,
         filters: Vec<Filter>,
-        weight: Weight,
+        load: RequestLoad,
         now: u64,
         memory: &MemoryTotal,
     ) -> Self {
         Self {
             id,
-            weight,
-            _memory: memory.share_of(memory_estimate(&filters, weight)),
+            load,
+            _memory: memory.share_of(load.while_running.bytes),
             count: Count::new(filters, now),
         }
     }
@@ -292,14 +328,14 @@ mod tests {
     fn count_job() -> QueryJob {
         let id = SubscriptionId::new("c").unwrap();
         let filters = vec![Filter::default()];
-        let weight = Weight::of_count(&filters);
+        let load = RequestLoad::of_count(&filters, Weight::of_count(&filters));
         QueryJob {
             worker: 0,
             conn: 0,
             work: Work::Count(CountQuery::new(
                 id,
                 filters,
-                weight,
+                load,
                 2000,
                 &MemoryTotal::default(),
             )),
@@ -413,6 +449,56 @@ mod tests {
             let cut = ends(25);
             assert_eq!(cut.last(), Some(&SliceEnd::TooMuchWork));
             assert!((2..whole.len()).contains(&cut.len()), "{cut:?} {whole:?}");
+        }
+    }
+
+    #[test]
+    fn 接続元への計上量は_索引と問い合わせが全体に計上する量以上になり_eose_の後も索引の分が残る() {
+        const SUBSCRIPTIONS: u8 = 100;
+        let long_values = |n: u8| Filter {
+            tags: vec![TagFilter {
+                name: b'r',
+                values: (0..10)
+                    .map(|i| [vec![n, i], vec![0; 1000]].concat())
+                    .collect(),
+            }],
+            ..Filter::default()
+        };
+        let pairs = |n: u8| Filter {
+            authors: Some((0..64).map(|i| [n ^ i; 32]).collect()),
+            kinds: Some((0..64).collect()),
+            ..Filter::default()
+        };
+        let requests: [&dyn Fn(u8) -> Vec<Filter>; 4] = [
+            &|_| vec![Filter::default()],
+            &|n| vec![long_values(n)],
+            &|n| vec![pairs(n)],
+            &|n| vec![long_values(n), pairs(n)],
+        ];
+        for request in requests {
+            let mut index = sabotenic_subs::SubIndex::new();
+            let memory = MemoryTotal::default();
+            let (mut open, mut queries) = (0, Vec::new());
+            for n in 0..SUBSCRIPTIONS {
+                let filters = request(n);
+                let weight = Weight::of_req(&filters);
+                let load = RequestLoad::of_req(&filters, weight, None);
+                index.insert(n, &filters);
+                open += load.after_running.bytes;
+                queries.push(StoredQuery::new(
+                    1,
+                    Box::default(),
+                    filters,
+                    None,
+                    weight,
+                    0,
+                    &memory,
+                ));
+                let running = load.while_running.bytes - load.after_running.bytes;
+                assert!(memory.used() <= running * queries.len());
+            }
+            let of_index = index.memory_in_use();
+            assert!(of_index <= open, "{of_index} {open}");
         }
     }
 

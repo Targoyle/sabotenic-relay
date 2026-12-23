@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, Request, RequestKind, SubscriptionId};
 use tokio::time::Instant;
@@ -6,8 +8,9 @@ use super::{Phase, Session};
 use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::flow::EventBody;
+use crate::load::{Load, OverLimit};
 use crate::policy::{self, Weight};
-use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
+use crate::query::{CountQuery, QueryJob, RequestLoad, Slice, SliceEnd, StoredQuery, Work};
 use crate::rate::WaitMillis;
 use crate::search::SearchQuery;
 use crate::worker::{SubKey, Worker};
@@ -22,15 +25,15 @@ pub(super) struct Subscription {
     id: SubscriptionId,
     serial: u64,
     event_prefix: Box<[u8]>,
-    weight: Weight,
+    load: RequestLoad,
     held_until_eose: Option<Vec<Bytes>>,
 }
 
 impl Subscription {
-    fn load(&self) -> usize {
+    fn load(&self) -> Load {
         match self.held_until_eose {
-            Some(_) => self.weight.while_running(),
-            None => self.weight.after_running(),
+            Some(_) => self.load.while_running,
+            None => self.load.after_running,
         }
     }
 }
@@ -40,11 +43,13 @@ impl Session {
         self.note_request(worker, RequestKind::Req, &request);
         self.end_subscription(worker, request.id.as_str());
         let weight = Weight::of_req(&request.filters);
-        if !self.admits(worker, &request.id, weight) {
-            return;
-        }
         let Request { id, mut filters } = request;
         policy::clamp_limits(&self.limits, &mut filters);
+        let index = worker.search().map(Arc::as_ref);
+        let load = RequestLoad::of_req(&filters, weight, index);
+        if !self.admits(worker, &id, weight, load) {
+            return;
+        }
         let mut event_prefix = Vec::new();
         RelayMessage::write_event_prefix(id.as_str(), &mut event_prefix);
         let event_prefix = event_prefix.into_boxed_slice();
@@ -74,7 +79,7 @@ impl Session {
             id,
             serial,
             event_prefix,
-            weight,
+            load,
             held_until_eose: Some(Vec::new()),
         };
         if let Some(place) = self.subscriptions.get_mut(slot) {
@@ -105,7 +110,8 @@ impl Session {
             return;
         }
         let weight = Weight::of_count(&request.filters);
-        if !self.admits(worker, &request.id, weight) {
+        let load = RequestLoad::of_count(&request.filters, weight);
+        if !self.admits(worker, &request.id, weight, load) {
             return;
         }
         let Request { id, filters } = request;
@@ -116,7 +122,7 @@ impl Session {
             work: Work::Count(CountQuery::new(
                 id,
                 filters,
-                weight,
+                load,
                 unix_now(),
                 worker.subscription_memory(),
             )),
@@ -168,7 +174,13 @@ impl Session {
         false
     }
 
-    fn admits(&mut self, worker: &Worker, id: &SubscriptionId, weight: Weight) -> bool {
+    fn admits(
+        &mut self,
+        worker: &Worker,
+        id: &SubscriptionId,
+        weight: Weight,
+        load: RequestLoad,
+    ) -> bool {
         if !self.is_within_rate_or_closed(id) {
             return false;
         }
@@ -179,7 +191,7 @@ impl Session {
                 (!worker.has_room_for_subscriptions())
                     .then(|| "error: the relay has too many subscriptions and queries".to_owned())
             })
-            .or_else(|| self.count_unless_source_is_over_limit(weight));
+            .or_else(|| self.count_unless_source_is_over_limit(load));
         if let Some(reason) = &refusal {
             self.reply_closed(id, reason);
         }
@@ -194,19 +206,25 @@ impl Session {
             ));
         }
         let max_load = self.limits.max_filter_values_per_connection;
-        (self.load.used() + weight.while_running() > max_load).then(|| {
+        (self.load.used().values + weight.while_running() > max_load).then(|| {
             format!(
                 "error: open subscriptions have too many filter values or author and kind pairs (at most {max_load})"
             )
         })
     }
 
-    fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
-        let max_load = self.limits.max_filter_values_per_ip;
-        (!self.load.try_add(weight.while_running())).then(|| {
-            format!(
-                "error: open subscriptions from your address have too many filter values or author and kind pairs (at most {max_load})"
-            )
+    fn count_unless_source_is_over_limit(&mut self, load: RequestLoad) -> Option<String> {
+        let over = self.load.try_add(load.while_running).err()?;
+        let max = self.limits.max_load_per_source();
+        Some(match over {
+            OverLimit::Values => format!(
+                "error: open subscriptions from your address have too many filter values or author and kind pairs (at most {})",
+                max.values
+            ),
+            OverLimit::Bytes => format!(
+                "error: open subscriptions and queries from your address need too much memory (at most {} bytes)",
+                max.bytes
+            ),
         })
     }
 
@@ -322,7 +340,7 @@ impl Session {
                     }
                 }
                 self.pending_counts -= 1;
-                self.load.give_back(count.weight.while_running());
+                self.load.give_back(count.load.while_running);
             }
         }
     }
