@@ -23,9 +23,13 @@ def encode_request(method: str, params: tuple[Any, ...]) -> bytes:
 
 
 def post_management_request(
-    relay_url: str, body: bytes, authorization: str | None, timeout: float = 5.0
+    relay_url: str,
+    body: bytes,
+    authorization: str | None,
+    timeout: float = 5.0,
+    extra_headers: dict[str, str] | None = None,
 ) -> HttpResponse:
-    headers = {"Content-Type": MIME}
+    headers = {**(extra_headers or {}), "Content-Type": MIME}
     if authorization is not None:
         headers["Authorization"] = authorization
     return http_request(http_url(relay_url), "POST", headers, body, timeout)
