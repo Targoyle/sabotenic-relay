@@ -52,7 +52,7 @@ pub struct StoredQuery {
     event_prefix: Box<[u8]>,
     query: Query,
     search: Option<SearchQuery>,
-    reports_completeness: bool,
+    sends_hints: bool,
     _memory: MemoryShare,
 }
 
@@ -71,13 +71,13 @@ impl StoredQuery {
             _memory: memory.share_of(reading.memory_estimate() + of_search),
             query: Query::for_viewer(reading.filters, reading.now, reading.viewer),
             search,
-            reports_completeness: false,
+            sends_hints: false,
         }
     }
 
-    pub fn reporting_completeness(self, is_wanted: bool) -> Self {
+    pub fn sending_hints(self, sends_hints: bool) -> Self {
         Self {
-            reports_completeness: is_wanted && self.search.is_none(),
+            sends_hints,
             ..self
         }
     }
@@ -87,13 +87,20 @@ impl StoredQuery {
     }
 
     pub fn completeness(&self, store: &Store) -> Completeness {
-        if !self.reports_completeness {
+        if !self.sends_hints || self.search.is_some() {
             return Completeness::Unknown;
         }
         store.completeness(&self.query).unwrap_or_else(|error| {
             tracing::error!(%error, "cannot tell whether all the stored events were sent");
             Completeness::Unknown
         })
+    }
+
+    pub fn suggests_authentication(&self) -> bool {
+        let of_search = self.search.as_ref();
+        self.sends_hints
+            && (self.query.may_have_withheld()
+                || of_search.is_some_and(SearchQuery::may_have_withheld))
     }
 
     fn effort(&self) -> u64 {
@@ -177,11 +184,14 @@ fn value_bytes(filter: &Filter) -> usize {
         + tags
 }
 
-pub fn eose_hints(completeness: Completeness) -> &'static [EoseHint] {
-    match completeness {
-        Completeness::Complete => &[EoseHint::Finish],
-        Completeness::HasMore => &[EoseHint::More],
-        Completeness::Unknown => &[],
+pub fn eose_hints(completeness: Completeness, suggests_auth: bool) -> &'static [EoseHint] {
+    match (completeness, suggests_auth) {
+        (Completeness::Complete, false) => &[EoseHint::Finish],
+        (Completeness::Complete, true) => &[EoseHint::Auth, EoseHint::Finish],
+        (Completeness::HasMore, false) => &[EoseHint::More],
+        (Completeness::HasMore, true) => &[EoseHint::Auth, EoseHint::More],
+        (Completeness::Unknown, false) => &[],
+        (Completeness::Unknown, true) => &[EoseHint::Auth],
     }
 }
 
@@ -423,7 +433,7 @@ mod tests {
             });
             let memory = MemoryTotal::default();
             let stored = StoredQuery::new(1, Box::default(), reading(filters), search, &memory)
-                .reporting_completeness(is_wanted);
+                .sending_hints(is_wanted);
             let mut job = stored_job();
             job.work = Work::Stored(stored);
             let (mut slices, _) = run_to_end(&store, limits, job);
@@ -432,7 +442,7 @@ mod tests {
             for slice in slices {
                 assert_eq!(slice.completeness, Completeness::Unknown);
             }
-            eose_hints(last.completeness)
+            eose_hints(last.completeness, false)
         };
         assert_eq!(reported(EVENTS + 1, true, false), [EoseHint::Finish]);
         assert_eq!(reported(EVENTS, true, false), [EoseHint::Finish]);

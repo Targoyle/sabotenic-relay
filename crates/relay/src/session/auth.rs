@@ -145,6 +145,11 @@ impl Session {
         }
     }
 
+    pub(super) fn has_sent_challenge(&mut self, worker: &Worker) -> bool {
+        self.challenge_if_unsent(worker);
+        self.authentication.challenge.is_some()
+    }
+
     pub(super) fn deny(&mut self, worker: &Worker, reason: &str) -> String {
         let denial = Denial::of(self.authenticated_pubkeys());
         if denial == Denial::AuthRequired {

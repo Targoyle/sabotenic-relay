@@ -455,6 +455,7 @@ NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップ
 ### `tools/conformance/test_nip67.py`
 
 NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップする。参照実装リレーも対応していない。
+どのテストも、`auth` のヒントが付いていれば、それより前に challenge が届いていること（MUST）を調べる。`auth` を付けるかどうかは問わない。
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |

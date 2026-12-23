@@ -181,7 +181,7 @@ fn 読めない_kind_だけを求める要求は_認証を求めて_closed_で�
     }
     client.send(json!(["REQ", "mixed", {"kinds": [1059]}, {"kinds": [1]}]));
     assert_eq!(client.recv()[2]["kind"], 1);
-    assert_eq!(client.recv(), json!(["EOSE", "mixed", ["finish"]]));
+    assert_eq!(client.recv(), json!(["EOSE", "mixed", ["auth", "finish"]]));
 }
 
 #[test]
@@ -343,4 +343,116 @@ fn 購読したあとに認証しても_新着には認証の結果を使う() {
     let after = gift_wrap(now());
     publisher.publish_accepted(&after);
     assert_eq!(client.recv()[2]["id"], hex_id(&after));
+}
+
+fn hints_after_stored_events(client: &mut Client, filters: &[Value]) -> Vec<String> {
+    let mut request = vec![json!("REQ"), json!("hinted")];
+    request.extend_from_slice(filters);
+    client.send(Value::Array(request));
+    let eose = loop {
+        let message = client.recv();
+        if message[0] != "EVENT" {
+            break message;
+        }
+    };
+    assert_eq!((&eose[0], &eose[1]), (&json!("EOSE"), &json!("hinted")));
+    client.send(json!(["CLOSE", "hinted"]));
+    let hints = eose.get(2).and_then(Value::as_array);
+    let hints = hints.into_iter().flatten();
+    hints
+        .map(|hint| hint.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn 読めないイベントに一致し得る購読の_eose_には_有無によらず_auth_を付ける() {
+    let relay = start(restrict_everything);
+    let [alice, bob] = [ALICE, BOB].map(pubkey);
+    let mut anonymous = challenged_client(&relay, &[]);
+    let mut recipient = challenged_client(&relay, &[BOB]);
+    let mut check = |case: &str| {
+        for (filters, for_anonymous, for_bob) in [
+            (vec![json!({"kinds": [1]})], false, false),
+            (vec![json!({"kinds": [1], "#p": [bob]})], false, false),
+            (vec![json!({"kinds": [1], "limit": 1})], false, false),
+            (vec![json!({})], true, true),
+            (vec![json!({"authors": [alice]})], true, true),
+            (vec![json!({"#p": [bob], "kinds": [1, 1059]})], true, false),
+            (vec![json!({"#p": [alice], "kinds": [1, 1059]})], true, true),
+            (vec![json!({"authors": [bob]})], true, false),
+            (
+                vec![json!({"kinds": [1]}), json!({"kinds": [1059]})],
+                true,
+                true,
+            ),
+            (
+                vec![json!({"kinds": [1]}), json!({"limit": 0})],
+                false,
+                false,
+            ),
+        ] {
+            let has_auth = |client: &mut Client| {
+                hints_after_stored_events(client, &filters).contains(&"auth".to_owned())
+            };
+            assert_eq!(
+                has_auth(&mut anonymous),
+                for_anonymous,
+                "{case} {filters:?}"
+            );
+            assert_eq!(has_auth(&mut recipient), for_bob, "{case} {filters:?}");
+        }
+    };
+    check("保存前");
+    Published::to(&relay);
+    check("保存後");
+}
+
+#[test]
+fn auth_のヒントは_残りの有無のヒントと併記する() {
+    let relay = start(restrict_everything);
+    let start = now() - 100;
+    let mut client = challenged_client(&relay, &[]);
+    for n in 0..2 {
+        client.publish_accepted(&signed(ALICE, start + n, 1, &[]));
+    }
+    let notes = json!({"kinds": [1, 1059]});
+    let newest = json!({"kinds": [1, 1059], "limit": 1});
+    let hints = hints_after_stored_events(&mut client, &[notes]);
+    assert_eq!(hints, ["auth", "finish"]);
+    let hints = hints_after_stored_events(&mut client, &[newest]);
+    assert_eq!(hints, ["auth"]);
+}
+
+#[test]
+fn 検索にも_対象の_kind_に読めないものがあり得れば_auth_を付ける() {
+    for (kinds, expected) in [(vec![1, 1059], vec!["auth"]), (vec![1], vec![])] {
+        let relay = start(|config| {
+            config.nips.nip59 = true;
+            config.nips.nip50 = true;
+            config.search.memory_mib = 1;
+            config.search.kinds = kinds;
+        });
+        let mut client = challenged_client(&relay, &[]);
+        for text in ["猫", ""] {
+            let search = [json!({"search": text})];
+            assert_eq!(hints_after_stored_events(&mut client, &search), expected);
+        }
+    }
+}
+
+#[test]
+fn ヒントか閲覧の制限が無効なら_auth_を付けない() {
+    let without_hints = start(|config| {
+        restrict_everything(config);
+        config.nips.nip67 = false;
+    });
+    let without_restrictions = start(|_| {});
+    for (relay, expected) in [
+        (without_hints, vec![]),
+        (without_restrictions, vec!["finish"]),
+    ] {
+        let mut client = challenged_client(&relay, &[]);
+        let hints = hints_after_stored_events(&mut client, &[json!({})]);
+        assert_eq!(hints, expected);
+    }
 }

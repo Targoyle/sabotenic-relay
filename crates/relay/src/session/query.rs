@@ -82,7 +82,7 @@ impl Session {
             search,
             worker.subscription_memory(),
         )
-        .reporting_completeness(worker.nips().nip67);
+        .sending_hints(worker.nips().nip67);
         let subscription = Subscription {
             id,
             serial,
@@ -94,7 +94,8 @@ impl Session {
             *place = Some(subscription);
         }
         if stored.is_done() {
-            self.finish_stored_events(slot, stored.completeness(worker.store()));
+            let completeness = stored.completeness(worker.store());
+            self.finish_stored_events(worker, slot, &stored, completeness);
         } else {
             self.waiting_jobs.push_back(QueryJob {
                 worker: worker.index(),
@@ -336,7 +337,9 @@ impl Session {
                 self.outbox.push_query_frames(frames);
                 match end {
                     SliceEnd::More => self.waiting_jobs.push_back(job),
-                    SliceEnd::Done => self.finish_stored_events(slot, completeness),
+                    SliceEnd::Done => {
+                        self.finish_stored_events(worker, slot, stored, completeness);
+                    }
                     SliceEnd::TooMuchWork => self.close_slot(worker, slot, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
                         self.close_slot(worker, slot, "error: could not read the stored events");
@@ -362,13 +365,20 @@ impl Session {
         }
     }
 
-    fn finish_stored_events(&mut self, slot: usize, completeness: Completeness) {
+    fn finish_stored_events(
+        &mut self,
+        worker: &Worker,
+        slot: usize,
+        stored: &StoredQuery,
+        completeness: Completeness,
+    ) {
+        let suggests_auth = stored.suggests_authentication() && self.has_sent_challenge(worker);
         let Some(Some(subscription)) = self.subscriptions.get_mut(slot) else {
             return;
         };
         self.outbox.push_message(RelayMessage::Eose {
             subscription_id: subscription.id.as_str(),
-            hints: eose_hints(completeness),
+            hints: eose_hints(completeness, suggests_auth),
         });
         let load_while_running = subscription.load();
         let held_until_eose = subscription.held_until_eose.take();

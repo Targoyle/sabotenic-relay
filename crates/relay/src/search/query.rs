@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use sabotenic_proto::{EventView, Filter};
 use sabotenic_search::{Error as IndexError, Limits, NormalizedText, Query, Search};
-use sabotenic_store::{Query as StoreQuery, Record, Snapshot, Store, StoreError, Viewer};
+use sabotenic_store::{
+    Query as StoreQuery, Record, Snapshot, Store, StoreError, Viewer, Visibility,
+};
 
 use super::content_of;
 use super::index::{SearchIndex, View};
@@ -31,6 +33,7 @@ pub struct SearchQuery {
     scans: VecDeque<Scan>,
     returned: HashSet<u64>,
     viewer: Viewer,
+    may_have_withheld: bool,
     now: u64,
     effort: u64,
     memory_estimate: usize,
@@ -60,6 +63,7 @@ impl SearchQuery {
             scans: VecDeque::new(),
             returned: HashSet::new(),
             viewer,
+            may_have_withheld: false,
             now,
             effort: 0,
             memory_estimate: 0,
@@ -76,6 +80,7 @@ impl SearchQuery {
             if filter.is_empty_set() || may_return == 0 {
                 continue;
             }
+            this.may_have_withheld |= this.viewer.visibility_of(&filter) != Visibility::Full;
             let may_check = index.max_candidates();
             let most_returned = usize::try_from(may_return).map_or(may_check, |n| n.min(may_check));
             this.memory_estimate = this
@@ -106,6 +111,10 @@ impl SearchQuery {
 
     pub fn effort(&self) -> u64 {
         self.effort
+    }
+
+    pub fn may_have_withheld(&self) -> bool {
+        self.may_have_withheld
     }
 
     pub fn memory_estimate(&self) -> usize {

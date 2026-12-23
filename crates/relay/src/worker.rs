@@ -1544,13 +1544,17 @@ mod tests {
                 (&mut recipient, true),
                 (&mut other, false),
             ] {
+                let eose = match can_read {
+                    true => json!(["EOSE", "s"]),
+                    false => json!(["EOSE", "s", ["auth"]]),
+                };
                 peer.send(&json!(["REQ", "s", {"#p": [address]}])).await;
                 let query = stage.next_query().await;
                 for event in &held {
                     stage.hand_out(event.clone());
                 }
                 stage.finish_query(query);
-                assert_eq!(peer.next_text().await, json!(["EOSE", "s"]));
+                assert_eq!(peer.next_text().await, eose);
                 let after_eose = wrap(4, 1059);
                 stage.hand_out(after_eose.clone());
                 let last = wrap(5, 1);
