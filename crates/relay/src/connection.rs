@@ -22,7 +22,7 @@ use crate::metrics::{self, ConnectionEnd, ConnectionRefusal, OpenConnection};
 use crate::outbox::Outbox;
 use crate::session::Phase;
 use crate::stream::Stream;
-use crate::worker::{Blocked, Conn, Worker};
+use crate::worker::{Blocked, Conn, Registration, Worker};
 
 const MESSAGES_PER_TURN: usize = 32;
 const SLICES_PER_WRITE: usize = 64;
@@ -31,12 +31,26 @@ const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 const LINGER_TIMEOUT: Duration = Duration::from_secs(1);
 const LINGER_BYTES: usize = 256 * 1024;
 
-pub async fn serve(
+pub fn serve(
+    worker: Rc<Worker>,
+    stream: Stream,
+    peer: Source,
+    permit: ConnectionPermit,
+) -> impl Future<Output = ()> {
+    let greeting = Box::pin(greet(Rc::clone(&worker), stream, peer, permit));
+    async move {
+        if let Some(opened) = greeting.await {
+            converse(worker, peer, opened).await;
+        }
+    }
+}
+
+async fn greet(
     worker: Rc<Worker>,
     mut stream: Stream,
     peer: Source,
     mut permit: ConnectionPermit,
-) {
+) -> Option<Box<Opened>> {
     stream.send_small_writes_at_once();
     let limits = &worker.shared().limits;
     let handshake_timeout = Duration::from_secs(limits.handshake_timeout_secs);
@@ -45,34 +59,37 @@ pub async fn serve(
         shake_hands(&worker, &mut stream, peer, &mut permit),
     )
     .await;
-    let opened = match greeting {
-        Ok(Ok(Greeting::Opened(opened))) => opened,
-        Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
+    match greeting {
+        Ok(Ok(Greeting::Upgraded(upgraded))) => {
+            return Some(Box::new(Opened {
+                stream,
+                permit,
+                upgraded,
+            }));
+        }
+        Ok(Ok(Greeting::Answered)) => finish_writing(stream).await,
         Ok(Ok(Greeting::Called(called))) => {
-            return answer_call(&worker, stream, called, handshake_timeout).await;
+            answer_call(&worker, stream, called, handshake_timeout).await;
         }
         Ok(Err(error)) => {
             metrics::count_refused_connection(ConnectionRefusal::HandshakeBroken);
-            return tracing::debug!(%peer, %error, "connection broke during the handshake");
+            tracing::debug!(%peer, %error, "connection broke during the handshake");
         }
         Err(_) => {
             metrics::count_refused_connection(ConnectionRefusal::HandshakeTimedOut);
-            return tracing::debug!(%peer, "handshake did not finish in time");
+            tracing::debug!(%peer, "handshake did not finish in time");
         }
-    };
+    }
+    None
+}
 
-    let Opened {
+async fn converse(worker: Rc<Worker>, peer: Source, opened: Box<Opened>) {
+    let Registered {
+        permit: _permit,
+        registration,
+        stream,
         early_bytes,
-        source,
-        visitor,
-    } = opened;
-    let registration = worker.register(
-        source,
-        permit.source_load(),
-        permit.quota(),
-        visitor.as_ref(),
-    );
-    drop(visitor);
+    } = opened.register_with(&worker);
     let open_connection = OpenConnection::begin();
     worker.close_if_blocked(&registration.conn);
     let conn = registration.conn.client.conn;
@@ -90,7 +107,7 @@ pub async fn serve(
     registration.end_subscriptions();
     let close = async {
         if ending == Ending::Closed {
-            finish_writing(stream).await;
+            Box::pin(finish_writing(stream)).await;
         }
     };
     let hand_over_the_last_event = async {
@@ -102,6 +119,41 @@ pub async fn serve(
 }
 
 struct Opened {
+    stream: Stream,
+    permit: ConnectionPermit,
+    upgraded: Upgraded,
+}
+
+impl Opened {
+    fn register_with(self: Box<Self>, worker: &Rc<Worker>) -> Registered {
+        let Self {
+            stream,
+            permit,
+            upgraded,
+        } = *self;
+        let registration = worker.register(
+            upgraded.source,
+            permit.source_load(),
+            permit.quota(),
+            upgraded.visitor.as_ref(),
+        );
+        Registered {
+            registration,
+            stream,
+            early_bytes: upgraded.early_bytes,
+            permit,
+        }
+    }
+}
+
+struct Registered {
+    registration: Registration,
+    stream: Stream,
+    early_bytes: Vec<u8>,
+    permit: ConnectionPermit,
+}
+
+struct Upgraded {
     early_bytes: Vec<u8>,
     source: Source,
     visitor: Option<Visitor>,
@@ -115,7 +167,7 @@ struct Called {
 }
 
 enum Greeting {
-    Opened(Opened),
+    Upgraded(Upgraded),
     Answered,
     Called(Called),
 }
@@ -174,7 +226,7 @@ async fn shake_hands(
             source,
             visitor,
         }),
-        Answer::Upgraded { head_len } => Greeting::Opened(Opened {
+        Answer::Upgraded { head_len } => Greeting::Upgraded(Upgraded {
             early_bytes: head.split_off(head_len.min(head.len())),
             source,
             visitor,
@@ -665,4 +717,23 @@ fn write_outbox(
         }
     }
     Ok(wrote_any)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn future_bytes<F: Future>(
+        _: impl Fn(Rc<Worker>, Stream, Source, ConnectionPermit) -> F,
+    ) -> usize {
+        size_of::<F>()
+    }
+
+    #[test]
+    fn 待機中の接続の_future_に_ハンドシェイクと終了処理の領域を含めない() {
+        let serving = future_bytes(serve);
+        let connection = size_of::<Connection<'_>>();
+        assert!(serving <= connection * 2, "{serving} {connection}");
+        assert!(serving < future_bytes(greet), "{serving}");
+    }
 }
