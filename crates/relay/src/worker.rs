@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep};
 use crate::access_log::{AccessLog, Visitor};
 use crate::admission::Admission;
 use crate::client_address::Source;
-use crate::config::{Config, Limits};
+use crate::config::{Config, Limits, Nips};
 use crate::flow::{
     Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
 };
@@ -37,7 +37,6 @@ const TIDY_TURNS_BEFORE_REFUSAL: usize = 8;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ENDED_BY_FORCE: &str = "aborted";
-const SENDS_EOSE_HINTS: bool = true;
 
 #[derive(Debug)]
 pub struct Shared {
@@ -214,6 +213,10 @@ impl Worker {
         &self.shared.subscription_memory
     }
 
+    pub fn nips(&self) -> &Nips {
+        &self.shared.config.nips
+    }
+
     pub fn message_limits(&self) -> &MessageLimits {
         &self.shared.message_limits
     }
@@ -295,7 +298,6 @@ impl Worker {
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
             source_load,
-            SENDS_EOSE_HINTS,
         );
         let conn = Rc::new(Conn {
             client,

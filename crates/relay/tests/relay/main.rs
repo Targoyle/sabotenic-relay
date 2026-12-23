@@ -7,6 +7,7 @@ mod icon;
 mod lifecycle;
 mod limits;
 mod messages;
+mod nips;
 mod policy;
 #[cfg(unix)]
 mod process;

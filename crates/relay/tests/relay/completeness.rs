@@ -116,7 +116,7 @@ fn 何にも一致しない購読には_finish_を付け_limit_が_0_の購読�
 #[test]
 fn 検索を含む購読には何も付けない() {
     let relay = TestRelay::start(|config| {
-        config.search.enabled = true;
+        config.nips.nip50 = true;
         config.search.memory_mib = 1;
     });
     let mut client = relay.connect();

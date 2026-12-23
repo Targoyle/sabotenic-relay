@@ -8,9 +8,9 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 @contextlib.contextmanager
-def spawn_refrelay() -> Iterator[str]:
+def spawn_refrelay(*options: str) -> Iterator[str]:
     process = subprocess.Popen(
-        [sys.executable, "-m", "tools.refrelay", "--port", "0"],
+        [sys.executable, "-m", "tools.refrelay", "--port", "0", *options],
         cwd=ROOT,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,

@@ -15,7 +15,7 @@ uv run ruff format --check tools
 
 | 場所                 | 中身                                                    |
 | -------------------- | ------------------------------------------------------- |
-| `tools/nostr/`       | 共通部品（シリアライズ、署名、クライアント、NIP-11 取得） |
+| `tools/nostr/`       | 共通部品（シリアライズ、署名、クライアント、NIP ごとの機能） |
 | `tools/refrelay/`    | 参照実装リレー                                          |
 | `tools/conformance/` | 適合性テスト                                            |
 | `tools/loadgen/`     | 負荷生成ツール                                          |
@@ -46,6 +46,49 @@ uv run ruff format --check tools
 `nip11.py` の `http_get` は、4xx と 5xx も例外にせず応答として返す。
 NIP-11 のリクエストには、ブラウザーと同様に `Origin` ヘッダーを付与する。
 `net.py` の `is_loopback_url` は名前解決をせず、URL 文字列だけで判定する。
+`normalize_relay_url` は、スキームとホスト名の大文字小文字、省略されたポート番号、末尾の `/` の違いを取り除く。`ws` と `wss` 以外の URL には `None` を返す。
+
+### NIP ごとの機能
+
+リレー本体の Rust コードを参照せず、NIP の本文だけから実装している。
+両者の結果が一致しなければ、どちらかが仕様を読み違えている。
+どれも依存関係を追加しない。
+
+| ファイル        | 対象   | 内容                                                                              |
+| --------------- | ------ | --------------------------------------------------------------------------------- |
+| `nip42.py`      | NIP-42 | kind 22242 の作成と検証、理由文の `auth-required:` と `restricted:` の判別         |
+| `hll.py`        | NIP-45 | `hll` の復元、結合、推定。フィルターからの `offset` の計算と、公開鍵からのレジスターの計算 |
+| `nip59.py`      | NIP-59 | gift wrap（kind 1059）の外側のイベントの作成。`content` は暗号文ではなく固定の文字列 |
+| `nip62.py`      | NIP-62 | kind 62 の作成と、`relay` タグが対象リレーを指すかの判定                          |
+| `negentropy.py` | NIP-77 | Negentropy プロトコル v1 のメッセージの読み書きと、クライアント側とサーバー側の処理 |
+| `nip77.py`      | NIP-77 | `RelayClient` を使った同期の実行（`synchronize`）                                 |
+| `nip86.py`      | NIP-86 | 管理 API の呼び出し（`call`）                                                     |
+| `nip98.py`      | NIP-98 | `Authorization` ヘッダーの作成と検証                                              |
+
+認証（`RelayClient`）：
+
+- リレーから届いた `AUTH` は `recv` の結果に含めず、最後の challenge を `challenge` に保持する。
+- `wait_for_challenge` は challenge が届くまで待つ。`authenticate` は challenge への署名と送信を行い、`OK` を返す。
+- `send_auth` は、渡されたイベントをそのまま `AUTH` で送る。不正なイベントを送るときに使う。
+
+同期（`RelayClient` と `nip77.py`）：
+
+- `neg_open` と `neg_msg` は、リレーの `NEG-MSG` をバイト列で返す。`NEG-ERR` は例外 `SyncRefused` になり、4 番目以降の要素は `raw` に残る。
+- `synchronize` は、手元のイベント（`item_of` で変換する）とリレーのイベントの差分を求める。
+  `have` は手元だけにある ID、`need` はリレーだけにある ID である。イベントは転送しない。
+- `negentropy.py` は読みやすさを優先している。フィンガープリントは毎回すべての ID から計算するため、大きな集合には向かない。
+- 範囲は 16 個に分割する。32 件以下の範囲はフィンガープリントにせず ID の一覧を送る。どちらも仕様が実装に任せている値である。
+- `frame_size_limit` は 16 進数にする前のバイト数である。下限は 141 で、境界の長さが最大でも、1 往復ごとに必ず処理が進む大きさである。
+- 最短でない `Varint`、昇順でない境界、無限大の境界より後の範囲は、不正なメッセージとして拒否する。
+
+仕様の本文から決まらない点と、本文の例の誤りは次のとおり。
+
+- `offset` の計算（NIP-45）の「position 32」は、0 から数えた 32 番目とみなす。
+- 管理 API（NIP-86）の `u` タグは、本文が「リレーの URL」とするため `ws://` または `wss://` の URL にする。
+  NIP-98 の本文は、リクエストの URL と完全に一致することを求めている。`http://` の URL で署名する場合は、`call` の `signed_url` に渡す。
+- NIP-98 の例のイベントは、`id` が内容から計算した値と一致しない。`sig` は `id` に対しては正しい。
+  例は、ヘッダーを読めることの確認だけに使う。検証は通らない。
+- NIP-45 の 2 番目の `hll` の例は、アルゴリズムから得られる最大値（185）を超えるレジスター（239）を含み、推定値も `count` と合わない。テストには最初の例だけを使う。
 
 ## 参照実装リレー
 
@@ -59,8 +102,17 @@ uv run python -m tools.refrelay --port 0
 ログは標準エラーに出力する。
 公開用途には使わない。
 
-対応するのは NIP-01、09、11、40、45、70（70 は保護されたイベントを拒否する既定動作のみ）。
+対応するのは NIP-01、09、11、40、42、45、62、70、77（70 は保護されたイベントを拒否する既定動作のみ）。
 性能は考慮していないため、ベンチマークの基準には使わない。
+
+| オプション                   | 意味                                                                                   |
+| ---------------------------- | -------------------------------------------------------------------------------------- |
+| `--auth-required`            | すべての要求と投稿に認証を求める。NIP-11 の `auth_required` を true にする             |
+| `--auth-read-kinds <kind>`   | 指定した kind（カンマ区切り）を、認証済みの作者か、`p` タグの宛先だけに返す             |
+| `--auth-write-kinds <kind>`  | 指定した kind の投稿に認証を求める                                                     |
+| `--allow-pubkey <公開鍵>`    | 上の 3 つで、認証済みの鍵のうち許可するもの（複数指定可）。ほかの鍵は `restricted:` で拒否する |
+| `--relay-url <URL>`          | `relay` タグで自身を指す URL として追加で認めるもの（複数指定可）                      |
+| `--sync-frame-size <バイト>` | Negentropy のメッセージの上限（16 進数にする前。既定は 60,000）                        |
 
 構造は次のとおり。
 
@@ -91,9 +143,35 @@ uv run python -m tools.refrelay --port 0
 - 数値として解釈できない `expiration` は無いものとみなす。
 - 最初の要素が `-` のタグが 1 つでもあれば、要素数によらず保護されたイベントとして拒否する（`docs/interop.md`）。
 
+認証（NIP-42）：
+
+- 認証を求める設定が無くても、接続の直後に challenge を送る。challenge は接続の間は変えない。
+- `relay` タグは、`normalize_relay_url` で正規化した URL が、待ち受けている URL（`127.0.0.1` と `localhost`）か `--relay-url` の値と一致すれば受け付ける。
+  `Host` ヘッダーは使わない。別のリレーに宛てた認証イベントを転用できてしまうためである。
+- `created_at` は現在時刻の前後 600 秒まで受け付ける。
+- `EVENT` で送られた kind 22242 は拒否する。
+- `--auth-read-kinds` の kind を `kinds` に指定した要求は、認証していなければ `auth-required:` で拒否する。
+  `kinds` に指定が無い要求は拒否せず、見せられないイベントを結果と配信から除く。`COUNT` と `NEG-OPEN` にも同じ規則を適用する。
+
+消去の依頼（NIP-62）：
+
+- 対象のイベントは、依頼と同じ公開鍵で、`created_at` が依頼以前のものである。同じ時刻を含む。
+- 消去後は、保存していなかったものも含め、依頼以前の `created_at` を持つ同じ公開鍵のイベントを拒否する。
+- 宛先が一致する gift wrap は、`created_at` によらず、その時点で保存しているものをすべて削除し、同じ ID の再送を拒否する。
+  あとから届いた別の gift wrap は受け付ける。gift wrap の `created_at` は過去にずらされるため、時刻で拒否すると依頼より後の DM も拒否してしまう。
+- 依頼そのものは保存する。このリレーを指さない依頼も、効果の無いイベントとして保存する。`relay` タグが無い依頼は拒否する。
+- このリレーを指す依頼は、`--auth-required` や `--allow-pubkey` の対象であっても受け付ける。本文が、投稿者の状態によらず従うこと（MUST）を求めている。
+
+同期（NIP-77）：
+
+- 対象のイベントは `NEG-OPEN` の時点で確定する。フィルターの `limit` は `REQ` と同じ意味で適用する。
+- 不正なメッセージには `NEG-ERR` の `invalid:` を、開いていない ID の `NEG-MSG` には `closed:` を返す。
+- `created_at` が 2^64 - 1 のイベントは、Negentropy で表せないため対象から除く。
+
 ## 適合性テスト
 
 対象を指定しなければ、参照実装リレーを空きポートで起動してテストする。
+このとき、gift wrap（kind 1059）の投稿とクエリに認証を求める設定にする。
 
 ```sh
 uv run pytest tools/conformance
@@ -108,6 +186,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | オプション              | 意味                                                             |
 | ----------------------- | ---------------------------------------------------------------- |
 | `--relay-url <URL>`     | テスト対象。`RELAY_URL` より優先する                             |
+| `--service-url <URL>`   | 対象リレーが自身の URL として設定している値。NIP-42 と NIP-62 の `relay` タグに使う。環境変数 `RELAY_SERVICE_URL` でも指定できる。既定は接続先の URL |
 | `--allow-remote`        | ループバックでない対象を許可する。指定しなければ接続前に終了する |
 | `-m "not unspecified"`  | NIP 本文に基づくテストのみ実行する                               |
 | `-m unspecified`        | 本文から決まらない動作のテストのみ実行する                       |
@@ -132,6 +211,14 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 - 件数を概算しない（`COUNT` 応答に `approximate` を付けない）。
 - 4,000 文字の `content` を持つイベントを 1,000 件連続して受け付ける。
 - 500 件のクエリ結果を、読み取りの遅れた接続にも送り切る。
+- 1 つの接続で 300 件のイベントを対象にした同期を行える（NIP-77 に対応する場合）。
+
+認証（NIP-42）のテストだけは、認証を必須にしたリレーにも実行できる。
+
+```sh
+uv run python -m tools.refrelay --port 7000 --auth-required
+uv run pytest tools/conformance/test_nip42.py --relay-url ws://127.0.0.1:7000
+```
 
 ### 根拠と強さ
 
@@ -146,6 +233,9 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 - MUST、SHOULD：NIP の本文がその語を用いて求めている（否定形を含む）。
 - 定義：本文がその語を使わずに動作や形式を定義している。marker では `DEFINITION`。
 - 決まらない：本文から決まらない。本文の例に出てくるだけのものを含む。
+
+NIP-42、62、77 のテストでは、対象リレーが推奨される動作（SHOULD）をしなくても失敗とせず、xfail として報告する。
+理由は `-rx` を付けると表示される。
 
 テストを追加したら、この表にも追加する。
 
@@ -295,6 +385,21 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_ephemeral_with_future_expiration_is_not_stored` | 40 | 定義 | 期限は、保存しない kind の扱いを変えない。 |
 | `test_unreadable_expiration_is_ignored` | 40 | 決まらない | 数として読めない `expiration` は、無いものとする。 |
 
+### `tools/conformance/test_nip42.py`
+
+NIP-11 の `supported_nips` に 42 が無いリレーではすべてスキップする。
+接続後 1 秒以内に challenge が届かなければ、gift wrap のクエリと保護されたイベントの投稿を送って challenge を促し、それでも届かなければスキップする。
+認証を求める要求はリレーごとに異なるため、4 種類の要求（gift wrap のクエリ、`COUNT`、投稿と、保護されたイベントの投稿）を試し、結果が認証で変わらないものはスキップする。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_challenge_comes_first_when_auth_is_required` | 11、42 | MUST | `auth_required` が true なら、クライアントが何も送らなくても、接続の直後に challenge を送る。false のリレーではスキップする。 |
+| `test_valid_auth_is_accepted` | 42 | 定義 | `AUTH` には `OK` を返す（MUST）。検証に通るイベントなら true。 |
+| `test_invalid_auth_gets_ok_false_and_changes_nothing` | 01、42 | MUST | 検証項目（kind、`created_at`、challenge、リレーの URL）と署名のどれかが合わなければ認証しない。本文の must は小文字。`created_at` の許容範囲は約 10 分が例示されているだけなので、1 日ずらした値で調べる。前後で gift wrap のクエリの結果が変わらないことも調べる。 |
+| `test_auth_required_is_not_answered_after_auth` | 42 | 定義 | `auth-required:` は、まだ認証していないクライアントに使う。認証後は、接続が続く間、同じ要求に使わない。`restricted:` で拒否するのは構わない。 |
+| `test_all_authenticated_pubkeys_count` | 42 | MUST | 1 つの接続で複数の公開鍵が認証したら、すべてを認証済みとして扱う。2 つの鍵で認証した接続の結果が、それぞれの鍵だけで認証した接続の結果と同じになることを調べる。 |
+| `test_auth_event_is_never_sent_to_clients` | 42 | MUST | kind 22242 をどのクライアントにも配信しない。`AUTH` で送ったものと `EVENT` で送ったものの両方を調べる。 |
+
 ### `tools/conformance/test_nip45.py`
 
 | テスト | NIP | 強さ | 根拠 |
@@ -327,6 +432,23 @@ NIP-11 の `supported_nips` に 50 が無いリレーではすべてスキップ
 | `test_count_with_search_is_closed` | 45、50 | 決まらない | `COUNT` と `search` の組み合わせは拒否する。拒否時に `CLOSED` を使うのは MUST。 |
 | `test_bad_search_is_closed` | 50 | 決まらない | 文字列でない `search` と長すぎる `search` は `CLOSED` で拒否する。 |
 
+### `tools/conformance/test_nip62.py`
+
+NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップする。
+消去が非同期に進む実装を許すため、イベントが無くなるまで最大 5 秒待つ。
+依頼そのものを保存するかはリレーに任されている（MAY）ため、kind 62 が返っても無視する。
+依頼への `OK` の値と、依頼と同じ `created_at` のイベントの扱いは調べない。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_vanish_removes_every_event_of_the_author` | 62 | MUST | 自身の URL か `ALL_RELAYS` が `relay` タグにあれば、その公開鍵のイベントをすべて削除する。削除の依頼（kind 5）も含む。 |
+| `test_removed_events_cannot_come_back` | 62 | MUST | 削除したイベントの再送を、保存も配信もしない。kind 5 で削除済みだったイベントも、kind 5 が消えたあとに戻らない。 |
+| `test_events_newer_than_the_request_are_kept` | 62 | 定義 | 対象は依頼の `created_at` までのイベントである。 |
+| `test_events_of_other_authors_are_kept` | 62 | 定義 | 対象は依頼と同じ公開鍵のイベントである。`p` タグや `e` タグで指すだけのイベントは残す。 |
+| `test_request_that_does_not_name_this_relay_removes_nothing` | 62 | 定義 | 別のリレーを指す依頼、小文字の `all_relays`、`relay` タグの無い依頼では削除しない。依頼を受け付けるかは問わない。 |
+| `test_deleting_the_request_does_not_undo_it` | 62 | 定義 | 依頼を kind 5 で指しても効果は無い。 |
+| `test_gift_wraps_for_the_author_are_removed` | 59、62 | SHOULD | その公開鍵を `p` タグで指す gift wrap を削除する。ほかの宛先のものは残す。可能なら宛先の鍵で認証してから読む。gift wrap を受け付けないリレーではスキップする。 |
+
 ### `tools/conformance/test_nip67.py`
 
 NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップする。参照実装リレーも対応していない。
@@ -351,7 +473,25 @@ NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップ
 | `test_other_tags_do_not_protect` | 70 | 定義 | 保護タグは最初の要素が `-` のタグである。ほかの位置の `-` や `-` で始まる別名は保護タグではない。 |
 | `test_protected_event_reason_is_blocked` | 70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。認証を求めるリレーなら `auth-required:` もありうる。 |
 | `test_tag_with_more_elements_also_protects` | 70 | 決まらない | 後ろに要素が続くタグも保護タグとみなす（`docs/interop.md`）。本文の形式は要素が 1 つの `["-"]` である。 |
-| `test_support_is_announced` | 11、70 | 決まらない | 拒否のみのリレーも `supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
+| `test_support_is_announced` | 11、70 | 決まらない | 拒否のみのリレーも、`nips.nip70` が有効なら `supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
+
+### `tools/conformance/test_nip77.py`
+
+NIP-11 の `supported_nips` に 77 が無いリレーではすべてスキップする。
+本文は大文字の MUST を使っていないため、メッセージの形式と、差分が正しく求まることを「定義」として調べる。
+往復の回数、範囲の分け方、メッセージの大きさ、フィルターの `limit` の扱い、削除済みや期限切れのイベントの扱いは調べない。
+仕様は同じ差分が重複して見つかることを認めているため、集合として比較する。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_differences_are_found` | 77 | 定義 | クライアントは、手元だけにある ID とリレーだけにある ID を知る。空の集合、同じ集合、すべての `created_at` が同じ集合（ID の接頭辞で区切る）を含む。 |
+| `test_client_may_limit_its_message_size` | 77 | 定義 | クライアントが小さいメッセージに分けて送っても、差分が正しく求まる。 |
+| `test_filter_selects_the_events_to_compare` | 01、77 | 定義 | 対象は `NEG-OPEN` のフィルターに一致するイベントである。フィルターは NIP-01 と同じ。 |
+| `test_syncs_on_one_connection_are_independent` | 77 | 定義 | 1 つの接続の複数の同期を、ID で区別する。 |
+| `test_opening_an_open_id_again_replaces_the_sync` | 77 | 定義 | 開いている ID の `NEG-OPEN` は、前の同期を閉じて置き換える。 |
+| `test_sync_ids_and_subscription_ids_are_separate` | 77 | 定義 | 同期の ID と `REQ` の購読 ID は別の名前空間である。同じ ID の `NEG-CLOSE` と `CLOSE` は互いに影響しない。 |
+| `test_unknown_protocol_version_gets_the_supported_version` | 77 | SHOULD | 扱えないバージョンのメッセージには、対応する最も高いバージョンを 1 バイトで返す。本文の should は小文字。 |
+| `test_connection_survives_a_malformed_sync` | 77 | 決まらない | 不正なメッセージやフィルターには `NEG-ERR` か `NOTICE` で応答し、同じ接続で同期を続けられる。`NEG-ERR` の理由文は接頭辞を持つ（定義）。 |
 
 ## 負荷生成ツール
 
@@ -634,7 +774,11 @@ Python が Unix ドメインソケットに接続できない環境（Windows �
 
 - `test_schnorr.py` の値は bitcoin/bips の `bip-0340/test-vectors.csv` で、番号も同じ。署名の向きは秘密鍵が 3 の 0 番だけを検証する。
 - `test_event.py` の ID は `printf '%s' '<シリアライズ>' | sha256sum` で確認できる。
-- `test_client.py` は、`OK` と `CLOSED` に追加要素を付けて返すモックリレーでクライアントが読めることを検証する。
+- `test_client.py` は、`OK` と `CLOSED` に追加要素を付けて返すモックリレーでクライアントが読めることを検証する。challenge の保持と `NEG-ERR` の扱いも、決まったメッセージを送るモックリレーで検証する。
+- `test_negentropy.py` は、`Varint`、フィンガープリント、メッセージの形式を本文から手で組み立てた値と比較する。クライアント側とサーバー側を直接つなぎ、固定シードで生成した集合の差分が求まることを、メッセージの大きさの上限を変えて検証する。
+- `test_hll.py` は、NIP-45 の本文の例と、固定シードで生成した公開鍵を使う。推定値は標準誤差（約 6.5%）の 3 倍まで許す。
+- `test_http_auth.py` は、NIP-98 の本文の例と、NIP-98 のヘッダーを検証する小さな HTTP サーバーを使う。
+- `test_refrelay.py` は、起動オプションを変えた参照実装リレーを対象に、認証、消去の依頼、同期を検証する。
 - `test_store.py` は、ID と署名を持たないモックイベントで参照実装リレーのルールだけを検証する。
 - `test_loadgen.py` は参照実装リレーを起動し、小規模負荷を単一プロセスと複数プロセスで実際に流す。割り振りと結果集計も検証する。Unix ドメインソケットを実際に使うテストは利用可能な環境でのみ動作する。
 - `test_loadgen_queries.py` は、埋めるモードとクエリモードを、参照実装リレーと固定応答を返すモックリレーを対象に検証する。フィルター生成、割合、サンプリング確認も検証する。
