@@ -47,7 +47,7 @@ sabotenic-relay は、Nostr リレーを Rust で一から実装するプロジ�
 - [MUST] 既定値はコードと `config/*.example.toml` に置く。本番の値は `*.local.*` に置く。
 - [MUST] 外部から来るバイト列を信用しない。サイズ上限を決めてから読み込み、解析の失敗は `Result` で返す。
   外部入力で panic する経路を作らない（添え字アクセス、`unwrap`、整数オーバーフロー、無制限のメモリ確保）。
-- [MUST] `sabotenic-proto`、`sabotenic-ws`、`sabotenic-subs`、`sabotenic-geoip`、`sabotenic-search` には入出力もランタイムも入れない（`docs/architecture.md` の「クレート構成と責務」）。
+- [MUST] `sabotenic-proto`、`sabotenic-ws`、`sabotenic-subs`、`sabotenic-geoip`、`sabotenic-search`、`sabotenic-negentropy` には入出力もランタイムも入れない（`docs/architecture.md` の「クレート構成と責務」）。
 - [MUST] 設計を変更するときは `docs/architecture.md` を同じ commit で更新する。
 - [MUST] コードとスクリプトにコメントを書かない。行コメント、ブロックコメント、文書コメント（`///`、`//!`）、Python の docstring、lint 抑制用のディレクティブコメントも含む。
   リレーが返すページ（HTML、CSS、JavaScript）も同様とする。
@@ -74,6 +74,7 @@ sabotenic-relay は、Nostr リレーを Rust で一から実装するプロジ�
 | `crates/subs/`     | 購読インデックス（`sabotenic-subs`）。受信イベントに一致する購読を検索する            |
 | `crates/geoip/`    | 国判定（`sabotenic-geoip`）。MMDB 形式のデータベースから IP アドレスの国を判定する   |
 | `crates/search/`   | 全文検索インデックス（`sabotenic-search`）。文字 n-gram で候補を検索する              |
+| `crates/negentropy/` | 集合の差分を求める同期プロトコル Negentropy v1（`sabotenic-negentropy`、NIP-77）    |
 | `crates/relay/`    | リレー本体の実行バイナリ（`sabotenic-relay`）                                         |
 | `crates/devcheck/` | リポジトリ規約の検査テスト（`sabotenic-devcheck`）。コメントと非英語文字列の検出      |
 | `tools/`           | 開発用 Python スクリプト（uv）                                                        |
