@@ -16,6 +16,10 @@ use crate::{Result, StoreError};
 const MAX_AUTHOR_KIND_SOURCES: usize = 4096;
 const COMPARISONS_PER_UNIT: usize = 16;
 const MIN_ADDED_HEADS: usize = 4;
+const PROBE_MIN_SOURCES: usize = 8;
+const REPLACED_SOURCES_PER_PROBED_SOURCE: usize = 4;
+const PROBED_ENTRIES_PER_SOURCE: usize = 2;
+const PROBE_SECTIONS: usize = 4;
 const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("malformed index entry");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,8 +205,8 @@ impl Engine {
                 let Some(filter) = self.waiting.find(|filter| !returns_nothing(filter)) else {
                     break;
                 };
-                let only_counts = index_only && self.scans.is_empty();
-                self.scans.push(Scan::new(filter, only_counts));
+                let is_first = self.scans.is_empty();
+                self.scans.push(Scan::new(filter, index_only, is_first));
             }
             let Some((scan, earlier)) = self.scans.split_last_mut() else {
                 break;
@@ -253,6 +257,8 @@ struct Scan {
     counts_by_source: bool,
     comparisons_per_tag: usize,
     remaining: Option<u64>,
+    probe: Option<Box<Probe>>,
+    resume_after: Option<Tail>,
 
     opened: usize,
     tag_keys: Vec<Short>,
@@ -274,18 +280,136 @@ enum End {
     At { created_at: u64, id: Id },
 }
 
+#[derive(Debug)]
+struct Probe {
+    fallback: Plan,
+    examined: usize,
+    matched: usize,
+    judged_sections: usize,
+    passed: Option<Passed>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Passed {
+    started_at: u64,
+    last: Tail,
+}
+
+impl Probe {
+    fn new(filter: &Filter, fallback: Plan) -> Option<(Plan, Self)> {
+        if !matches!(fallback.sources, Sources::AuthorKinds | Sources::Authors) {
+            return None;
+        }
+        let plan = Plan {
+            settled_by_index: false,
+            ..Plan::by_kinds_or_time(filter.kinds.as_deref().map(count_distinct))
+        };
+        let probe = Self {
+            fallback,
+            examined: 0,
+            matched: 0,
+            judged_sections: 0,
+            passed: None,
+        };
+        let replaced = fallback.source_count;
+        let opens_far_fewer = replaced >= PROBE_MIN_SOURCES
+            && plan
+                .source_count
+                .saturating_mul(REPLACED_SOURCES_PER_PROBED_SOURCE)
+                <= replaced;
+        let most = probe.most_entries() as u64;
+        let may_finish = filter.since.is_some() || filter.limit.is_some_and(|limit| limit <= most);
+        (opens_far_fewer && may_finish).then_some((plan, probe))
+    }
+
+    fn most_entries(&self) -> usize {
+        self.fallback
+            .source_count
+            .saturating_mul(PROBED_ENTRIES_PER_SOURCE)
+    }
+
+    fn pass_group(&mut self, first: Tail) {
+        let started_at = self.passed.map(|passed| passed.started_at);
+        self.passed = Some(Passed {
+            started_at: started_at.unwrap_or(first.created_at()),
+            last: first.last_of_same_order(),
+        });
+    }
+
+    fn should_continue(&mut self, since: Option<u64>, remaining: Option<u64>) -> bool {
+        let Some(passed) = self.passed else {
+            return true;
+        };
+        let most = self.most_entries();
+        if self.examined >= most {
+            return false;
+        }
+        let section = (most / PROBE_SECTIONS).max(1);
+        let sections = (self.examined / section).min(PROBE_SECTIONS - 1);
+        if sections <= self.judged_sections {
+            return true;
+        }
+        self.judged_sections = sections;
+        let secs_before = |at| passed.started_at.saturating_sub(at);
+        Outlook {
+            examined: self.examined,
+            most,
+            matched: self.matched,
+            remaining,
+            covered_secs: secs_before(passed.last.created_at()),
+            total_secs: since.map(secs_before),
+        }
+        .expects_completion()
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Outlook {
+    examined: usize,
+    most: usize,
+    matched: usize,
+    remaining: Option<u64>,
+    covered_secs: u64,
+    total_secs: Option<u64>,
+}
+
+impl Outlook {
+    fn expects_completion(self) -> bool {
+        let [examined, most, matched] =
+            [self.examined, self.most, self.matched].map(|entries| entries as u128);
+        let reaches_limit = self.remaining.is_some_and(|remaining| {
+            matched > 0
+                && u128::from(remaining) * examined <= matched * most.saturating_sub(examined)
+        });
+        let reaches_since = self.total_secs.is_some_and(|total_secs| {
+            examined * u128::from(total_secs) <= most * u128::from(self.covered_secs)
+        });
+        reaches_limit || reaches_since
+    }
+}
+
 struct Cursor<'t> {
     entries: RoRange<'t, Bytes, Bytes>,
     prefix_len: usize,
 }
 
 impl Scan {
-    fn new(mut filter: Filter, only_counts: bool) -> Self {
+    fn new(mut filter: Filter, index_only: bool, is_first: bool) -> Self {
         sort_values(&mut filter);
-        let plan = Plan::new(&filter);
+        let without_probe = Plan::new(&filter);
+        let probing = if index_only {
+            None
+        } else {
+            Probe::new(&filter, without_probe)
+        };
+        let (plan, probe) = match probing {
+            Some((plan, probe)) => (plan, Some(Box::new(probe))),
+            None => (without_probe, None),
+        };
         let comparisons = |values: usize| 1 + values.checked_ilog2().unwrap_or(0) as usize;
         Self {
-            counts_by_source: only_counts
+            counts_by_source: index_only
+                && is_first
                 && plan.settled_by_index
                 && has_separate_sources(&filter, &plan),
             comparisons_per_tag: filter
@@ -299,6 +423,8 @@ impl Scan {
             },
             plan,
             remaining: filter.limit,
+            probe,
+            resume_after: None,
             filter,
             opened: 0,
             heads: BinaryHeap::new(),
@@ -316,6 +442,9 @@ impl Scan {
         let mut cursors = Vec::new();
         while self.end.is_none() && meter.left > 0 {
             if let Some(slot) = self.pending.pop_front() {
+                if let Some(probe) = &mut self.probe {
+                    probe.examined += 1;
+                }
                 if self.examine(ctx, slot, meter, sink)?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
@@ -330,6 +459,8 @@ impl Scan {
                 }
             } else if self.opened < self.plan.source_count {
                 self.open_next_source(ctx, &mut cursors, meter)?;
+            } else if self.leaves_unpromising_probe() {
+                cursors.clear();
             } else if !self.take_next_group(ctx, &mut cursors, meter)? {
                 self.finish(End::All);
             }
@@ -339,9 +470,26 @@ impl Scan {
 
     fn finish(&mut self, end: End) {
         self.end = Some(end);
+        self.probe = None;
         self.tag_keys = Vec::new();
         self.heads = BinaryHeap::new();
         self.pending = VecDeque::new();
+    }
+
+    fn leaves_unpromising_probe(&mut self) -> bool {
+        if self.heads.is_empty() {
+            return false;
+        }
+        let (since, remaining) = (self.filter.since, self.remaining);
+        let is_unpromising = |probe: &mut Box<Probe>| !probe.should_continue(since, remaining);
+        let Some(probe) = self.probe.take_if(is_unpromising) else {
+            return false;
+        };
+        self.plan = probe.fallback;
+        self.resume_after = probe.passed.map(|passed| passed.last);
+        self.opened = 0;
+        self.heads.clear();
+        true
     }
 
     fn open_next_source<'t>(
@@ -358,7 +506,7 @@ impl Scan {
             self.look_up_id(ctx, source, meter)?
         } else {
             self.tag_keys.extend(self.hash_tag_value(source));
-            self.read_head(ctx, cursors, source, None, &mut damaged)?
+            self.read_head(ctx, cursors, source, self.resume_after, &mut damaged)?
         };
         if let Some(head) = head {
             self.add_head(head);
@@ -523,6 +671,9 @@ impl Scan {
         let Some(&Reverse(first)) = self.heads.peek() else {
             return Ok(false);
         };
+        if let Some(probe) = &mut self.probe {
+            probe.pass_group(first.tail);
+        }
         let mut damaged = false;
         let mut failure = None;
         while let Some(&Reverse(head)) = self.heads.peek()
@@ -594,11 +745,17 @@ impl Scan {
         let Some(rec) = ctx.read_record(slot)? else {
             return Ok(ControlFlow::Continue(()));
         };
+        if self.probe.is_some() && !self.lists_author_of(&rec) {
+            return Ok(ControlFlow::Continue(()));
+        }
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
         if rec.is_expired(ctx.now) || !rec.matches(&self.filter)? {
             return Ok(ControlFlow::Continue(()));
         }
 
+        if let Some(probe) = &mut self.probe {
+            probe.matched += 1;
+        }
         if let Some(remaining) = &mut self.remaining {
             *remaining = remaining.saturating_sub(1);
             if *remaining == 0 {
@@ -617,6 +774,11 @@ impl Scan {
             meter.spend(rec.json().len() / BYTES_PER_UNIT);
         }
         Ok(sink(Some(&rec)))
+    }
+
+    fn lists_author_of(&self, rec: &Record<'_>) -> bool {
+        let sorted_authors = self.filter.authors.as_deref();
+        sorted_authors.is_none_or(|authors| authors.binary_search(rec.pubkey()).is_ok())
     }
 
     fn comparisons(&self, rec: &Record<'_>) -> usize {
@@ -660,7 +822,7 @@ impl Sources {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Plan {
     sources: Sources,
     source_count: usize,
@@ -691,9 +853,18 @@ impl Plan {
             let is_only_tag = filter.tags.len() == 1;
             return plan(Sources::TagValues { condition }, values, is_only_tag);
         }
-        match kinds {
-            Some(kinds) => plan(Sources::Kinds, kinds, true),
-            None => plan(Sources::Everything, 1, true),
+        Self::by_kinds_or_time(kinds)
+    }
+
+    fn by_kinds_or_time(distinct_kinds: Option<usize>) -> Self {
+        let (sources, source_count) = match distinct_kinds {
+            Some(kinds) => (Sources::Kinds, kinds),
+            None => (Sources::Everything, 1),
+        };
+        Self {
+            sources,
+            source_count,
+            settled_by_index: true,
         }
     }
 }
@@ -762,7 +933,7 @@ mod tests {
     }
 
     fn chosen(filter: &Filter) -> (Option<Index>, usize, bool) {
-        let scan = Scan::new(filter.clone(), false);
+        let scan = Scan::new(filter.clone(), true, true);
         let Plan {
             sources,
             source_count,
@@ -815,6 +986,193 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(chosen(&filter), (Some(Index::Author), 100, false));
+    }
+
+    fn by_authors(authors: u8, kinds: Option<u16>) -> Filter {
+        Filter {
+            authors: Some((0..authors).map(|author| [author; 32]).collect()),
+            kinds: kinds.map(|kinds| (0..kinds).collect()),
+            since: Some(1),
+            ..Default::default()
+        }
+    }
+
+    fn probed(filter: &Filter) -> Option<(Index, usize)> {
+        let by_filter = Plan::new(filter);
+        let scan = Scan::new(filter.clone(), false, true);
+        let Some(probe) = scan.probe else {
+            assert_eq!(scan.plan, by_filter);
+            return None;
+        };
+        assert_eq!(probe.fallback, by_filter);
+        assert_eq!(probe.most_entries(), by_filter.source_count * 2);
+        assert!(!scan.plan.settled_by_index && !scan.counts_by_source);
+        assert_eq!(Scan::new(filter.clone(), true, true).plan, by_filter);
+        Some((scan.plan.sources.index(), scan.plan.source_count))
+    }
+
+    #[test]
+    fn 著者ごとの範囲が多いときだけ_kind_か時刻のインデックスを先に調べる() {
+        assert_eq!(probed(&by_authors(7, Some(1))), None);
+        assert_eq!(probed(&by_authors(8, Some(1))), Some((Index::Kind, 1)));
+        assert_eq!(probed(&by_authors(7, None)), None);
+        assert_eq!(probed(&by_authors(8, None)), Some((Index::Time, 1)));
+        assert_eq!(probed(&by_authors(3, Some(100))), None);
+        assert_eq!(probed(&by_authors(4, Some(100))), Some((Index::Kind, 100)));
+
+        let too_many_pairs = by_authors(200, Some(50));
+        assert_eq!(Plan::new(&too_many_pairs).sources, Sources::Authors);
+        assert_eq!(probed(&too_many_pairs), Some((Index::Kind, 50)));
+        assert_eq!(probed(&by_authors(200, Some(51))), None);
+
+        let without_authors = Filter {
+            authors: None,
+            ..by_authors(0, Some(50))
+        };
+        assert_eq!(probed(&without_authors), None);
+        let by_tag = Filter {
+            tags: vec![tag(b't', &["1", "2", "3", "4", "5", "6", "7", "8"])],
+            ..without_authors
+        };
+        assert_eq!(probed(&by_tag), None);
+        let by_ids = Filter {
+            ids: Some((0..50).map(|n| [n; 32]).collect()),
+            ..by_authors(50, Some(1))
+        };
+        assert_eq!(probed(&by_ids), None);
+    }
+
+    #[test]
+    fn 先行走査は期間の始まりか上限件数以下の_limit_があるときだけ使う() {
+        let with = |since, limit| {
+            probed(&Filter {
+                since,
+                until: Some(9),
+                limit,
+                ..by_authors(10, Some(2))
+            })
+        };
+        let used = Some((Index::Kind, 2));
+        assert_eq!(with(None, None), None);
+        assert_eq!(with(Some(0), None), used);
+        assert_eq!(with(None, Some(40)), used);
+        assert_eq!(with(None, Some(41)), None);
+        assert_eq!(with(None, Some(u64::MAX)), None);
+        assert_eq!(with(Some(0), Some(u64::MAX)), used);
+    }
+
+    const HOPELESS: Outlook = Outlook {
+        examined: 10,
+        most: 40,
+        matched: 0,
+        remaining: None,
+        covered_secs: 0,
+        total_secs: None,
+    };
+
+    #[test]
+    fn 残り件数を残りの候補で満たせる割合で一致していれば見込みがある() {
+        let expects = |examined, matched, remaining| {
+            let outlook = Outlook {
+                examined,
+                matched,
+                remaining: Some(remaining),
+                ..HOPELESS
+            };
+            outlook.expects_completion()
+        };
+        assert!(!HOPELESS.expects_completion());
+        assert!(!expects(10, 0, 1));
+        assert!(expects(10, 1, 3));
+        assert!(!expects(10, 1, 4));
+        assert!(expects(39, 39, 1));
+        assert!(!expects(39, 38, 1));
+        assert!(!expects(40, 40, 1));
+        assert!(!expects(41, 41, 1));
+
+        let without_limit = Outlook {
+            matched: 10,
+            ..HOPELESS
+        };
+        assert!(!without_limit.expects_completion());
+    }
+
+    #[test]
+    fn 期間を読んだ割合が上限件数を使った割合以上なら見込みがある() {
+        let expects = |examined, covered_secs, total_secs| {
+            let outlook = Outlook {
+                examined,
+                covered_secs,
+                total_secs: Some(total_secs),
+                ..HOPELESS
+            };
+            outlook.expects_completion()
+        };
+        assert!(expects(10, 25, 100));
+        assert!(!expects(10, 24, 100));
+        assert!(!expects(10, 0, 1));
+        assert!(expects(10, 0, 0));
+        assert!(expects(39, 100, 100));
+        assert!(expects(39, 98, 100));
+        assert!(!expects(39, 97, 100));
+    }
+
+    #[test]
+    fn 見込みの判定は値が大きくてもオーバーフローしない() {
+        let largest = Outlook {
+            examined: usize::MAX - 1,
+            most: usize::MAX,
+            matched: usize::MAX - 1,
+            remaining: Some(u64::MAX),
+            covered_secs: u64::MAX - 1,
+            total_secs: Some(u64::MAX),
+        };
+        assert!(largest.expects_completion());
+        let too_slow = Outlook {
+            covered_secs: u64::MAX / 2,
+            ..largest
+        };
+        assert!(!too_slow.expects_completion());
+        let few_left = Outlook {
+            remaining: Some(1),
+            ..too_slow
+        };
+        assert!(few_left.expects_completion());
+    }
+
+    #[test]
+    fn 見込みは上限件数の_4_分の_1_ごとに_1_回だけ判定する() {
+        let filter = by_authors(9, Some(1));
+        let (_, mut probe) = Probe::new(&filter, Plan::new(&filter)).unwrap();
+        assert_eq!(probe.most_entries(), 18);
+        let pass_from_100_to_50 = |probe: &mut Probe| {
+            for created_at in [100, 50] {
+                probe.pass_group(Tail::new(created_at, &[0; 32], Slot::new(1, false)));
+            }
+        };
+        assert!(probe.should_continue(Some(0), None));
+        pass_from_100_to_50(&mut probe);
+        let mut judged_at = Vec::new();
+        for examined in 1..=18 {
+            probe.examined = examined;
+            for _ in 0..2 {
+                if !probe.should_continue(Some(0), None) {
+                    judged_at.push(examined);
+                }
+            }
+        }
+        assert_eq!(judged_at, [12, 18, 18]);
+
+        let (_, mut probe) = Probe::new(&filter, Plan::new(&filter)).unwrap();
+        pass_from_100_to_50(&mut probe);
+        let mut hopeless_at = Vec::new();
+        for examined in [3, 4, 5, 9, 13, 14, 16, 17, 18] {
+            probe.examined = examined;
+            if !probe.should_continue(None, None) {
+                hopeless_at.push(examined);
+            }
+        }
+        assert_eq!(hopeless_at, [4, 9, 13, 18]);
     }
 
     #[test]

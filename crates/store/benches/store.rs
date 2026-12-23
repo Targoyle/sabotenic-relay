@@ -24,6 +24,8 @@ const QUERY_BUDGET: usize = 512;
 const WIDE_AUTHORS: u64 = 64;
 const WIDE_KINDS: u16 = 64;
 const WIDE_FILTERS: usize = 10;
+const FOLLOWED_AUTHORS: u64 = 500;
+const FOLLOWED_AUTHORS_WITH_EVENTS: u64 = 5;
 
 fn split_mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -145,6 +147,17 @@ fn write_batches(c: &mut Criterion) {
     group.finish();
 }
 
+fn followed_since(first_author: u64, seconds_ago: u64) -> Filter {
+    let authors = first_author..first_author + FOLLOWED_AUTHORS;
+    Filter {
+        authors: Some(authors.map(pubkey).collect()),
+        kinds: Some(vec![1, 6]),
+        since: Some(NOW - seconds_ago),
+        limit: Some(20),
+        ..Default::default()
+    }
+}
+
 fn run(store: &Store, filter: &Filter) -> (usize, usize) {
     let (mut events, mut bytes) = (0, 0);
     store
@@ -178,6 +191,7 @@ fn reads(c: &mut Criterion) {
     group.finish();
 
     let replies = tag_filter(b'e', [hex(&event_id(0)).into_bytes()]);
+    let mostly_silent = AUTHORS - FOLLOWED_AUTHORS_WITH_EVENTS;
     let queries = [
         (
             "author_1_latest_20",
@@ -195,6 +209,18 @@ fn reads(c: &mut Criterion) {
                 limit: Some(100),
                 ..Default::default()
             },
+        ),
+        (
+            "authors_500_kinds_2_last_2000s_latest_20",
+            followed_since(0, 2_000),
+        ),
+        (
+            "silent_authors_500_kinds_2_last_2000s_latest_20",
+            followed_since(mostly_silent, 2_000),
+        ),
+        (
+            "silent_authors_500_kinds_2_last_10000s_latest_20",
+            followed_since(mostly_silent, 10_000),
         ),
         ("e_tag_1", replies.clone()),
         (

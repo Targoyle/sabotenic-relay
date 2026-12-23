@@ -199,7 +199,7 @@ fn events() -> impl Strategy<Value = Vec<Event>> {
         select(KINDS.to_vec()),
         vec(tags(), 0..5),
     );
-    vec(raw, 1..40).prop_map(|raws| {
+    vec(raw, 1..80).prop_map(|raws| {
         let mut events: Vec<Event> = raws
             .iter()
             .enumerate()
@@ -257,13 +257,20 @@ enum Op {
 fn ops() -> impl Strategy<Value = Vec<Op>> {
     vec(
         prop_oneof![
-            6 => (vec(any::<Index>(), 1..12), select(vec![0, 5, 20, 60, BUDGET]))
+            6 => (vec(any::<Index>(), 1..24), select(vec![0, 5, 20, 60, BUDGET]))
                 .prop_map(|(batch, budget)| Op::Write(batch, budget)),
             2 => (0..30usize).prop_map(Op::CleanUp),
             1 => Just(Op::Tick),
         ],
         1..12,
     )
+}
+
+fn many_authors() -> impl Strategy<Value = Vec<Pubkey>> {
+    (vec(authors(), 1..5), 4..12u8).prop_map(|(mut authors, without_events)| {
+        authors.extend((0..without_events).map(|n| [100 + n; 32]));
+        authors
+    })
 }
 
 type RawFilter = (
@@ -290,7 +297,20 @@ fn raw_filters() -> impl Strategy<Value = Vec<RawFilter>> {
         ],
         (times(), times(), prop::option::weighted(0.5, 0..12u64)),
     );
-    vec(filter, 0..4)
+    let latest_by_many_authors = (
+        Just(None),
+        many_authors().prop_map(Some),
+        prop::option::weighted(0.5, vec(select(KINDS.to_vec()), 1..5)),
+        prop_oneof![
+            4 => Just(vec![]),
+            1 => values().prop_map(|value| vec![(b't', vec![Ok(value)])]),
+        ],
+        prop_oneof![
+            1 => (select(TIMES.to_vec()).prop_map(Some), times(), Just(None)),
+            2 => (times(), times(), (1..20u64).prop_map(Some)),
+        ],
+    );
+    vec(prop_oneof![2 => filter, 1 => latest_by_many_authors], 0..4)
 }
 
 fn build_filter(raw: RawFilter, events: &[Event]) -> Filter {
@@ -393,12 +413,12 @@ proptest! {
 }
 
 proptest! {
-    #![proptest_config(config(256))]
+    #![proptest_config(config(512))]
 
     #[test]
     fn 走査中に更新しても整合性が保たれる(
         events in events(),
-        initial in vec(any::<Index>(), 1..40),
+        initial in vec(any::<Index>(), 1..80),
         between in vec((vec(any::<Index>(), 0..4), 0..20usize), 1..30),
         raw in raw_filters(),
         budget in 1..6usize,
