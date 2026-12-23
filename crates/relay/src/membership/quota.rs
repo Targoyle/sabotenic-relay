@@ -83,17 +83,17 @@ impl<K: QuotaKey> Quota<K> {
             since: now,
             times: 0,
         };
-        if self.limit.when_full == WhenFull::ForgetOldestKey && !self.used.contains_key(&key) {
-            self.forget_oldest_if_full();
+        if self.used.len() >= self.limit.keys && !self.used.contains_key(&key) {
+            match self.limit.when_full {
+                WhenFull::RefuseNewKeys => return,
+                WhenFull::ForgetOldestKey => self.forget_oldest(),
+            }
         }
         let used = self.used.entry(key).or_insert(unused);
         used.times = used.times.saturating_add(1);
     }
 
-    fn forget_oldest_if_full(&mut self) {
-        if self.used.len() < self.limit.keys {
-            return;
-        }
+    fn forget_oldest(&mut self) {
         let oldest = self.used.iter().min_by_key(|(_, used)| used.since);
         if let Some(oldest) = oldest.map(|(key, _)| *key) {
             self.used.remove(&oldest);
@@ -118,6 +118,40 @@ impl<K: QuotaKey> Quota<K> {
             wait_for_room(of_network, keys_per_network, window, now)?;
         }
         wait_for_room(self.used.values(), keys, window, now)
+    }
+}
+
+#[derive(Debug)]
+pub struct SourceQuota {
+    of_sources: Quota<SourceKey>,
+    of_networks: Quota<SourceKey>,
+}
+
+impl SourceQuota {
+    pub fn new(of_one: QuotaLimit, sources_per_network: u32) -> Self {
+        let of_network = QuotaLimit {
+            uses: of_one.uses.saturating_mul(sources_per_network),
+            ..of_one
+        };
+        Self {
+            of_sources: Quota::new(of_one),
+            of_networks: Quota::new(of_network),
+        }
+    }
+
+    pub fn check(&mut self, source: &SourceKey, now: Instant) -> Result<(), WaitMillis> {
+        self.of_sources.check(source, now)?;
+        match source.network() {
+            Some(network) => self.of_networks.check(&network, now),
+            None => Ok(()),
+        }
+    }
+
+    pub fn spend(&mut self, source: SourceKey, now: Instant) {
+        self.of_sources.spend(source, now);
+        if let Some(network) = source.network() {
+            self.of_networks.spend(network, now);
+        }
     }
 }
 
@@ -205,6 +239,17 @@ mod tests {
         assert_eq!(quota.check(&2, now), Ok(()));
         assert_eq!(quota.check(&3, start + WINDOW), Ok(()));
         assert_eq!(quota.used.len(), 1);
+    }
+
+    #[test]
+    fn 新しい相手を断る設定では_確認せずに使っても_記録できる数を超えない() {
+        let mut quota = quota();
+        let now = Instant::now();
+        for key in [1, 2, 3, 1] {
+            quota.spend(key, now);
+        }
+        assert_eq!(quota.used.len(), 2);
+        assert_eq!(quota.used[&1].times, 2);
     }
 
     #[test]

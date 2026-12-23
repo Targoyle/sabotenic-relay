@@ -39,9 +39,11 @@ impl Session {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
+        let cost = request.cost_of_recording(&event);
+        let charge = self.charge_for_storing(worker, &event, cost)?;
         let body = EventBody::from_json(json, worker.send_memory());
         self.receipts_expected += 1;
         self.awaited_receipts.expect(received_at);
-        Some(Submission::Membership(LiveEvent { event, body }))
+        Some(Submission::Membership(LiveEvent { event, body }, charge))
     }
 }

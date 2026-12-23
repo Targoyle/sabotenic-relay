@@ -7,7 +7,7 @@ use crate::Result;
 use crate::StoreError;
 use crate::keys::Slot;
 use crate::record::Record;
-use crate::store::{Dbs, Store, read_next_serial};
+use crate::store::{Dbs, FIRST_SERIAL, Store, read_next_serial};
 use crate::vanish::ErasingKeys;
 
 pub struct Snapshot<'s> {
@@ -40,6 +40,11 @@ impl Store {
 impl Snapshot<'_> {
     pub fn next_serial(&self) -> Result<u64> {
         read_next_serial(self.dbs, &self.txn)
+    }
+
+    pub fn removed_so_far(&self) -> Result<u64> {
+        let ever_stored = self.next_serial()?.saturating_sub(FIRST_SERIAL);
+        Ok(ever_stored.saturating_sub(self.dbs.events.len(&self.txn)?))
     }
 
     pub fn serials(&self, range: Range<u64>) -> Result<impl Iterator<Item = Result<u64>>> {

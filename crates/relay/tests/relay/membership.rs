@@ -179,7 +179,7 @@ fn 招待コードで参加し_離脱すると_一覧と増減のイベントを
 
 #[test]
 fn 続けて参加しても_最後の一覧に全員が載る() {
-    const PEOPLE: u64 = 12;
+    const PEOPLE: u64 = 10;
     let (relay, mut admin) = start(|_| {});
     admin.call(&relay, "createclaim", &json!([CODE]));
     for seed in 1..=PEOPLE {
@@ -293,6 +293,43 @@ fn 誤った招待コードを続けると_正しいコードでも断る() {
     assert!((1..=600_000).contains(&wait), "{wait}");
     let allowed = admin.call(&relay, "listallowedpubkeys", &json!([]));
     assert_eq!(allowed, json!([]));
+}
+
+#[test]
+fn 参加の成功が続いた接続元からの参加は_待ち時間を付けて断る() {
+    let (relay, mut admin) = start(|_| {});
+    admin.call(&relay, "createclaim", &json!([CODE]));
+    for seed in 1..=10 {
+        let mut client = authenticated_as(&relay, seed);
+        assert_eq!(client.publish(&join(seed, CODE)), accepted(WELCOME));
+    }
+    let mut late = authenticated_as(&relay, 11);
+    late.send_text(event_message(&join(11, CODE)));
+    let ok = late.recv();
+    let expected = "rate-limited: too many people joined from your address";
+    assert_eq!((&ok[2], &ok[3]), (&json!(false), &json!(expected)));
+    let wait: u64 = ok[4].as_str().unwrap().parse().unwrap();
+    assert!((1..=600_000).contains(&wait), "{wait}");
+    let allowed = admin.call(&relay, "listallowedpubkeys", &json!([]));
+    assert_eq!(allowed.as_array().unwrap().len(), 10);
+}
+
+#[test]
+fn 参加と離脱の記録も_接続元の書き込みコストに数え_成功しなかった申請の分は戻す() {
+    let (relay, mut admin) = start(|config| {
+        config.limits.write_cost_per_sec_per_ip = 1;
+        config.limits.write_cost_burst_per_ip = 1;
+    });
+    admin.call(&relay, "createclaim", &json!([CODE]));
+    let mut alice = authenticated_as(&relay, ALICE);
+    for _ in 0..2 {
+        let wrong = join(ALICE, "a wrong invite code");
+        assert_eq!(alice.publish(&wrong), refused(WRONG_CODE));
+    }
+    assert_eq!(alice.publish(&join(ALICE, CODE)), accepted(WELCOME));
+    let (is_accepted, message) = alice.publish(&leave(ALICE));
+    let expected = "rate-limited: too much data written from your address";
+    assert!(!is_accepted && message.starts_with(expected), "{message}");
 }
 
 #[test]
@@ -516,7 +553,7 @@ fn 上限の人数の一覧でも_続けて保存と配信ができ_読み続け
 
 #[test]
 fn 申請の処理中に停止しても時間内に終わり_応答した内容は一覧の発行まで済んでいる() {
-    const PEOPLE: u64 = 8;
+    const PEOPLE: u64 = 5;
     let (mut relay, mut admin) = start(|_| {});
     admin.call(&relay, "createclaim", &json!([CODE]));
     let mut clients: Vec<_> = (1..=PEOPLE)
@@ -609,6 +646,43 @@ fn メンバーを禁止すると_一覧から外れて投稿も消え_リレー
     relay.restart();
     assert_eq!(members(&relay), json!([["member", pubkey(BOB)]]));
     assert_eq!(authors_of_notes(&relay), [json!(pubkey(BOB))]);
+}
+
+#[test]
+fn リレーが署名したイベントは禁止できず_保存していない_id_と利用者のイベントは禁止できる() {
+    let (mut relay, mut admin) = start(|_| {});
+    let role = json!(["28b7e50f", "king"]);
+    assert_eq!(admin.call(&relay, "createrole", &role), TRUE);
+    let alice = json!([pubkey(ALICE)]);
+    assert_eq!(admin.call(&relay, "allowpubkey", &alice), TRUE);
+    let list = json!([["member", pubkey(ALICE)]]);
+    wait_for_members(&relay, &list);
+    let published = |relay: &TestRelay| [LIST, ROLE, ADDED].map(|kind| stored(relay, kind));
+    wait_until("ロールの定義と増減が保存される", || {
+        published(&relay).iter().all(|events| events.len() == 1)
+    });
+    let before = published(&relay);
+    for event in before.iter().flatten() {
+        let request = admin.request("banevent", &json!([event["id"]]));
+        let response = send(&relay, &request);
+        let expected = "this event is signed by the key of this relay itself";
+        assert!(response.contains(expected), "{response}");
+    }
+    let banned = admin.call(&relay, "listbannedevents", &json!([]));
+    assert_eq!(banned, json!([]));
+    assert_eq!(published(&relay), before);
+
+    let note = signed(BOB, now(), 1, &[]);
+    let mut client = relay.connect();
+    assert_eq!(client.recv()[0], "AUTH");
+    client.publish_accepted(&note);
+    for id in [hex::encode(&note.id), "0a".repeat(32)] {
+        assert_eq!(admin.call(&relay, "banevent", &json!([id])), TRUE);
+    }
+    assert!(stored(&relay, 1).is_empty());
+    drop(client);
+    relay.restart();
+    assert_eq!(published(&relay), before);
 }
 
 #[test]

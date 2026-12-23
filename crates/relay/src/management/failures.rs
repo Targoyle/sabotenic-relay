@@ -4,7 +4,7 @@ use tokio::time::Instant;
 
 use crate::admission::SourceKey;
 use crate::client_address::Source;
-use crate::membership::quota::{Quota, QuotaLimit, WhenFull};
+use crate::membership::quota::{QuotaLimit, SourceQuota, WhenFull};
 use crate::rate::WaitMillis;
 
 pub const FAILURES_PER_SOURCE: u32 = 100;
@@ -17,42 +17,23 @@ const PER_SOURCE: QuotaLimit = QuotaLimit {
     keys_per_network: REMEMBERED_SOURCES,
     when_full: WhenFull::ForgetOldestKey,
 };
-const PER_NETWORK: QuotaLimit = QuotaLimit {
-    uses: FAILURES_PER_SOURCE * SOURCES_PER_NETWORK,
-    ..PER_SOURCE
-};
 
 #[derive(Debug)]
-pub struct FailedAuthorizations {
-    of_sources: Quota<SourceKey>,
-    of_networks: Quota<SourceKey>,
-}
+pub struct FailedAuthorizations(SourceQuota);
 
 impl Default for FailedAuthorizations {
     fn default() -> Self {
-        Self {
-            of_sources: Quota::new(PER_SOURCE),
-            of_networks: Quota::new(PER_NETWORK),
-        }
+        Self(SourceQuota::new(PER_SOURCE, SOURCES_PER_NETWORK))
     }
 }
 
 impl FailedAuthorizations {
     pub fn check(&mut self, source: Source, now: Instant) -> Result<(), WaitMillis> {
-        let source = SourceKey::from(source);
-        self.of_sources.check(&source, now)?;
-        match source.network() {
-            Some(network) => self.of_networks.check(&network, now),
-            None => Ok(()),
-        }
+        self.0.check(&SourceKey::from(source), now)
     }
 
     pub fn count(&mut self, source: Source, now: Instant) {
-        let source = SourceKey::from(source);
-        self.of_sources.spend(source, now);
-        if let Some(network) = source.network() {
-            self.of_networks.spend(network, now);
-        }
+        self.0.spend(SourceKey::from(source), now);
     }
 }
 

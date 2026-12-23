@@ -170,9 +170,8 @@ impl Moderation {
         Ok(changed)
     }
 
-    pub fn is_relay(&self, pubkey: &Key) -> bool {
-        let identity = self.identity.as_ref();
-        identity.is_some_and(|identity| Key::from(identity.pubkey) == *pubkey)
+    pub fn relay(&self) -> Option<Pubkey> {
+        self.identity.as_ref().map(|identity| identity.pubkey)
     }
 
     pub fn has_membership(&self) -> bool {

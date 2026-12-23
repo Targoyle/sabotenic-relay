@@ -70,6 +70,9 @@ impl Session {
         if !is_vanish_request && self.refuse_stored(worker, &event) {
             return None;
         }
+        if self.refuse_author_as_the_relay(worker, &event) {
+            return None;
+        }
         if is_readable && self.refuse_wrong_signature(worker, &event) {
             return None;
         }
@@ -80,7 +83,11 @@ impl Session {
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
-        let charge = self.charge_for_storing(worker, &event, body.json(), is_vanish_request)?;
+        let cost = match is_vanish_request {
+            true => StorageCost::of_vanish_request(&event, body.json()),
+            false => StorageCost::of(&event, body.json()),
+        };
+        let charge = self.charge_for_storing(worker, &event, cost)?;
         self.receipts_expected += 1;
         self.awaited_receipts.expect(received_at);
         let live = LiveEvent { event, body };
@@ -113,6 +120,17 @@ impl Session {
         true
     }
 
+    fn refuse_author_as_the_relay(&mut self, worker: &Worker, event: &Event) -> bool {
+        if worker.moderation().relay() != Some(event.pubkey) {
+            return false;
+        }
+        let refusal = EventRefusal::AuthorIsTheRelay;
+        worker.shared().refused_events.report(&refusal, event.kind);
+        self.note_event(worker, event, EventResult::Refused((&refusal).into()));
+        self.reply_ok(event, false, &refusal.to_string());
+        true
+    }
+
     fn refuse_wrong_signature(&mut self, worker: &Worker, event: &Event) -> bool {
         let Err(error) = event.verify_signature_of_claimed_id() else {
             return false;
@@ -122,17 +140,12 @@ impl Session {
         true
     }
 
-    fn charge_for_storing(
+    pub(super) fn charge_for_storing(
         &mut self,
         worker: &Worker,
         event: &Event,
-        json: &[u8],
-        is_vanish_request: bool,
+        cost: StorageCost,
     ) -> Option<StorageCharge> {
-        let cost = match is_vanish_request {
-            true => StorageCost::of_vanish_request(event, json),
-            false => StorageCost::of(event, json),
-        };
         let scarce_space = worker.shared().free_space.if_scarce();
         match self.quota.charge(cost, scarce_space, Instant::now()) {
             Ok(charge) => Some(charge),

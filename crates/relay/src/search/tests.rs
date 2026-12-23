@@ -1,3 +1,5 @@
+mod purge;
+
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,9 +58,10 @@ struct Stage {
     store: Option<Store>,
     index: Arc<SearchIndex>,
     indexer: Option<Indexer>,
-    _stop: Sender<()>,
+    stop: Sender<()>,
     options: IndexerOptions,
     viewer: Viewer,
+    now: u64,
     dir: TemporaryDir,
 }
 
@@ -78,9 +81,10 @@ impl Stage {
             store: Some(store),
             index,
             indexer: Some(indexer),
-            _stop: stop,
+            stop,
             options,
             viewer: Viewer::default(),
+            now: NOW,
             dir,
         }
     }
@@ -94,7 +98,7 @@ impl Stage {
         self.store = Some(store);
         self.index = index;
         self.indexer = Some(indexer);
-        self._stop = stop;
+        self.stop = stop;
     }
 
     fn store(&self) -> &Store {
@@ -126,10 +130,21 @@ impl Stage {
     }
 
     fn settle_without_loading(&mut self) {
+        let now = self.now;
         self.indexer().keep_up();
-        while self.indexer().do_upkeep() {
+        while self.indexer().do_upkeep(now) {
             self.indexer().keep_up();
         }
+    }
+
+    fn purge(&mut self) -> usize {
+        let now = self.now;
+        let mut steps = 0;
+        while self.indexer().purge_some(now) {
+            self.settle_without_loading();
+            steps += 1;
+        }
+        steps
     }
 
     fn segment_paths(&self) -> Vec<PathBuf> {
@@ -409,7 +424,7 @@ fn クエリ途中でセグメントが書き出し_マージされても重複�
     let mut indexer = stage.indexer.take().unwrap();
     let found = stage.search_in_steps(vec![search_for("猫")], 1, || {
         indexer.keep_up();
-        indexer.do_upkeep();
+        indexer.do_upkeep(NOW);
     });
     assert_eq!(found, expected);
     stage.indexer = Some(indexer);
@@ -563,13 +578,13 @@ fn merge_while_writing(stage: &mut Stage, random: &mut Random, segments_during_m
     for written in 1..=SEGMENTS_PER_MERGE {
         write_segment(stage, random);
         stage.indexer().keep_up();
-        assert!(stage.indexer().do_upkeep());
+        assert!(stage.indexer().do_upkeep(NOW));
         assert_eq!(stage.segment_paths().len(), written);
     }
     for _ in 0..segments_during_merge {
         write_segment(stage, random);
     }
-    assert!(stage.indexer().do_upkeep());
+    assert!(stage.indexer().do_upkeep(NOW));
     assert_eq!(
         stage.index.view().segments.len(),
         1 + segments_during_merge,
@@ -596,7 +611,7 @@ fn 検索が参照しているメモリインデックスだけが残り_手放�
     assert_eq!(of_a_running_search.memories.len(), 1);
     assert_eq!(stage.indexer().retired_memories(), 1);
     drop(of_a_running_search);
-    stage.indexer().do_upkeep();
+    stage.indexer().do_upkeep(NOW);
     assert_eq!(stage.indexer().retired_memories(), 0);
 }
 
