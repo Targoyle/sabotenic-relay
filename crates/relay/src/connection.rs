@@ -605,7 +605,9 @@ impl<'w> Connection<'w> {
                 Message::Text(text) => {
                     let submission = session.on_text(self.worker, text);
                     if let Some(submission) = submission
-                        && let Err(blocked) = self.worker.try_submit(self.conn.client, submission)
+                        && let Err(blocked) =
+                            self.worker
+                                .try_submit(self.conn.client, session.quota(), submission)
                     {
                         received = Received::Blocked(blocked);
                         break;

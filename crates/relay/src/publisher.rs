@@ -9,7 +9,9 @@ use sabotenic_proto::{classify, hex};
 use sabotenic_store::{Store, StoreError};
 
 use crate::clock::Clock;
-use crate::flow::{EventBody, EventBudget, IncomingEvent, LiveEvent, Submitter, WriterTask};
+use crate::flow::{
+    EventBody, EventBudget, EventReservation, IncomingEvent, LiveEvent, Submitter, WriterTask,
+};
 use crate::memory::MemoryTotal;
 use crate::metrics;
 
@@ -257,13 +259,13 @@ impl PublisherThread {
             body: EventBody::from_json(json, &self.send_memory),
             event,
         };
-        let Some(budget) = self.event_budget.reserve_or_exceed(&live) else {
+        let Some(in_total) = self.event_budget.reserve_or_exceed(live.memory_estimate()) else {
             return tracing::error!("cannot store an event of the relay without a memory budget");
         };
         let incoming = IncomingEvent {
             submitter: Submitter::Relay,
             asks_to_vanish: false,
-            budget,
+            reservation: EventReservation::of_relay(in_total),
             live,
         };
         match self.writer.send(WriterTask::Store(incoming)) {

@@ -92,20 +92,20 @@ impl EventBudget {
         }
     }
 
-    pub fn try_reserve(&self, event: &LiveEvent) -> Option<OwnedSemaphorePermit> {
+    pub fn try_reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.semaphore)
-            .try_acquire_many_owned(self.cost(event))
+            .try_acquire_many_owned(self.at_most_everything(bytes))
             .ok()
     }
 
-    pub fn reserve_or_exceed(&self, event: &LiveEvent) -> Option<OwnedSemaphorePermit> {
-        self.try_reserve(event)
+    pub fn reserve_or_exceed(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        self.try_reserve(bytes)
             .or_else(|| Arc::clone(&self.semaphore).try_acquire_many_owned(0).ok())
     }
 
-    pub async fn reserve(&self, event: &LiveEvent) -> Option<OwnedSemaphorePermit> {
+    pub async fn reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.semaphore)
-            .acquire_many_owned(self.cost(event))
+            .acquire_many_owned(self.at_most_everything(bytes))
             .await
             .ok()
     }
@@ -119,10 +119,41 @@ impl EventBudget {
             .saturating_sub(self.semaphore.available_permits())
     }
 
-    fn cost(&self, event: &LiveEvent) -> u32 {
-        u32::try_from(event.memory_estimate())
-            .unwrap_or(u32::MAX)
-            .min(self.capacity)
+    pub fn is_unused(&self) -> bool {
+        self.used() == 0
+    }
+
+    fn at_most_everything(&self, bytes: usize) -> u32 {
+        u32::try_from(bytes).unwrap_or(u32::MAX).min(self.capacity)
+    }
+}
+
+#[derive(Debug)]
+pub struct EventReservation {
+    _in_total: OwnedSemaphorePermit,
+    _of_source: Option<OwnedSemaphorePermit>,
+    _of_network: Option<OwnedSemaphorePermit>,
+}
+
+impl EventReservation {
+    pub fn of_client(
+        in_total: OwnedSemaphorePermit,
+        of_source: OwnedSemaphorePermit,
+        of_network: Option<OwnedSemaphorePermit>,
+    ) -> Self {
+        Self {
+            _in_total: in_total,
+            _of_source: Some(of_source),
+            _of_network: of_network,
+        }
+    }
+
+    pub fn of_relay(in_total: OwnedSemaphorePermit) -> Self {
+        Self {
+            _in_total: in_total,
+            _of_source: None,
+            _of_network: None,
+        }
     }
 }
 
@@ -140,7 +171,7 @@ pub struct IncomingEvent {
     pub submitter: Submitter,
     pub live: LiveEvent,
     pub asks_to_vanish: bool,
-    pub budget: OwnedSemaphorePermit,
+    pub reservation: EventReservation,
 }
 
 impl IncomingEvent {
@@ -162,14 +193,14 @@ pub enum WriterTask {
 #[derive(Debug)]
 pub struct Delivery {
     pub events: Vec<LiveEvent>,
-    _budget_until_every_worker_is_done: OwnedSemaphorePermit,
+    _reserved_until_every_worker_is_done: Vec<EventReservation>,
 }
 
 impl Delivery {
-    pub fn new(events: Vec<LiveEvent>, budget: OwnedSemaphorePermit) -> Arc<Self> {
+    pub fn new(events: Vec<LiveEvent>, reservations: Vec<EventReservation>) -> Arc<Self> {
         Arc::new(Self {
             events,
-            _budget_until_every_worker_is_done: budget,
+            _reserved_until_every_worker_is_done: reservations,
         })
     }
 }
@@ -242,37 +273,47 @@ mod tests {
 
     #[test]
     fn バッファ枠を使い切ると予約できず_返却後に再予約できる() {
-        let event = live_event(0);
-        let budget = EventBudget::new(event.memory_estimate() * 2);
-        let first = budget.try_reserve(&event).unwrap();
-        assert_eq!(budget.used(), budget.capacity() / 2);
-        let _second = budget.try_reserve(&event).unwrap();
+        let budget = EventBudget::new(2000);
+        assert!(budget.is_unused());
+        let first = budget.try_reserve(1000).unwrap();
+        assert_eq!(budget.used(), 1000);
+        let second = budget.try_reserve(1000).unwrap();
         assert_eq!(budget.used(), budget.capacity());
-        assert!(budget.try_reserve(&event).is_none());
+        assert!(budget.try_reserve(1).is_none());
         drop(first);
-        assert!(budget.try_reserve(&event).is_some());
+        assert!(budget.try_reserve(1000).is_some());
+        assert!(!budget.is_unused());
+        drop(second);
+        assert!(budget.is_unused());
     }
 
     #[test]
     fn リレー自身のイベントは_枠が空いていれば予約し_無くても待たずに受け付ける() {
-        let event = live_event(0);
-        let budget = EventBudget::new(event.memory_estimate());
-        let first = budget.reserve_or_exceed(&event).unwrap();
-        assert!(budget.try_reserve(&event).is_none());
-        let second = budget.reserve_or_exceed(&event).unwrap();
-        assert_eq!((first.num_permits() > 0, second.num_permits()), (true, 0));
+        let budget = EventBudget::new(1000);
+        let first = budget.reserve_or_exceed(1000).unwrap();
+        assert!(budget.try_reserve(1000).is_none());
+        let second = budget.reserve_or_exceed(1000).unwrap();
+        assert_eq!((first.num_permits(), second.num_permits()), (1000, 0));
         drop(first);
-        assert!(budget.try_reserve(&event).is_some());
+        assert!(budget.try_reserve(1000).is_some());
     }
 
     #[test]
     fn バッファ枠より大きいイベントでも_1_件なら許可する() {
         let budget = EventBudget::new(1000);
-        let event = live_event(500);
-        assert!(event.memory_estimate() > 1000);
-        let all = budget.try_reserve(&event).unwrap();
-        assert!(budget.try_reserve(&live_event(0)).is_none());
-        drop(all);
-        assert!(budget.try_reserve(&live_event(0)).is_some());
+        for bytes in [1001, usize::MAX] {
+            let all = budget.try_reserve(bytes).unwrap();
+            assert!(budget.try_reserve(1).is_none());
+            drop(all);
+            assert!(budget.try_reserve(1).is_some());
+        }
+    }
+
+    #[test]
+    fn メモリの見積もりは_タグの要素の数に応じて増える() {
+        let (short, tagged) = (live_event(0), live_event(500));
+        let of_tags = 500 * 3 * TAG_ELEMENT_OVERHEAD_BYTES;
+        assert!(short.memory_estimate() < 2 * EVENT_OVERHEAD_BYTES + short.body.0.len());
+        assert!(tagged.memory_estimate() > short.memory_estimate() + of_tags);
     }
 }

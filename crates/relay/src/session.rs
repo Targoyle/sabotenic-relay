@@ -135,6 +135,10 @@ impl Session {
         self.received
     }
 
+    pub fn quota(&self) -> &Quota {
+        &self.quota
+    }
+
     pub fn viewer(&self) -> &Viewer {
         &self.viewer
     }
