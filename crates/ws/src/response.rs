@@ -3,15 +3,15 @@ use crate::syntax::{is_field_value, is_token};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ResponseError {
-    #[error("使えない状態コード: {0}")]
+    #[error("invalid status code: {0}")]
     Status(u16),
-    #[error("ヘッダーの名前に使えない文字がある")]
+    #[error("invalid character in a header name")]
     HeaderName,
-    #[error("ヘッダーの値に使えない文字がある")]
+    #[error("invalid character in a header value")]
     HeaderValue,
-    #[error("自動で付くヘッダーを渡した")]
+    #[error("header is added automatically and must not be given")]
     ReservedHeader,
-    #[error("本文を持てない状態コードに本文を付けた")]
+    #[error("body given for a status code that cannot have one")]
     BodyNotAllowed,
 }
 

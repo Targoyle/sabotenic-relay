@@ -131,7 +131,7 @@ impl Search {
             if max < newest && budget.is_spent() {
                 self.up_to = Some(source.id_between(max, first_id, self.up_to)?);
                 if self.up_to == started_at {
-                    return Err(SegmentError::Corrupt("文書の番号"));
+                    return Err(SegmentError::Corrupt("document id"));
                 }
                 return Ok(Stop::Paused);
             }
@@ -163,7 +163,7 @@ impl<'a> Source<'a> {
             Self::Memory(index) => Some(index.ids_up_to(id)),
             Self::Segment(segment) => segment.ids_up_to(id),
         }
-        .ok_or(SegmentError::Corrupt("文書の番号"))
+        .ok_or(SegmentError::Corrupt("document id"))
     }
 
     fn id_between(
@@ -177,7 +177,7 @@ impl<'a> Source<'a> {
             Self::Segment(segment) => segment.id(ordinal),
         }
         .filter(|id| *id >= first && Some(*id) <= up_to)
-        .ok_or(SegmentError::Corrupt("文書の番号"))
+        .ok_or(SegmentError::Corrupt("document id"))
     }
 
     fn list(&self, gram: Gram) -> Result<Option<List<'a>>, SegmentError> {

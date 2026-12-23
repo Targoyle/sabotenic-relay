@@ -9,7 +9,7 @@ const MAX_FILE_BYTES: u64 = 256 * 1024;
 const PNG_SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
 
 #[derive(Debug, thiserror::Error)]
-#[error("web.icon のファイルを使えない（{path}）: {reason}")]
+#[error("cannot use the web.icon file ({path}): {reason}")]
 pub struct IconError {
     path: PathBuf,
     reason: IconFailure,
@@ -19,11 +19,11 @@ pub struct IconError {
 enum IconFailure {
     #[error(transparent)]
     Read(#[from] io::Error),
-    #[error("ふつうのファイルではない")]
+    #[error("not a regular file")]
     NotAFile,
-    #[error("大きすぎる（上限は {MAX_FILE_BYTES} バイト）")]
+    #[error("too large (the limit is {MAX_FILE_BYTES} bytes)")]
     TooLarge,
-    #[error("PNG ではない")]
+    #[error("not a PNG")]
     NotPng,
 }
 

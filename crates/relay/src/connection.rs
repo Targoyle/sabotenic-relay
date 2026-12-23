@@ -44,12 +44,14 @@ pub async fn serve(
     let early_bytes = match greeting {
         Ok(Ok(Greeting::Opened { early_bytes })) => early_bytes,
         Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
-        Ok(Err(error)) => return tracing::debug!(%peer, %error, "ハンドシェイクの途中で切れた"),
-        Err(_) => return tracing::debug!(%peer, "ハンドシェイクが時間内に終わらなかった"),
+        Ok(Err(error)) => {
+            return tracing::debug!(%peer, %error, "connection broke during the handshake");
+        }
+        Err(_) => return tracing::debug!(%peer, "handshake did not finish in time"),
     };
 
     let registration = worker.register(permit.source_load());
-    tracing::debug!(%peer, conn = registration.conn.id, "接続を開いた");
+    tracing::debug!(%peer, conn = registration.conn.id, "connection opened");
     let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
     let ending = connection.run().await;
     let Connection {
@@ -57,7 +59,7 @@ pub async fn serve(
         submission_wait,
         ..
     } = connection;
-    tracing::debug!(%peer, conn = registration.conn.id, ?ending, "接続を閉じた");
+    tracing::debug!(%peer, conn = registration.conn.id, ?ending, "connection closed");
     registration.end_subscriptions();
     let close = async {
         if ending == Ending::Closed {

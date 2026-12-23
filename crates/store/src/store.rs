@@ -287,10 +287,7 @@ fn open_env(path: &Path, options: &StoreOptions) -> Result<Env<WithoutTls>> {
         .max(1)
         .checked_next_multiple_of(MAP_SIZE_UNIT)
         .ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "マップの大きさが大きすぎる",
-            )
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "map size is too large")
         })?;
 
     let mut builder = EnvOpenOptions::new().read_txn_without_tls();
@@ -321,7 +318,7 @@ fn check_schema(
             let found = bytes
                 .try_into()
                 .map(u32::from_be_bytes)
-                .map_err(|_| StoreError::Corrupt("スキーマのバージョンが読めない"))?;
+                .map_err(|_| StoreError::Corrupt("unreadable schema version"))?;
             if found != SCHEMA_VERSION {
                 return Err(StoreError::SchemaVersion {
                     found,
@@ -332,13 +329,13 @@ fn check_schema(
         None if events.is_empty(txn)? => {
             meta.put(txn, META_SCHEMA, &SCHEMA_VERSION.to_be_bytes())?;
         }
-        None => return Err(StoreError::Corrupt("スキーマのバージョンが無い")),
+        None => return Err(StoreError::Corrupt("missing schema version")),
     }
     Ok(())
 }
 
 pub(crate) fn parse_slot(bytes: &[u8]) -> Result<Slot> {
-    Slot::from_bytes(bytes).ok_or(StoreError::Corrupt("索引の値の長さが合わない"))
+    Slot::from_bytes(bytes).ok_or(StoreError::Corrupt("wrong length of an index value"))
 }
 
 pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {
@@ -346,17 +343,17 @@ pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {
         Some(bytes) => bytes
             .try_into()
             .map(u64::from_be_bytes)
-            .map_err(|_| StoreError::Corrupt("次の通し番号が読めない"))?,
+            .map_err(|_| StoreError::Corrupt("unreadable next serial"))?,
         None => 1,
     };
     if let Some((last, _)) = dbs.events.last(txn)? {
         let last = last
             .try_into()
             .map(u64::from_be_bytes)
-            .map_err(|_| StoreError::Corrupt("本体のキーの長さが合わない"))?;
+            .map_err(|_| StoreError::Corrupt("wrong length of a record key"))?;
         if last >= stored {
             return Err(StoreError::Corrupt(
-                "次の通し番号が、保存済みのものより小さい",
+                "next serial is not greater than the stored ones",
             ));
         }
     }

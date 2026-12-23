@@ -42,7 +42,7 @@ impl<T> Slab<T> {
         u32::try_from(self.slots.len())
             .ok()
             .filter(|&id| id != NIL)
-            .expect("要素が多すぎて番号を振れない")
+            .expect("too many elements to assign an id")
     }
 
     pub(crate) fn insert(&mut self, value: T) -> u32 {
@@ -51,7 +51,7 @@ impl<T> Slab<T> {
             self.slots.push(Slot::Used(value));
         } else if let Some(slot) = self.slots.get_mut(id as usize) {
             let Slot::Free(next) = *slot else {
-                unreachable!("空き場所の列が、使用中の場所を指している");
+                unreachable!("free list points to a used slot");
             };
             self.first_free = next;
             *slot = Slot::Used(value);
@@ -68,7 +68,7 @@ impl<T> Slab<T> {
         let freed = Slot::Free(self.first_free);
         let slot = self.slots.get_mut(id as usize);
         let Some(Slot::Used(value)) = slot.map(|slot| std::mem::replace(slot, freed)) else {
-            unreachable!("使用中でない場所を取り除こうとした");
+            unreachable!("tried to remove an unused slot");
         };
         self.first_free = id;
         self.len -= 1;
@@ -134,7 +134,7 @@ impl<T> std::ops::Index<u32> for Slab<T> {
     #[inline]
     fn index(&self, id: u32) -> &T {
         let Some(Slot::Used(value)) = self.slots.get(id as usize) else {
-            unreachable!("使用中でない番号で引いた");
+            unreachable!("looked up an unused id");
         };
         value
     }
@@ -144,7 +144,7 @@ impl<T> std::ops::IndexMut<u32> for Slab<T> {
     #[inline]
     fn index_mut(&mut self, id: u32) -> &mut T {
         let Some(Slot::Used(value)) = self.slots.get_mut(id as usize) else {
-            unreachable!("使用中でない番号で引いた");
+            unreachable!("looked up an unused id");
         };
         value
     }

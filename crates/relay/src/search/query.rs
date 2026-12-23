@@ -21,7 +21,7 @@ const RETURNED_EVENT_BYTES: usize = 18;
 pub enum SearchError {
     #[error(transparent)]
     Store(#[from] StoreError),
-    #[error("検索の索引を引けない: {0}")]
+    #[error("cannot look up the search index: {0}")]
     Index(#[from] IndexError),
 }
 
@@ -184,7 +184,7 @@ impl Scan {
         match content_of(record.json()) {
             Ok(content) => text.set(&content),
             Err(error) => {
-                tracing::warn!(%error, serial, "本文を読めないイベントを、検索の結果から除く");
+                tracing::warn!(%error, serial, "leaving an event with unreadable content out of the search results");
                 return Ok(None);
             }
         }

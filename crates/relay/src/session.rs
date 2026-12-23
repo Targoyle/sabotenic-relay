@@ -242,7 +242,7 @@ impl Session {
                 return None;
             }
             Err(error) => {
-                tracing::error!(%error, "保存済みかを調べられなかった");
+                tracing::error!(%error, "cannot check whether the event is already stored");
                 self.reply_outcome(&event.id, WriteResult::Failed);
                 return None;
             }

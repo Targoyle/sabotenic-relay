@@ -22,15 +22,15 @@ const BASE64_IGNORING_UNUSED_BITS: GeneralPurpose = GeneralPurpose::new(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum RequestError {
-    #[error("リクエストの先頭が大きすぎる")]
+    #[error("request head is too large")]
     HeadTooLarge,
-    #[error("ヘッダーが多すぎる")]
+    #[error("too many headers")]
     TooManyHeaders,
-    #[error("対応していない HTTP のバージョン")]
+    #[error("unsupported HTTP version")]
     UnsupportedVersion,
-    #[error("HTTP のリクエストとして読めない")]
+    #[error("malformed HTTP request")]
     Malformed,
-    #[error("Host が 1 つに決まらない")]
+    #[error("missing or duplicate Host header")]
     Host,
 }
 
@@ -60,21 +60,21 @@ impl From<httparse::Error> for RequestError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum UpgradeError {
-    #[error("アップグレードのメソッドが GET ではない")]
+    #[error("upgrade method is not GET")]
     Method,
-    #[error("アップグレードには HTTP/1.1 が要る")]
+    #[error("upgrade requires HTTP/1.1")]
     HttpVersion,
-    #[error("Upgrade: websocket が無い")]
+    #[error("missing Upgrade: websocket")]
     MissingUpgrade,
-    #[error("Connection に upgrade が無い")]
+    #[error("missing upgrade in Connection")]
     MissingConnection,
-    #[error("アップグレードの要求に本文がある")]
+    #[error("upgrade request has a body")]
     Body,
-    #[error("対応していない WebSocket のバージョン")]
+    #[error("unsupported WebSocket version")]
     Version,
-    #[error("Sec-WebSocket-Key が正しくない")]
+    #[error("invalid Sec-WebSocket-Key")]
     Key,
-    #[error("Sec-WebSocket-Extensions の書式が正しくない")]
+    #[error("malformed Sec-WebSocket-Extensions")]
     Extensions,
 }
 

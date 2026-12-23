@@ -408,7 +408,7 @@ fn 壊れた区分を_番号で見分けて除けば続けられる() {
     let mut found = Vec::new();
     let sources = [old, broken, new].map(Source::Segment);
     let error = search.advance(&sources, UNLIMITED, &mut found).unwrap_err();
-    let (first_id, reason) = (docs[200].0, SegmentError::Corrupt("語の記録"));
+    let (first_id, reason) = (docs[200].0, SegmentError::Corrupt("gram entry"));
     assert_eq!(error, Error::BrokenSegment { first_id, reason });
     assert!(!found.is_empty());
     assert!(

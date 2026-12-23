@@ -28,7 +28,7 @@ const FIRST_SERIAL: u64 = 1;
 pub enum IndexerError {
     #[error(transparent)]
     Folder(#[from] FolderError),
-    #[error("検索の索引を作るための、保存の状態を読めない: {0}")]
+    #[error("cannot read the state of the store to build the search index: {0}")]
     Store(#[from] StoreError),
 }
 
@@ -42,7 +42,7 @@ enum UpkeepError {
     Open(#[from] OpenError),
     #[error(transparent)]
     Search(#[from] SearchError),
-    #[error("ディスクへの同期の途中で止まった")]
+    #[error("stopped in the middle of a disk sync")]
     SyncStopped,
 }
 
@@ -143,7 +143,7 @@ impl Indexer {
             let has_worked = self.do_upkeep();
             if is_catching_up && self.missing.is_empty() {
                 is_catching_up = false;
-                tracing::info!("検索の索引が、保存済みのイベントに追いついた");
+                tracing::info!("search index has caught up with the stored events");
             }
             if !has_worked {
                 self.pause(CHECK_FOR_EVENTS_EVERY);
@@ -169,7 +169,7 @@ impl Indexer {
                     self.index.update(|view| view.segments.push(Arc::new(file)));
                 }
                 Err(error) => {
-                    tracing::warn!(%error, ?serials, "検索の索引の区分を使えないので、捨てて作り直す");
+                    tracing::warn!(%error, ?serials, "cannot use a search index segment; discarding and rebuilding it");
                     self.remove_file(&serials);
                 }
             }
@@ -177,7 +177,7 @@ impl Indexer {
         self.note_missing(FIRST_SERIAL..covered_from);
         let segments = self.index.view().segments.len();
         let ranges_to_build = self.missing.len();
-        tracing::info!(segments, ranges_to_build, "検索の索引を開いた");
+        tracing::info!(segments, ranges_to_build, "opened the search index");
     }
 
     fn open_verified(&self, serials: &Range<u64>) -> Result<SegmentFile, OpenError> {
@@ -188,7 +188,7 @@ impl Indexer {
 
     fn remove_file(&self, serials: &Range<u64>) {
         if let Err(error) = self.folder.remove(serials) {
-            tracing::warn!(%error, ?serials, "使わなくなった検索の索引の区分を消せない");
+            tracing::warn!(%error, ?serials, "cannot remove an unused search index segment");
         }
     }
 
@@ -223,7 +223,7 @@ impl Indexer {
                 }
                 Err(error) => {
                     if let Some(unreported) = self.failures.due((), Instant::now()) {
-                        tracing::error!(%error, unreported, "検索の索引に足すイベントを読めない");
+                        tracing::error!(%error, unreported, "cannot read events to add to the search index");
                     }
                     return;
                 }
@@ -265,7 +265,11 @@ impl Indexer {
                 }
                 Ok(_) => {}
                 Err(StoreError::Corrupt(reason)) => {
-                    tracing::warn!(reason, serial, "壊れた記録を、検索の索引に入れない");
+                    tracing::warn!(
+                        reason,
+                        serial,
+                        "leaving a corrupt record out of the search index"
+                    );
                 }
                 Err(error) => return Err(error),
             }
@@ -279,7 +283,7 @@ impl Indexer {
         match content_of(event_json) {
             Ok(content) => self.text.set(&content),
             Err(error) => {
-                tracing::warn!(%error, serial, "本文を読めないイベントを、検索の索引に入れない");
+                tracing::warn!(%error, serial, "leaving an event with unreadable content out of the search index");
                 return;
             }
         }
@@ -288,7 +292,7 @@ impl Indexer {
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         if let Err(error) = memory.add(serial, &self.text) {
-            tracing::error!(%error, serial, "イベントを検索の索引に入れられない");
+            tracing::error!(%error, serial, "cannot add an event to the search index");
         }
         growing.memory_usage = memory.memory_usage();
     }
@@ -301,7 +305,7 @@ impl Indexer {
         }
         self.retry_at = None;
         self.next_upkeep().unwrap_or_else(|error| {
-            tracing::error!(%error, "検索の索引を書けないので、時間を置いてやり直す");
+            tracing::error!(%error, "cannot write the search index; retrying later");
             self.retry_at = Some(Instant::now() + RETRY_AFTER);
             false
         })

@@ -26,7 +26,7 @@ pub struct Record<'a> {
 
 impl<'a> Record<'a> {
     pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self> {
-        Self::split(bytes).ok_or(StoreError::Corrupt("記録の先頭の部分の形が合わない"))
+        Self::split(bytes).ok_or(StoreError::Corrupt("malformed record header"))
     }
 
     fn split(bytes: &'a [u8]) -> Option<Self> {
@@ -83,7 +83,7 @@ impl<'a> Record<'a> {
     }
 
     pub(crate) fn check_tags(&self) -> Result<()> {
-        const BROKEN: StoreError = StoreError::Corrupt("記録のタグの形が合わない");
+        const BROKEN: StoreError = StoreError::Corrupt("malformed record tags");
         let mut rest = self.tags;
         let mut count = 0;
         while !rest.is_empty() {

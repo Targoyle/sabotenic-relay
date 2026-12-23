@@ -9,12 +9,12 @@ use sabotenic_relay::signal::wait_for_stop_request;
 use sabotenic_relay::{Relay, version};
 
 const USAGE: &str = "\
-使い方: sabotenic-relay [オプション]
+usage: sabotenic-relay [options]
 
-  --config <ファイル>   設定のファイル（TOML）。無ければ既定値で動く
-  --check-config        設定を読んで確認し、起動せずに終わる
-  --version             バージョンを表示する
-  --help                この説明を表示する
+  --config <file>       configuration file (TOML); defaults are used without it
+  --check-config        read and check the configuration, then exit without starting
+  --version             print the version
+  --help                print this help
 ";
 
 struct Args {
@@ -31,7 +31,7 @@ fn parse_args() -> Result<Option<Args>, String> {
     while let Some(arg) = it.next() {
         match arg.to_str() {
             Some("--config") => {
-                let path = it.next().ok_or("--config にはファイルの指定が要る")?;
+                let path = it.next().ok_or("--config requires a file")?;
                 args.config = Some(PathBuf::from(path));
             }
             Some("--check-config") => args.check_config = true,
@@ -43,7 +43,7 @@ fn parse_args() -> Result<Option<Args>, String> {
                 print!("{USAGE}");
                 return Ok(None);
             }
-            _ => return Err(format!("知らない引数: {}", arg.to_string_lossy())),
+            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
         }
     }
     Ok(Some(args))
@@ -72,9 +72,12 @@ fn main() -> ExitCode {
     };
 
     if args.check_config {
-        println!("設定は正しい（ワーカー {} 本）", config.worker_count());
+        println!(
+            "configuration is valid (workers: {})",
+            config.worker_count()
+        );
         for warning in config.warnings() {
-            println!("注意: {warning}");
+            println!("warning: {warning}");
         }
         return ExitCode::SUCCESS;
     }
@@ -83,7 +86,7 @@ fn main() -> ExitCode {
     match run(config) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            tracing::error!(%error, "異常終了");
+            tracing::error!(%error, "stopped with an error");
             ExitCode::FAILURE
         }
     }
@@ -95,11 +98,11 @@ fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("{warning}");
     }
     let relay = Relay::start(config)?;
-    tracing::info!(address = %relay.local_addr(), workers, "待ち受けを始めた");
+    tracing::info!(address = %relay.local_addr(), workers, "started listening");
     wait_for_stop_request()?;
-    tracing::info!("終了の合図を受けた。書きかけを終えてから止まる");
+    tracing::info!("received a stop request; finishing pending writes before stopping");
     relay.stop()?;
-    tracing::info!("止まった");
+    tracing::info!("stopped");
     Ok(())
 }
 

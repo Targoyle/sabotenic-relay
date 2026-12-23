@@ -118,7 +118,10 @@ impl Composer {
         let address = match network.address {
             IpAddr::V4(address) => u128::from(address.to_bits()) << (96 - bits_before),
             IpAddr::V6(address) => {
-                assert!(!self.is_ipv4_only, "IPv4 だけの木に IPv6 は入らない");
+                assert!(
+                    !self.is_ipv4_only,
+                    "an IPv6 network does not fit in an IPv4-only tree"
+                );
                 address.to_bits()
             }
         };
@@ -138,12 +141,15 @@ impl Composer {
             });
             match self.record_size {
                 RecordSize::Bits24 => {
-                    assert_eq!((left[0], right[0]), (0, 0), "24 ビットに収まらない");
+                    assert_eq!((left[0], right[0]), (0, 0), "value does not fit in 24 bits");
                     tree.extend(&left[1..]);
                     tree.extend(&right[1..]);
                 }
                 RecordSize::Bits28 => {
-                    assert!(left[0] < 16 && right[0] < 16, "28 ビットに収まらない");
+                    assert!(
+                        left[0] < 16 && right[0] < 16,
+                        "value does not fit in 28 bits"
+                    );
                     tree.extend(&left[1..]);
                     tree.push(left[0] << 4 | right[0]);
                     tree.extend(&right[1..]);
@@ -236,7 +242,7 @@ impl DataWriter {
             0..=28 => (size, vec![]),
             29..=284 => (29, vec![size - 29]),
             285..=65_820 => (30, vec![(size - 285) >> 8, (size - 285) & 0xff]),
-            _ => panic!("検査用のデータベースには大きすぎる: {size}"),
+            _ => panic!("too large for a test database: {size}"),
         };
         if kind < 8 {
             self.bytes.push(kind << 5 | size_bits as u8);

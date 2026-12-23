@@ -148,7 +148,7 @@ pub async fn run_worker(seat: Seat) {
         () = everyone_left => {}
         () = sleep(SHUTDOWN_GRACE) => {
             let left = worker.conns.borrow().len();
-            tracing::warn!(left, "閉じ終わらない接続を切った");
+            tracing::warn!(left, "dropped connections that did not finish closing");
         }
     }
     tidying.abort();
@@ -412,7 +412,7 @@ impl Worker {
             self.warned_of_memory_at.set(Some(now));
             tracing::warn!(
                 used,
-                "送信待ちのメモリが上限を超えたので、読むのが遅い接続から切る"
+                "memory waiting to be sent exceeds the limit; dropping the slowest readers first"
             );
         }
     }
@@ -463,7 +463,7 @@ impl Worker {
                     budget,
                 };
                 if self.writer.send(incoming).is_err() {
-                    tracing::error!("ライターが止まっているので、イベントを保存できない");
+                    tracing::error!("cannot store an event because the writer has stopped");
                 }
                 Ok(())
             }
@@ -507,7 +507,7 @@ impl Worker {
 
     pub async fn query_when_free(&self, job: QueryJob) {
         if self.queries.send(job).await.is_err() {
-            tracing::error!("問い合わせスレッドが止まっている");
+            tracing::error!("query threads have stopped");
         }
     }
 }

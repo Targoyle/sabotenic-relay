@@ -40,11 +40,11 @@ impl Display for Source {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ClientAddressError {
-    #[error("前段からの要求に、接続元のヘッダーが無い")]
+    #[error("no source header in the request from the proxy")]
     Missing,
-    #[error("前段からの要求の、接続元のヘッダーが 1 つに決まらない")]
+    #[error("more than one source header in the request from the proxy")]
     Ambiguous,
-    #[error("前段からの要求の、接続元のヘッダーの値がアドレスとして読めない")]
+    #[error("source header in the request from the proxy is not a valid address")]
     Unreadable,
 }
 

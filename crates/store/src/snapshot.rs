@@ -48,7 +48,7 @@ impl Snapshot<'_> {
             let (key, _) = entry?;
             key.try_into()
                 .map(u64::from_be_bytes)
-                .map_err(|_| StoreError::Corrupt("本体のキーの長さが合わない"))
+                .map_err(|_| StoreError::Corrupt("wrong length of a record key"))
         }))
     }
 

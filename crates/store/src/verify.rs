@@ -18,7 +18,7 @@ impl Store {
             let serial = key
                 .try_into()
                 .map(u64::from_be_bytes)
-                .map_err(|_| StoreError::Corrupt("本体のキーの長さが合わない"))?;
+                .map_err(|_| StoreError::Corrupt("wrong length of a record key"))?;
             let rec = Record::parse(bytes)?;
             rec.check_tags()?;
 
@@ -26,10 +26,9 @@ impl Store {
             let entries_done = match self.dbs.removing.get(&txn, &slot.to_bytes())? {
                 Some(bytes) => {
                     removing += 1;
-                    Some(
-                        parse_progress(bytes)
-                            .ok_or(StoreError::Corrupt("削除の進み具合の値の長さが合わない"))?,
-                    )
+                    Some(parse_progress(bytes).ok_or(StoreError::Corrupt(
+                        "wrong length of a removal progress value",
+                    ))?)
                 }
                 None => None,
             };
@@ -44,23 +43,25 @@ impl Store {
                         expected[entry.index as usize] += 1;
                     }
                 } else if entries_done.is_none() {
-                    return Err(StoreError::Corrupt("記録に対応する索引の項目が無い"));
+                    return Err(StoreError::Corrupt("missing index entry for a record"));
                 }
             }
         }
         for index in Index::ALL {
             if self.dbs.index(index).len(&txn)? != expected[index as usize] {
-                return Err(StoreError::Corrupt("記録の無い索引の項目が残っている"));
+                return Err(StoreError::Corrupt("leftover index entry without a record"));
             }
         }
         if self.dbs.removing.len(&txn)? != removing {
-            return Err(StoreError::Corrupt("記録の無い削除の予定が残っている"));
+            return Err(StoreError::Corrupt(
+                "leftover scheduled removal without a record",
+            ));
         }
 
         for entry in self.dbs.deleted.iter(&txn)? {
             let (key, value) = entry?;
             if key.len() != MARK_KEY_LEN || Mark::parse(value).is_none() {
-                return Err(StoreError::Corrupt("削除の印の形が合わない"));
+                return Err(StoreError::Corrupt("malformed deletion mark"));
             }
         }
         Ok(())

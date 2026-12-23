@@ -74,11 +74,11 @@ impl TryFrom<String> for ListenAddress {
 
     fn try_from(text: String) -> Result<Self, String> {
         match text.strip_prefix(UNIX_SOCKET_PREFIX) {
-            Some("") => Err(format!("{UNIX_SOCKET_PREFIX} のあとに、ソケットのパスを書く")),
+            Some("") => Err(format!("{UNIX_SOCKET_PREFIX} must be followed by a socket path")),
             Some(path) => Ok(Self::Unix(PathBuf::from(path))),
             None => text.parse().map(Self::Tcp).map_err(|_| {
                 format!(
-                    "待ち受けるアドレスは、アドレス:ポートか {UNIX_SOCKET_PREFIX}<パス> の形にする: {text:?}"
+                    "listen address must be <address>:<port> or {UNIX_SOCKET_PREFIX}<path>: {text:?}"
                 )
             }),
         }
@@ -134,7 +134,7 @@ fn country_codes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Count
                 .filter(|code| code.as_str() == text && text != COUNTRY_NOT_KNOWN)
                 .ok_or_else(|| {
                     serde::de::Error::custom(format!(
-                        "国のコードは、ISO 3166-1 の大文字 2 文字にする（{COUNTRY_NOT_KNOWN} は、国が分からないことを表すので使えない）: {text:?}"
+                        "country code must be two uppercase letters from ISO 3166-1 ({COUNTRY_NOT_KNOWN} means an unknown country and cannot be used): {text:?}"
                     ))
                 })
         })
@@ -166,7 +166,7 @@ impl TryFrom<String> for SocketMode {
             .map(Self)
             .ok_or_else(|| {
                 format!(
-                    "ソケットのアクセス権は 3 桁の 8 進数にし、持ち主の読み書き（最初の桁の 6）を含める: {text:?}"
+                    "socket mode must be three octal digits and let the owner read and write (6 in the first digit): {text:?}"
                 )
             })
     }
@@ -436,14 +436,14 @@ impl Default for Log {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("設定のファイルを読めない（{path}）: {source}")]
+    #[error("cannot read the configuration file ({path}): {source}")]
     Read {
         path: PathBuf,
         source: std::io::Error,
     },
-    #[error("設定の書式が正しくない: {0}")]
+    #[error("invalid configuration format: {0}")]
     Parse(#[from] toml::de::Error),
-    #[error("設定の値が正しくない: {0}")]
+    #[error("invalid configuration value: {0}")]
     Invalid(String),
     #[error(transparent)]
     Icon(#[from] IconError),
@@ -475,33 +475,33 @@ impl Config {
         let l = &self.limits;
 
         if self.server.workers > 1024 {
-            return invalid("server.workers は 1024 以下にする");
+            return invalid("server.workers must be at most 1024");
         }
         self.validate_socket_path()?;
         let header = &self.server.client_ip_header;
         if !is_lowercase_header_name(header) {
             return invalid(
-                "server.client_ip_header は空か、小文字のヘッダーの名前（英数字と - で 64 文字以下）にする",
+                "server.client_ip_header must be empty or a lowercase header name (letters, digits and -, at most 64 characters)",
             );
         }
         let is_on_port = matches!(self.server.listen, ListenAddress::Tcp(_));
         if is_on_port && !header.is_empty() && self.server.trusted_proxies.is_empty() {
             return invalid(
-                "server.client_ip_header を使うときは server.trusted_proxies を空にしない",
+                "server.trusted_proxies must not be empty when server.client_ip_header is used",
             );
         }
         if header.is_empty() && !self.server.trusted_proxies.is_empty() {
             return invalid(
-                "server.trusted_proxies を使うときは server.client_ip_header を空にしない",
+                "server.client_ip_header must not be empty when server.trusted_proxies is used",
             );
         }
         self.validate_access(is_on_port)?;
 
         if s.map_size_mib == 0 || s.map_size_mib > 16 * 1024 * 1024 {
-            return invalid("storage.map_size_mib は 1 以上 16777216 以下にする");
+            return invalid("storage.map_size_mib must be between 1 and 16777216");
         }
         if s.query_threads == 0 || s.query_threads > 256 {
-            return invalid("storage.query_threads は 1 以上 256 以下にする");
+            return invalid("storage.query_threads must be between 1 and 256");
         }
         let other_readers = match self.search.enabled {
             true => WRITER_READERS + INDEXER_READERS,
@@ -510,38 +510,40 @@ impl Config {
         let readers_in_use = self.worker_count() + s.query_threads + other_readers;
         if usize::try_from(s.max_readers).is_ok_and(|max| max < readers_in_use) {
             return Err(ConfigError::Invalid(format!(
-                "storage.max_readers は、ワーカーの数と storage.query_threads の合計に {other_readers} を足した数（{readers_in_use}）以上にする"
+                "storage.max_readers must be at least the number of workers plus storage.query_threads plus {other_readers} ({readers_in_use})"
             )));
         }
         self.validate_search()?;
         if s.reserved_size_mib > s.map_size_mib / 2 {
-            return invalid("storage.reserved_size_mib は storage.map_size_mib の半分以下にする");
+            return invalid(
+                "storage.reserved_size_mib must be at most half of storage.map_size_mib",
+            );
         }
         let max_write_budget =
             self.reserved_size() / (WRITE_ROUNDS_KEPT_FREE * BYTES_PER_WRITE_UNIT);
         if s.write_budget == 0 || s.write_budget > max_write_budget {
             return Err(ConfigError::Invalid(format!(
-                "storage.write_budget は 1 以上 {max_write_budget} 以下にする（上限は、片付けのために空けておく大きさで決まる）"
+                "storage.write_budget must be between 1 and {max_write_budget} (the upper bound depends on the space reserved for cleanup)"
             )));
         }
         if s.commit_interval_ms > MAX_COMMIT_INTERVAL_MS {
             return Err(ConfigError::Invalid(format!(
-                "storage.commit_interval_ms は {MAX_COMMIT_INTERVAL_MS} 以下にする"
+                "storage.commit_interval_ms must be at most {MAX_COMMIT_INTERVAL_MS}"
             )));
         }
         if s.expiration_sweep_secs == 0 {
-            return invalid("storage.expiration_sweep_secs は 1 以上にする");
+            return invalid("storage.expiration_sweep_secs must be at least 1");
         }
         if s.query_budget == 0 {
-            return invalid("storage.query_budget は 1 以上にする");
+            return invalid("storage.query_budget must be at least 1");
         }
         if s.query_slice_bytes == 0 {
-            return invalid("storage.query_slice_bytes は 1 以上にする");
+            return invalid("storage.query_slice_bytes must be at least 1");
         }
         if s.write_queue_bytes < l.max_message_bytes || s.write_queue_bytes > MAX_WRITE_QUEUE_BYTES
         {
             return Err(ConfigError::Invalid(format!(
-                "storage.write_queue_bytes は limits.max_message_bytes 以上 {MAX_WRITE_QUEUE_BYTES} 以下にする"
+                "storage.write_queue_bytes must be between limits.max_message_bytes and {MAX_WRITE_QUEUE_BYTES}"
             )));
         }
 
@@ -555,67 +557,67 @@ impl Config {
         ];
         if let Some((name, _)) = intervals.iter().find(|(_, secs)| *secs > MAX_INTERVAL_SECS) {
             return Err(ConfigError::Invalid(format!(
-                "{name} は {MAX_INTERVAL_SECS} 以下にする"
+                "{name} must be at most {MAX_INTERVAL_SECS}"
             )));
         }
 
         if l.max_connections == 0 {
-            return invalid("limits.max_connections は 1 以上にする");
+            return invalid("limits.max_connections must be at least 1");
         }
         if l.handshake_timeout_secs == 0 {
-            return invalid("limits.handshake_timeout_secs は 1 以上にする");
+            return invalid("limits.handshake_timeout_secs must be at least 1");
         }
         if l.ping_interval_secs == 0 || l.idle_timeout_secs <= l.ping_interval_secs {
             return invalid(
-                "limits.ping_interval_secs は 1 以上、limits.idle_timeout_secs はそれより大きくする",
+                "limits.ping_interval_secs must be at least 1, and limits.idle_timeout_secs must be greater than it",
             );
         }
         if l.message_timeout_secs == 0 {
-            return invalid("limits.message_timeout_secs は 1 以上にする");
+            return invalid("limits.message_timeout_secs must be at least 1");
         }
         if l.max_http_head_bytes < 512 {
-            return invalid("limits.max_http_head_bytes は 512 以上にする");
+            return invalid("limits.max_http_head_bytes must be at least 512");
         }
         if l.max_message_bytes < 1024 {
-            return invalid("limits.max_message_bytes は 1024 以上にする");
+            return invalid("limits.max_message_bytes must be at least 1024");
         }
         if l.max_subscriptions == 0 || l.max_filters == 0 || l.max_filter_values == 0 {
             return invalid(
-                "limits の max_subscriptions、max_filters、max_filter_values は 1 以上にする",
+                "limits.max_subscriptions, limits.max_filters and limits.max_filter_values must be at least 1",
             );
         }
         if l.max_filter_values_per_request < l.max_filter_values
             || l.max_filter_values_per_connection < l.max_filter_values_per_request
         {
             return invalid(
-                "limits の max_filter_values、max_filter_values_per_request、max_filter_values_per_connection は、この順に大きくするか、同じにする",
+                "limits.max_filter_values, limits.max_filter_values_per_request and limits.max_filter_values_per_connection must be equal or increase in this order",
             );
         }
         if l.max_filter_values_per_ip != 0
             && l.max_filter_values_per_ip < l.max_filter_values_per_connection
         {
             return invalid(
-                "limits.max_filter_values_per_ip は 0 か、limits.max_filter_values_per_connection 以上にする",
+                "limits.max_filter_values_per_ip must be 0 or at least limits.max_filter_values_per_connection",
             );
         }
         if l.max_subscription_memory_mib == 0
             || l.max_subscription_memory_mib > MAX_SUBSCRIPTION_MEMORY_MIB
         {
             return Err(ConfigError::Invalid(format!(
-                "limits.max_subscription_memory_mib は 1 以上 {MAX_SUBSCRIPTION_MEMORY_MIB} 以下にする"
+                "limits.max_subscription_memory_mib must be between 1 and {MAX_SUBSCRIPTION_MEMORY_MIB}"
             )));
         }
         if l.max_subid_length == 0 || l.max_subid_length > 64 {
-            return invalid("limits.max_subid_length は 1 以上 64 以下にする（NIP-01）");
+            return invalid("limits.max_subid_length must be between 1 and 64 (NIP-01)");
         }
         if l.max_limit == 0 || l.default_limit == 0 || l.default_limit > l.max_limit {
             return invalid(
-                "limits.max_limit は 1 以上、limits.default_limit は 1 以上 max_limit 以下にする",
+                "limits.max_limit must be at least 1, and limits.default_limit must be between 1 and limits.max_limit",
             );
         }
         if l.allowed_kinds.len() > MAX_ALLOWED_KINDS {
             return Err(ConfigError::Invalid(format!(
-                "limits.allowed_kinds は {MAX_ALLOWED_KINDS} 個以下にする"
+                "limits.allowed_kinds must have at most {MAX_ALLOWED_KINDS} entries"
             )));
         }
         if l.max_content_length_by_kind.len() > MAX_KINDS_WITH_OWN_CONTENT_LENGTH {
@@ -625,7 +627,7 @@ impl Config {
         }
         if l.min_pow_difficulty > ID_BITS {
             return Err(ConfigError::Invalid(format!(
-                "limits.min_pow_difficulty は {ID_BITS} 以下にする"
+                "limits.min_pow_difficulty must be at most {ID_BITS}"
             )));
         }
         let least_send_buffer = l
@@ -633,11 +635,11 @@ impl Config {
             .saturating_mul(LARGEST_MESSAGES_IN_SEND_BUFFER);
         if l.send_buffer_bytes < least_send_buffer {
             return Err(ConfigError::Invalid(format!(
-                "limits.send_buffer_bytes は limits.max_message_bytes の {LARGEST_MESSAGES_IN_SEND_BUFFER} 倍（{least_send_buffer}）以上にする"
+                "limits.send_buffer_bytes must be at least {LARGEST_MESSAGES_IN_SEND_BUFFER} times limits.max_message_bytes ({least_send_buffer})"
             )));
         }
         if l.send_buffer_grace_secs == 0 {
-            return invalid("limits.send_buffer_grace_secs は 1 以上にする");
+            return invalid("limits.send_buffer_grace_secs must be at least 1");
         }
         let least_send_memory = l
             .send_buffer_bytes
@@ -646,18 +648,18 @@ impl Config {
         if self.max_send_memory() < least_send_memory || l.max_send_memory_mib > MAX_SEND_MEMORY_MIB
         {
             return Err(ConfigError::Invalid(format!(
-                "limits.max_send_memory_mib は、limits.send_buffer_bytes の {HOPELESS_MULTIPLE} 倍と storage.write_queue_bytes の合計（{} MiB）以上 {MAX_SEND_MEMORY_MIB} 以下にする",
+                "limits.max_send_memory_mib must be at least {HOPELESS_MULTIPLE} times limits.send_buffer_bytes plus storage.write_queue_bytes ({} MiB) and at most {MAX_SEND_MEMORY_MIB}",
                 least_send_memory.div_ceil(MIB)
             )));
         }
         if (l.event_rate_per_sec == 0) != (l.event_burst == 0) {
             return invalid(
-                "limits.event_rate_per_sec と limits.event_burst は、両方 0 か、両方 1 以上にする",
+                "limits.event_rate_per_sec and limits.event_burst must both be 0 or both be at least 1",
             );
         }
         if (l.req_rate_per_sec == 0) != (l.req_burst == 0) {
             return invalid(
-                "limits.req_rate_per_sec と limits.req_burst は、両方 0 か、両方 1 以上にする",
+                "limits.req_rate_per_sec and limits.req_burst must both be 0 or both be at least 1",
             );
         }
 
@@ -667,7 +669,7 @@ impl Config {
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
         if !pubkey.is_empty() && !is_hex64 {
-            return invalid("info.pubkey は空か、64 文字の小文字の 16 進数にする");
+            return invalid("info.pubkey must be empty or 64 lowercase hexadecimal digits");
         }
         Ok(())
     }
@@ -677,17 +679,17 @@ impl Config {
         let access = &self.access;
         if !is_lowercase_header_name(&access.country_header) {
             return invalid(
-                "access.country_header は空か、小文字のヘッダーの名前（英数字と - で 64 文字以下）にする",
+                "access.country_header must be empty or a lowercase header name (letters, digits and -, at most 64 characters)",
             );
         }
         if is_on_port && access.uses_header() && self.server.trusted_proxies.is_empty() {
             return invalid(
-                "access.country_header を使うときは server.trusted_proxies を空にしない",
+                "server.trusted_proxies must not be empty when access.country_header is used",
             );
         }
         if access.restricts_countries() && !access.uses_header() && !access.uses_database() {
             return invalid(
-                "access.allowed_countries を使うときは、access.country_header か access.geoip_database のどちらかを空にしない",
+                "access.country_header or access.geoip_database must not be empty when access.allowed_countries is used",
             );
         }
         Ok(())
@@ -698,22 +700,22 @@ impl Config {
         let is_in_range = |value: usize, most: usize| (1..=most).contains(&value);
         if search.kinds.is_empty() {
             return Err(ConfigError::Invalid(
-                "search.kinds は 1 つ以上書く".to_owned(),
+                "search.kinds must have at least one entry".to_owned(),
             ));
         }
         if !is_in_range(search.memory_mib, MAX_SEARCH_MEMORY_MIB) {
             return Err(ConfigError::Invalid(format!(
-                "search.memory_mib は 1 以上 {MAX_SEARCH_MEMORY_MIB} 以下にする"
+                "search.memory_mib must be between 1 and {MAX_SEARCH_MEMORY_MIB}"
             )));
         }
         if !is_in_range(search.max_query_bytes, MAX_SEARCH_QUERY_BYTES) {
             return Err(ConfigError::Invalid(format!(
-                "search.max_query_bytes は 1 以上 {MAX_SEARCH_QUERY_BYTES} 以下にする"
+                "search.max_query_bytes must be between 1 and {MAX_SEARCH_QUERY_BYTES}"
             )));
         }
         if search.max_candidates == 0 {
             return Err(ConfigError::Invalid(
-                "search.max_candidates は 1 以上にする".to_owned(),
+                "search.max_candidates must be at least 1".to_owned(),
             ));
         }
         Ok(())
@@ -725,7 +727,7 @@ impl Config {
             && let Err(error) = std::os::unix::net::SocketAddr::from_pathname(path)
         {
             return Err(ConfigError::Invalid(format!(
-                "server.listen のパスは、Unix ドメインソケットに使えない: {error}"
+                "path in server.listen cannot be used for a Unix domain socket: {error}"
             )));
         }
         Ok(())
@@ -736,7 +738,7 @@ impl Config {
         match self.server.listen {
             ListenAddress::Tcp(_) => Ok(()),
             ListenAddress::Unix(_) => Err(ConfigError::Invalid(format!(
-                "server.listen の {UNIX_SOCKET_PREFIX}（Unix ドメインソケット）は、Unix 系の OS でだけ使える"
+                "{UNIX_SOCKET_PREFIX} (Unix domain socket) in server.listen is only available on Unix-like systems"
             ))),
         }
     }
@@ -757,15 +759,15 @@ impl Config {
         [
             (
                 counts_the_proxy_as_everyone,
-                "ループバックか Unix ドメインソケットで待ち受けていて、server.client_ip_header が空になっている。同じ機械のプロキシやトンネルを通すと、全員が 1 つの接続元として数えられ、limits の max_connections_per_ip と max_filter_values_per_ip が全体の上限になる",
+                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and limits.max_connections_per_ip and limits.max_filter_values_per_ip become limits for the whole relay",
             ),
             (
                 has_sources && !access.restricts_countries(),
-                "access.allowed_countries が空なので、国による制限はしない。access.country_header と access.geoip_database は使わない",
+                "access.allowed_countries is empty, so there is no country restriction; access.country_header and access.geoip_database are not used",
             ),
             (
                 access.restricts_countries() && access.uses_database() && cannot_tell_clients_apart,
-                "ループバックか Unix ドメインソケットで待ち受けていて、server.client_ip_header が空になっている。同じ機械のプロキシやトンネルを通すと、access.geoip_database で引くアドレスが前段のものになり、全員の国が分からない",
+                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, access.geoip_database is looked up with the address of the proxy, and the country of every client is unknown",
             ),
         ]
         .into_iter()
@@ -1142,7 +1144,7 @@ mod tests {
     fn unix_ドメインソケットは_使えない_os_では設定の誤りになる() {
         let error = Config::from_toml("[server]\nlisten = \"unix:relay.sock\"\n").unwrap_err();
         assert!(matches!(error, ConfigError::Invalid(_)));
-        assert!(error.to_string().contains("Unix 系の OS"), "{error}");
+        assert!(error.to_string().contains("Unix-like systems"), "{error}");
     }
 
     #[cfg(unix)]

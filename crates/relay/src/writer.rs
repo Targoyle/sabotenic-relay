@@ -156,7 +156,7 @@ impl Writer {
                 (results, self.backlog_after(written.cleaned))
             }
             Err(error) => {
-                tracing::error!(%error, "イベントを保存できない");
+                tracing::error!(%error, "cannot store events");
                 (vec![WriteResult::Failed], Backlog::Cleared)
             }
         };
@@ -202,7 +202,7 @@ impl Writer {
         match self.store.clean_up(now, self.options.budget) {
             Ok(cleaned) => self.backlog_after(cleaned),
             Err(error) => {
-                tracing::error!(%error, "消すと決めたイベントの片付けに失敗した");
+                tracing::error!(%error, "cannot clean up events scheduled for removal");
                 Backlog::Cleared
             }
         }
@@ -210,12 +210,12 @@ impl Writer {
 
     fn backlog_after(&self, cleaned: Cleaned) -> Backlog {
         if cleaned.removed > 0 {
-            tracing::debug!(removed = cleaned.removed, "イベントを消し終えた");
+            tracing::debug!(removed = cleaned.removed, "finished removing events");
         }
         if cleaned.damaged > 0 {
             tracing::error!(
                 damaged = cleaned.damaged,
-                "壊れていて、決まった形では消せない項目があった"
+                "some entries are corrupt and cannot be removed in the usual way"
             );
         }
         if cleaned.has_backlog {
@@ -229,7 +229,7 @@ impl Writer {
         if self.options.commits_may_be_unsynced
             && let Err(error) = self.store.sync()
         {
-            tracing::error!(%error, "書き込みをディスクに届けられなかった");
+            tracing::error!(%error, "cannot sync writes to the disk");
         }
     }
 
@@ -242,8 +242,8 @@ impl Writer {
             return;
         };
         match (self.is_refusing, is_refusing) {
-            (false, true) => tracing::error!("残りの容量が足りないので、新しいイベントを断る"),
-            (true, false) => tracing::info!("イベントを保存できるようになった"),
+            (false, true) => tracing::error!("not enough space left; refusing new events"),
+            (true, false) => tracing::info!("events can be stored again"),
             _ => {}
         }
         self.is_refusing = is_refusing;

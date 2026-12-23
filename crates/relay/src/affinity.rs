@@ -10,7 +10,7 @@ pub fn pin_current_thread(worker: usize) {
         sched_setaffinity(None, &only)
     });
     if let Err(error) = pinned {
-        tracing::warn!(%error, worker, "ワーカーをコアに固定できなかった");
+        tracing::warn!(%error, worker, "cannot pin the worker to a core");
     }
 }
 

@@ -12,7 +12,7 @@ const MAX_FILE_BYTES: u64 = 128 * 1024 * 1024;
 pub const CHECK_FOR_UPDATE_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
-#[error("国のデータベースを使えない（{path}）: {reason}")]
+#[error("cannot use the country database ({path}): {reason}")]
 pub struct LoadError {
     path: PathBuf,
     reason: LoadFailure,
@@ -22,13 +22,13 @@ pub struct LoadError {
 enum LoadFailure {
     #[error(transparent)]
     Read(#[from] io::Error),
-    #[error("ふつうのファイルではない")]
+    #[error("not a regular file")]
     NotAFile,
-    #[error("大きすぎる（上限は {MAX_FILE_BYTES} バイト）")]
+    #[error("too large (the limit is {MAX_FILE_BYTES} bytes)")]
     TooLarge,
     #[error(transparent)]
     Broken(#[from] DatabaseError),
-    #[error("access.allowed_countries の国が 1 つも載っていない")]
+    #[error("contains none of the countries in access.allowed_countries")]
     NoAllowedCountry,
 }
 
@@ -103,11 +103,11 @@ impl CountryDatabaseFile {
             match self.load_again_if_updated() {
                 Ok(true) => {
                     let build_epoch = self.build_epoch();
-                    tracing::info!(build_epoch, "更新された国のデータベースを読み込んだ");
+                    tracing::info!(build_epoch, "loaded the updated country database");
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    tracing::warn!(%error, "国のデータベースの更新を読み込めないので、前のものを使い続ける");
+                    tracing::warn!(%error, "cannot load the updated country database; still using the previous one");
                 }
             }
         }
@@ -171,9 +171,9 @@ mod tests {
         let fresh = country_database(&[("192.0.2.0", 24, "US"), ("198.51.100.0", 24, "JP")]);
         let elsewhere = country_database(&[("192.0.2.0", 24, "US"), ("198.51.100.0", 24, "FR")]);
         for (bad, reason) in [
-            (&fresh[..fresh.len() / 2], "メタデータ"),
-            (&[][..], "メタデータ"),
-            (&elsewhere, "1 つも載っていない"),
+            (&fresh[..fresh.len() / 2], "metadata"),
+            (&[][..], "metadata"),
+            (&elsewhere, "contains none of the countries"),
         ] {
             std::fs::write(&path, bad).unwrap();
             for _ in 0..2 {

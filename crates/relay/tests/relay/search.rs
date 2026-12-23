@@ -371,8 +371,5 @@ fn 索引のフォルダが使えなければ起動しない() {
     config.search.path = dir.path().join("file");
     std::fs::write(&config.search.path, b"").unwrap();
     let error = sabotenic_relay::Relay::start(config).unwrap_err();
-    assert!(
-        error.to_string().contains("検索の索引のフォルダ"),
-        "{error}"
-    );
+    assert!(error.to_string().contains("search index folder"), "{error}");
 }

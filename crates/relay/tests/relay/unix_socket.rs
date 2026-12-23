@@ -115,7 +115,7 @@ fn 待ち受けているリレーがあれば起動せず_先のリレーはそ�
     config.server.listen = ListenAddress::Unix(relay.path.clone());
     let error = Relay::start(config).unwrap_err();
     assert!(matches!(error, StartError::Listen { .. }), "{error}");
-    assert!(error.to_string().contains("別のプロセス"), "{error}");
+    assert!(error.to_string().contains("another process"), "{error}");
     relay.connect().publish_accepted(&note(1, now(), "x"));
 }
 

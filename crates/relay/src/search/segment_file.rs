@@ -13,7 +13,7 @@ pub enum OpenError {
     Io(#[from] io::Error),
     #[error(transparent)]
     Segment(#[from] SegmentError),
-    #[error("ファイルの名前が表す範囲の外の番号が入っている")]
+    #[error("contains serials outside the range in the file name")]
     OutOfRange,
 }
 
@@ -62,7 +62,7 @@ impl SegmentFile {
     pub fn mark_broken(&self, reason: SegmentError) {
         if !self.is_broken.swap(true, Ordering::Relaxed) {
             let serials = &self.serials;
-            tracing::error!(%reason, ?serials, "検索の索引の区分が壊れているので、除いて作り直す");
+            tracing::error!(%reason, ?serials, "search index segment is corrupt; removing and rebuilding it");
         }
     }
 }
