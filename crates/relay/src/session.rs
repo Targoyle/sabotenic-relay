@@ -16,6 +16,7 @@ use crate::config::Limits;
 use crate::flow::{Client, LiveEvent};
 use crate::load::{ConnectionLoad, SourceLoad};
 use crate::memory::MemoryTotal;
+use crate::metrics::{self, AwaitedReceipts, ClosedReason};
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::query::QueryJob;
@@ -52,6 +53,7 @@ pub struct Session {
     load: ConnectionLoad,
     held_bytes: usize,
     receipts_expected: usize,
+    awaited_receipts: AwaitedReceipts,
     received: Received,
     event_rate: TokenBucket,
     req_rate: TokenBucket,
@@ -88,6 +90,7 @@ impl Session {
             load: ConnectionLoad::new(source_load),
             held_bytes: 0,
             receipts_expected: 0,
+            awaited_receipts: AwaitedReceipts::default(),
             received: Received::default(),
             event_rate: TokenBucket::new(event_rate, now),
             req_rate: TokenBucket::new(req_rate, now),
@@ -139,7 +142,9 @@ impl Session {
     }
 
     pub fn on_text(&mut self, worker: &Worker, text: &str) -> Option<Submission> {
-        match ClientMessage::parse_str(text, worker.message_limits()) {
+        let message = ClientMessage::parse_str(text, worker.message_limits());
+        metrics::count_message(&message);
+        match message {
             Ok(ClientMessage::Event(event)) => return self.on_event(worker, event, text.len()),
             Ok(ClientMessage::Req(request)) => self.on_req(worker, request),
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
@@ -158,6 +163,7 @@ impl Session {
 
     fn on_unreadable(&mut self, worker: &Worker, text: &str, error: &ClientMessageError) {
         self.note_malformed(worker, text, &error.reply);
+        metrics::count_unreadable_message(text, error);
         if self.passes_request_rate() {
             if let Some(id) = policy::subscription_ended_by(error) {
                 self.end_subscription(worker, id);
@@ -188,6 +194,7 @@ impl Session {
     }
 
     pub fn on_unsupported_data(&mut self) {
+        metrics::count_binary_message();
         if self.passes_request_rate() {
             self.reply_notice("invalid: only text messages are supported");
         }
@@ -214,10 +221,11 @@ impl Session {
         });
     }
 
-    fn reply_closed(&mut self, id: &SubscriptionId, reason: &str) {
+    fn reply_closed(&mut self, id: &SubscriptionId, reason: ClosedReason, message: &str) {
+        metrics::count_closed_request(reason);
         self.outbox.push_message(RelayMessage::Closed {
             subscription_id: id.as_str(),
-            message: reason,
+            message,
             params: None,
         });
     }

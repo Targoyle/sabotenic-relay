@@ -6,10 +6,12 @@ mod icon;
 mod lifecycle;
 mod limits;
 mod messages;
+mod metrics;
 mod nips;
 mod policy;
 #[cfg(unix)]
 mod process;
+mod prometheus;
 mod rates;
 mod search;
 mod search_page;

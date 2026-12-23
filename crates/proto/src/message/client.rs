@@ -82,10 +82,14 @@ pub enum MessageErrorKind {
 }
 
 impl MessageErrorKind {
+    pub fn is_unsupported(self) -> bool {
+        matches!(self, Self::Filter(error) if error.is_unsupported())
+    }
+
     fn reason_prefix(self) -> &'static str {
-        match self {
-            Self::Filter(error) if error.is_unsupported() => "unsupported",
-            _ => "invalid",
+        match self.is_unsupported() {
+            true => "unsupported",
+            false => "invalid",
         }
     }
 }

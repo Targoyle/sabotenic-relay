@@ -24,6 +24,7 @@ use crate::clock::Clock;
 use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
+use crate::metrics::RefusalReason;
 
 const QUEUE_LINES: usize = 8192;
 const USUAL_LINE_BYTES: usize = 384;
@@ -57,14 +58,14 @@ pub enum EventResult {
     Replaced,
     Duplicate,
     Broadcast,
-    Refused(&'static str),
+    Refused(RefusalReason),
     Failed,
 }
 
 impl EventResult {
-    pub const RATE_LIMITED: Self = Self::Refused("rate_limited");
-    pub const TOO_LITTLE_WORK: Self = Self::Refused("proof_of_work");
-    const MALFORMED: Self = Self::Refused("malformed");
+    pub const RATE_LIMITED: Self = Self::Refused(RefusalReason::RateLimited);
+    pub const TOO_LITTLE_WORK: Self = Self::Refused(RefusalReason::ProofOfWork);
+    pub const MALFORMED: Self = Self::Refused(RefusalReason::Malformed);
 
     fn name(self) -> &'static str {
         match self {
@@ -79,7 +80,7 @@ impl EventResult {
 
     fn reason(self) -> Option<&'static str> {
         match self {
-            Self::Refused(reason) => Some(reason),
+            Self::Refused(reason) => Some(reason.name()),
             _ => None,
         }
     }
@@ -93,10 +94,10 @@ impl From<WriteResult> for EventResult {
                 WriteOutcome::Replaced => Self::Replaced,
                 WriteOutcome::Duplicate => Self::Duplicate,
                 WriteOutcome::Ephemeral => Self::Broadcast,
-                WriteOutcome::Superseded => Self::Refused("superseded"),
-                WriteOutcome::Deleted => Self::Refused("deleted"),
-                WriteOutcome::Expired => Self::Refused("expired"),
-                WriteOutcome::Full => Self::Refused("storage_full"),
+                WriteOutcome::Superseded => Self::Refused(RefusalReason::Superseded),
+                WriteOutcome::Deleted => Self::Refused(RefusalReason::Deleted),
+                WriteOutcome::Expired => Self::Refused(RefusalReason::Expired),
+                WriteOutcome::Full => Self::Refused(RefusalReason::StorageFull),
             },
             WriteResult::Failed => Self::Failed,
         }
@@ -105,11 +106,7 @@ impl From<WriteResult> for EventResult {
 
 impl From<VerifyError> for EventResult {
     fn from(error: VerifyError) -> Self {
-        Self::Refused(match error {
-            VerifyError::IdMismatch => "id_mismatch",
-            VerifyError::InvalidPubkey => "invalid_pubkey",
-            VerifyError::InvalidSignature => "invalid_signature",
-        })
+        Self::Refused(error.into())
     }
 }
 
@@ -500,7 +497,7 @@ mod tests {
             events: 3,
             queries: 2,
         };
-        let refused = EventResult::Refused("content_too_long");
+        let refused = EventResult::Refused(RefusalReason::ContentTooLong);
         let lines = recorded(|log| {
             log.answered(&visit, 200);
             log.answered(&without_headers, 404);

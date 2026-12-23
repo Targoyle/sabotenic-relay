@@ -23,6 +23,7 @@ use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
+use crate::metrics::{self, ConnectionEnd};
 use crate::query::QueryJob;
 use crate::refused_events::RefusedEvents;
 use crate::search::SearchIndex;
@@ -36,7 +37,7 @@ const TIDY_STEPS_PER_TURN: usize = 500;
 const TIDY_TURNS_BEFORE_REFUSAL: usize = 8;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-const ENDED_BY_FORCE: &str = "aborted";
+const ENDED_BY_FORCE: &str = ConnectionEnd::Aborted.name();
 
 #[derive(Debug)]
 pub struct Shared {
@@ -242,7 +243,7 @@ impl Worker {
     }
 
     fn note_changed_subs(&self, subs: &mut SubIndex<SubKey>) {
-        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        self.note_subs_memory(subs);
         if subs.tidy(0) {
             self.subs_are_untidy.notify_one();
         }
@@ -263,8 +264,13 @@ impl Worker {
             return false;
         }
         let is_left = subs.tidy(TIDY_STEPS_PER_TURN);
-        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        self.note_subs_memory(&subs);
         is_left
+    }
+
+    fn note_subs_memory(&self, subs: &SubIndex<SubKey>) {
+        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        metrics::note_subscription_index_bytes(subs.memory_in_use());
     }
 
     pub fn has_room_for_subscriptions(&self) -> bool {
@@ -376,6 +382,7 @@ impl Worker {
     fn deliver_one(&self, live: &LiveEvent, matched: &mut Vec<SubKey>) {
         matched.clear();
         self.subs.borrow_mut().find_matches(&live.event, matched);
+        metrics::count_deliveries(matched.len());
         let conns = self.conns.borrow();
         for key in matched.iter() {
             if let Some(conn) = conns.get(&key.conn) {
@@ -490,8 +497,11 @@ impl Worker {
                     live,
                     budget,
                 };
-                if self.writer.send(incoming).is_err() {
-                    tracing::error!("cannot store an event because the writer has stopped");
+                match self.writer.send(incoming) {
+                    Ok(()) => metrics::count_requested_write(),
+                    Err(_) => {
+                        tracing::error!("cannot store an event because the writer has stopped");
+                    }
                 }
                 Ok(())
             }

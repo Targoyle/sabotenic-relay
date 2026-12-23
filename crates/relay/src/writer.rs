@@ -8,6 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use crate::access_log::AccessLog;
 use crate::clock::unix_now;
 use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult};
+use crate::metrics;
 
 const MAX_WAITING_EVENTS: usize = 1024;
 
@@ -164,6 +165,7 @@ impl Writer {
                 (vec![WriteResult::Failed], Backlog::Cleared)
             }
         };
+        metrics::observe_commit(started_at.elapsed(), results.len());
         self.announce(results);
         self.pace.note_write(started_at, self.waiting.len());
         backlog
@@ -175,6 +177,7 @@ impl Writer {
         let mut budget: Option<OwnedSemaphorePermit> = None;
         let decided = results.len().min(self.waiting.len());
         for (incoming, result) in self.waiting.drain(..decided).zip(results) {
+            metrics::count_event(result.into());
             if let Some(log) = &self.access_log {
                 log.event(incoming.client, &incoming.live.event, result.into());
             }

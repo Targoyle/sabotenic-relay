@@ -42,6 +42,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 その大半はソケットの対向（`peer`）アドレスであり、リバースプロキシ経由の場合は利用者ではなくプロキシのアドレスになる。
 利用者の接続元アドレス（`source`）が出力されるのは、国制限や接続元上限で拒否したときなどに限られる。
 受け入れた接続と投稿の接続元を記録するにはアクセスログを使用する（「アクセスログ」の節）。
+接続数や処理量などの数値は、既定で 10 分ごとに 1 行にまとめて出力する（「計測値」の節）。
 
 ライブラリとしては `Relay::start(Config)`、`Relay::local_addr()`、`Relay::stop()` を使用する。
 ポートに 0 を指定すると空きポートが割り当てられるため、`local_addr` で確認する。
@@ -89,6 +90,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `open_files` | ファイル記述子上限の引き上げと不足警告（Linux のみ） |
 | `repeated` | 同一事象連続時のログ間引きと省略回数カウント |
 | `access_log` | アクセスログ。行生成、日次ローテーション、書き込みスレッド |
+| `metrics` | 計測値。スレッドごとのカウンターとヒストグラム、合計、ログの 1 行、Prometheus 形式の HTTP 応答（「計測値」の節） |
 | `clock` | 時刻取得。アクセスログ時刻はテストで差し替え可能 |
 | `signal` | 終了シグナル待機 |
 
@@ -582,6 +584,172 @@ jq -cR 'fromjson? | select(.src == "192.0.2.1")' access-2026-12-23.jsonl
   `dropped` 行に記録できていない件数が残っていれば、`stopping with dropped lines that the access log does not mention` の警告として出力する。
   この件数は再起動後には引き継がない。
 
+## 計測値
+
+接続数、処理量、レイテンシ、上限までの残りを数値で確認し、設定値を調整するための機能である。
+数値はすべてリレー全体の合計とする。公開鍵、イベント ID、接続元アドレス、購読 ID など、利用者を特定できる値は出力しない。
+ラベルの値はコード内の列挙だけで、外部から届いた文字列を使わない。未知のメッセージを送り続けられても、出力の行数は増えない。
+
+### 出力先
+
+| 出力先 | 設定 | 既定 |
+| --- | --- | --- |
+| ログ（INFO、1 行） | `metrics.log_interval_secs`。0 なら出力しない | 600 秒ごと |
+| HTTP（Prometheus のテキスト形式 0.0.4） | `metrics.listen`。空なら待ち受けない | 待ち受けない |
+
+ログは次の形式になる。
+
+```text
+INFO relay status secs=600 connections=812 opened=95 closed=90 refused=3 events=4210 stored=1830 replaced=95 duplicate=2204 broadcast=61 refused_events=20 failed=0 deliveries=51234 sent_mib=38 subscriptions=2950 reqs=1804 closed_requests=12 ok_ms_p50=5 ok_ms_p99=25 eose_ms_p50=0.5 eose_ms_p99=10 commit_ms_p99=10 write_queue=0 query_queue=0 send_mib=1 subscription_mib=6 database_events=1203344 database_used_percent=41
+```
+
+- `connections`、`subscriptions`、`write_queue`、`query_queue`、`send_mib`、`subscription_mib`、`database_*` は出力時点の値、ほかは前回の行からの増加分である。
+- `events` と `reqs` は受信した `EVENT` と `REQ` の数、`stored` から `failed` までは `EVENT` の結果の内訳である。
+- `*_ms_p50` と `*_ms_p99` は、その割合の観測値が収まる区間の上限（ミリ秒）で、実測値そのものではない。10 秒を超えると `inf` になる。観測が無い項目は出力しない。
+- `database_used_percent` は、新しいイベントの保存を拒否し始める量（`map_size_mib` から `reserved_size_mib` を除いた量）に対する割合である。
+
+HTTP では、`metrics.listen` に指定したアドレスの `GET /metrics` で取得する。
+
+```toml
+[metrics]
+listen = "127.0.0.1:9464"
+```
+
+```sh
+curl http://127.0.0.1:9464/metrics
+curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
+```
+
+- 公開用の待ち受け（`server.listen`）では計測値を返さない。`/metrics` はほかの未知のパスと同じく 404 になる。
+- 認証は無い。ループバックと Unix ドメインソケット以外を指定すると、起動時に警告する。
+  Unix ドメインソケットのアクセス権（`metrics.unix_socket_mode`）と、既存ファイルの扱いは `server.listen` と同じである。
+- 1 接続につき 1 リクエストだけ処理する。リクエストは 4 KiB まで、1 接続は 5 秒まで、同時に 4 接続までとし、超過した接続は空きを待つ。
+- `/metrics` 以外のパスは 404、`GET` と `HEAD` 以外のメソッドは 405 を返す。
+- `metrics.listen` で待ち受けできなければ起動を中止する。
+- 起動ログに `serving metrics listen=<アドレス>` を出力する。ライブラリとして使用する場合は `Relay::metrics_addr()` で取得する。
+
+### 指標の一覧
+
+名前の先頭にはすべて `sabotenic_` が付く。`_total` で終わる指標は起動からの累計で、再起動すると 0 に戻る。
+
+接続
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `connections_open` | | 現在の WebSocket 接続数 |
+| `connections_accepted_total` | | 待ち受けで受け付けた接続の数。HTTP リクエストを読む前に数える |
+| `connections_opened_total` | | WebSocket を開始した接続の数 |
+| `connections_refused_total` | `reason` | WebSocket を開始せずに終えた接続の数。検索ページや NIP-11 への応答は含まない |
+| `connections_closed_total` | `reason` | 開始後に終了した接続の数 |
+| `http_responses_total` | `status` | 接続の最初のリクエストに返した HTTP 応答の数。`101` は WebSocket の開始 |
+
+- `connections_refused_total` の `reason`：
+  `relay_full`（`limits.max_connections`）、`source_full`（`limits.max_connections_per_ip`）、`source_unknown`（リバースプロキシのヘッダーから接続元が決まらない）、
+  `country`（国による制限）、`handshake_timed_out`（`limits.handshake_timeout_secs`）、`handshake_broken`（リクエストの途中で切断）。
+- `connections_closed_total` の `reason` はアクセスログの `close` 行の `reason` と同じ名前である。
+
+メッセージと購読
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `messages_received_total` | `type` | 受信したメッセージの数。種別を読み取れないものは `unknown`、バイナリフレームは `binary` |
+| `events_total` | `result` | `EVENT` の結果。`stored`、`replaced`、`duplicate`、`broadcast`（保存しない kind）、`refused`、`failed` |
+| `events_refused_total` | `reason` | `refused` の内訳。名前はアクセスログの `reason` と同じである。アクセスログと異なり、`malformed` は ID を読み取れなかったものも含む |
+| `event_deliveries_total` | | 新しいイベントが購読に一致した回数 |
+| `sent_bytes_total` | | WebSocket 接続へ書き込んだバイト数。HTTP の応答は含まない |
+| `subscriptions_open` | | 現在の購読の数 |
+| `subscriptions_opened_total` | | `REQ` で開始した購読の数。同じ ID での置き換えも 1 件に数える |
+| `requests_closed_total` | `reason` | `REQ` と `COUNT` に `CLOSED` を返した数 |
+
+- `requests_closed_total` の `reason` と、対応する設定：
+
+  | `reason` | 意味 |
+  | --- | --- |
+  | `rate_limited` | `limits.req_rate_per_sec`、`limits.req_burst` |
+  | `malformed` | 形式が正しくない |
+  | `unsupported` | 無効にした NIP など、対応していない要求 |
+  | `subscription_id_too_long` | 購読 ID の長さ |
+  | `request_too_heavy` | 1 件の要求のフィルターの値、または著者と kind の組み合わせが多すぎる |
+  | `too_many_subscriptions` | `limits.max_subscriptions` |
+  | `connection_too_heavy` | `limits.max_filter_values_per_connection` |
+  | `source_too_heavy` | `limits.max_filter_values_per_ip` |
+  | `subscription_memory_full` | `limits.max_subscription_memory_mib` |
+  | `too_much_work` | `storage.max_query_effort` |
+  | `too_many_held_events` | 保存済みイベントの送信中に、新しいイベントが届きすぎた |
+  | `read_failed` | データベースの読み取りに失敗した |
+
+- `malformed` は、形式の正しくない `REQ` と `COUNT` のうち購読 ID を読み取れたものを数える。
+
+レイテンシ（ヒストグラム。境界は 0.1 ミリ秒から 10 秒までの 16 個で固定）
+
+| 指標 | 意味 |
+| --- | --- |
+| `event_ok_seconds` | `EVENT` を受信してから `OK` を送信 queue に積むまで。書き込みを経由したイベントだけを数える |
+| `req_eose_seconds` | `REQ` を受信してから `EOSE` を送信 queue に積むまで。途中で終了した購読は含まない |
+| `commit_seconds` | ライターが 1 回のバッチ（書き込みと commit）に要した時間。期限切れの削除だけの処理は含まない |
+
+- 書き込みの前に結果が決まるイベント（重複、拒否、保存しない kind）を `event_ok_seconds` に含めないのは、
+  1 ミリ秒未満で終わるものが大半を占め、書き込みの遅れが分位数に現れなくなるためである。
+- どちらも、クライアントに届くまでの時間は含まない。
+
+queue、メモリ、データベース
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `write_queue_events` | | ライターの処理を待つイベントの数。書き込み中のバッチも含む |
+| `commit_events_total` | | ライターが結果を決めたイベントの数。`commit_seconds_count` で割ると 1 回あたりの件数になる |
+| `query_queue_jobs` | | クエリスレッドの空きを待つスライスの数 |
+| `query_busy_seconds_total` | | クエリスレッドの稼働時間の合計。1 秒あたりの増加が `storage.query_threads` に近ければ飽和している |
+| `memory_bytes` | `use` | 上限のあるメモリの現在の計上量 |
+| `memory_limit_bytes` | `use` | その上限 |
+| `subscription_index_bytes` | | `subscriptions_and_queries` のうち購読インデックスの分 |
+| `database_events` | | 保存しているイベントの数 |
+| `database_used_bytes` | | 使用中のページの合計サイズ |
+| `database_save_limit_bytes` | | 新しいイベントの保存を拒否し始めるサイズ |
+| `database_map_bytes` | | `storage.map_size_mib` |
+
+- `use` は `send`（`limits.max_send_memory_mib`）、`subscriptions_and_queries`（`limits.max_subscription_memory_mib`）、`write_queue`（`storage.write_queue_bytes`）である。
+  `write_queue` は配信が終わるまで確保するため、`write_queue_events` が 0 でも 0 にならないことがある。
+- `database_*` は読み取るたびにデータベースの統計を取得する。件数に関係なく短時間で終わる。取得に失敗した場合は省略し、ログに警告を出す。
+
+### 設定の調整
+
+| 見る数値 | 状態 | 調整する設定 |
+| --- | --- | --- |
+| `database_used_bytes` ÷ `database_save_limit_bytes` | 0.8 を超えて増え続ける | `storage.map_size_mib` を大きくする。1 に達すると `events_refused_total{reason="storage_full"}` が増える |
+| `connections_refused_total{reason="relay_full"}` | 増える | メモリに余裕があれば `limits.max_connections` を大きくする（「メモリ見積もり」） |
+| `connections_refused_total{reason="source_full"}` | 正規の利用者でも増える | `limits.max_connections_per_ip`。全員が同じ接続元に見えていないか、`server.client_ip_header` も確認する |
+| `connections_refused_total{reason="source_unknown"}` | 0 でない | `server.client_ip_header` とリバースプロキシの設定 |
+| `connections_closed_total{reason="too_slow"}` | 多い | `limits.send_buffer_bytes`、`limits.send_buffer_grace_secs` |
+| `events_refused_total{reason="rate_limited"}`、`requests_closed_total{reason="rate_limited"}` | 多い | `limits.event_rate_per_sec`、`limits.req_rate_per_sec` とそれぞれの `burst` |
+| `requests_closed_total` のほかの `reason` | 多い | 上の表の対応する設定 |
+| `memory_bytes` ÷ `memory_limit_bytes` | 1 に近い | `use` に対応する上限。`send` は、読み取りの遅い接続の切断が始まる目安でもある |
+| `event_ok_seconds` と `commit_seconds` の両方 | 遅い | ディスクの書き込みが遅い。`storage.durability` |
+| `event_ok_seconds` だけ | 遅い | `storage.commit_interval_ms` を小さくする。ただし書き込み回数は増える |
+| `commit_events_total` ÷ `commit_seconds_count` | 1 に近く、書き込み回数が多すぎる | `storage.commit_interval_ms` を大きくする |
+| `write_queue_events` | 増え続ける | 書き込みが受信に追いつかない。`limits.event_rate_per_sec` を小さくする |
+| `req_eose_seconds` と `query_queue_jobs` | 遅い、0 に戻らない | `storage.query_threads` を増やす。CPU に余裕が無ければ `storage.max_query_effort` を小さくする |
+
+分位数は、Prometheus では次のように求める。
+
+```text
+histogram_quantile(0.99, rate(sabotenic_event_ok_seconds_bucket[5m]))
+```
+
+### 数え方
+
+- 数える場所はスレッドごとに分ける（`ThreadCounts`）。`Relay::spawn` がスレッドの開始時に割り当て、スレッドローカル変数から参照する。
+  各変数に書き込むスレッドは 1 つだけなので、読み込みと書き込みの 2 命令で足り、アトミックな加算命令もロックも使わない。
+- `ThreadCounts` は 128 バイト境界に揃える。隣のスレッドの変数とキャッシュラインを共有すると、値を共有していなくても互いに遅くなるためである。
+  64 でなく 128 にするのは、隣接する 2 ラインをまとめて読み込む CPU があるためである。
+- 合計は出力のときに計測スレッド（`metrics`）が求める。スレッド間の順序は保証しないため、同時に変化している指標どうしは一瞬だけ食い違うことがある。
+- 現在の接続数と購読数は、開始数から終了数を引いて求める。
+- 割り当ての無いスレッド（単体テストなど）で数えた分は捨てる。
+- 拒否などの理由は列挙型（`metrics/labels.rs`）で、変換は `_` を使わない `match` で書く。
+  `EventRefusal`、`VerifyError`、`WriteOutcome`、`ClientMessage` に種類を追加すると、対応するラベルを決めるまでコンパイルできない。
+  `CLOSED` を返す `reply_closed` と `close_slot`、接続を拒否する `Reception::refuse` は、理由を引数で必ず受け取る。
+- 1 メッセージあたりの処理コストは `docs/benchmarks.md` の「計測値の記録コスト」に記録している。
+
 ## デッドロック・ブロッキング防止の規約
 
 スレッド間の相互待機による停止を防ぐため、次の規約を厳守する。
@@ -782,6 +950,9 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 アクセスログの 32 MiB は、キューの 8,192 行がエスケープで膨らんだ行（約 3 KB）で満杯になり、書き込み失敗分も滞留した場合の値である。
 通常の行なら満杯でも 4 MB 程度であり、書き込みが追いついていればキューはほぼ空である。
 
+計測値のメモリは式に含めない。カウンターは 1 スレッドあたり約 1.5 KiB、HTTP 応答は 1 接続あたり 20 KiB 未満で同時に 4 接続までである。
+書き込みの結果を待つイベントの受信時刻は、接続 1 本あたり最大 4 KiB である。
+
 既定設定では「待たせるイベント」を除き 4096 × 192 KiB + 256 MiB + 768 MiB + 16 MiB で約 1.8 GiB になる。
 これは全接続が同時に巨大メッセージを途中送信して停止し、購読も上限まで埋まった後に大半が切断された最悪ケースの値である。
 通常稼働時はこれよりはるかに小さい。
@@ -902,12 +1073,15 @@ Linux 以外では何もしない。
 | 待ち受け 1 つあたり | 1 |
 | 待ち受け 1 つあたり、未読拒否処理中の接続 | 16 |
 | イベントループ 1 つあたり | 4 |
+| 計測値の出力（`[metrics]` の出力をどれか 1 つでも有効にしたとき）のイベントループ | 4 |
+| 計測値の待ち受け（`metrics.listen` を設定したとき）と、処理中の接続 | 5 |
 | 全体固定分（LMDB、アクセスログ、標準入出力、終了シグナル）と余裕 | 32 |
 
 - TCP ポート待ち受けでは待ち受けもイベントループもワーカー数分ある。
   合計は `limits.max_connections` ＋ ワーカー数 × 21 ＋ 32 になる。
 - Unix ドメインソケットでは待ち受け 1、イベントループはワーカー数 ＋ 1（受け付け専用スレッド）になる。
   合計は `limits.max_connections` ＋ ワーカー数 × 4 ＋ 53 になる。
+- どちらの場合も、計測値の分（既定で 4、`metrics.listen` を設定すると 9）がこれに加わる。
 
 - 引き上げ後も不足する場合は必要数（`needed`）と現在の上限（`limit`）を警告出力し、起動自体は継続する。
   上限の引き上げ手順は `docs/setup.md` の「開発環境の構築」を参照。

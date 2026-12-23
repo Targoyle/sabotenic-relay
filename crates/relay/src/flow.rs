@@ -102,6 +102,15 @@ impl EventBudget {
             .ok()
     }
 
+    pub fn capacity(&self) -> usize {
+        self.capacity as usize
+    }
+
+    pub fn used(&self) -> usize {
+        self.capacity()
+            .saturating_sub(self.semaphore.available_permits())
+    }
+
     fn cost(&self, event: &LiveEvent) -> u32 {
         u32::try_from(event.memory_estimate())
             .unwrap_or(u32::MAX)
@@ -200,7 +209,9 @@ mod tests {
         let event = live_event(0);
         let budget = EventBudget::new(event.memory_estimate() * 2);
         let first = budget.try_reserve(&event).unwrap();
+        assert_eq!(budget.used(), budget.capacity() / 2);
         let _second = budget.try_reserve(&event).unwrap();
+        assert_eq!(budget.used(), budget.capacity());
         assert!(budget.try_reserve(&event).is_none());
         drop(first);
         assert!(budget.try_reserve(&event).is_some());

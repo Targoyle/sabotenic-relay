@@ -14,6 +14,7 @@ use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::Config;
 use crate::country_rules::CountryRules;
 use crate::icon::{ICON_PATH, Icon};
+use crate::metrics::{self, ConnectionRefusal};
 
 #[derive(Debug)]
 pub struct HandshakeRules {
@@ -143,6 +144,7 @@ impl HandshakeRules {
             Ok(source) => source,
             Err(error) => {
                 tracing::debug!(%peer, %error, "refused a request whose source cannot be determined");
+                metrics::count_refused_connection(ConnectionRefusal::SourceUnknown);
                 return finished(write_refusal(out, 400, &[CLOSE]));
             }
         };
@@ -152,6 +154,7 @@ impl HandshakeRules {
             visit.country = checked.country;
             if let Err(refusal) = checked.result {
                 countries.report(refusal, source);
+                metrics::count_refused_connection(ConnectionRefusal::Country);
                 return finished(write_refusal(out, 403, &[CLOSE]));
             }
         }
@@ -160,6 +163,7 @@ impl HandshakeRules {
         };
         if !admit(source) {
             tracing::debug!(%source, "refused a connection over the per-source limit");
+            metrics::count_refused_connection(ConnectionRefusal::SourceFull);
             return finished(write_refusal(out, 429, &[CLOSE]));
         }
         let root = match route {

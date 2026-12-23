@@ -6,6 +6,7 @@ use super::{Phase, Session, Submission};
 use crate::access_log::EventResult;
 use crate::clock::unix_now;
 use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
+use crate::metrics;
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::rate::WaitMillis;
@@ -19,7 +20,8 @@ impl Session {
         message_len: usize,
     ) -> Option<Submission> {
         self.received.events += 1;
-        if let Err(WaitMillis(wait)) = self.event_rate.take(Instant::now()) {
+        let received_at = Instant::now();
+        if let Err(WaitMillis(wait)) = self.event_rate.take(received_at) {
             self.note_event(worker, &event, EventResult::RATE_LIMITED);
             self.outbox.push_message(RelayMessage::Ok {
                 event_id: &event.id,
@@ -32,7 +34,7 @@ impl Session {
         if let Some(refusal) = policy::refuse_event(&self.limits, worker.nips(), &event, unix_now())
         {
             worker.shared().refused_events.report(&refusal, event.kind);
-            self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
+            self.note_event(worker, &event, EventResult::Refused((&refusal).into()));
             self.reply_ok(&event, false, &refusal.to_string());
             return None;
         }
@@ -74,11 +76,13 @@ impl Session {
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
         self.receipts_expected += 1;
+        self.awaited_receipts.expect(received_at);
         Some(Submission::Write(LiveEvent { event, body }))
     }
 
     pub fn on_receipt(&mut self, receipt: &Receipt) {
         self.receipts_expected = self.receipts_expected.saturating_sub(1);
+        self.awaited_receipts.arrive();
         if self.phase == Phase::Open {
             self.reply_outcome(&receipt.event_id, receipt.result);
         }
@@ -110,6 +114,7 @@ impl Session {
     }
 
     fn note_event(&self, worker: &Worker, event: &Event, result: EventResult) {
+        metrics::count_event(result);
         if let Some(log) = worker.access_log() {
             log.event(self.client, event, result);
         }

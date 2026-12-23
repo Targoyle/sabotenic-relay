@@ -19,6 +19,7 @@ mod info;
 mod listen;
 mod load;
 mod memory;
+mod metrics;
 #[cfg(target_os = "linux")]
 mod open_files;
 mod outbox;

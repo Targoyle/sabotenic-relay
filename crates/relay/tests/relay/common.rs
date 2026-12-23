@@ -46,6 +46,17 @@ impl TestRelay {
         }
     }
 
+    pub fn metrics_listen_address(&self) -> Option<&ListenAddress> {
+        self.relay.as_ref().unwrap().metrics_addr()
+    }
+
+    pub fn metrics_address(&self) -> SocketAddr {
+        match self.metrics_listen_address() {
+            Some(ListenAddress::Tcp(address)) => *address,
+            other => panic!("計測値を TCP ポートで返しているはず: {other:?}"),
+        }
+    }
+
     pub fn stop(&mut self) {
         self.relay.take().unwrap().stop().unwrap();
     }

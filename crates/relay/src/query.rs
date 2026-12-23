@@ -1,5 +1,6 @@
 use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
 
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, SubscriptionId};
@@ -9,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::flow::{ConnId, Inbox, WorkerIndex};
 use crate::memory::{MemoryShare, MemoryTotal};
+use crate::metrics;
 use crate::policy::Weight;
 use crate::search::{SearchError, SearchQuery};
 
@@ -187,7 +189,9 @@ pub fn run_query_thread(
 ) {
     while let Some(job) = next_job(jobs) {
         let worker = job.worker;
+        let started_at = Instant::now();
         let slice = run_slice(store, limits, job);
+        metrics::count_query_time(started_at.elapsed());
         if let Some(inbox) = inboxes.get(worker) {
             let _ = inbox.blocking_send(Inbox::Slice(Box::new(slice)));
         }

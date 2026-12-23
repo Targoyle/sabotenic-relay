@@ -16,6 +16,7 @@ use crate::admission::ConnectionPermit;
 use crate::backlog::BacklogWatch;
 use crate::client_address::Source;
 use crate::handshake::{Answer, Reply, status_of};
+use crate::metrics::{self, ConnectionEnd, ConnectionRefusal, OpenConnection};
 use crate::outbox::Outbox;
 use crate::session::Phase;
 use crate::stream::Stream;
@@ -46,9 +47,13 @@ pub async fn serve(
         Ok(Ok(Greeting::Opened(opened))) => opened,
         Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
         Ok(Err(error)) => {
+            metrics::count_refused_connection(ConnectionRefusal::HandshakeBroken);
             return tracing::debug!(%peer, %error, "connection broke during the handshake");
         }
-        Err(_) => return tracing::debug!(%peer, "handshake did not finish in time"),
+        Err(_) => {
+            metrics::count_refused_connection(ConnectionRefusal::HandshakeTimedOut);
+            return tracing::debug!(%peer, "handshake did not finish in time");
+        }
     };
 
     let Opened {
@@ -58,6 +63,7 @@ pub async fn serve(
     } = opened;
     let registration = worker.register(source, permit.source_load(), visitor.as_ref());
     drop(visitor);
+    let open_connection = OpenConnection::begin();
     let conn = registration.conn.client.conn;
     tracing::debug!(%peer, conn, "connection opened");
     let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
@@ -68,7 +74,8 @@ pub async fn serve(
         ..
     } = connection;
     tracing::debug!(%peer, conn, ?ending, "connection closed");
-    registration.record_end(ending.name_in_log());
+    registration.record_end(ending.label().name());
+    open_connection.end(ending.label());
     registration.end_subscriptions();
     let close = async {
         if ending == Ending::Closed {
@@ -122,6 +129,7 @@ async fn shake_hands(
         }
     };
     let Reply { answer, visit } = reply;
+    metrics::count_http_response(status_of(&out));
     let source = visit.source;
     let visitor = match (worker.access_log(), answer) {
         (None, _) => None,
@@ -174,13 +182,13 @@ enum Ending {
 }
 
 impl Ending {
-    fn name_in_log(self) -> &'static str {
+    fn label(self) -> ConnectionEnd {
         match self {
-            Self::Closed => "closed",
-            Self::PeerLeft => "peer_left",
-            Self::Broken => "broken",
-            Self::TooSlow => "too_slow",
-            Self::CloseTimedOut => "close_timed_out",
+            Self::Closed => ConnectionEnd::Closed,
+            Self::PeerLeft => ConnectionEnd::PeerLeft,
+            Self::Broken => ConnectionEnd::Broken,
+            Self::TooSlow => ConnectionEnd::TooSlow,
+            Self::CloseTimedOut => ConnectionEnd::CloseTimedOut,
         }
     }
 }
@@ -560,6 +568,7 @@ fn write_outbox(
             Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
             Poll::Ready(Ok(written)) => {
                 outbox.advance(written);
+                metrics::count_sent_bytes(written);
                 wrote_any = true;
             }
             Poll::Ready(Err(error)) => return Err(error),

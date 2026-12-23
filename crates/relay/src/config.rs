@@ -3,6 +3,7 @@ mod access_log;
 mod info;
 mod limits;
 mod log;
+mod metrics;
 mod nips;
 mod public_url;
 mod search;
@@ -20,6 +21,7 @@ pub use self::access_log::AccessLog;
 pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
+pub use self::metrics::Metrics;
 pub use self::nips::Nips;
 pub use self::public_url::PublicUrl;
 pub use self::search::Search;
@@ -55,6 +57,7 @@ pub struct Config {
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
+    pub metrics: Metrics,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -103,7 +106,8 @@ impl Config {
         self.validate_nips()?;
         self.validate_search()?;
         self.validate_info()?;
-        self.validate_access_log()
+        self.validate_access_log()?;
+        self.validate_metrics()
     }
 
     pub fn warnings(&self) -> Vec<&'static str> {
@@ -111,6 +115,7 @@ impl Config {
             self.server_warnings(),
             self.access_warnings(),
             self.access_log_warnings(),
+            self.metrics_warnings(),
         ]
         .concat()
     }
