@@ -2,7 +2,7 @@ import asyncio
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Iterable
 from http.client import HTTPException
 from pathlib import Path
 from random import Random
@@ -20,10 +20,10 @@ from .authors import (
     random_ideographs,
 )
 from .clients import Admin, DiscardingClient, open_client, publish_plans
-from .ledger import Ledger, Plan
+from .ledger import Event, Ledger, Plan
 from .mixed import ledger_problems
 from .relay_process import RelayFailed, RelayProcess, count_warnings, problem_lines
-from .settings import SERVICE_URL, Tables, crash_tables, example_tables, to_toml
+from .settings import Tables, crash_tables, example_tables, to_toml
 
 PATIENCE_SECONDS = 30.0
 STOP_SECONDS = 20.0
@@ -37,6 +37,7 @@ DOOMED_EVENTS = 150
 TAGS_OF_DOOMED_EVENTS = 40
 SEARCHED_NOTES = 40
 IDS_PER_REQUEST = 400
+REPOSTED_EVENTS = 10
 SECONDS_UNTIL_NEW_AUTHORIZATION = 1.1
 LOST_CONNECTION = (ConnectionClosed, InvalidHandshake, HTTPException, OSError, EOFError)
 
@@ -54,6 +55,7 @@ class Crasher:
         ]
         self.searchable: dict[str, str] = {}
         self.banned: set[str] = set()
+        self.removed: list[Event] = []
         self.failures: list[str] = []
         self.seen: Counter[str] = Counter()
         self.rounds: list[dict[str, Any]] = []
@@ -104,6 +106,7 @@ class Crasher:
                 request = author.deletion(own)
                 self.seen["large deletion requests"] += 1
             self.check_accepted(await publish_plans(client, [request], self.ledger))
+            self.removed.append(doomed[0].event)
             removed.set()
 
     async def ban(self) -> None:
@@ -167,6 +170,7 @@ class Crasher:
     async def check_recovery(self) -> dict[str, Any]:
         started_at = time.monotonic()
         await self.check_stored_events()
+        await self.check_reposts()
         await self.check_search()
         searched_at = time.monotonic()
         removal = await self.wait_for_removals()
@@ -177,10 +181,8 @@ class Crasher:
         }
 
     async def check_stored_events(self) -> None:
-        ids = self.rng.sample(sorted(self.ledger.kept), min(IDS_PER_REQUEST, len(self.ledger.kept)))
-        gone = self.rng.sample(
-            sorted(self.ledger.gone), min(IDS_PER_REQUEST, len(self.ledger.gone))
-        )
+        ids = self.newest_and_others(self.ledger.kept, IDS_PER_REQUEST)
+        gone = self.newest_and_others(self.ledger.gone, IDS_PER_REQUEST)
         async with await self.client("192.0.2.4") as client:
             kept = await client.req("kept", {"ids": ids}) if ids else []
             revived = await client.req("gone", {"ids": gone}) if gone else []
@@ -191,13 +193,24 @@ class Crasher:
         if revived:
             self.failures.append(f"removed events were returned: {revived[0]['id']}")
 
+    def newest_and_others(self, ids: Iterable[str], count: int) -> list[str]:
+        ids = list(ids)
+        others = self.rng.sample(ids, min(count // 2, len(ids)))
+        return list(dict.fromkeys([*ids[-count // 2 :], *others]))
+
+    async def check_reposts(self) -> None:
+        async with await self.client("192.0.2.7") as client:
+            for event in self.removed[-REPOSTED_EVENTS:]:
+                ok = await client.publish(event)
+                if ok.accepted:
+                    self.failures.append(f"a removed event was accepted again: {event['id']}")
+                self.seen["removed events refused"] += not ok.accepted
+
     async def check_search(self) -> None:
         words = {id_: word for id_, word in self.searchable.items() if id_ in self.ledger.kept}
-        newest = list(words)[-SEARCHED_NOTES:]
-        others = self.rng.sample(list(words), min(SEARCHED_NOTES, len(words)))
         deadline = time.monotonic() + PATIENCE_SECONDS
         async with await self.client("192.0.2.5") as client:
-            for id_ in dict.fromkeys([*newest, *others]):
+            for id_ in self.newest_and_others(words, SEARCHED_NOTES * 2):
                 while not await self.is_found(client, id_, words[id_]):
                     if time.monotonic() > deadline:
                         self.failures.append(f"a stored event was not searchable: {id_}")
@@ -279,5 +292,4 @@ def run_crashes(binary: Path, folder: Path, rounds: int, seed: int) -> dict[str,
         "banned_pubkeys": len(crasher.banned),
         "seen": dict(crasher.seen),
         "rounds": crasher.rounds,
-        "service_url": SERVICE_URL,
     }
