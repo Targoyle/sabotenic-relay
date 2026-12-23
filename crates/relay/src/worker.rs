@@ -18,7 +18,7 @@ use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
 use crate::flow::{
-    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
+    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, Submitter, WorkerIndex,
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
@@ -553,11 +553,10 @@ impl Worker {
         match submission {
             Submission::Write(live, charge) | Submission::Vanish(live, charge) => {
                 let incoming = IncomingEvent {
-                    client,
+                    submitter: Submitter::Client { client, charge },
                     live,
                     asks_to_vanish,
                     budget,
-                    charge,
                 };
                 if self.writer.send(incoming).is_err() {
                     tracing::error!("cannot store an event because the writer has stopped");
@@ -716,7 +715,7 @@ mod tests {
             read_rules: read_rules(&config.nips),
             rules: HandshakeRules::new(
                 &config,
-                Arc::new(Moderation::open(&config).unwrap()),
+                Arc::new(Moderation::open(&config, None).unwrap()),
                 CountryRules::load(&config.access).unwrap(),
                 None,
             ),

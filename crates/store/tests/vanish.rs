@@ -596,6 +596,42 @@ fn 消去マーカーの上限に達したら消すものが無い公開鍵の�
     }
 }
 
+fn store_with_mentions(max_vanish_marks: u64, mentioned: &Pubkey) -> TestStore {
+    let t = TestStore::with(&StoreOptions {
+        max_vanish_marks,
+        ..options()
+    });
+    let mentions: Vec<Event> = (0..100)
+        .map(|n| numbered(n, 2, 1, 50, &[&["p", &hex(mentioned)]]))
+        .collect();
+    t.write_many(&mentions);
+    t
+}
+
+#[test]
+fn 消去マーカーの上限に達していても_対象の有無を調べ切れない依頼は受け付ける() {
+    let t = store_with_mentions(0, &[1; 32]);
+    t.write(&gift_wrap(1, &[1; 32], 10));
+    accept(&t, &request(200, 1, 100), 0);
+    t.clean_all(NOW);
+    assert!(!t.store.contains(&id(1)).unwrap());
+    assert_eq!(t.all().len(), 101);
+    t.verify();
+}
+
+#[test]
+fn 対象の有無を調べた処理量を_同じバッチの予算に数える() {
+    let requests = [request(200, 1, 100), request(201, 3, 100)].map(|ask| (json(&ask), ask));
+    for (max_vanish_marks, handled) in [(10, 2), (0, 1)] {
+        let t = store_with_mentions(max_vanish_marks, &[1; 32]);
+        let items = requests
+            .iter()
+            .map(|(json, ask)| WriteItem::vanish_request(ask, json));
+        let written = t.store.write_batch(items, NOW, 20).unwrap();
+        assert_eq!(written.outcomes, vec![Stored; handled]);
+    }
+}
+
 #[test]
 fn 削除依頼と期限の適用を無効にしても消去は有効なままになる() {
     let t = TestStore::with(&StoreOptions {

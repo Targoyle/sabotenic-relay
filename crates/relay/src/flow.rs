@@ -96,6 +96,11 @@ impl EventBudget {
             .ok()
     }
 
+    pub fn reserve_or_exceed(&self, event: &LiveEvent) -> Option<OwnedSemaphorePermit> {
+        self.try_reserve(event)
+            .or_else(|| Arc::clone(&self.semaphore).try_acquire_many_owned(0).ok())
+    }
+
     pub async fn reserve(&self, event: &LiveEvent) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.semaphore)
             .acquire_many_owned(self.cost(event))
@@ -111,12 +116,20 @@ impl EventBudget {
 }
 
 #[derive(Debug)]
+pub enum Submitter {
+    Client {
+        client: Client,
+        charge: StorageCharge,
+    },
+    Relay,
+}
+
+#[derive(Debug)]
 pub struct IncomingEvent {
-    pub client: Client,
+    pub submitter: Submitter,
     pub live: LiveEvent,
     pub asks_to_vanish: bool,
     pub budget: OwnedSemaphorePermit,
-    pub charge: StorageCharge,
 }
 
 impl IncomingEvent {
@@ -216,6 +229,18 @@ mod tests {
         let first = budget.try_reserve(&event).unwrap();
         let _second = budget.try_reserve(&event).unwrap();
         assert!(budget.try_reserve(&event).is_none());
+        drop(first);
+        assert!(budget.try_reserve(&event).is_some());
+    }
+
+    #[test]
+    fn リレー自身のイベントは_枠が空いていれば予約し_無くても待たずに受け付ける() {
+        let event = live_event(0);
+        let budget = EventBudget::new(event.memory_estimate());
+        let first = budget.reserve_or_exceed(&event).unwrap();
+        assert!(budget.try_reserve(&event).is_none());
+        let second = budget.reserve_or_exceed(&event).unwrap();
+        assert_eq!((first.num_permits() > 0, second.num_permits()), (true, 0));
         drop(first);
         assert!(budget.try_reserve(&event).is_some());
     }

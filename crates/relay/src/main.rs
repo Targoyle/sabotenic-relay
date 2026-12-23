@@ -1,33 +1,50 @@
 #![forbid(unsafe_code)]
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use sabotenic_proto::hex;
 use sabotenic_relay::config::{Config, LogLevel};
 use sabotenic_relay::signal::wait_for_stop_request;
-use sabotenic_relay::{Relay, version};
+use sabotenic_relay::{Relay, generate_key, version};
 
 const USAGE: &str = "\
 usage: sabotenic-relay [options]
+       sabotenic-relay generate-key <file>
 
   --config <file>       configuration file (TOML); defaults are used without it
   --check-config        read and check the configuration, then exit without starting
   --version             print the version
   --help                print this help
+
+  generate-key <file>   write a new secret key for server.secret_key_file to a new file,
+                        and print its public key
 ";
+
+enum Request {
+    Relay(Args),
+    GenerateKey(PathBuf),
+}
 
 struct Args {
     config: Option<PathBuf>,
     check_config: bool,
 }
 
-fn parse_args() -> Result<Option<Args>, String> {
+fn parse_args() -> Result<Option<Request>, String> {
     let mut args = Args {
         config: None,
         check_config: false,
     };
-    let mut it = std::env::args_os().skip(1);
+    let mut it = std::env::args_os().skip(1).peekable();
+    if it.next_if(|arg| arg == "generate-key").is_some() {
+        let path = it.next().ok_or("generate-key requires a file")?;
+        return match it.next() {
+            Some(_) => Err("generate-key takes only one file".to_owned()),
+            None => Ok(Some(Request::GenerateKey(PathBuf::from(path)))),
+        };
+    }
     while let Some(arg) = it.next() {
         match arg.to_str() {
             Some("--config") => {
@@ -46,12 +63,13 @@ fn parse_args() -> Result<Option<Args>, String> {
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
         }
     }
-    Ok(Some(args))
+    Ok(Some(Request::Relay(args)))
 }
 
 fn main() -> ExitCode {
     let args = match parse_args() {
-        Ok(Some(args)) => args,
+        Ok(Some(Request::Relay(args))) => args,
+        Ok(Some(Request::GenerateKey(path))) => return make_key(&path),
         Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("{message}\n\n{USAGE}");
@@ -88,6 +106,19 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             tracing::error!(%error, "stopped with an error");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn make_key(path: &Path) -> ExitCode {
+    match generate_key(path) {
+        Ok(pubkey) => {
+            println!("public key: {}", hex::encode(&pubkey));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
             ExitCode::FAILURE
         }
     }

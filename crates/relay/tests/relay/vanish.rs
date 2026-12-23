@@ -242,6 +242,23 @@ fn 記録の上限に達すると_消すものが無い公開鍵の依頼だけ�
 }
 
 #[test]
+fn 記録の上限で拒否した依頼も_接続元の書き込みコストに数える() {
+    let relay = TestRelay::start(|config| {
+        supporting_vanish(config);
+        config.storage.max_vanish_marks = 0;
+        config.limits.write_cost_per_sec_per_ip = 1;
+        config.limits.write_cost_burst_per_ip = 2_500;
+    });
+    let mut client = relay.connect();
+    let reasons = [1, 2, 3].map(|seed| client.publish(&request(seed, now(), PUBLIC_URL)).1);
+    let prefixes = reasons.each_ref().map(|reason| reason.split(' ').next());
+    assert_eq!(
+        prefixes,
+        [Some("error:"), Some("error:"), Some("rate-limited:")]
+    );
+}
+
+#[test]
 fn 依頼にも投稿のレート制限を適用する() {
     let relay = TestRelay::start(|config| {
         supporting_vanish(config);

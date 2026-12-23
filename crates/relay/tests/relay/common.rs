@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
-use sabotenic_relay::Relay;
 use sabotenic_relay::config::{Config, ListenAddress};
+use sabotenic_relay::{Draft, Relay};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tungstenite::client::IntoClientRequest;
@@ -33,6 +33,10 @@ impl TestRelay {
             config,
             dir,
         }
+    }
+
+    pub fn publish(&self, draft: Draft) {
+        self.relay.as_ref().unwrap().publish(draft).unwrap();
     }
 
     pub fn listen_address(&self) -> &ListenAddress {
