@@ -201,8 +201,7 @@ impl Engine {
         index_only: bool,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<()> {
-        let erasing = store.erasing.current();
-        let txn = store.env.read_txn()?;
+        let (erasing, txn) = store.begin_reading()?;
         let has_removing = !store.dbs.removing.is_empty(&txn)?;
         while meter.left > 0 {
             if !self.is_scanning() {
@@ -247,14 +246,14 @@ impl<'t> Context<'_, 't, '_> {
         Ok(self.has_removing && self.dbs.is_removed(self.txn, slot)?)
     }
 
-    fn is_erased(&self, rec: &Record<'_>, meter: &mut Meter) -> bool {
+    fn is_erased(&self, rec: &Record<'_>, slot: Slot, meter: &mut Meter) -> bool {
         let Some(erasing) = self.erasing else {
             return false;
         };
         if rec.kind() == KIND_GIFT_WRAP {
             meter.spend(rec.tag_count() / COMPARISONS_PER_UNIT);
         }
-        erasing.hides(rec)
+        erasing.hides(rec, slot)
     }
 
     fn read_record(&self, slot: Slot) -> Result<Option<Record<'t>>> {
@@ -599,9 +598,6 @@ impl Scan {
             return Ok(None);
         };
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
-        if ctx.is_erased(&rec, meter) {
-            return Ok(None);
-        }
         Ok(rec.matches(&self.filter)?.then(|| Head {
             tail: Tail::new(rec.created_at(), rec.id(), slot),
             source,
@@ -796,7 +792,10 @@ impl Scan {
             meter.spend(1);
         }
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
-        if rec.is_expired(ctx.now) || ctx.is_erased(&rec, meter) || !rec.matches(&self.filter)? {
+        if rec.is_expired(ctx.now)
+            || ctx.is_erased(&rec, slot, meter)
+            || !rec.matches(&self.filter)?
+        {
             return Ok(ControlFlow::Continue(()));
         }
 

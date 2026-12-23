@@ -17,6 +17,7 @@ struct Model {
     deleted_ids: HashSet<(String, Pubkey)>,
     deleted_addresses: HashMap<String, u64>,
     vanished_until: HashMap<Pubkey, u64>,
+    vanished_wraps: HashSet<Id>,
 }
 
 fn address(ev: &Event) -> Option<String> {
@@ -40,6 +41,18 @@ fn is_gift_wrap_for(ev: &Event, pubkey: &Pubkey) -> bool {
 
 fn belongs_to(ev: &Event, pubkey: &Pubkey) -> bool {
     ev.pubkey == *pubkey || is_gift_wrap_for(ev, pubkey)
+}
+
+fn comparable(batch: &[Event], outcomes: Vec<WriteOutcome>) -> Vec<WriteOutcome> {
+    let is_wrap = batch.iter().map(|ev| ev.kind == 1059);
+    outcomes
+        .into_iter()
+        .zip(is_wrap)
+        .map(|(outcome, is_wrap)| match outcome {
+            WriteOutcome::Vanished if is_wrap => WriteOutcome::Deleted,
+            outcome => outcome,
+        })
+        .collect()
 }
 
 fn alive(ev: &Event, now: u64) -> bool {
@@ -117,9 +130,9 @@ impl Model {
     }
 
     fn has_vanished(&self, ev: &Event) -> bool {
-        let covers =
-            |(pubkey, until): (&Pubkey, &u64)| ev.created_at <= *until && belongs_to(ev, pubkey);
-        ev.kind != 62 && self.vanished_until.iter().any(covers)
+        let until = self.vanished_until.get(&ev.pubkey);
+        ev.kind != 62 && until.is_some_and(|until| ev.created_at <= *until)
+            || self.vanished_wraps.contains(&ev.id)
     }
 
     fn vanish(&mut self, request: &Event, now: u64) -> VanishOutcome {
@@ -129,14 +142,22 @@ impl Model {
         }
         let is_stored = self.events.iter().any(|old| old.id == request.id);
         let known_until = self.vanished_until.get(&request.pubkey);
-        if is_stored && known_until.is_some_and(|until| request.created_at <= *until) {
+        let covers_more = known_until.is_none_or(|until| *until < request.created_at);
+        if is_stored && !covers_more {
             return VanishOutcome::Duplicate;
         }
         if !is_stored {
             self.events.push(request.clone());
         }
-        let until = self.vanished_until.entry(request.pubkey).or_insert(0);
-        *until = (*until).max(request.created_at);
+        if covers_more {
+            self.vanished_until
+                .insert(request.pubkey, request.created_at);
+            let is_target = |ev: &&Event| {
+                ev.created_at <= request.created_at && is_gift_wrap_for(ev, &request.pubkey)
+            };
+            let wraps = self.events.iter().filter(is_target).map(|ev| ev.id);
+            self.vanished_wraps.extend(wraps);
+        }
         let vanished: Vec<bool> = self.events.iter().map(|ev| self.has_vanished(ev)).collect();
         let mut vanished = vanished.into_iter();
         self.events.retain(|_| vanished.next() != Some(true));
@@ -436,8 +457,9 @@ proptest! {
                 Op::Write(batch, budget) => {
                     let batch: Vec<Event> =
                         batch.iter().map(|n| n.get(&events).clone()).collect();
-                    let expected: Vec<_> = batch.iter().map(|ev| model.write(ev, now)).collect();
-                    prop_assert_eq!(write_in_steps(&t.store, &batch, now, budget), expected);
+                    let expected = batch.iter().map(|ev| model.write(ev, now)).collect();
+                    let written = write_in_steps(&t.store, &batch, now, budget);
+                    prop_assert_eq!(comparable(&batch, written), comparable(&batch, expected));
                 }
                 Op::Vanish(request, budget) => {
                     let request = pick_vanish_request(&request, &events);

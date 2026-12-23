@@ -10,7 +10,7 @@ use heed::{
 use sabotenic_proto::Id;
 
 use crate::keys::{Index, Slot, short};
-use crate::vanish::SharedErasingKeys;
+use crate::vanish::{ErasingKeys, SharedErasingKeys};
 use crate::{Result, StoreError};
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
@@ -77,6 +77,8 @@ pub struct Store {
     pub(crate) rules: Rules,
 }
 
+pub(crate) type Reading<'s> = (Option<Arc<ErasingKeys>>, RoTxn<'s, WithoutTls>);
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Rules {
     pub(crate) apply_deletion_requests: bool,
@@ -112,6 +114,7 @@ pub(crate) struct Dbs {
     pub(crate) removing: Db,
     pub(crate) vanished: Db,
     pub(crate) vanishing: Db,
+    pub(crate) vanished_wraps: Db,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -146,7 +149,7 @@ impl Dbs {
             .try_fold(0, |total, (_, db)| Ok(total + pages(&db.stat(txn)?)))
     }
 
-    fn named(&self) -> [(&'static str, Db); 14] {
+    fn named(&self) -> [(&'static str, Db); 15] {
         [
             ("meta", self.meta),
             ("events", self.events),
@@ -154,6 +157,7 @@ impl Dbs {
             ("removing", self.removing),
             ("vanished", self.vanished),
             ("vanishing", self.vanishing),
+            ("vanished_wraps", self.vanished_wraps),
             ("by_id", self.by_id),
             ("by_time", self.by_time),
             ("by_author", self.by_author),
@@ -177,6 +181,7 @@ pub struct Stats {
     pub deletion_marks: u64,
     pub vanish_marks: u64,
     pub vanishing: u64,
+    pub vanished_wraps: u64,
     pub map_size: u64,
     pub save_limit_bytes: u64,
     pub file_bytes: u64,
@@ -212,6 +217,7 @@ impl Store {
                     open_db(opener, txn, "removing")?,
                     open_db(opener, txn, "vanished")?,
                     open_db(opener, txn, "vanishing")?,
+                    open_db(opener, txn, "vanished_wraps")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -231,6 +237,7 @@ impl Store {
                 removing,
                 vanished,
                 vanishing,
+                vanished_wraps,
                 by_id,
                 by_time,
                 by_author,
@@ -248,6 +255,7 @@ impl Store {
             removing,
             vanished,
             vanishing,
+            vanished_wraps,
             by_id,
             by_time,
             by_author,
@@ -278,9 +286,13 @@ impl Store {
         })
     }
 
-    pub fn contains(&self, id: &Id) -> Result<bool> {
+    pub(crate) fn begin_reading(&self) -> Result<Reading<'_>> {
         let erasing = self.erasing.current();
-        let txn = self.env.read_txn()?;
+        Ok((erasing, self.env.read_txn()?))
+    }
+
+    pub fn contains(&self, id: &Id) -> Result<bool> {
+        let (erasing, txn) = self.begin_reading()?;
         let Some(bytes) = self.dbs.index(Index::Id).get(&txn, &short(id))? else {
             return Ok(false);
         };
@@ -311,6 +323,7 @@ impl Store {
             deletion_marks: self.dbs.deleted.len(&txn)?,
             vanish_marks: self.dbs.vanished.len(&txn)?,
             vanishing: self.dbs.vanishing.len(&txn)?,
+            vanished_wraps: self.dbs.vanished_wraps.len(&txn)?,
             map_size: info.map_size as u64,
             save_limit_bytes: self.limits.save_pages * page_size,
             file_bytes: (info.last_page_number as u64 + 1) * page_size,

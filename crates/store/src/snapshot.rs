@@ -27,8 +27,7 @@ impl std::fmt::Debug for Snapshot<'_> {
 
 impl Store {
     pub fn snapshot(&self) -> Result<Snapshot<'_>> {
-        let erasing = self.erasing.current();
-        let txn = self.env.read_txn()?;
+        let (erasing, txn) = self.begin_reading()?;
         Ok(Snapshot {
             dbs: &self.dbs,
             has_removing: !self.dbs.removing.is_empty(&txn)?,
@@ -80,7 +79,7 @@ impl Snapshot<'_> {
             return Ok(None);
         };
         let record = Record::parse(bytes)?;
-        let is_erased = |keys: &Arc<ErasingKeys>| keys.hides(&record);
+        let is_erased = |keys: &Arc<ErasingKeys>| keys.hides(&record, Slot::new(serial, false));
         let is_gone = self.is_removed(serial, record.expiration().is_some())?
             || self.erasing.as_ref().is_some_and(is_erased);
         Ok((!is_gone).then_some(record))

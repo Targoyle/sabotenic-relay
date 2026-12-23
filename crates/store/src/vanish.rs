@@ -8,7 +8,7 @@ use sabotenic_proto::{Event, EventView, KIND_GIFT_WRAP, KIND_VANISH, Pubkey, hex
 
 use crate::cleanup::Cleaned;
 use crate::gift_wrap::{RECIPIENT_TAG, gift_wrap_recipients, is_gift_wrap_for};
-use crate::keys::{Index, Prefix, Slot, TAIL_LEN, Tail, short, tag_key};
+use crate::keys::{Index, Prefix, SHORT_LEN, Short, Slot, TAIL_LEN, Tail, short, tag_key};
 use crate::record::Record;
 use crate::store::{Dbs, Store};
 use crate::write::{Writer, writing_cost};
@@ -16,7 +16,6 @@ use crate::{Result, StoreError};
 
 const ENTRIES_PER_UNIT: usize = 8;
 const TAGS_PER_UNIT: usize = 16;
-const COST_PER_TARGET: usize = 2;
 const LEAST_SEARCH_BUDGET: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -106,7 +105,31 @@ pub(crate) struct EraseStep {
 
 impl Writer<'_> {
     pub(crate) fn has_vanished<E: EventView>(&self, ev: &E) -> Result<bool> {
-        is_covered(ev, |pubkey| read_vanish_mark(&self.dbs, &self.txn, pubkey))
+        if ev.kind() == KIND_VANISH {
+            return Ok(false);
+        }
+        let until = read_vanish_mark(&self.dbs, &self.txn, ev.pubkey())?;
+        if until.is_some_and(|until| ev.created_at() <= until) {
+            return Ok(true);
+        }
+        let marks = self.dbs.vanished_wraps;
+        Ok(ev.kind() == KIND_GIFT_WRAP && marks.get(&self.txn, &short(ev.id()))?.is_some())
+    }
+
+    pub(crate) fn is_wrap_being_erased(&self, ev: &Event, slot: Slot) -> Result<bool> {
+        if self.dbs.vanishing.is_empty(&self.txn)? {
+            return Ok(false);
+        }
+        for recipient in gift_wrap_recipients(ev) {
+            let Some(value) = self.dbs.vanishing.get(&self.txn, &recipient)? else {
+                continue;
+            };
+            let found = Erasure::read(&self.dbs, &self.txn, &recipient, value)?;
+            if found.is_some_and(|(_, erasure)| erasure.covers_wrap(ev.created_at, slot)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn would_exceed_vanish_marks(&self, pubkey: &Pubkey) -> Result<bool> {
@@ -167,7 +190,7 @@ impl Writer<'_> {
             .vanished
             .put(&mut self.txn, pubkey, &until.to_be_bytes())?;
         self.erasing_changed = true;
-        self.save_erasure(pubkey, Some(Erasure::new(since, until)))
+        self.save_erasure(pubkey, Some(Erasure::new(since, until, self.next_serial)))
     }
 
     fn save_erasure(&mut self, pubkey: &Pubkey, erasure: Option<Erasure>) -> Result<()> {
@@ -206,7 +229,7 @@ impl Writer<'_> {
     ) -> Result<EraseStep> {
         let (index, prefix) = erasure.stage.range_of(pubkey);
         let start = prefix.key(erasure.passed);
-        let end = prefix.key(Tail::oldest(Some(erasure.since)));
+        let end = prefix.key(Tail::oldest(Some(erasure.oldest())));
         let range = (
             Bound::Excluded(start.as_slice()),
             Bound::Included(end.as_slice()),
@@ -217,11 +240,12 @@ impl Writer<'_> {
         let mut passed = erasure.passed;
         let (mut entries, mut reading) = (0usize, 0usize);
         let mut targets: Vec<Slot> = Vec::new();
+        let mut wraps: Vec<Short> = Vec::new();
         let mut damaged: Vec<Vec<u8>> = Vec::new();
         let cost = |entries: usize, reading: usize, targets: usize| {
             (entries / ENTRIES_PER_UNIT)
                 .saturating_add(reading)
-                .saturating_add(targets.saturating_mul(COST_PER_TARGET))
+                .saturating_add(targets.saturating_mul(erasure.stage.cost_per_target()))
         };
         for entry in index.range(&self.txn, &range)? {
             if entries > 0 && cost(entries, reading, targets.len()) >= budget {
@@ -235,7 +259,7 @@ impl Writer<'_> {
                 continue;
             };
             passed = tail;
-            if !erasure.stage.may_be_target(value) {
+            if !erasure.may_be_target(tail.slot, value) {
                 continue;
             }
             reading += 1;
@@ -247,7 +271,11 @@ impl Writer<'_> {
                 Some(Ok(rec)) => {
                     reading =
                         reading.saturating_add(erasure.stage.tags_to_read(&rec) / TAGS_PER_UNIT);
-                    erasure.stage.is_target(&rec, pubkey)
+                    let is_target = erasure.stage.is_target(&rec, pubkey);
+                    if is_target && erasure.stage == Stage::GiftWraps {
+                        wraps.push(short(rec.id()));
+                    }
+                    is_target
                 }
                 Some(Err(_)) => true,
                 None => false,
@@ -262,6 +290,9 @@ impl Writer<'_> {
         }
         for slot in &targets {
             self.discard(*slot)?;
+        }
+        for id in &wraps {
+            self.dbs.vanished_wraps.put(&mut self.txn, id, &[])?;
         }
         self.save_erasure(pubkey, next)?;
         Ok(EraseStep {
@@ -290,10 +321,10 @@ impl Stage {
         }
     }
 
-    fn may_be_target(self, index_value: &[u8]) -> bool {
-        match (self, index_value.try_into().map(u16::from_be_bytes)) {
-            (Self::GiftWraps, Ok(kind)) => kind == KIND_GIFT_WRAP,
-            _ => true,
+    fn cost_per_target(self) -> usize {
+        match self {
+            Self::Authored => 2,
+            Self::GiftWraps => 3,
         }
     }
 
@@ -312,22 +343,24 @@ impl Stage {
     }
 }
 
-const ERASURE_LEN: usize = 1 + 8 + 8 + TAIL_LEN;
+const ERASURE_LEN: usize = 1 + 8 + 8 + 8 + TAIL_LEN;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Erasure {
     stage: Stage,
     since: u64,
     until: u64,
+    before_serial: u64,
     passed: Tail,
 }
 
 impl Erasure {
-    fn new(since: u64, until: u64) -> Self {
+    fn new(since: u64, until: u64, before_serial: u64) -> Self {
         Self {
             stage: Stage::Authored,
             since,
             until,
+            before_serial,
             passed: Tail::newest(Some(until)),
         }
     }
@@ -336,9 +369,30 @@ impl Erasure {
         match self.stage {
             Stage::Authored => Some(Self {
                 stage: Stage::GiftWraps,
-                ..Self::new(self.since, self.until)
+                ..Self::new(self.since, self.until, self.before_serial)
             }),
             Stage::GiftWraps => None,
+        }
+    }
+
+    fn oldest(self) -> u64 {
+        match self.stage {
+            Stage::Authored => self.since,
+            Stage::GiftWraps => 0,
+        }
+    }
+
+    fn covers_wrap(&self, created_at: u64, slot: Slot) -> bool {
+        created_at <= self.until && slot.serial() < self.before_serial
+    }
+
+    fn may_be_target(&self, slot: Slot, index_value: &[u8]) -> bool {
+        let kind = index_value.try_into().map(u16::from_be_bytes);
+        match self.stage {
+            Stage::Authored => true,
+            Stage::GiftWraps => {
+                slot.serial() < self.before_serial && kind.is_ok_and(|kind| kind == KIND_GIFT_WRAP)
+            }
         }
     }
 
@@ -350,14 +404,16 @@ impl Erasure {
         };
         out[1..9].copy_from_slice(&self.since.to_be_bytes());
         out[9..17].copy_from_slice(&self.until.to_be_bytes());
-        out[17..].copy_from_slice(&self.passed.to_bytes());
+        out[17..25].copy_from_slice(&self.before_serial.to_be_bytes());
+        out[25..].copy_from_slice(&self.passed.to_bytes());
         out
     }
 
     fn parse(bytes: &[u8]) -> Option<Self> {
         let (&stage, rest) = bytes.split_first()?;
         let (since, rest) = rest.split_first_chunk::<8>()?;
-        let (until, passed) = rest.split_first_chunk::<8>()?;
+        let (until, rest) = rest.split_first_chunk::<8>()?;
+        let (before_serial, passed) = rest.split_first_chunk::<8>()?;
         Some(Self {
             stage: match stage {
                 0 => Stage::Authored,
@@ -366,6 +422,7 @@ impl Erasure {
             },
             since: u64::from_be_bytes(*since),
             until: u64::from_be_bytes(*until),
+            before_serial: u64::from_be_bytes(*before_serial),
             passed: Tail::parse(passed, 0)?,
         })
     }
@@ -383,7 +440,7 @@ impl Erasure {
             return Ok(Some((pubkey, erasure)));
         }
         let restarted = match read_vanish_mark(dbs, txn, &pubkey) {
-            Ok(until) => until.map(|until| Self::new(0, until)),
+            Ok(until) => until.map(|until| Self::new(0, until, u64::MAX)),
             Err(StoreError::Corrupt(_)) => None,
             Err(error) => return Err(error),
         };
@@ -401,50 +458,35 @@ fn read_vanish_mark(dbs: &Dbs, txn: &RoTxn<'_>, pubkey: &Pubkey) -> Result<Optio
         .map_err(|_| StoreError::Corrupt("malformed vanish mark"))
 }
 
-fn is_covered<E: EventView>(
-    ev: &E,
-    until_of: impl Fn(&Pubkey) -> Result<Option<u64>>,
-) -> Result<bool> {
-    let covers = |pubkey: &Pubkey| -> Result<bool> {
-        Ok(until_of(pubkey)?.is_some_and(|until| ev.created_at() <= until))
-    };
-    if ev.kind() == KIND_VANISH {
-        return Ok(false);
-    }
-    if covers(ev.pubkey())? {
-        return Ok(true);
-    }
-    for recipient in gift_wrap_recipients(ev) {
-        if covers(&recipient)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 #[derive(Debug, Default)]
-pub(crate) struct ErasingKeys(HashMap<Pubkey, u64>);
+pub(crate) struct ErasingKeys(HashMap<Pubkey, Erasure>);
 
 impl ErasingKeys {
     fn load(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<Self> {
         let mut keys = HashMap::new();
         for entry in dbs.vanishing.iter(txn)? {
             let (key, value) = entry?;
-            let found = Erasure::read(dbs, txn, key, value)?;
-            keys.extend(found.map(|(pubkey, erasure)| (pubkey, erasure.until)));
+            keys.extend(Erasure::read(dbs, txn, key, value)?);
         }
         Ok(Self(keys))
     }
 
-    pub(crate) fn hides(&self, rec: &Record<'_>) -> bool {
-        is_covered(rec, |pubkey| Ok(self.0.get(pubkey).copied())).unwrap_or(false)
+    pub(crate) fn hides(&self, rec: &Record<'_>, slot: Slot) -> bool {
+        let created_at = rec.created_at();
+        let by_author = self.0.get(rec.pubkey());
+        if rec.kind() != KIND_VANISH && by_author.is_some_and(|it| created_at <= it.until) {
+            return true;
+        }
+        gift_wrap_recipients(rec)
+            .filter_map(|recipient| self.0.get(&recipient))
+            .any(|by_recipient| by_recipient.covers_wrap(created_at, slot))
     }
 
     pub(crate) fn hides_slot(&self, dbs: &Dbs, txn: &RoTxn<'_>, slot: Slot) -> Result<bool> {
         let bytes = dbs.events.get(txn, &slot.serial_key())?;
         Ok(bytes
             .and_then(|bytes| Record::parse(bytes).ok())
-            .is_some_and(|rec| self.hides(&rec)))
+            .is_some_and(|rec| self.hides(&rec, slot)))
     }
 }
 
@@ -516,6 +558,12 @@ pub(crate) fn verify_vanish_marks(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<()> {
             return Err(StoreError::Corrupt("erasure without a matching mark"));
         }
     }
+    for entry in dbs.vanished_wraps.iter(txn)? {
+        let (key, value) = entry?;
+        if key.len() != SHORT_LEN || !value.is_empty() {
+            return Err(StoreError::Corrupt("malformed mark of an erased gift wrap"));
+        }
+    }
     Ok(())
 }
 
@@ -533,12 +581,15 @@ mod tests {
             0..u64::MAX >> 1,
             any::<bool>(),
         );
-        (stage, any::<u64>(), any::<u64>(), passed).prop_map(|(stage, since, until, passed)| {
+        let range = (any::<u64>(), any::<u64>(), any::<u64>());
+        (stage, range, passed).prop_map(|(stage, range, passed)| {
+            let (since, until, before_serial) = range;
             let (created_at, id, serial, expires) = passed;
             Erasure {
                 stage,
                 since,
                 until,
+                before_serial,
                 passed: Tail::new(created_at, &id, Slot::new(serial, expires)),
             }
         })
@@ -546,7 +597,7 @@ mod tests {
 
     #[test]
     fn 消去の段階は本人のイベントから_gift_wrap_の順に進み終わる() {
-        let first = Erasure::new(5, 100);
+        let first = Erasure::new(5, 100, 7);
         let second = Erasure {
             passed: Tail::new(50, &[1; 32], Slot::new(1, false)),
             ..first
@@ -555,9 +606,11 @@ mod tests {
         .unwrap();
         assert_eq!(second.stage, Stage::GiftWraps);
         assert_eq!(
-            (second.since, second.until, second.passed),
-            (5, 100, first.passed)
+            (second.since, second.until, second.before_serial),
+            (5, 100, 7)
         );
+        assert_eq!(second.passed, first.passed);
+        assert_eq!((first.oldest(), second.oldest()), (5, 0));
         assert_eq!(second.next_stage(), None);
     }
 
@@ -565,7 +618,7 @@ mod tests {
     fn 進み具合の初期位置は対象の先頭より前にある() {
         for until in [0, 100, u64::MAX] {
             let newest = Tail::new(until, &[0; 32], Slot::new(1, false));
-            assert!(Erasure::new(0, until).passed.to_bytes() < newest.to_bytes());
+            assert!(Erasure::new(0, until, 1).passed.to_bytes() < newest.to_bytes());
         }
     }
 

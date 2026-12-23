@@ -139,8 +139,7 @@ fn 消したイベントの再投稿を拒否し依頼より新しいイベン�
         assert_eq!(t.write_many(&old), [Vanished; 3], "budget {budget}");
         assert!(!Vanished.is_stored() && !Vanished.should_broadcast());
 
-        let never_seen = [event(4, 1, 0, 100, &[]), gift_wrap(5, &[1; 32], 1)];
-        assert_eq!(t.write_many(&never_seen), [Vanished; 2]);
+        assert_eq!(t.write(&event(4, 1, 0, 100, &[])), Vanished);
         let newer = [
             event(6, 1, 1, 101, &[]),
             gift_wrap(7, &[1; 32], 101),
@@ -153,6 +152,58 @@ fn 消したイベントの再投稿を拒否し依頼より新しいイベン�
         assert_eq!(t.all(), [id(6), id(7), id(50), id(8)]);
         t.verify();
     }
+}
+
+#[test]
+fn 依頼より後に届いた_gift_wrap_は時刻が古くても受け付け次の依頼で消す() {
+    let to_two = event(
+        3,
+        200,
+        1059,
+        90,
+        &[&["p", &hex(&[2; 32])], &["p", &hex(&[1; 32])]],
+    );
+    for (first_budget, second_budget) in [(0, 0), (0, BUDGET), (BUDGET, 0), (BUDGET, BUDGET)] {
+        let t = TestStore::new();
+        let old = [gift_wrap(1, &[1; 32], 100), to_two.clone()];
+        let late = [gift_wrap(11, &[1; 32], 100), gift_wrap(12, &[1; 32], 0)];
+        t.write_many(&old);
+        accept(&t, &request(50, 1, 100), first_budget);
+        assert_eq!(t.write_many(&late), [Stored; 2]);
+        assert_eq!(t.all(), [id(11), id(50), id(12)]);
+        assert_eq!(t.write_many(&old), [Vanished; 2]);
+        assert_eq!(t.write_many(&late), [Duplicate; 2]);
+        if first_budget > 0 {
+            t.clean_all(NOW);
+            assert_eq!(t.store.stats().unwrap().vanished_wraps, 2);
+        }
+        let t = t.reopen();
+        assert_eq!(t.all(), [id(11), id(50), id(12)]);
+
+        accept(&t, &request(51, 1, 101), second_budget);
+        assert_eq!(t.all(), [id(51), id(50)]);
+        assert_eq!(t.write_many(&late), [Vanished; 2]);
+        t.clean_all(NOW);
+        assert_eq!(t.write_many(&[old, late].concat()), [Vanished; 4]);
+        assert_eq!(t.entries("events"), 2);
+        assert_eq!(t.store.stats().unwrap().vanished_wraps, 4);
+        t.verify();
+    }
+}
+
+#[test]
+fn 古い依頼を後から送っても_gift_wrap_は消えない() {
+    let t = TestStore::new();
+    accept(&t, &request(50, 1, 100), BUDGET);
+    let late = gift_wrap(1, &[1; 32], 10);
+    t.write(&late);
+    accept(&t, &request(51, 1, 99), BUDGET);
+    assert_eq!(
+        t.vanish(&request(50, 1, 100), BUDGET).outcome,
+        VanishOutcome::Duplicate
+    );
+    assert!(t.store.contains(&late.id).unwrap());
+    t.verify();
 }
 
 #[test]
@@ -651,7 +702,7 @@ fn is_corrupt<T>(result: Result<T, StoreError>) -> bool {
 
 #[test]
 fn 進み具合が破損していても始めからやり直して完了する() {
-    for broken in [&b""[..], &[0; 40], &[9; 41]] {
+    for broken in [&b""[..], &[0; 48], &[9; 49], &[0; 41]] {
         let t = TestStore::new();
         let events: Vec<Event> = (0..20)
             .map(|n| numbered(n, 1, 1, u64::from(n), &[]))
@@ -680,7 +731,7 @@ fn 破損した消去マーカーは該当する公開鍵の書き込みだけ�
     let mine = event(1, 1, 1, 100, &[]);
     assert!(is_corrupt(write_one(&t.store, &mine, b"{}")));
     let to_me = gift_wrap(2, &[1; 32], 100);
-    assert!(is_corrupt(write_one(&t.store, &to_me, b"{}")));
+    assert_eq!(t.write(&to_me), Stored);
     assert_eq!(t.write(&event(3, 2, 1, 100, &[])), Stored);
     accept(&t, &request(50, 1, 100), BUDGET);
     assert_eq!(t.write_many(&[mine, to_me]), [Vanished; 2]);

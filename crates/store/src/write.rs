@@ -144,7 +144,7 @@ pub(crate) struct Writer<'s> {
     pub(crate) rules: Rules,
     erasing: &'s SharedErasingKeys,
     used_pages: Option<u64>,
-    next_serial: u64,
+    pub(crate) next_serial: u64,
     record: Vec<u8>,
 }
 
@@ -193,8 +193,11 @@ impl<'s> Writer<'s> {
         if self.has_vanished(ev)? {
             return Ok(WriteOutcome::Vanished);
         }
-        if self.find(Index::Id, &short(&ev.id))?.is_some() {
-            return Ok(WriteOutcome::Duplicate);
+        if let Some(slot) = self.find(Index::Id, &short(&ev.id))? {
+            return Ok(match self.is_wrap_being_erased(ev, slot)? {
+                true => WriteOutcome::Vanished,
+                false => WriteOutcome::Duplicate,
+            });
         }
 
         let address = address_key(ev.kind, &ev.pubkey, ev.d_tag());
