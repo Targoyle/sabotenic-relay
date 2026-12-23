@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tungstenite::Message;
 
 use crate::common::{Client, TestRelay, event_message, hex_id, note, now};
+use crate::metrics::{read_metrics, serve_metrics};
 
 const KIND_AUTHENTICATION: u16 = 22242;
 const URL: &str = "wss://relay.example/";
@@ -120,6 +121,38 @@ fn 送った_challenge_と一致するときだけ認証する() {
     for _ in 0..2 {
         assert_eq!(authenticate(&mut client, &event), accepted());
     }
+}
+
+#[test]
+fn 計測値に_認証の成功と_失敗の理由と_認証を求めて拒否した数を出す() {
+    let relay = start(|config| {
+        serve_metrics(config);
+        config.auth.required_to_read = true;
+        config.auth.required_to_write = true;
+    });
+    let (mut client, challenge) = challenged(&relay);
+    client.send(json!(["REQ", "s", {"kinds": [1]}]));
+    assert_eq!(client.recv(), json!(["CLOSED", "s", READING_REFUSED]));
+    let event = note(1, now(), "a");
+    assert_eq!(client.publish(&event), refused(WRITING_REFUSED));
+    assert!(!authenticate(&mut client, &answer(1, "x")).0);
+    assert!(authenticate(&mut client, &answer(1, &challenge)).0);
+    client.send_text("[\"AUTH\",{}]");
+    client.recv();
+    client.publish_accepted(&event);
+
+    let page = read_metrics(&relay);
+    assert_eq!(page.value("sabotenic_authentications_total"), 1.0);
+    let failed = |reason| page.labeled("sabotenic_authentications_failed_total", reason);
+    assert_eq!((failed("wrong_challenge"), failed("malformed")), (1.0, 1.0));
+    assert_eq!(page.sum("sabotenic_authentications_failed_total"), 2.0);
+    assert_eq!(
+        page.labeled("sabotenic_messages_received_total", "AUTH"),
+        3.0
+    );
+    let closed = page.labeled("sabotenic_requests_closed_total", "auth_required");
+    let events = page.labeled("sabotenic_events_refused_total", "auth_required");
+    assert_eq!((closed, events), (1.0, 1.0));
 }
 
 #[test]

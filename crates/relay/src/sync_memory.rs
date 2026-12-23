@@ -57,7 +57,6 @@ impl SyncMemory {
         }
     }
 
-    #[cfg(test)]
     pub fn used(&self) -> usize {
         self.of_relay.used().bytes
     }
