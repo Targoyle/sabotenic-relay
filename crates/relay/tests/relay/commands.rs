@@ -40,11 +40,11 @@ fn command(folder: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn run(folder: &Path, args: &[&str]) -> Output {
+pub fn run(folder: &Path, args: &[&str]) -> Output {
     command(folder, args).output().unwrap()
 }
 
-fn run_with_input(folder: &Path, args: &[&str], input: &[u8]) -> Output {
+pub fn run_with_input(folder: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = command(folder, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -63,7 +63,7 @@ fn code(output: &Output) -> i32 {
     output.status.code().unwrap()
 }
 
-fn succeeded(output: Output) -> Output {
+pub fn succeeded(output: Output) -> Output {
     assert_eq!(code(&output), 0, "{output:?}");
     output
 }

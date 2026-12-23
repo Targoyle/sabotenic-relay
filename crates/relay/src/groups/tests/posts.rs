@@ -3,6 +3,7 @@ use sabotenic_proto::{Id, hex};
 use super::simulation::*;
 use crate::config::{Creators, Groups};
 use crate::groups::*;
+use crate::metrics::RefusalReason;
 
 const TECH: &str = "tech";
 
@@ -222,6 +223,8 @@ fn 拒否の理由文は_決まった接頭辞で始まる() {
                 InvalidGroupId { max_bytes: 1 },
                 UnknownGroup,
                 TooOld,
+                OlderThanGroup,
+                OlderThanDeletion,
                 UnknownPrevious,
                 NotAMember,
                 UnknownTarget,
@@ -260,7 +263,7 @@ fn 拒否の理由文は_決まった接頭辞で始まる() {
     ] {
         for refusal in refusals {
             assert!(refusal.to_string().starts_with(prefix), "{refusal}");
-            assert!(refusal.name_in_log().starts_with("group_"));
+            assert!(RefusalReason::from(*refusal).name().starts_with("group_"));
         }
     }
 }

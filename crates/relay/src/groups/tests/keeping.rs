@@ -3,12 +3,18 @@ use std::sync::mpsc::{Receiver, channel};
 
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, Filter, KIND_VANISH, Pubkey, hex};
-use sabotenic_store::{Progress, Store, StoreOptions, WriteItem, WriteOutcome};
+use sabotenic_store::{
+    GroupRules, LedgerEntry, Progress, Store, StoreOptions, WriteItem, WriteOutcome,
+};
+use serde_json::{Value, json};
 
 use super::simulation::{NOW, tag};
 use crate::clock::Clock;
 use crate::config::{Creators, Groups};
 use crate::flow::{EventBudget, LiveEvent, WriterTask};
+use crate::groups::ledger::{
+    BASICS, DELETION, GROUP_TAG, INVITE, MEMBER, NEWEST_EVENT, PINS, PUBLISHED_AT, REMOVED,
+};
 use crate::groups::*;
 use crate::memory::MemoryTotal;
 use crate::publisher::{Publisher, PublisherParts, PublisherThread};
@@ -24,7 +30,8 @@ struct Bench {
     keeper: GroupKeeper,
     thread: PublisherThread,
     written: Receiver<WriterTask>,
-    _publisher: Publisher,
+    publisher: Publisher,
+    now: u64,
     sent: u64,
     _dir: TemporaryDir,
 }
@@ -38,11 +45,15 @@ fn pubkey(seed: u64) -> Pubkey {
 }
 
 fn restored(store: &Store) -> Registry {
+    try_restoring(store).unwrap()
+}
+
+fn try_restoring(store: &Store) -> Result<Registry, RestoreError> {
     let settings = Groups {
         creators: Creators::Anyone,
         ..Groups::default()
     };
-    Registry::restored_from(store, settings, pubkey(1), [], NOW).unwrap()
+    Registry::restored_from(store, settings, pubkey(1), [], NOW)
 }
 
 fn content(registry: &Registry) -> Vec<(String, Group)> {
@@ -82,7 +93,8 @@ impl Bench {
             keeper,
             thread,
             written,
-            _publisher: publisher,
+            publisher,
+            now: NOW,
             sent: 0,
             _dir: dir,
         }
@@ -91,7 +103,7 @@ impl Bench {
     fn event(&mut self, seed: u64, kind: u16, tags: &[&[&str]]) -> Event {
         self.sent += 1;
         let all = std::iter::once(tag(&["h", GROUP])).chain(tags.iter().map(|values| tag(values)));
-        key(seed).sign_event(NOW, kind, all.collect(), self.sent.to_string())
+        key(seed).sign_event(self.now, kind, all.collect(), self.sent.to_string())
     }
 
     fn write(&mut self, event: &Event) -> (Result<WriteOutcome, GroupRefusal>, Vec<LiveEvent>) {
@@ -103,7 +115,7 @@ impl Bench {
         };
         let judged = self
             .store
-            .write_judged_batch([item], NOW, BUDGET, self.keeper.at(NOW))
+            .write_judged_batch([item], self.now, BUDGET, self.keeper.at(self.now))
             .unwrap();
         (judged.outcomes[0], self.keeper.settle())
     }
@@ -113,6 +125,37 @@ impl Bench {
         let (outcome, additions) = self.write(&event);
         assert_eq!(outcome, Ok(WriteOutcome::Stored), "{kind}");
         additions
+    }
+
+    fn restart(&mut self) {
+        self.live = Arc::new(LiveGroups::new(restored(&self.store)));
+        let (live, states) = (Arc::clone(&self.live), self.publisher.for_states());
+        self.keeper = GroupKeeper::new(live, key(1), states, MemoryTotal::default());
+    }
+
+    fn finish_removal(&mut self) {
+        while self.keeper.is_removing() {
+            self.keeper.remove_some(&self.store, BUDGET).unwrap();
+        }
+    }
+
+    fn is_open_to_all(&self, event: &Event) -> bool {
+        let group = (GROUP_TAG, GROUP.as_bytes());
+        self.live
+            .can_read(&[pubkey(7)], event.kind, &event.pubkey, group)
+    }
+
+    fn put_row(&self, name: Vec<u8>, value: Option<Vec<u8>>) {
+        let topic = (GROUP_TAG, GROUP.as_bytes().to_vec());
+        let row = LedgerEntry { topic, name, value };
+        self.store.write_ledger(&[row]).unwrap();
+    }
+
+    fn row(&self, wanted: u8) -> (Vec<u8>, Vec<u8>) {
+        let snapshot = self.store.snapshot().unwrap();
+        let mut rows = snapshot.ledger().unwrap().map(Result::unwrap);
+        let row = rows.find(|row| row.name[0] == wanted).unwrap();
+        (row.name.to_vec(), row.value.to_vec())
     }
 
     fn count(&self, filter: Filter) -> u64 {
@@ -244,6 +287,7 @@ fn グループの削除を途中で止めても_続きから消し_終わるま
     assert!(steps > 3, "{steps}");
     assert_eq!(restored(&bench.store).groups_being_removed().count(), 0);
     assert_eq!(bench.count(Filter::default()), 1);
+    bench.now += 1;
     bench.send(2, KIND_CREATE_GROUP, &[]);
     assert_eq!(content(&restored(&bench.store)).len(), 1);
 }
@@ -290,10 +334,240 @@ fn 起動時は_発行できていなかった状態だけを発行する() {
         }
         assert_eq!(states.len(), renewed);
         for state in &states {
+            let WriterTask::Store(state) = state else {
+                panic!("状態の保存を依頼するはず: {state:?}");
+            };
             let outcome = bench.write(&state.live.event).0;
             assert_eq!(outcome, Ok(WriteOutcome::Stored));
         }
         drop(publisher);
         sender.join().unwrap();
+    }
+}
+
+#[test]
+fn 削除したグループの管理イベントは_再送しても受け付けず_作り直したグループにも適用しない() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    let member = hex::encode(&pubkey(3));
+    let founding = bench.event(2, KIND_CREATE_GROUP, &[]);
+    let promotion = bench.event(2, KIND_PUT_USER, &[&["p", &member, "admin"]]);
+    let post = bench.event(3, 9, &[]);
+    bench.now = NOW + 100;
+    let ahead_of_clock = bench.event(2, KIND_DELETE_EVENT, &[&["e", &hex::encode(&post.id)]]);
+    bench.now = NOW;
+    for event in [&founding, &promotion, &post, &ahead_of_clock] {
+        assert_eq!(bench.write(event).0, Ok(WriteOutcome::Stored));
+    }
+    bench.send(3, KIND_REMOVE_USER, &[&["p", &member]]);
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    bench.finish_removal();
+    let request = {
+        let tags = vec![tag(&["relay", "ALL_RELAYS"])];
+        key(2).sign_event(NOW, KIND_VANISH, tags, "")
+    };
+    assert_eq!(bench.write(&request).0, Ok(WriteOutcome::Stored));
+    bench.store.clean_up(NOW, BUDGET).unwrap();
+    bench.now = NOW + 100;
+    let at_last_event = bench.event(4, KIND_CREATE_GROUP, &[]);
+    for restarts in [false, true] {
+        if restarts {
+            bench.restart();
+        }
+        for event in [&founding, &at_last_event] {
+            assert_eq!(bench.write(event).0, Err(GroupRefusal::OlderThanDeletion));
+        }
+        assert_eq!(bench.write(&promotion).0, Err(GroupRefusal::UnknownGroup));
+    }
+
+    bench.now = NOW + 101;
+    bench.send(4, KIND_CREATE_GROUP, &[]);
+    bench.send(
+        4,
+        KIND_PUT_USER,
+        &[&["p", &hex::encode(&pubkey(2)), "admin"]],
+    );
+    for restarts in [false, true] {
+        if restarts {
+            bench.restart();
+        }
+        for event in [&promotion, &ahead_of_clock] {
+            assert_eq!(bench.write(event).0, Err(GroupRefusal::OlderThanGroup));
+        }
+        let settled = bench.live.settled();
+        assert!(!settled.group(GROUP).unwrap().is_member(&pubkey(3)));
+        assert_eq!(content(&restored(&bench.store)), content(&settled));
+    }
+}
+
+#[test]
+fn 削除したグループの投稿は_削除の途中でも終わった後でも_全員に公開しない() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    bench.send(2, KIND_EDIT_METADATA, &[&["private"], &["hidden"]]);
+    let post = bench.event(2, 9, &[]);
+    assert_eq!(bench.write(&post).0, Ok(WriteOutcome::Stored));
+    assert!(!bench.is_open_to_all(&post));
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    assert!(!bench.is_open_to_all(&post));
+    bench.finish_removal();
+    for restarts in [false, true] {
+        if restarts {
+            bench.restart();
+        }
+        assert!(!bench.is_open_to_all(&post), "{restarts}");
+    }
+}
+
+#[test]
+fn 古くなった削除の記録は_台帳からも消す() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    bench.finish_removal();
+    let count = |bench: &Bench| bench.store.snapshot().unwrap().ledger().unwrap().count();
+    for (now, expected) in [(NOW + 3600, 1), (NOW + 3601, 0)] {
+        bench
+            .keeper
+            .forget_old_deletions(&bench.store, now)
+            .unwrap();
+        assert_eq!(count(&bench), expected);
+        assert_eq!(bench.live.settled().deletions.len(), expected);
+    }
+}
+
+fn private_group() -> Bench {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    let member = hex::encode(&pubkey(3));
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    bench.send(2, KIND_PUT_USER, &[&["p", &member]]);
+    bench.send(2, KIND_CREATE_INVITE, &[&["code", "pizza"]]);
+    bench.send(2, KIND_UPDATE_PINS, &[&["e", &member]]);
+    bench.send(2, KIND_EDIT_METADATA, &[&["private"]]);
+    bench
+}
+
+fn is_ledger_error(result: Result<Registry, RestoreError>) -> bool {
+    matches!(result, Err(RestoreError::Ledger(_)))
+}
+
+#[test]
+fn 台帳に読めない行か_欠けた行があれば_復元を中止する() {
+    let bench = private_group();
+    assert!(try_restoring(&bench.store).is_ok());
+    for item in [MEMBER, INVITE, PINS, PUBLISHED_AT, BASICS, NEWEST_EVENT] {
+        let (name, value) = bench.row(item);
+        let cut = value[..value.len() - 1].to_vec();
+        for broken in [vec![], b"broken".to_vec(), cut] {
+            bench.put_row(name.clone(), Some(broken));
+            assert!(is_ledger_error(try_restoring(&bench.store)), "{item}");
+        }
+        bench.put_row(name.clone(), Some(value.clone()));
+        let longer = [&name[..], b"x"].concat();
+        bench.put_row(longer.clone(), Some(value.clone()));
+        assert!(is_ledger_error(try_restoring(&bench.store)), "{item}");
+        bench.put_row(longer, None);
+        if [PUBLISHED_AT, BASICS, NEWEST_EVENT].contains(&item) {
+            bench.put_row(name.clone(), None);
+            assert!(is_ledger_error(try_restoring(&bench.store)), "{item}");
+            bench.put_row(name, Some(value));
+        }
+        assert!(try_restoring(&bench.store).is_ok(), "{item}");
+    }
+    for (name, value) in [
+        (vec![], vec![]),
+        (vec![200], vec![]),
+        (vec![REMOVED], vec![0xff]),
+        (vec![REMOVED], GROUP.as_bytes().to_vec()),
+        (vec![DELETION], vec![0; 7]),
+    ] {
+        bench.put_row(name.clone(), Some(value));
+        assert!(is_ledger_error(try_restoring(&bench.store)), "{name:?}");
+        bench.put_row(name, None);
+    }
+    assert!(try_restoring(&bench.store).is_ok());
+}
+
+#[test]
+fn 基本の情報に知らない項目があっても_省略できる項目が欠けても読め_必須の項目が欠ければ中止する() {
+    let bench = private_group();
+    let original = content(&restored(&bench.store));
+    let (name, value) = bench.row(BASICS);
+    let basics: Value = serde_json::from_slice(&value).unwrap();
+    let restore_with = |edit: &dyn Fn(&mut Value)| {
+        let mut basics = basics.clone();
+        edit(&mut basics);
+        bench.put_row(name.clone(), Some(basics.to_string().into_bytes()));
+        try_restoring(&bench.store)
+    };
+    let without = |path: &str, item: &str| {
+        restore_with(&|basics| {
+            let object = basics.pointer_mut(path).unwrap().as_object_mut().unwrap();
+            assert!(object.remove(item).is_some(), "{item}");
+        })
+    };
+    let extended = restore_with(&|basics| {
+        basics["later"] = json!({"x": 1});
+        basics["metadata"]["later"] = json!([1]);
+    });
+    assert_eq!(content(&extended.unwrap()), original);
+    let optional = [("", "parent"), ("", "children")].into_iter().chain(
+        ["name", "picture", "banner", "about", "supported_kinds"].map(|item| ("/metadata", item)),
+    );
+    for (path, item) in optional {
+        assert_eq!(content(&without(path, item).unwrap()), original, "{item}");
+    }
+    let required = [("", "id"), ("", "metadata"), ("", "founded_at")]
+        .into_iter()
+        .chain(
+            ["is_private", "is_restricted", "is_hidden", "is_closed"]
+                .map(|item| ("/metadata", item)),
+        );
+    for (path, item) in required {
+        assert!(is_ledger_error(without(path, item)), "{item}");
+    }
+}
+
+#[test]
+fn 無効にして起動するときは_閲覧を制限したグループが残っていれば中止する() {
+    for (flags, is_guarded) in [
+        (&[][..], false),
+        (&[&["restricted"][..], &["closed"]], false),
+        (&[&["private"]], true),
+        (&[&["hidden"]], true),
+    ] {
+        let mut bench = Bench::new(MAP_SIZE / 4);
+        let refuses = |bench: &Bench| match refuse_to_expose_groups(&bench.store, NOW) {
+            Err(RestoreError::WouldExpose) => true,
+            other => other.map(|()| false).unwrap(),
+        };
+        assert!(!refuses(&bench));
+        bench.send(2, KIND_CREATE_GROUP, &[]);
+        bench.send(2, KIND_EDIT_METADATA, flags);
+        assert_eq!(refuses(&bench), is_guarded, "{flags:?}");
+        bench.send(2, KIND_DELETE_GROUP, &[]);
+        assert_eq!(refuses(&bench), is_guarded, "{flags:?}");
+        bench.finish_removal();
+        assert!(!refuses(&bench), "{flags:?}");
+    }
+    let bench = private_group();
+    bench.put_row(vec![BASICS], Some(b"broken".to_vec()));
+    let refused = refuse_to_expose_groups(&bench.store, NOW);
+    assert!(matches!(refused, Err(RestoreError::Ledger(_))));
+}
+
+#[test]
+fn リレーが署名した状態だけがあり_台帳に無いグループがあれば_復元を中止する() {
+    for (signer, is_refused) in [(1, true), (2, false)] {
+        let bench = Bench::new(MAP_SIZE / 4);
+        let state = key(signer).sign_event(NOW, KIND_GROUP_METADATA, vec![tag(&["d", GROUP])], "");
+        let mut json = Vec::new();
+        state.write_json(&mut json);
+        let item = WriteItem::event(&state, &json);
+        bench.store.write_batch([item], NOW, BUDGET).unwrap();
+        let restored = try_restoring(&bench.store);
+        let is_unknown = |id: &str| id == GROUP;
+        let refused = matches!(&restored, Err(RestoreError::NotInLedger(id)) if is_unknown(id));
+        assert_eq!(refused, is_refused);
+        assert_eq!(restored.is_err(), is_refused);
     }
 }

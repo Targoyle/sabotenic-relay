@@ -7,6 +7,7 @@ use sabotenic_relay::config::{Config, Creators, PublicUrl};
 use serde_json::{Value, json};
 
 use crate::auth::start;
+use crate::commands::{run, run_with_input, succeeded};
 use crate::common::*;
 use crate::membership::stop_in_time;
 use crate::relay_key::use_key;
@@ -475,6 +476,86 @@ fn 削除したイベントは再送しても受け付けず_グループを削�
     operator.wait_for_members(TECH, &[OPERATOR]);
     assert!(operator.sees(json!({"kinds": [1, 9002, 9005]})).is_empty());
     assert_eq!(operator.sees(json!({"kinds": [9000]})).len(), 1);
+}
+
+#[test]
+fn 削除したグループの古い管理イベントを_ほかの人が再送しても受け付けない() {
+    let mut relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    let founding = operator.send(9007, TECH, &[]);
+    let promotion = operator.send(9000, TECH, &[&["p", &pubkey(OUTSIDER), "admin"]]);
+    operator.send(9001, TECH, &[&["p", &pubkey(OUTSIDER)]]);
+    operator.send(9008, TECH, &[]);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    let deleted = "invalid: a group with this id was deleted; ";
+    wait_until("グループのイベントを消し終える", || {
+        let (accepted, reason) = outsider.client.publish(&founding);
+        assert!(!accepted, "受理された");
+        reason.starts_with(deleted)
+    });
+    assert!(!outsider.client.publish(&promotion).0);
+    drop((operator, outsider));
+    relay.restart();
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    let (accepted, reason) = outsider.client.publish(&founding);
+    assert!(!accepted && reason.starts_with(deleted), "{reason}");
+    assert!(!outsider.client.publish(&promotion).0);
+
+    let mut operator = Person::join(&relay, OPERATOR);
+    wait_until("同じ ID で作り直せる", || {
+        operator.client.publish(&event(OPERATOR, 9007, TECH, &[])).0
+    });
+    let (accepted, reason) = operator.client.publish(&promotion);
+    assert!(!accepted);
+    assert_eq!(reason, "invalid: the event is older than the group");
+    assert!(!outsider.client.publish(&promotion).0);
+    operator.wait_for_members(TECH, &[OPERATOR]);
+}
+
+#[test]
+fn 非公開のグループが残っていれば_無効にしたままでは起動せず_明示すれば起動する() {
+    let mut relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["private"]);
+    let post = operator.send(1, TECH, &[]);
+    drop(operator);
+    relay.stop();
+    relay.adjust(|config| config.nips.nip29 = false);
+    let reason = relay.reason_not_to_start();
+    for setting in ["nips.nip29 to true", "groups.expose_when_disabled to true"] {
+        assert!(reason.contains(setting), "{reason}");
+    }
+    relay.adjust(|config| config.groups.expose_when_disabled = true);
+    relay.restart();
+    let mut reader = challenged_client(&relay, &[]);
+    let posts = reader.query("all", json!({"kinds": [1]}));
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["id"], hex_id(&post));
+}
+
+#[test]
+fn 書き出したイベントだけから復元すると_グループの台帳が無いため起動しない() {
+    let mut original = start(support_groups);
+    let mut operator = Person::join(&original, OPERATOR);
+    operator.found(TECH, &["private"]);
+    operator.wait_for_members(TECH, &[OPERATOR]);
+    wait_until("状態を発行する", || {
+        !operator.sees(json!({"kinds": [39000]})).is_empty()
+    });
+    drop(operator);
+    original.stop();
+    let mut restored = start(support_groups);
+    restored.stop();
+    for relay in [&original, &restored] {
+        let settings = format!("[storage]\npath = {:?}\n", relay.folder().join("db"));
+        std::fs::write(relay.folder().join("relay.toml"), settings).unwrap();
+    }
+    let output = succeeded(run(original.folder(), &["export"]));
+    let input = &output.stdout;
+    succeeded(run_with_input(restored.folder(), &["import"], input));
+    let reason = restored.reason_not_to_start();
+    let expected = format!("the state of the group {TECH:?} signed by this relay");
+    assert!(reason.contains(&expected), "{reason}");
 }
 
 #[test]

@@ -19,7 +19,10 @@ use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
 use crate::free_space::FreeSpace;
-use crate::groups::{GroupKeeper, KINDS_KEPT_BY_AUTHORS_REQUESTS, LiveGroups, Registry};
+use crate::groups::{
+    GroupKeeper, KINDS_KEPT_BY_AUTHORS_REQUESTS, LiveGroups, Registry, RestoreError,
+    refuse_to_expose_groups,
+};
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::job_queue::job_queue;
@@ -64,6 +67,8 @@ pub enum StartError {
     },
     #[error(transparent)]
     Moderation(#[from] ModerationError),
+    #[error(transparent)]
+    Groups(#[from] RestoreError),
     #[error("cannot start a thread: {0}")]
     Thread(#[from] io::Error),
 }
@@ -180,7 +185,12 @@ impl Relay {
                 );
                 (Some(groups), Some(keeper))
             }
-            _ => (None, None),
+            _ => {
+                if !config.groups.expose_when_disabled {
+                    refuse_to_expose_groups(&store, unix_now())?;
+                }
+                (None, None)
+            }
         };
         let moderation = Arc::new(Moderation::open(&config, identity)?);
         let (membership_requests, requests) =
@@ -424,7 +434,7 @@ fn open_groups(
     config: &Config,
     store: &Store,
     key: &SigningKey,
-) -> Result<Arc<LiveGroups>, StoreError> {
+) -> Result<Arc<LiveGroups>, RestoreError> {
     let operators = config.management.admins.iter().copied();
     let settings = config.groups.clone();
     let registry = Registry::restored_from(store, settings, key.pubkey(), operators, unix_now())?;

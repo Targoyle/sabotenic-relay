@@ -142,6 +142,19 @@ impl GroupKeeper {
         })
     }
 
+    pub fn forget_old_deletions(&mut self, store: &Store, now: u64) -> Result<(), StoreError> {
+        let old = self.working.old_deletions(now);
+        if old.is_empty() {
+            return Ok(());
+        }
+        let entries: Vec<_> = old.iter().map(ledger::without_deletion).collect();
+        store.write_ledger(&entries)?;
+        Arc::make_mut(&mut self.working).forget_deletions(&old);
+        self.live.announce(&self.working);
+        self.live.settle();
+        Ok(())
+    }
+
     fn next_removal(&self) -> Option<GroupRemoval> {
         let id = self.working.groups_being_removed().next()?.clone();
         let events = Some(TagSweep::new(GROUP_TAG, id.as_str().as_bytes()));

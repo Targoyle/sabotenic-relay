@@ -7,6 +7,7 @@ const MOST_MEMBERS_OF_ALL_GROUPS: usize = 10_000_000;
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Groups {
+    pub expose_when_disabled: bool,
     pub creators: Creators,
     pub max_event_age_secs: u64,
     pub max_groups: usize,
@@ -35,6 +36,7 @@ pub enum Creators {
 impl Default for Groups {
     fn default() -> Self {
         Self {
+            expose_when_disabled: false,
             creators: Creators::Admin,
             max_event_age_secs: 3600,
             max_groups: 1000,

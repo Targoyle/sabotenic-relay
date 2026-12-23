@@ -52,6 +52,12 @@ impl Registry {
         self.group(id).is_none_or(Group::is_for_members_only)
     }
 
+    pub(super) fn has_groups_for_members_only(&self) -> bool {
+        let removed = self.being_removed.values().flatten();
+        let mut groups = self.groups.values().chain(removed);
+        groups.any(|group| group.is_for_members_only())
+    }
+
     fn has_operator_among(&self, readers: &[Pubkey]) -> bool {
         readers.iter().any(|reader| self.operators.contains(reader))
     }
@@ -75,7 +81,8 @@ impl Registry {
                         .as_deref()
                         .is_some_and(|group| self.shows(group, readers, kind, author))
             }
-            None => !is_management_kind(kind) || readers.contains(author),
+            None if is_management_kind(kind) => readers.contains(author),
+            None => !self.deletions.contains_key(id),
         }
     }
 

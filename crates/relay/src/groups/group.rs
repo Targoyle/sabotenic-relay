@@ -22,6 +22,8 @@ pub struct Group {
     pub(super) invites: BTreeMap<Id, Invite>,
     pub(super) pins: Vec<Pin>,
     pub(super) published_at: u64,
+    pub(super) founded_at: u64,
+    pub(super) newest_event_at: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -61,7 +63,7 @@ impl Group {
 }
 
 impl Group {
-    pub(super) fn founded_by(founder: Pubkey, since: u64) -> Self {
+    pub(super) fn founded_by(founder: Pubkey, since: u64, founded_at: u64) -> Self {
         let founder_as_member = Member {
             roles: Roles::ADMIN,
             since,
@@ -74,6 +76,8 @@ impl Group {
             invites: BTreeMap::new(),
             pins: Vec::new(),
             published_at: 0,
+            founded_at,
+            newest_event_at: 0,
         }
     }
 
@@ -161,6 +165,11 @@ impl Group {
             }
             _ => None,
         };
+        if !matches!(membership, MembershipChange::ByVanishing) {
+            let announced_at = announcement.as_ref().map_or(0, |draft| draft.created_at);
+            let newest = cause.created_at.max(announced_at);
+            self.newest_event_at = self.newest_event_at.max(newest);
+        }
         let renews_members = match membership {
             MembershipChange::None => false,
             MembershipChange::Of(_) => true,

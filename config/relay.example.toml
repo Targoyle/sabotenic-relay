@@ -376,14 +376,18 @@ max_body_bytes = 65536
 erase_banned_events = true
 
 [groups]
-# リレーが管理するグループ（nips.nip29）の設定。nips.nip29 が false の場合は使わない。
+# リレーが管理するグループ（nips.nip29）の設定。nips.nip29 が false の場合は、expose_when_disabled だけを使う。
+# nips.nip29 を false に戻すと、非公開のグループと隠したグループのイベントも、誰でも読める。
+# そのため、これらのグループがデータベースに残っていれば起動を中止する。誰でも読めてよい場合だけ true にする。
+expose_when_disabled = false
 # management.admins にある公開鍵の持ち主は、すべてのグループを管理できる。
 # グループを作成できる人。"admin"（management.admins にある公開鍵だけ）、"anyone"（すべての人）。
 # "members" は、メンバー管理（nips.nip43）の一覧との連携に対応していないため、nips.nip29 が true の場合はエラーになる。
 creators = "admin"
 # グループに送るイベントの `created_at` が、この秒数より過去なら拒否する。0 なら制限しない。
+# 削除したグループの記録も、この秒数だけ残す。0 なら消さない。後から長くすると、記録を消したグループの、以前の管理イベントの再送を受け付けることがある。
 max_event_age_secs = 3600
-# グループの数の上限（1 から 100000）。max_groups と max_members の積は 10000000 以下にする。
+# グループの数の上限（1 から 100000）。削除したグループの記録も数える。max_groups と max_members の積は 10000000 以下にする。
 max_groups = 1000
 # 1 グループのメンバー数の上限（1 から 10000）。参加と退会のたびに全員の一覧（kind 39002）を書き直すため、大きくすると書き込み量が増える。
 max_members = 1000

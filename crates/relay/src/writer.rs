@@ -361,7 +361,7 @@ impl Writer {
             Ok(cleaned) if cleaned.has_backlog => self.backlog_after(cleaned),
             Ok(cleaned) => {
                 self.backlog_after(cleaned);
-                self.remove_events_of_deleted_groups()
+                self.remove_events_of_deleted_groups(now)
             }
             Err(error) => {
                 tracing::error!(%error, "cannot clean up events scheduled for removal");
@@ -370,10 +370,16 @@ impl Writer {
         }
     }
 
-    fn remove_events_of_deleted_groups(&mut self) -> Backlog {
-        let Some(groups) = self.groups.as_mut().filter(|groups| groups.is_removing()) else {
+    fn remove_events_of_deleted_groups(&mut self, now: u64) -> Backlog {
+        let Some(groups) = &mut self.groups else {
             return Backlog::Cleared;
         };
+        if let Err(error) = groups.forget_old_deletions(&self.store, now) {
+            tracing::error!(%error, "cannot forget old deletions of groups");
+        }
+        if !groups.is_removing() {
+            return Backlog::Cleared;
+        }
         match groups.remove_some(&self.store, self.options.budget) {
             Ok(_) => Backlog::Remains,
             Err(error) => {

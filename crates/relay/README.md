@@ -186,6 +186,10 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 
 管理 API で変更した内容（`management.state_file`）は `export` の出力に含まれない。別にコピーして保存する。
 
+`nips.nip29` でグループを使うリレーは、この手順では復元できない。`export` の出力に、グループのメンバーと閲覧の制限を記録した台帳が含まれないためである。
+取り込んだデータベースでは、`nips.nip29` が true なら起動を中止する。false で起動すると、非公開のグループの投稿も誰にでも返す。
+代わりに、リレーを停止した状態で `storage.path` のディレクトリを複製して保存し、復元のときはそのディレクトリを元の場所に戻す。
+
 復元で元に戻らないものは次のとおり。
 
 - まだ届いていないイベントへの削除マーカーのうち、削除依頼が残っていないもの。
@@ -262,7 +266,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip04` | false | 暗号化ダイレクトメッセージ（kind 4）を誰にでも返す |
 | `nip09` | true | 削除依頼（kind 5）を通常のイベントとして保存し、削除を適用しない |
 | `nip13` | false | Proof of Work を確認しない |
-| `nip29` | false | `h` タグの付いたイベントとグループの管理イベントを、ほかのイベントと同じに扱う。非公開のグループの投稿も誰にでも返す |
+| `nip29` | false | `h` タグの付いたイベントとグループの管理イベントを、ほかのイベントと同じに扱う。非公開のグループの投稿も誰にでも返すため、非公開か、隠したグループが残っていれば、`groups.expose_when_disabled` が true でない限り起動しない |
 | `nip37` | false | 下書き（kind 31234）とその履歴（kind 1234）を誰にでも返す |
 | `nip40` | true | `expiration` タグを無視して保存し、期限で消さない。クエリでも隠さない |
 | `nip42` | false | challenge を送らず、`AUTH` を `OK` の false（`error:`）で拒否する |
@@ -686,7 +690,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind である。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
-  `group_` で始まる理由は、グループ（NIP-29）の規則による拒否である。`group_missing_tag`、`group_repeated_tag`、`group_malformed_tag`、`group_long_tag`、`group_invalid_id`、`group_unknown`、`group_event_too_old`、`group_expiring_moderation`、`group_unknown_previous`、`group_state_event`、`group_unsupported_moderation`、`group_livekit`、`group_limit`、`group_members_only`、`group_unsupported_kind`、`group_not_allowed`、`group_creation_not_allowed`、`group_exists`、`group_being_removed`、`group_not_a_member`、`group_already_member`、`group_too_fast`、`group_closed`、`group_last_admin`、`group_unknown_target`、`group_moderation_target`、`group_invite_exists`、`group_repeated_pin`、`group_unknown_parent`、`group_not_admin_of_parent`、`group_cycle`、`group_wrong_children`、`group_auth_required`、`group_not_the_author` がある。
+  `group_` で始まる理由は、グループ（NIP-29）の規則による拒否である。`group_missing_tag`、`group_repeated_tag`、`group_malformed_tag`、`group_long_tag`、`group_invalid_id`、`group_unknown`、`group_event_too_old`、`group_event_older_than_group`、`group_event_older_than_deletion`、`group_expiring_moderation`、`group_unknown_previous`、`group_state_event`、`group_unsupported_moderation`、`group_livekit`、`group_limit`、`group_members_only`、`group_unsupported_kind`、`group_not_allowed`、`group_creation_not_allowed`、`group_exists`、`group_being_removed`、`group_not_a_member`、`group_already_member`、`group_too_fast`、`group_closed`、`group_last_admin`、`group_unknown_target`、`group_moderation_target`、`group_invite_exists`、`group_repeated_pin`、`group_unknown_parent`、`group_not_admin_of_parent`、`group_cycle`、`group_wrong_children`、`group_auth_required`、`group_not_the_author` がある。
   このうちログに出力するのは、保存する前に接続側で判定できた分だけである。書き込み時の判定による拒否は、アクセスログと計測値に記録する。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
@@ -744,6 +748,9 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
 有効な間は、NIP-11 の文書に `"nip29": {"subgroups": true}` を載せる。
 
 無効に戻すと、非公開のグループの投稿と、隠したグループの状態イベントも、制限なしで返す。
+そのため、非公開か、隠したグループが残っているデータベースでは、無効にすると起動しない。制限なしで返してよい場合だけ、`groups.expose_when_disabled` を true にする。
+
+台帳に読めない行がある場合と、リレーの鍵で署名した 39000 があるのに台帳に記録の無いグループがある場合も起動しない。正常だった時点のデータベースのファイルの複製に戻す。
 無効の間に受け付けた消去依頼（NIP-62）は、再び有効にして起動したときに、メンバーの一覧と招待コードへ反映する。
 
 `src/groups.rs` と `src/groups/` の役割は次のとおり。
@@ -770,8 +777,9 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
 | 項目 | 既定 | 範囲 | 内容 |
 | --- | --- | --- | --- |
 | `creators` | `"admin"` | `"admin"`、`"members"`、`"anyone"` | グループを作成できる人。リレーの管理者、リレーのメンバー、全員。リレーの管理者は常に作成できる |
-| `max_event_age_secs` | 3600 | 0 から 366 日 | 受け付けるイベントの古さの上限。0 なら確認しない |
-| `max_groups` | 1000 | 1 から 100000 | グループの総数。削除中のものを含む |
+| `expose_when_disabled` | false | | `nips.nip29` が false のときに、非公開か、隠したグループが残っていても起動し、そのイベントを誰にでも返す |
+| `max_event_age_secs` | 3600 | 0 から 366 日 | 受け付けるイベントの古さの上限。0 なら確認しない。削除したグループの記録もこの秒数だけ残す（0 なら消さない） |
+| `max_groups` | 1000 | 1 から 100000 | グループの総数。削除中のものと、削除の記録を含む |
 | `max_members` | 1000 | 1 から 10000 | 1 グループのメンバー数。`max_groups` との積は 1000 万まで |
 | `max_admins` | 32 | 1 から 1000 | 1 グループでロールを持つ利用者の数。`max_members` 以下 |
 | `max_children` | 100 | 0 から 1000 | 1 グループの子の数 |

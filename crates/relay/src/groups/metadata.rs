@@ -10,14 +10,19 @@ const SUPPORTED_KINDS: &str = "supported_kinds";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub picture: String,
+    #[serde(default)]
     pub banner: String,
+    #[serde(default)]
     pub about: String,
     pub is_private: bool,
     pub is_restricted: bool,
     pub is_hidden: bool,
     pub is_closed: bool,
+    #[serde(default)]
     pub supported_kinds: Option<BTreeSet<u16>>,
 }
 

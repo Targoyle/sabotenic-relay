@@ -38,6 +38,7 @@ pub struct Registry {
     pub(super) operators: BTreeSet<Pubkey>,
     pub(super) groups: BTreeMap<GroupId, Arc<Group>>,
     pub(super) being_removed: BTreeMap<GroupId, Option<Arc<Group>>>,
+    pub(super) deletions: BTreeMap<GroupId, u64>,
     revision: u64,
 }
 
@@ -57,6 +58,7 @@ impl Registry {
             operators: operators.into_iter().collect(),
             groups: BTreeMap::new(),
             being_removed: BTreeMap::new(),
+            deletions: BTreeMap::new(),
             revision: 0,
         }
     }
@@ -82,6 +84,27 @@ impl Registry {
         self.being_removed.remove(id).is_some()
     }
 
+    pub fn old_deletions(&self, now: u64) -> Vec<GroupId> {
+        let max_age = self.settings.max_event_age_secs;
+        if max_age == 0 {
+            return Vec::new();
+        }
+        let earliest = now.saturating_sub(max_age);
+        let deletions = self.deletions.iter();
+        deletions
+            .filter(|(id, deleted_at)| {
+                **deleted_at < earliest && !self.being_removed.contains_key(*id)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    pub fn forget_deletions(&mut self, ids: &[GroupId]) {
+        for id in ids {
+            self.deletions.remove(id);
+        }
+    }
+
     pub fn apply(&mut self, change: Change) -> Result<(), StaleChange> {
         if change.decided_at != self.revision {
             return Err(StaleChange);
@@ -92,9 +115,11 @@ impl Registry {
         for (id, group) in change.groups {
             match group {
                 Some(group) => {
+                    self.deletions.remove(&id);
                     self.groups.insert(id, group);
                 }
                 None => {
+                    self.deletions.insert(id.clone(), change.deleted_at);
                     let removed = self.groups.remove(&id);
                     self.being_removed.insert(id, removed);
                 }
@@ -154,6 +179,9 @@ impl Registry {
             now: at.now,
         };
         let decided = match event.kind {
+            kind if is_management_kind(kind) && event.created_at < group.founded_at => {
+                Err(GroupRefusal::OlderThanGroup)
+            }
             KIND_PUT_USER => self.put_user(&scene),
             KIND_REMOVE_USER => self.remove_user(&scene),
             KIND_EDIT_METADATA => self.edit_metadata(&scene),
@@ -237,9 +265,22 @@ impl Registry {
         if self.being_removed.contains_key(&id) {
             return Err(GroupRefusal::GroupBeingRemoved);
         }
-        let count = self.groups.len() + self.being_removed.len();
-        require_room("groups", count, self.settings.max_groups)?;
-        let group = Group::founded_by(event.pubkey, event.created_at);
+        let earliest = match self.deletions.get(&id) {
+            Some(deleted_at) if event.created_at <= *deleted_at => {
+                return Err(GroupRefusal::OlderThanDeletion);
+            }
+            Some(deleted_at) => deleted_at.saturating_add(1),
+            None => {
+                let count = self.groups.len() + self.deletions.len();
+                require_room("groups", count, self.settings.max_groups)?;
+                0
+            }
+        };
+        let group = Group::founded_by(
+            event.pubkey,
+            event.created_at,
+            event.created_at.min(at.now).max(earliest),
+        );
         let scene = Scene {
             id: &id,
             group: &group,
@@ -378,6 +419,15 @@ impl Registry {
         };
         let mut change = self.change(scene, next);
         change.to_delete = Some(id);
+        let created_at = scene.event.created_at;
+        if change.groups.is_empty() && created_at > scene.group.newest_event_at {
+            let group = Group {
+                newest_event_at: created_at,
+                ..scene.group.clone()
+            };
+            let next = (scene.id.clone(), Some(Arc::new(group)));
+            change.groups.push(next);
+        }
         Ok(change)
     }
 
@@ -418,7 +468,11 @@ impl Registry {
             .chain(self.former_parent_of(scene))
             .chain(orphans)
             .collect();
-        Ok(self.change(scene, all))
+        let newest = scene.group.newest_event_at.max(scene.event.created_at);
+        Ok(Change {
+            deleted_at: newest.max(scene.now),
+            ..self.change(scene, all)
+        })
     }
 
     fn former_parent_of(&self, scene: &Scene<'_>) -> Option<(GroupId, Option<Group>)> {
@@ -459,6 +513,7 @@ impl Registry {
             announcements: Vec::new(),
             states: Vec::new(),
             to_delete: None,
+            deleted_at: 0,
         }
     }
 

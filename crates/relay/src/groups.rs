@@ -30,7 +30,7 @@ pub use metadata::Metadata;
 pub use pin::Pin;
 pub use refusal::GroupRefusal;
 pub use registry::{Circumstances, Registry, StoredEvents, Target};
-pub use restoring::KINDS_KEPT_BY_AUTHORS_REQUESTS;
+pub use restoring::{KINDS_KEPT_BY_AUTHORS_REQUESTS, RestoreError, refuse_to_expose_groups};
 pub use roles::{Member, Roles};
 
 pub const KIND_PUT_USER: u16 = 9000;

@@ -136,8 +136,51 @@ fn 削除したグループの_id_は_イベントの削除が終わるまで再
 
     assert!(simulation.registry.finish_removal(TECH));
     assert!(!simulation.registry.finish_removal(TECH));
+    let other = simulation.send(BOB, KIND_CREATE_GROUP, "other", &[]);
+    assert!(matches!(other, Err(GroupRefusal::TooMany { .. })));
+    let again = simulation.send(BOB, KIND_CREATE_GROUP, TECH, &[]);
+    assert_eq!(again, Err(GroupRefusal::OlderThanDeletion));
+    simulation.now += 1;
     simulation.send(BOB, KIND_CREATE_GROUP, TECH, &[]).unwrap();
     assert!(!simulation.group(TECH).is_member(&ALICE));
+}
+
+#[test]
+fn 削除の記録は_それより古いイベントを時刻だけで拒否できるようになるまで残す() {
+    for (max_event_age_secs, forgets) in [(3600, true), (0, false)] {
+        let mut simulation = Simulation::with(Groups {
+            creators: Creators::Anyone,
+            max_event_age_secs,
+            ..Groups::default()
+        });
+        for kind in [KIND_CREATE_GROUP, KIND_DELETE_GROUP] {
+            simulation.send(ALICE, kind, TECH, &[]).unwrap();
+        }
+        let is_old = |simulation: &Simulation, now: u64| {
+            let old = simulation.registry.old_deletions(now);
+            old.iter().any(|id| id.as_str() == TECH)
+        };
+        assert!(!is_old(&simulation, NOW + 3601));
+        simulation.finish_removal(TECH);
+        assert!(!is_old(&simulation, NOW + 3600));
+        assert_eq!(is_old(&simulation, NOW + 3601), forgets);
+        assert_eq!(is_old(&simulation, u64::MAX), forgets);
+    }
+}
+
+#[test]
+fn 作成した人の時計が進んでいても_ほかの人はすぐに参加できる() {
+    let mut simulation = Simulation::new();
+    let mut founding = simulation.event(ALICE, KIND_CREATE_GROUP, vec![tag(&["h", TECH])]);
+    founding.created_at = NOW + 300;
+    simulation.submit(founding).unwrap();
+    let mut join = simulation.event(BOB, KIND_JOIN_REQUEST, vec![tag(&["h", TECH])]);
+    join.created_at = NOW - 1;
+    let refused = simulation.submit(join.clone());
+    assert_eq!(refused, Err(GroupRefusal::OlderThanGroup));
+    join.created_at = NOW;
+    simulation.submit(join).unwrap();
+    assert!(simulation.group(TECH).is_member(&BOB));
 }
 
 #[test]

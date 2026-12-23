@@ -9,13 +9,16 @@ use super::invite::{Invite, InviteCode};
 use super::{Change, Group, GroupId, GroupRefusal, Member, Metadata, Pin, Registry, Roles};
 
 pub const GROUP_TAG: u8 = b'h';
+pub const DELETION_TOPIC: u8 = b'D';
 
-const MEMBER: u8 = 1;
-const INVITE: u8 = 2;
-const PINS: u8 = 3;
-const PUBLISHED_AT: u8 = 4;
-const BASICS: u8 = 5;
-const REMOVED: u8 = 6;
+pub(super) const MEMBER: u8 = 1;
+pub(super) const INVITE: u8 = 2;
+pub(super) const PINS: u8 = 3;
+pub(super) const PUBLISHED_AT: u8 = 4;
+pub(super) const BASICS: u8 = 5;
+pub(super) const NEWEST_EVENT: u8 = 6;
+pub(super) const REMOVED: u8 = 7;
+pub(super) const DELETION: u8 = 8;
 
 const ADMIN_BIT: u8 = 1;
 const MODERATOR_BIT: u8 = 2;
@@ -26,15 +29,20 @@ pub enum LedgerError {
     Json(#[from] serde_json::Error),
     #[error("a recorded value has an unknown form")]
     Form,
-    #[error(transparent)]
+    #[error("a recorded value is not valid: {0}")]
     Group(#[from] GroupRefusal),
+    #[error("a group has no recorded {0}")]
+    Missing(&'static str),
 }
 
 #[derive(Serialize, Deserialize)]
 struct Basics {
     id: String,
     metadata: Metadata,
+    founded_at: u64,
+    #[serde(default)]
     parent: Option<String>,
+    #[serde(default)]
     children: Vec<String>,
 }
 
@@ -46,11 +54,31 @@ pub fn entries_of(change: &Change, registry: &Registry) -> Vec<LedgerEntry> {
             entries: &mut entries,
         };
         match after {
-            Some(after) => page.note_changes(registry.group(id.as_str()), after),
-            None => page.put(vec![REMOVED], id.as_str().as_bytes().to_vec()),
+            Some(after) => {
+                page.note_changes(registry.group(id.as_str()), after);
+                if registry.deletions.contains_key(id) {
+                    entries.push(without_deletion(id));
+                }
+            }
+            None => {
+                page.put(vec![REMOVED], id.as_str().as_bytes().to_vec());
+                let deleted_at = change.deleted_at.to_be_bytes();
+                entries.push(LedgerEntry {
+                    value: Some([&deleted_at[..], id.as_str().as_bytes()].concat()),
+                    ..without_deletion(id)
+                });
+            }
         }
     }
     entries
+}
+
+pub fn without_deletion(id: &GroupId) -> LedgerEntry {
+    LedgerEntry {
+        topic: (DELETION_TOPIC, id.as_str().as_bytes().to_vec()),
+        name: vec![DELETION],
+        value: None,
+    }
 }
 
 pub fn differences(id: &GroupId, before: &Group, after: &Group) -> Vec<LedgerEntry> {
@@ -81,6 +109,10 @@ impl Page<'_> {
         });
     }
 
+    fn put_time(&mut self, name: u8, time: u64) {
+        self.put(vec![name], time.to_be_bytes().to_vec());
+    }
+
     fn put_json(&mut self, name: u8, value: &impl Serialize) {
         match serde_json::to_vec(value) {
             Ok(value) => self.put(vec![name], value),
@@ -102,19 +134,23 @@ impl Page<'_> {
             self.put_json(PINS, &pins);
         }
         if before.map(|before| before.published_at) != Some(after.published_at) {
-            let published_at = after.published_at.to_be_bytes();
-            self.put(vec![PUBLISHED_AT], published_at.to_vec());
+            self.put_time(PUBLISHED_AT, after.published_at);
+        }
+        if before.map(|before| before.newest_event_at) != Some(after.newest_event_at) {
+            self.put_time(NEWEST_EVENT, after.newest_event_at);
         }
         let has_same_basics = before.is_some_and(|before| {
             before.metadata == after.metadata
                 && before.parent == after.parent
                 && before.children == after.children
+                && before.founded_at == after.founded_at
         });
         if !has_same_basics {
             let text = |id: &GroupId| id.as_str().to_owned();
             let basics = Basics {
                 id: text(self.id),
                 metadata: after.metadata.clone(),
+                founded_at: after.founded_at,
                 parent: after.parent.as_ref().map(text),
                 children: after.children.iter().map(text).collect(),
             };
@@ -186,6 +222,11 @@ fn invite_from_bytes(bytes: &[u8]) -> Option<Invite> {
     })
 }
 
+fn id_from_bytes(bytes: &[u8]) -> Result<GroupId, LedgerError> {
+    let id = std::str::from_utf8(bytes).map_err(|_| LedgerError::Form)?;
+    Ok(GroupId::new(id, usize::MAX)?)
+}
+
 fn time_from_bytes(bytes: &[u8]) -> Option<u64> {
     bytes.try_into().ok().map(u64::from_be_bytes)
 }
@@ -195,15 +236,23 @@ struct Recorded {
     members: BTreeMap<Pubkey, Member>,
     invites: BTreeMap<Id, Invite>,
     pins: Vec<Pin>,
-    published_at: u64,
+    published_at: Option<u64>,
+    newest_event_at: Option<u64>,
     basics: Option<Basics>,
     removed: Option<GroupId>,
+    deletion: Option<(GroupId, u64)>,
+    has_items: bool,
 }
 
 impl Recorded {
     fn read(&mut self, name: &[u8], value: &[u8]) -> Result<(), LedgerError> {
         let (kind, key) = name.split_first().ok_or(LedgerError::Form)?;
+        if !matches!(*kind, MEMBER | INVITE) && !key.is_empty() {
+            return Err(LedgerError::Form);
+        }
         let key = || <[u8; 32]>::try_from(key).map_err(|_| LedgerError::Form);
+        let time = || time_from_bytes(value).ok_or(LedgerError::Form).map(Some);
+        self.has_items |= *kind != DELETION;
         match *kind {
             MEMBER => {
                 let member = member_from_bytes(value).ok_or(LedgerError::Form)?;
@@ -217,23 +266,28 @@ impl Recorded {
                 let tags: Vec<Vec<String>> = serde_json::from_slice(value)?;
                 self.pins = Pin::from_tags(&tags, usize::MAX, usize::MAX)?;
             }
-            PUBLISHED_AT => {
-                self.published_at = time_from_bytes(value).ok_or(LedgerError::Form)?;
-            }
+            PUBLISHED_AT => self.published_at = time()?,
+            NEWEST_EVENT => self.newest_event_at = time()?,
             BASICS => self.basics = Some(serde_json::from_slice(value)?),
-            REMOVED => {
-                let id = std::str::from_utf8(value).map_err(|_| LedgerError::Form)?;
-                self.removed = Some(GroupId::new(id, usize::MAX)?);
+            REMOVED => self.removed = Some(id_from_bytes(value)?),
+            DELETION => {
+                let (time, id) = value.split_first_chunk().ok_or(LedgerError::Form)?;
+                self.deletion = Some((id_from_bytes(id)?, u64::from_be_bytes(*time)));
             }
             _ => return Err(LedgerError::Form),
         }
         Ok(())
     }
 
-    fn into_group(self, now: u64) -> Result<Option<(GroupId, Group)>, LedgerError> {
-        let Some(basics) = self.basics else {
-            return Ok(None);
-        };
+    fn into_group(self, now: u64) -> Result<(GroupId, Group), LedgerError> {
+        let basics = self
+            .basics
+            .ok_or(LedgerError::Missing("basic information"))?;
+        let published_at = self.published_at;
+        let published_at = published_at.ok_or(LedgerError::Missing("time of its states"))?;
+        let newest_event_at = self.newest_event_at;
+        let newest_event_at =
+            newest_event_at.ok_or(LedgerError::Missing("time of its newest event"))?;
         let id = |text: String| GroupId::new(&text, usize::MAX);
         let mut group = Group {
             metadata: basics.metadata,
@@ -247,9 +301,11 @@ impl Recorded {
             invites: self.invites,
             pins: self.pins,
             published_at: 0,
+            founded_at: basics.founded_at,
+            newest_event_at,
         };
-        group.note_published(self.published_at, now);
-        Ok(Some((id(basics.id)?, group)))
+        group.note_published(published_at, now);
+        Ok((id(basics.id)?, group))
     }
 }
 
@@ -270,41 +326,46 @@ impl<'r> LedgerReader<'r> {
         }
     }
 
-    pub fn read(&mut self, row: LedgerRow<'_>) {
+    pub fn read(&mut self, row: LedgerRow<'_>) -> Result<(), LedgerError> {
         if self.topic != row.topic {
-            self.finish_group();
+            self.finish_group()?;
             self.topic = row.topic.to_vec();
         }
-        if let Err(error) = self.recorded.read(row.name, row.value) {
-            tracing::error!(%error, "cannot read the recorded state of a group");
-        }
+        self.recorded.read(row.name, row.value)
     }
 
-    pub fn finish(mut self) {
-        self.finish_group();
+    pub fn finish(mut self) -> Result<(), LedgerError> {
+        self.finish_group()?;
+        let Registry {
+            being_removed,
+            deletions,
+            ..
+        } = &*self.registry;
+        if !being_removed.keys().all(|id| deletions.contains_key(id)) {
+            return Err(LedgerError::Missing("time of its deletion"));
+        }
         self.registry.leave_only_agreed_relations();
+        Ok(())
     }
 
-    fn finish_group(&mut self) {
+    fn finish_group(&mut self) -> Result<(), LedgerError> {
         let mut recorded = std::mem::take(&mut self.recorded);
-        let removed = recorded.removed.take();
-        let group = recorded.into_group(self.now).unwrap_or_else(|error| {
-            tracing::error!(%error, "cannot read the recorded state of a group");
-            None
-        });
-        match (removed, group) {
-            (Some(id), group) => {
-                let group = group.map(|(_, group)| Arc::new(group));
-                self.registry.being_removed.insert(id, group);
-            }
-            (None, Some((id, group))) => {
-                self.registry.groups.insert(id, Arc::new(group));
-            }
-            (None, None) if !self.topic.is_empty() => {
-                tracing::error!("the recorded state of a group has no basic information");
-            }
-            (None, None) => {}
+        if let Some((id, deleted_at)) = recorded.deletion.take() {
+            self.registry.deletions.insert(id, deleted_at);
         }
+        if let Some(id) = recorded.removed.take() {
+            recorded.published_at.get_or_insert(0);
+            recorded.newest_event_at.get_or_insert(0);
+            let group = match recorded.basics {
+                Some(_) => Some(Arc::new(recorded.into_group(self.now)?.1)),
+                None => None,
+            };
+            self.registry.being_removed.insert(id, group);
+        } else if recorded.has_items {
+            let (id, group) = recorded.into_group(self.now)?;
+            self.registry.groups.insert(id, Arc::new(group));
+        }
+        Ok(())
     }
 }
 

@@ -4,7 +4,7 @@ use sabotenic_proto::{Event, Id, KIND_VANISH, Pubkey, hex};
 use sabotenic_store::{LedgerRow, writing_cost};
 
 use crate::config::{Creators, Groups};
-use crate::groups::ledger::{self, LedgerReader};
+use crate::groups::ledger::{self, GROUP_TAG, LedgerReader};
 use crate::groups::*;
 
 const MOST_LEAD_AFTER_RESTORING: u64 = 900;
@@ -140,7 +140,8 @@ impl Simulation {
         let change = self.decide(&event)?;
         self.check_cost(&event, &change);
         for entry in ledger::entries_of(&change, &self.registry) {
-            let key = (entry.topic.1, entry.name);
+            let topic = [&[entry.topic.0], &entry.topic.1[..]].concat();
+            let key = (topic, entry.name);
             match entry.value {
                 Some(value) => self.ledger.insert(key, value),
                 None => self.ledger.remove(&key),
@@ -212,7 +213,8 @@ impl Simulation {
 
     pub fn finish_removal(&mut self, id: &str) {
         if self.registry.finish_removal(id) {
-            self.ledger.retain(|(group, _), _| group != id.as_bytes());
+            let topic = [&[GROUP_TAG], id.as_bytes()].concat();
+            self.ledger.retain(|(other, _), _| *other != topic);
         }
     }
 
@@ -220,14 +222,15 @@ impl Simulation {
         let mut restored = Registry::new(self.settings.clone(), [OPERATOR]);
         let mut reader = LedgerReader::new(&mut restored, self.now);
         for ((topic, name), value) in &self.ledger {
-            reader.read(LedgerRow { topic, name, value });
+            reader.read(LedgerRow { topic, name, value }).unwrap();
         }
-        reader.finish();
+        reader.finish().unwrap();
         for ((id, _), state) in &self.state_events {
             restored.note_published(id, state.created_at, self.now);
         }
         let removing = restored.groups_being_removed();
         assert!(removing.eq(self.registry.groups_being_removed()));
+        assert_eq!(restored.deletions, self.registry.deletions);
         assert_eq!(restored.count(), self.registry.count());
         for ((id, restored), (original_id, original)) in
             restored.groups().zip(self.registry.groups())
@@ -296,8 +299,15 @@ impl Simulation {
             max_pins,
             ..
         } = self.settings;
-        let count = self.registry.groups().count() + self.registry.groups_being_removed().count();
-        assert!(count <= max_groups);
+        let deletions = &self.registry.deletions;
+        assert!(self.registry.count() + deletions.len() <= max_groups);
+        assert!(
+            deletions
+                .keys()
+                .all(|id| !self.registry.groups.contains_key(id))
+        );
+        let mut removing = self.registry.groups_being_removed();
+        assert!(removing.all(|id| deletions.contains_key(id)));
         for (id, group) in self.registry.groups() {
             assert!(group.members().len() <= max_members);
             assert!(group.admins().count() <= max_admins);

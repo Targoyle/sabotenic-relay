@@ -14,6 +14,12 @@ pub enum GroupRefusal {
     UnknownGroup,
     #[error("invalid: the event is too old to be sent to a group")]
     TooOld,
+    #[error("invalid: the event is older than the group")]
+    OlderThanGroup,
+    #[error(
+        "invalid: a group with this id was deleted; the event must be newer than the deletion and every event that managed the deleted group"
+    )]
+    OlderThanDeletion,
     #[error("invalid: moderation events must not have an expiration tag")]
     Expiring,
     #[error("invalid: the previous tag refers to an event that this relay does not have")]

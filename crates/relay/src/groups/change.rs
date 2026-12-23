@@ -37,6 +37,7 @@ pub struct Change {
     pub(super) announcements: Vec<Draft>,
     pub(super) states: Vec<State>,
     pub(super) to_delete: Option<Id>,
+    pub(super) deleted_at: u64,
 }
 
 impl Change {
