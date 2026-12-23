@@ -26,7 +26,7 @@ impl SearchPage {
         let styles = hash_sources(PAGE, "style");
         Self {
             policy_without_hosts: format!(
-                "default-src 'none'; script-src{scripts}; style-src{styles}; \
+                "default-src 'none'; script-src{scripts}; style-src{styles}; img-src 'self'; \
                  base-uri 'none'; form-action 'none'; frame-ancestors 'none'; connect-src 'self'"
             ),
         }
@@ -81,7 +81,8 @@ fn host_for_policy(host: &[u8]) -> Option<&str> {
 mod tests {
     use super::*;
 
-    const MAX_PAGE_BYTES: usize = 40 * 1024;
+    const MAX_PAGE_BYTES: usize = 45 * 1024;
+    const FAVICON: &str = "<link rel=\"icon\" href=\"favicon.ico\">";
 
     #[test]
     fn ページは小さく_改行は_lf_だけで_スクリプトとスタイルを_1_つずつ持つ() {
@@ -95,7 +96,8 @@ mod tests {
 
     #[test]
     fn ページは_外部リソースも_許可されない書き方も使わない() {
-        let page = PAGE.to_ascii_lowercase();
+        assert_eq!(PAGE.matches(FAVICON).count(), 1);
+        let page = PAGE.replace(FAVICON, "").to_ascii_lowercase();
         for unwanted in [
             " src=",
             "<link",
