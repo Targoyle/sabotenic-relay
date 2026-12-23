@@ -46,11 +46,11 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 受け入れた接続と投稿の接続元を記録するにはアクセスログを使用する（「アクセスログ」の節）。
 
 ライブラリとしては `Relay::start(Config)`、`Relay::local_addr()`、`Relay::stop()` を使用する。
+`Relay::publish(Draft)` は、リレーの鍵でイベントに署名して保存と配信をする（「リレーが署名するイベント」の節）。
 ポートに 0 を指定すると空きポートが割り当てられるため、`local_addr` で確認する。
 `local_addr` が返す `ListenAddress` は文字列表現にすると設定の `server.listen` と同じ形式（`127.0.0.1:7777` または `unix:<パス>`）になる。
 起動ログの `address=` もこの形式で出力する。
 起動ログには、有効な NIP の番号も `supported NIPs nips=[1, 9, 11, 40, 45, 70]` の形式で 1 行出力する。
-`Relay::publish(Draft)` は、リレーの鍵でイベントに署名して保存と配信をする（「リレーが署名するイベント」の節）。
 `stop` を呼ばずにドロップした場合も同じ手順で停止する。
 どちらもスレッド終了まで待機するため、非同期タスク内からは呼ばないこと。
 
@@ -67,7 +67,8 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `load` | 購読と問い合わせが消費する値数とメモリの見積もりを接続ごと・接続元ごとに集計 |
 | `handshake` | HTTP リクエスト応答。接続元、禁止した IP アドレス、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`call` は管理 API の応答、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
 | `management` | 管理 API（NIP-86）。`management/authorization.rs` は NIP-98 の検証、`management/replay.rs` は認証イベントの再利用の拒否、`management/methods.rs` はメソッドの一覧と引数の解析 |
-| `moderation` | 管理 API で変更した内容の保持と適用。`moderation/state.rs` は状態と件数の上限、`moderation/file.rs` はファイルの読み書き |
+| `moderation` | 管理 API で変更した内容の保持と適用。`moderation/state.rs` は状態と件数の上限、`moderation/membership.rs` はロールと招待コード、`moderation/file.rs` はファイルの読み書き |
+| `membership` | メンバー管理（NIP-43）。申請の確認と応答文言。`membership/desk.rs` は申請を処理するスレッド、`membership/quota.rs` は回数の制限、`membership/announcements.rs` は状態の変化から発行するイベントの組み立て |
 | `search_page` | ブラウザー向けの検索ページとそのヘッダー |
 | `icon` | リレーアイコンのファイル読み込みと検証 |
 | `client_address` | リバースプロキシが付与したヘッダーから接続元アドレスを決定 |
@@ -77,7 +78,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `version` | バージョン文字列とビルド識別子の付与 |
 | `worker` | ワーカー。接続テーブル、購読インデックス、受信箱処理、配信 |
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
-| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`auth` は `AUTH` と認証済みの公開鍵、`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読、`sync` は `NEG-OPEN`・`NEG-MSG`・`NEG-CLOSE` と同期） |
+| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`auth` は `AUTH` と認証済みの公開鍵、`event` は `EVENT`、`membership` は参加と離脱の申請、`query` は `REQ`・`COUNT`・`CLOSE` と購読、`sync` は `NEG-OPEN`・`NEG-MSG`・`NEG-CLOSE` と同期） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
 | `read_rules` | 有効な NIP から、読める人を制限する kind の表を作る |
 | `data_url` | 文字列内の base64 data URL 検出 |
@@ -119,6 +120,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip37` | false | 下書き（kind 31234）とその履歴（kind 1234）を誰にでも返す |
 | `nip40` | true | `expiration` タグを無視して保存し、期限で消さない。クエリでも隠さない |
 | `nip42` | false | challenge を送らず、`AUTH` を `OK` の false（`error:`）で拒否する |
+| `nip43` | false | メンバー一覧を発行しない。参加と離脱の申請（kind 28934、28936）は、保存しない kind のイベントとして扱う。管理 API のロールと招待コードのメソッドにも対応しない |
 | `nip45` | true | `COUNT` を `CLOSED`（`unsupported:`）で拒否する |
 | `nip50` | false | `search` を含むリクエストを `CLOSED`（`unsupported:`）で拒否する。インデックスの更新もしない |
 | `nip59` | false | gift wrap（kind 1059 と 21059）を誰にでも返す。有効なら `supported_nips` に 17 と 59 の両方を載せる |
@@ -149,6 +151,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 - `nips.nip13` と `limits.min_pow_difficulty` は組で設定する。
   `nip13` が true で難易度が 0 の場合と、false で難易度が 1 以上の場合は設定エラーになる。片方だけを設定して効いていない状態を防ぐためである。
 - `nip42` を有効にするには `server.public_url` が必要である。`[auth]` の `required_to_read` と `required_to_write` は、`nip42` が有効な場合だけ true にできる。
+- `nip43` を有効にするには、`nip42`、`nip70`、`server.secret_key_file`、`management.state_file` が必要である。1 つでも欠けると設定エラーになる（「メンバー管理（NIP-43）」の節）。
 - `nip04`、`nip37`、`nip59`、`nip78` を有効にするには `nip42` が必要である。読む人が誰かを確認できないと、誰にも返せないためである。
 - `nip70` が有効でも、`nip42` が無効なら `["-"]` の付いたイベントを受け付けない。本人かどうかを確認できないためである。
   その場合も `supported_nips` には 70 を載せる。拒否するだけでも NIP-70 に適合するためである。
@@ -180,6 +183,7 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 
 `server.secret_key_file` に、リレー自身の秘密鍵を書いたファイルのパスを設定する。既定は空で、鍵を使わない。
 設定すると、NIP-11 の `self` に公開鍵を載せ、リレーがイベントに署名できるようになる（「リレーが署名するイベント」の節）。
+現時点で署名するのは、メンバー管理（NIP-43）のイベントだけである。
 `self` は、リレー自身を表す公開鍵である。管理者の連絡先を表す `info.pubkey` とは別の値であり、互いに影響しない。
 
 鍵のファイルは次のコマンドで作る。
@@ -207,7 +211,9 @@ sabotenic-relay generate-key relay.key
 
 ### リレーが署名するイベント
 
-`Relay::publish(Draft)` に kind、タグ、本文を渡すと、`publisher` のスレッドが `created_at` を決めて署名し、利用者のイベントと同じライターの queue に追加する。
+`Relay::publish` に kind、タグ、本文（`Draft`）を渡すと、`publisher` のスレッドが `created_at` を決めて署名し、利用者のイベントと同じライターの queue に追加する。
+スレッドは、`server.secret_key_file` を設定したときだけ起動する。鍵が無い場合、`Relay::publish` は `NoSecretKey` を返す。
+リレーの内部からは `Publisher` を使う。管理 API の状態（`Moderation`）が、公開鍵と組にして保持している。
 保存、置き換え、削除、配信、検索インデックスへの反映は、利用者のイベントと同じ処理になる。
 
 - `limits.allowed_kinds` やタグ数の上限など、利用者のイベントに適用する制限は適用しない。レート制限と Proof of Work も同様である。
@@ -520,9 +526,9 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   拒否総数は行数と `unreported` の合計になる。最終行以降に省略された分は次回出力まで不明であり、停止時には失われる。
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
-- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
+- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
   `protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` のいずれかである。
-  `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベントである。
+  `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind である。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
@@ -694,6 +700,7 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
   忘れるときは、その `created_at` 以前の認証イベントをすべて拒否するようにする。
 - 変更に使った認証イベントの最も新しい `created_at` は状態のファイルに保存し、再起動後はその時刻以前のものを拒否する。
   一覧の取得だけに使ったものは保存しない。そのため、通信を盗み見た相手は、再起動の直後に限り（`created_at` が許容範囲にある間）、同じ一覧の取得を繰り返せる。変更はできない。
+  招待コードを返す `listclaims` だけは例外で、変更と同じように保存する。保存できなければ、一覧を返さずに 500 を返す。
 - 同じ秒に同じ内容の要求を 2 回送ると、認証イベントの ID が同じになり、2 回目は 401 になる。
   続けて送るクライアントは、認証イベントに毎回違う値の `nonce` などのタグを付ける。
 
@@ -718,7 +725,16 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 | `blockip`、`unblockip`、`listblockedips` | IP アドレスからの接続と HTTP の要求を 403 で拒否する。接続中のものはコード 1008 で閉じる |
 | `changerelayname`、`changerelaydescription`、`changerelayicon` | NIP-11 の `name`、`description`、`icon` を変更する。空文字列を渡すと `[info]` の値に戻す |
 
-ロール（`createrole` など）、招待コード（`listclaims` など）、`listeventsneedingmoderation` には対応しない。`supportedmethods` にも載せない。
+次のメソッドは、`nips.nip43` が有効なときだけ対応し、`supportedmethods` に載せる（「メンバー管理（NIP-43）」の節）。
+
+| メソッド | 動作 |
+| --- | --- |
+| `createrole`、`editrole` | ロールを作成または変更する。引数は ID、ラベル、説明、色、順番で、ID 以外は省略するか `null` にできる。`editrole` で省略した項目は消える |
+| `deleterole` | ロールを消し、割り当ても取り除く |
+| `assignrole`、`unassignrole` | メンバーにロールを割り当てるか、取り除く。引数は公開鍵とロールの ID |
+| `listclaims`、`createclaim`、`deleteclaim` | 招待コードの一覧、追加、削除 |
+
+`listeventsneedingmoderation` には対応しない。`supportedmethods` にも載せない。
 
 - 禁止すると許可の一覧から取り除き、許可すると禁止の一覧から取り除く。`unban...` と `unallow...` は、もう一方の一覧に加えない。
 - 許可の一覧は、それだけではほかの利用者を締め出さない。
@@ -775,6 +791,132 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 - 管理 API で元に戻せない場合は、リレーを止め、`state_file` の該当する項目を消してから起動する。すべて取り消すならファイルを削除する。
 - リレーの時計が進んでいた間に変更すると、時計を戻した後もその時刻まで 401 になることがある。リレーを止め、`state_file` の `last_authorized_at` を 0 にして起動する。
 - TLS を終端するリバースプロキシは必須である。`Authorization` ヘッダーをログに残さない設定にする。
+
+### メンバー管理（NIP-43）
+
+`nips.nip43` を true にすると、招待コードによる参加と離脱を受け付け、メンバー一覧とロールをリレーの鍵で署名して公開する。既定は無効である。
+
+#### 準備
+
+```toml
+[nips]
+nip42 = true
+nip43 = true
+nip70 = true
+nip86 = true
+
+[server]
+public_url = "wss://relay.example"
+secret_key_file = "relay.key"
+
+[management]
+admins = ["<管理者の公開鍵（小文字の 16 進数 64 文字）>"]
+state_file = "data/management.json"
+only_allowed_pubkeys_can_write = true
+```
+
+- `secret_key_file` は `sabotenic-relay generate-key relay.key` で作る（「リレーの鍵」の節）。
+- 招待コードとロールは管理 API で変更する。`nip86` が無効でも起動するが、変更するには、リレーを止めて `state_file` を編集する必要がある。その場合は警告を出す。
+- `nip09` が無効だと、消したロールの定義が保存されたまま残る。その場合も警告を出す。
+
+#### 許可の一覧とメンバー一覧の関係
+
+メンバーは、管理 API の許可の一覧（`allowpubkey`）にある公開鍵である。メンバー用の一覧を別に持たない。
+
+| 操作 | 許可の一覧 | 発行するイベント |
+| --- | --- | --- |
+| 参加の申請（kind 28934）、`allowpubkey` | 加える | 一覧（13534）、追加（8000） |
+| 離脱の申請（kind 28936）、`unallowpubkey`、`banpubkey` | 取り除く | 一覧（13534）、削除（8001） |
+| `assignrole`、`unassignrole` | 変えない | 一覧（13534） |
+| `createrole`、`editrole` | 変えない | ロールの定義（33534） |
+| `deleterole` | 変えない | 定義の削除依頼（5）。割り当てていた場合は一覧（13534）も |
+
+- **`nip43` を有効にすると、許可の一覧が公開される。** それまで管理者だけが見られた公開鍵の一覧を、誰でも取得できるようになる。許可した理由は公開しない。
+- **メンバーだけが書き込めるようにするには、`management.only_allowed_pubkeys_can_write` も true にする。**
+  2 つの設定は独立している。false の場合は、参加してもしなくても書き込みの可否は変わらず、一覧は名簿としてだけ機能する。
+- `only_allowed_pubkeys_can_write` が true で `nip43` が無効の場合は、許可した公開鍵だけが書き込めるが、一覧は公開せず、参加の申請も受け付けない。
+- 読み取りはメンバーに限定できない。`auth.required_to_read` は、認証した相手であればメンバーでなくても許可する。
+- ロールは表示用の情報であり、書き込みの可否には影響しない。
+- 禁止した公開鍵は、正しい招待コードでも参加できない。`unbanpubkey` で解除してから参加してもらう。
+- 消去依頼（NIP-62）を受け付けても、メンバーからは外さない。消去するのは依頼した公開鍵のイベントとその公開鍵に宛てた gift wrap であり、リレーが署名した一覧は対象にならない。
+  外れるには、離脱の申請が必要である。
+
+#### 申請への応答
+
+申請には、その公開鍵の認証（NIP-42）が必要である。どちらの申請も、保存も配信もしない。招待コードが第三者に伝わることを防ぐためである。
+`limits.allowed_kinds`、`only_allowed_pubkeys_can_write`、Proof of Work、`disallowkind` は、申請には適用しない。投稿のレート制限は適用する。
+
+| 状況 | `OK` | メッセージ |
+| --- | --- | --- |
+| 参加した | true | `info: welcome to this relay` |
+| すでにメンバーである（招待コードは確認しない） | true | `duplicate: you are already a member of this relay` |
+| 離脱した | true | `info: you are no longer a member of this relay` |
+| メンバーでない公開鍵が離脱を申請した | true | `duplicate: you are not a member of this relay` |
+| 招待コードが違う | false | `restricted: that is an invalid invite code` |
+| 禁止した公開鍵である | false | `restricted: this public key is banned from this relay` |
+| 認証していない | false | `auth-required: only the public key itself can ask to join or leave` |
+| 別の公開鍵で認証している | false | `restricted: only the public key itself can ask to join or leave` |
+| 時刻が `auth.max_clock_skew_secs` より離れている、`claim` タグが無いか空、離脱の申請に `["-"]` が無い、ID か署名が不正 | false | `invalid:` と理由 |
+| 回数の制限を超えた | false | `rate-limited:` と理由。5 番目の要素は待機時間（ミリ秒） |
+| メンバーが 10,000 人に達している、状態を保存できない | false | `error:` と理由 |
+
+参加と離脱の応答は、`state_file` に保存できてから返す。イベントの発行はその後になる。
+
+利用者が投稿した kind 13534、33534、8000、8001、28935 は `blocked:` で拒否する。リレーの公開鍵で署名したものも同じである。
+署名した公開鍵を確認しないクライアントが、偽の一覧を信じることを防ぐためである。
+
+#### 招待コード
+
+- 8 バイト以上 256 バイト以下の、制御文字を含まない文字列とする。1,000 個まで登録できる。
+- 1 つのコードで何人でも参加できる。有効期限は無い。使えなくするには `deleteclaim` を実行する。
+- 推測されにくい乱数から作ること。リレーはコードを生成しない。NIP-86 の `createclaim` が、コードを引数で受け取る仕様のためである。
+- `listclaims` で返すために、`state_file` にそのまま保存する。ログとアクセスログには書かない。変更の記録の対象は `(invite code)` になる。
+
+推測への対策は次のとおり。
+
+- 照合では、受け取った値と登録済みのコードをそれぞれ SHA-256 にし、すべてのコードと最後まで比較する。一致した位置や文字数によって所要時間が変わらないようにするためである。
+- 接続元ごとに、10 分間に 10 回まで間違えられる。超えると、10 分がたつまで正しいコードでも断る。正しかったかどうかを知らせないためである。
+  接続元の単位は、接続数の上限と同じである（IPv6 は先頭 64 ビット）。Unix ドメインソケットの接続は、すべて 1 つの接続元として数える。
+- 記録する接続元は 1,024 個までとする。埋まっている間は、記録の無い接続元からの参加を断る。リレー全体で確認するコードの数にも、これで上限が付く。
+  IPv6 では、先頭 48 ビットが同じ接続元を合わせて 128 個までとする。超えた分は、その 48 ビットの中の新しい接続元だけを断る。
+  1 つの回線で多数の /64 を使える相手が、1 人で記録を埋めてほかの利用者の参加を止めることを防ぐためである。
+- `server.client_ip_header` を設定せずにリバースプロキシの背後に置くと、全員が 1 つの接続元になる。1 人が間違え続けると、全員が参加できなくなる。
+
+参加と離脱は、公開鍵ごとに 10 分間に合わせて 4 回までとする。1 回ごとに `state_file` 全体の書き直しと一覧の再発行が必要なためである。
+
+#### 発行するイベント
+
+- 起動時に、保存済みのイベントと状態を比較し、一覧とロールの定義に違いがあれば発行し直す。`state_file` を編集した場合も、ここで反映する。
+  この場合、追加（8000）と削除（8001）のイベントは発行しない。
+- 1 秒の間に何度も変更した場合は、最後の一覧だけを発行する（「リレーが署名するイベント」の節）。
+  追加（8000）と削除（8001）も公開鍵ごとに同じ扱いとする。同じ公開鍵が 1 秒の間に参加と離脱を繰り返すと、途中のものは発行しない。
+- `nip43` を無効に戻しても、発行済みのイベントは保存されたまま残る。
+
+#### 一覧の大きさと送信量
+
+一覧は変更のたびに全体を発行し、購読者全員へ送る。大きさは次のとおり。
+
+| メンバー | ロール | 一覧 1 つの大きさ |
+| --- | --- | --- |
+| 1,000 人 | なし | 約 78 KB |
+| 10,000 人（上限） | なし | 約 780 KB |
+| 10,000 人（上限） | 全員に 8 個（上限）、ID は 64 バイト（上限） | 約 6.1 MB |
+
+変更が続いている間は、1 秒ごとに「一覧の大きさ × 購読者の数」を送信する。
+受信が追いつかない接続は、ほかの配信と同じ規則で切断する（「読み取りの遅い接続への対処」の節）。`limits.send_buffer_bytes` と `send_buffer_grace_secs` が既定値の場合は次のようになる。
+
+- ロールが無ければ、上限の人数でも一覧 1 つは 2 MiB に収まる。間隔の空いた変更で切断することはない。
+  1 秒ごとの変更が続く間は、毎秒約 780 KB で受信できない接続を、いずれ切断する。
+- 約 6.1 MB の一覧は 2 MiB を超えるため、1 回の変更でも、残りが 2 MiB を下回るまで 5 秒を超える接続を切断する。
+  1 秒ごとの変更が続くと、毎秒 3 MB で受信する接続を約 4 秒で切断した。毎秒 10 MB で受信する接続は維持できた。
+- 購読を開始して `EOSE` を送るまでの間に、合わせて 1 MiB を超える一覧が発行されると、その購読を `CLOSED` で終了する。
+
+ロールの ID は一覧の中で人数分繰り返されるため、短くするほど送信量が減る。
+イベントのサイズに上限を設けているクライアントは、大きな一覧を受け取れないことがある。
+
+リレーのメモリの使用量は、1 秒ごとの変更を続けた計測で、ロールの無い 10,000 人では最大 42 MiB、全員に 8 個のロールがある場合は最大 211 MiB だった（Linux、debug ビルド、購読者 20 人）。
+
+ロールは 64 個まで、1 人に割り当てられるのは 8 個までとする。ID は 64 バイト、ラベルは 256 バイト、説明は 1024 バイトまで。色は 0 から 360 の色相である。
 
 ### 国による制限
 
@@ -1059,7 +1201,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `pubkey` | `auth` | 認証イベントの公開鍵。`refused` の行では送信側が申告した値。`malformed` には含めない |
 | `result`、`reason` | `auth` | `accepted`（認証した）または `refused`（拒否した）。`refused` には `reason` が付く（下記） |
 | `verb`、`sub`、`filters` | `query` | `REQ`・`COUNT`・`CLOSE`・`NEG-OPEN`・`NEG-CLOSE` のいずれか、購読または同期の ID、フィルター数。`CLOSE`、`NEG-CLOSE`、解析不能リクエストには `filters` を含めない |
-| `admin`、`method`、`target`、`result` | `change` | 管理 API による変更。管理者の公開鍵、メソッド、対象（公開鍵、イベント ID、kind、IP アドレス、設定した文字列）、結果。結果は `done`（適用した）、`refused`（件数の上限などで拒否した）、`failed`（保存できず取り消した）のいずれか |
+| `admin`、`method`、`target`、`result` | `change` | 管理 API による変更。管理者の公開鍵、メソッド、対象（公開鍵、イベント ID、kind、IP アドレス、ロールの ID、設定した文字列。招待コードは `(invite code)`）、結果。結果は `done`（適用した）、`refused`（件数の上限などで拒否した）、`failed`（保存できず取り消した）のいずれか |
 | `count` | `omitted`、`dropped` | `omitted` は行数の上限により省略した行数。`dropped` は書き込めず破棄した行数で、前日に上限超過で破棄した分も含む |
 | `from`、`to` | `omitted` | 省略した最初の行と最後の行の時刻。`t` と同じ形式 |
 | `max_mib` | `full` | その時点の `access_log.max_file_size_mib`。この行以降、その日の行は記録されない |
@@ -1087,22 +1229,26 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `replaced` | 既存イベントと置き換えて保存した |
 | `duplicate` | 保存済みだった |
 | `broadcast` | 保存しない kind のため配信のみ行った |
+| `accepted` | 参加または離脱の申請（NIP-43）を受け付けた。`reason` に `joined`、`already_member`、`left`、`not_a_member` のいずれかが付く |
 | `refused` | 拒否した。`reason` が付く |
-| `failed` | データベースエラーで保存に失敗した |
+| `failed` | データベースエラーで保存に失敗した。参加または離脱の申請では、`management.state_file` に保存できなかった |
 
 `refused` の `reason`：
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
 | `proof_of_work` | Proof of Work 不足 |
-| `rate_limited` | `EVENT` の件数のレート制限超過（接続ごと、または接続元ごと） |
+| `rate_limited` | `EVENT` の件数のレート制限超過（接続ごと、または接続元ごと）。参加と離脱の申請の回数の制限も含む |
 | `write_rate_limited` | 接続元の書き込みコストの上限（`limits.write_cost_per_sec_per_ip`）超過 |
 | `daily_storage_limited` | 接続元の 1 日の保存量の上限（`limits.max_stored_mib_per_day_per_ip`）超過 |
 | `storage_scarce` | 残量が少ないときの受け付け制限 |
+| `membership_auth_required` | 申請した公開鍵で認証していない |
+| `membership_wrong_time`、`membership_no_claim`、`membership_not_protected` | 申請の時刻、`claim` タグ、`["-"]` のタグの誤り |
+| `wrong_claim`、`member_list_full` | 招待コードが違う、メンバーの数が上限に達している。禁止した公開鍵の申請は `pubkey_banned` になる |
 | `superseded` | より新しいイベントが保存済み |
 | `deleted` | 削除済み |
 | `vanished` | 消去依頼（NIP-62）の対象 |
@@ -1743,7 +1889,7 @@ write_cost_burst_per_ip = 0
 max_stored_mib_per_day_per_ip = 0
 ```
 
-管理 API の適合性テストには、`nips.nip86` を有効にした設定と、環境変数 `RELAY_ADMIN_SECRET` が必要である（`docs/tools.md` の「適合性テスト」）。
+管理 API とメンバー管理の適合性テストには、`nips.nip86` と `nips.nip43` を有効にした設定と、環境変数 `RELAY_ADMIN_SECRET` が必要である（`docs/tools.md` の「適合性テスト」）。
 
 検索の適合性テストも実行するには `[nips]` に `nip50 = true` を追加する。未設定なら該当テストはスキップされる。
 消去依頼の適合性テストも実行するには、`[nips]` に `nip62 = true` を、`[server]` に `public_url = "ws://relay.example/"` を追加し、`uv run pytest` に `--service-url ws://relay.example/` を付ける。

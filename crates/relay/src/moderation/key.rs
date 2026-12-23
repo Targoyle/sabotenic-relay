@@ -3,7 +3,7 @@ use std::fmt::{self, Debug, Display, Formatter};
 use sabotenic_proto::hex;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Key([u8; 32]);
 
@@ -16,6 +16,12 @@ impl Key {
 impl From<[u8; 32]> for Key {
     fn from(bytes: [u8; 32]) -> Self {
         Self(bytes)
+    }
+}
+
+impl From<Key> for [u8; 32] {
+    fn from(Key(bytes): Key) -> Self {
+        bytes
     }
 }
 

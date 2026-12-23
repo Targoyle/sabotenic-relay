@@ -24,6 +24,7 @@ use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
+use crate::membership::Application;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::moderation::Moderation;
 use crate::query::QueryJob;
@@ -63,6 +64,7 @@ pub struct Shared {
     pub syncs: SyncRules,
     pub refused_events: RefusedEvents,
     pub access_log: Option<AccessLog>,
+    pub membership_requests: Option<std::sync::mpsc::Sender<Application>>,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
 
@@ -563,6 +565,18 @@ impl Worker {
                 }
                 Ok(())
             }
+            Submission::Membership(live) => {
+                let application = Application {
+                    client,
+                    live,
+                    budget,
+                };
+                let desk = self.shared.membership_requests.as_ref();
+                if desk.is_none_or(|desk| desk.send(application).is_err()) {
+                    tracing::error!("cannot answer a request to join or leave the relay");
+                }
+                Ok(())
+            }
             Submission::Broadcast(live) => self.broadcast(live, budget),
         }
     }
@@ -730,6 +744,7 @@ mod tests {
             syncs: SyncRules::new(&config).unwrap(),
             refused_events: RefusedEvents::default(),
             access_log: None,
+            membership_requests: None,
             inboxes: vec![inbox_sender],
             config,
         });

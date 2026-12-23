@@ -146,6 +146,7 @@ impl Config {
             self.limits_warnings(),
             self.info_warnings(),
             self.access_log_warnings(),
+            self.membership_warnings(),
         ]
         .concat()
     }

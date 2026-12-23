@@ -4,6 +4,7 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sabotenic_ws::{BodyLengthError, Request as HttpRequest};
@@ -12,17 +13,18 @@ use tokio::time::Instant;
 
 pub use self::authorization::Authorization;
 use self::authorization::{AuthorizationError, Verifier};
-use self::methods::{Call, Change, Request, supported_methods};
+use self::methods::{Call, Change, List, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
-use crate::moderation::{ChangeError, Key, Moderation};
+use crate::moderation::{ChangeError, Key, Moderation, State};
 use crate::repeated::RepeatedReports;
 
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
 const NOT_A_REQUEST: &str = "body is not a management request";
 const BLOCKS_THE_CALLER: &str = "this address is the one you are calling from";
 const NOT_SAVED: &str = "cannot save the change, so nothing was changed; see the log of the relay";
+const USE_NOT_SAVED: &str = "cannot save the use of this authorization, so the list is not returned; see the log of the relay";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CallRefusal {
@@ -154,13 +156,17 @@ impl Management {
         let Ok(request) = serde_json::from_slice::<Request>(body) else {
             return Outcome::error(400, NOT_A_REQUEST);
         };
-        match request.call() {
-            Ok(Call::SupportedMethods) => Outcome::result(&supported_methods()),
-            Ok(Call::List(list)) => {
-                let configured_kinds = self.moderation.configured_kinds();
-                let listed = self.moderation.read(|state| list(state, configured_kinds));
-                Outcome::result(&listed)
-            }
+        let has_membership = self.moderation.has_membership();
+        match request.call(has_membership) {
+            Ok(Call::SupportedMethods) => Outcome::result(&supported_methods(has_membership)),
+            Ok(Call::List(list)) => self.list(list),
+            Ok(Call::ListSecrets(list)) => match self.save_last_use(authorization) {
+                Ok(()) => self.list(list),
+                Err(error) => {
+                    tracing::error!(%error, "cannot save the last use of the management API");
+                    Outcome::error(500, USE_NOT_SAVED)
+                }
+            },
             Ok(Call::Change(method, change)) => self.change(method, change, authorization, source),
             Err(error) => Outcome::error(200, &error.to_string()),
         }
@@ -183,6 +189,19 @@ impl Management {
             .ok_or(AuthorizationError::Used)
     }
 
+    fn list(&self, list: List) -> Outcome {
+        let configured_kinds = self.moderation.configured_kinds();
+        let listed = self.moderation.read(|state| list(state, configured_kinds));
+        Outcome::result(&listed)
+    }
+
+    fn save_last_use(&self, authorization: &Authorization) -> Result<(), ChangeError<Infallible>> {
+        self.moderation.change(|state| {
+            note_use(state, authorization);
+            Ok(())
+        })
+    }
+
     fn change(
         &self,
         method: &'static str,
@@ -200,8 +219,7 @@ impl Management {
         } else {
             self.moderation
                 .change(|state| {
-                    state.last_authorized_at =
-                        state.last_authorized_at.max(authorization.created_at);
+                    note_use(state, authorization);
                     change.apply(state)
                 })
                 .map_err(|error| match error {
@@ -248,6 +266,10 @@ impl Management {
         }
         CallRefusal::Unauthorized
     }
+}
+
+fn note_use(state: &mut State, authorization: &Authorization) {
+    state.last_authorized_at = state.last_authorized_at.max(authorization.created_at);
 }
 
 pub fn error_json(message: &str) -> Vec<u8> {

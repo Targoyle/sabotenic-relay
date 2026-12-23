@@ -74,7 +74,7 @@ pub fn authenticate_as(client: &mut Client, seed: u64, challenge: &str) {
     assert_eq!(authenticate(client, &event), accepted());
 }
 
-fn authenticated_as(relay: &TestRelay, seed: u64) -> Client {
+pub fn authenticated_as(relay: &TestRelay, seed: u64) -> Client {
     let (mut client, challenge) = challenged(relay);
     authenticate_as(&mut client, seed, &challenge);
     client

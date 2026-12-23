@@ -29,6 +29,7 @@ use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
 use crate::management::{ChangeRecord, ChangeResult};
+use crate::membership::MembershipAnswer;
 use crate::rate::RateLimit;
 
 const QUEUE_LINES: usize = 8192;
@@ -65,6 +66,7 @@ pub enum EventResult {
     Replaced,
     Duplicate,
     Broadcast,
+    Accepted(&'static str),
     Refused(&'static str),
     Failed,
 }
@@ -80,6 +82,7 @@ impl EventResult {
             Self::Replaced => "replaced",
             Self::Duplicate => "duplicate",
             Self::Broadcast => "broadcast",
+            Self::Accepted(_) => "accepted",
             Self::Refused(_) => "refused",
             Self::Failed => "failed",
         }
@@ -91,7 +94,7 @@ impl EventResult {
 
     fn reason(self) -> Option<&'static str> {
         match self {
-            Self::Refused(reason) => Some(reason),
+            Self::Accepted(reason) | Self::Refused(reason) => Some(reason),
             _ => None,
         }
     }
@@ -111,6 +114,11 @@ impl From<WriteResult> for EventResult {
                 WriteOutcome::VanishLimitReached => Self::Refused("vanish_limit"),
                 WriteOutcome::Expired => Self::Refused("expired"),
                 WriteOutcome::Full => Self::Refused("storage_full"),
+            },
+            WriteResult::Membership(answer) => match answer {
+                MembershipAnswer::NotSaved => Self::Failed,
+                answer if answer.is_accepted() => Self::Accepted(answer.name_in_log()),
+                answer => Self::Refused(answer.name_in_log()),
             },
             WriteResult::Failed => Self::Failed,
         }

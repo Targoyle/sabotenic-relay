@@ -21,6 +21,7 @@ mod info;
 mod listen;
 mod load;
 mod management;
+mod membership;
 mod memory;
 mod moderation;
 #[cfg(target_os = "linux")]
