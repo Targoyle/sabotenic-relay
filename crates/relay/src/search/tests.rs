@@ -11,7 +11,7 @@ use sabotenic_store::{Query as StoreQuery, Store, StoreOptions, WriteOutcome};
 use super::content_of;
 use super::folder::Folder;
 use super::index::SearchIndex;
-use super::indexer::{Indexer, IndexerOptions};
+use super::indexer::{Growing, Indexer, IndexerOptions, Reading};
 use super::query::SearchQuery;
 use crate::test_support::{TemporaryDir, temporary_dir};
 
@@ -258,6 +258,21 @@ fn 受付時に求める検索のメモリの見積もりは_実行時に計上�
         assert!(at_admission >= search.memory_estimate());
         assert!(at_admission > 0);
     }
+}
+
+#[test]
+fn 長文が続くと_規定の量を読むごとにスナップショットを取り直す() {
+    let mut stage = Stage::new(small_segments());
+    let long = "同じ文の繰り返し".repeat(5_000);
+    stage.write_notes(&[long.as_str(); 20]);
+    let mut growing = Growing::starting_at(1);
+    let first = stage.indexer().index_some(&mut growing, None).unwrap();
+    assert_eq!((first, growing.serials.end), (Reading::Paused, 10));
+    let mut snapshots = 1;
+    while stage.indexer().index_some(&mut growing, None).unwrap() == Reading::Paused {
+        snapshots += 1;
+    }
+    assert_eq!((snapshots, growing.serials.end), (2, 21));
 }
 
 #[test]
