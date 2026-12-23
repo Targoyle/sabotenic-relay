@@ -32,6 +32,7 @@ pub struct Config {
     pub storage: Storage,
     pub limits: Limits,
     pub info: Info,
+    pub web: Web,
     pub log: Log,
 }
 
@@ -233,6 +234,12 @@ pub struct Info {
     pub contact: String,
     pub icon: String,
     pub banner: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Web {
+    pub search_page: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -689,6 +696,7 @@ mod tests {
         assert_eq!(count("storage"), 14);
         assert_eq!(count("limits"), 29);
         assert_eq!(count("info"), 6);
+        assert_eq!(count("web"), 1);
         assert_eq!(count("log"), 1);
     }
 

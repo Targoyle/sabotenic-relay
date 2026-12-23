@@ -167,6 +167,12 @@ contact = ""
 icon = ""
 banner = ""
 
+[web]
+# リレーの URL をブラウザーで開いたとき（`Accept` に `text/html` がある `GET /`）に、検索のページを返す。
+# false なら、WebSocket でつなぐように伝える 426 を返す。
+# 検索には、リレーが全文検索（NIP-50）に対応していることが要る。対応していなくても、新しい投稿の一覧は使える。
+search_page = false
+
 [log]
 # "error"、"warn"、"info"、"debug"、"trace"。
 level = "info"

@@ -25,6 +25,7 @@ mod query;
 mod rate;
 mod relay;
 mod repeated;
+mod search_page;
 mod session;
 pub mod signal;
 mod stream;

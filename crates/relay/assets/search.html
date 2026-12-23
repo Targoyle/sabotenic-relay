@@ -1,0 +1,823 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Nostr リレー</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --background: #ffffff;
+  --surface: #f4f6f4;
+  --border: #ccd3cd;
+  --text: #1d2420;
+  --muted: #58645d;
+  --link: #1a5fb4;
+  --accent: #2b6a4a;
+  --on-accent: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --background: #121614;
+    --surface: #1c221f;
+    --border: #3a443e;
+    --text: #e5eae7;
+    --muted: #9eaaa3;
+    --link: #8ab8f5;
+    --accent: #8fd0ae;
+    --on-accent: #0e1a14;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0 auto;
+  max-width: 42rem;
+  padding: 1rem;
+  background: var(--background);
+  color: var(--text);
+  font: 1rem/1.7 system-ui, sans-serif;
+  overflow-wrap: anywhere;
+}
+h1,
+h2,
+p,
+ol {
+  margin: 0;
+  padding: 0;
+}
+h1 {
+  font-size: 1.375rem;
+  line-height: 1.4;
+}
+h1 a {
+  color: inherit;
+  text-decoration: none;
+}
+h1 a:hover {
+  text-decoration: underline;
+}
+h2 {
+  margin-top: 1.5rem;
+  font-size: 1.125rem;
+}
+a {
+  color: var(--link);
+}
+:focus-visible {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+}
+input,
+button {
+  min-height: 2.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+}
+button {
+  padding: 0 1.25rem;
+  cursor: pointer;
+}
+.search {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+.search label {
+  flex-basis: 100%;
+  font-weight: 600;
+}
+.search input {
+  flex: 1;
+  min-width: 0;
+  padding: 0 0.75rem;
+}
+.search button {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.note {
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+  white-space: pre-wrap;
+}
+.posts {
+  margin-top: 0.75rem;
+  list-style: none;
+}
+.post {
+  overflow: hidden;
+  padding: 0.875rem 0.25rem;
+  border-top: 1px solid var(--border);
+}
+.about {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.625rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+.name {
+  color: var(--text);
+  font-weight: 600;
+}
+.about time {
+  margin-left: auto;
+}
+.content {
+  margin-top: 0.25rem;
+  white-space: pre-wrap;
+}
+.fold {
+  min-height: 2.25rem;
+  margin-top: 0.5rem;
+  padding: 0 0.875rem;
+  font-size: 0.875rem;
+}
+.more {
+  display: block;
+  width: 100%;
+  margin-top: 1rem;
+}
+</style>
+</head>
+<body>
+<header>
+<h1><a id="relay-name" href="./">Nostr リレー</a></h1>
+<p id="relay-description" class="note" hidden></p>
+</header>
+<main>
+<noscript><p class="note">このページで投稿を検索するには、JavaScript を有効にしてください。</p></noscript>
+<div id="app" hidden>
+<form id="search" class="search" role="search">
+<label for="query">投稿を検索</label>
+<input id="query" type="search" maxlength="200" autocomplete="off" enterkeyhint="search">
+<button type="submit">検索</button>
+</form>
+<p id="connection" class="note" role="status"></p>
+<h2 id="heading">新しい投稿</h2>
+<p id="summary" class="note" role="status"></p>
+<ol id="posts" class="posts" aria-labelledby="heading"></ol>
+<p id="ending" class="note" role="status"></p>
+<button id="more" class="more" type="button" hidden>さらに読み込む</button>
+</div>
+</main>
+<script>
+"use strict";
+(() => {
+  const FEED_LIMIT = 50;
+  const SEARCH_LIMIT = 100;
+  const MAX_POSTS = 500;
+  const MAX_QUERY_CHARS = 200;
+  const MAX_MESSAGE_CHARS = 1000000;
+  const MAX_CONTENT_CHARS = 131072;
+  const MAX_INFORMATION_CHARS = 65536;
+  const MAX_NAME_CHARS = 50;
+  const MAX_DESCRIPTION_CHARS = 1000;
+  const MAX_REASON_CHARS = 300;
+  const MAX_LINK_CHARS = 2048;
+  const MAX_KNOWN_NAMES = 2000;
+  const LAST_SECOND_OF_YEAR_9999 = 253402300799;
+  const FOLDED_CHARS = 600;
+  const FOLDED_LINES = 12;
+  const NAMES_DELAY_MS = 400;
+  const FIRST_RETRY_MS = 1000;
+  const LAST_RETRY_MS = 60000;
+  const EMPTY_PAGES_TO_SKIP = 5;
+  const SEARCH_NIP = 50;
+
+  const HEX_64 = /^[0-9a-f]{64}$/;
+  const INVISIBLE_CONTROLS = /[\p{Cc}\p{Cs}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+  const VISIBLE = /[\p{L}\p{N}\p{P}\p{S}]/u;
+  const WEB_ADDRESS = /https?:\/\/[\w\-.~:/?#@!$&'()*+,;=%]+/gi;
+  const TRAILING_PUNCTUATION = ".,;:!?'*";
+
+  const byId = (id) => document.getElementById(id);
+  const queryInput = byId("query");
+  const postList = byId("posts");
+  const moreButton = byId("more");
+  const timeFormat = new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "short" });
+  const relayAddress =
+    `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${location.pathname}`;
+
+  const subscriptions = new Map();
+  const names = new Map();
+  const requestedNames = new Set();
+  let subscriptionCount = 0;
+  let socket = null;
+  let failures = 0;
+  let retryTimer = 0;
+  let namesTimer = 0;
+  let relayName = "Nostr リレー";
+  let supportedNips = null;
+  let view = newView("");
+
+  function newView(query) {
+    return {
+      query,
+      posts: new Map(),
+      cursor: 0,
+      isLoading: true,
+      isRefused: false,
+      isSearched: false,
+      hasOlder: false,
+    };
+  }
+
+  function cleanText(value, maxChars) {
+    if (typeof value !== "string") {
+      return "";
+    }
+    const text = value
+      .slice(0, maxChars * 4)
+      .replace(/\s+/g, " ")
+      .replace(INVISIBLE_CONTROLS, "")
+      .trim();
+    return VISIBLE.test(text) ? Array.from(text).slice(0, maxChars).join("") : "";
+  }
+
+  function parseObject(text) {
+    try {
+      const value = JSON.parse(text);
+      return typeof value === "object" && value !== null ? value : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function readEvent(value, kind) {
+    if (typeof value !== "object" || value === null) {
+      return null;
+    }
+    const { id, pubkey, created_at: createdAt, content } = value;
+    const isExpected =
+      value.kind === kind &&
+      typeof id === "string" &&
+      HEX_64.test(id) &&
+      typeof pubkey === "string" &&
+      HEX_64.test(pubkey) &&
+      Number.isInteger(createdAt) &&
+      createdAt >= 0 &&
+      createdAt <= LAST_SECOND_OF_YEAR_9999 &&
+      typeof content === "string" &&
+      content.length <= MAX_CONTENT_CHARS;
+    return isExpected ? { id, pubkey, createdAt, content } : null;
+  }
+
+  function newElement(tag, className, text) {
+    const element = document.createElement(tag);
+    element.className = className;
+    element.textContent = text;
+    return element;
+  }
+
+  function linkLength(text) {
+    let unopened = 0;
+    for (const char of text) {
+      unopened += char === ")" ? 1 : char === "(" ? -1 : 0;
+    }
+    let end = text.length;
+    while (end > 0) {
+      const last = text[end - 1];
+      if (last === ")" && unopened > 0) {
+        unopened -= 1;
+      } else if (!TRAILING_PUNCTUATION.includes(last)) {
+        break;
+      }
+      end -= 1;
+    }
+    return end;
+  }
+
+  function linkTarget(text) {
+    if (text.length > MAX_LINK_CHARS) {
+      return null;
+    }
+    try {
+      const url = new URL(text);
+      const isWeb = url.protocol === "https:" || url.protocol === "http:";
+      return isWeb && url.username === "" && url.password === "" ? url.href : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function showContent(element, text, isCut) {
+    const parts = [];
+    let shownTo = 0;
+    for (const match of text.matchAll(WEB_ADDRESS)) {
+      const mayContinue = isCut && match.index + match[0].length === text.length;
+      const address = match[0].slice(0, linkLength(match[0]));
+      const target = mayContinue ? null : linkTarget(address);
+      if (target === null) {
+        continue;
+      }
+      const link = newElement("a", "", address);
+      link.href = target;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer nofollow";
+      parts.push(text.slice(shownTo, match.index), link);
+      shownTo = match.index + address.length;
+    }
+    element.replaceChildren(...parts, text.slice(shownTo));
+  }
+
+  function foldedLength(text) {
+    let end = -1;
+    for (let line = 0; line < FOLDED_LINES; line += 1) {
+      end = text.indexOf("\n", end + 1);
+      if (end === -1) {
+        end = text.length;
+        break;
+      }
+    }
+    end = Math.min(end, FOLDED_CHARS);
+    const splitsPair = end < text.length && /[\ud800-\udbff]/.test(text[end - 1]);
+    return splitsPair ? end - 1 : end;
+  }
+
+  function fillContent(item, content) {
+    const text = content.trimEnd();
+    const body = newElement("p", "content", "");
+    body.dir = "auto";
+    item.append(body);
+    const folded = foldedLength(text);
+    if (folded === text.length) {
+      showContent(body, text, false);
+      return;
+    }
+    const button = newElement("button", "fold", "");
+    button.type = "button";
+    let isOpen = true;
+    const toggle = () => {
+      isOpen = !isOpen;
+      showContent(body, isOpen ? text : text.slice(0, folded), !isOpen);
+      button.textContent = isOpen ? "折りたたむ" : "続きを表示";
+      button.setAttribute("aria-expanded", String(isOpen));
+    };
+    toggle();
+    button.addEventListener("click", toggle);
+    item.append(button);
+  }
+
+  function newPost(event) {
+    const item = newElement("li", "post", "");
+    item.dataset.id = event.id;
+    const about = newElement("p", "about", "");
+    const name = newElement("bdi", "name", "");
+    const key = newElement("span", "key", event.pubkey.slice(0, 8));
+    key.title = event.pubkey;
+    const date = new Date(event.createdAt * 1000);
+    const time = newElement("time", "", timeFormat.format(date));
+    time.dateTime = date.toISOString();
+    about.append(name, key, time);
+    item.append(about);
+    fillContent(item, event.content);
+    const post = { pubkey: event.pubkey, createdAt: event.createdAt, item, name };
+    showName(post);
+    return post;
+  }
+
+  function showName(post) {
+    const known = names.get(post.pubkey);
+    post.name.textContent = known || "";
+    post.name.hidden = !known;
+  }
+
+  function addPost(event, place) {
+    if (view.posts.has(event.id)) {
+      return false;
+    }
+    const post = newPost(event);
+    view.posts.set(event.id, post);
+    postList[place](post.item);
+    return true;
+  }
+
+  function clearPosts() {
+    view.posts.clear();
+    postList.replaceChildren();
+  }
+
+  function isConnected() {
+    return socket !== null && socket.readyState === WebSocket.OPEN;
+  }
+
+  function send(message) {
+    if (isConnected()) {
+      socket.send(JSON.stringify(message));
+    }
+  }
+
+  function subscribe(filter, handlers) {
+    subscriptionCount += 1;
+    const id = `web-${subscriptionCount}`;
+    subscriptions.set(id, handlers);
+    send(["REQ", id, filter]);
+    return id;
+  }
+
+  function unsubscribe(id) {
+    if (subscriptions.delete(id)) {
+      send(["CLOSE", id]);
+    }
+  }
+
+  function onMessage(data) {
+    if (typeof data !== "string" || data.length > MAX_MESSAGE_CHARS) {
+      return;
+    }
+    const message = parseObject(data);
+    if (!Array.isArray(message)) {
+      return;
+    }
+    const [type, id, payload] = message;
+    const handlers = subscriptions.get(id);
+    if (type === "NOTICE" && view.isLoading) {
+      byId("ending").textContent = `リレーからの通知：${cleanText(id, MAX_REASON_CHARS)}`;
+    } else if (handlers === undefined) {
+      return;
+    } else if (type === "EVENT") {
+      handlers.onEvent(payload);
+    } else if (type === "EOSE") {
+      handlers.onStoredEnd();
+    } else if (type === "CLOSED") {
+      subscriptions.delete(id);
+      handlers.onRefused(cleanText(payload, MAX_REASON_CHARS) || "書かれていません");
+    }
+  }
+
+  function requestNamesSoon() {
+    if (namesTimer === 0) {
+      namesTimer = setTimeout(requestNames, NAMES_DELAY_MS);
+    }
+  }
+
+  function requestNames() {
+    clearTimeout(namesTimer);
+    namesTimer = 0;
+    if (!isConnected()) {
+      return;
+    }
+    if (names.size > MAX_KNOWN_NAMES) {
+      names.clear();
+    }
+    const shown = new Set(Array.from(view.posts.values(), (post) => post.pubkey));
+    const authors = Array.from(shown).filter(
+      (pubkey) => !names.has(pubkey) && !requestedNames.has(pubkey),
+    );
+    if (authors.length === 0) {
+      return;
+    }
+    const wanted = new Set(authors);
+    const forgetRequest = () => authors.forEach((pubkey) => requestedNames.delete(pubkey));
+    authors.forEach((pubkey) => requestedNames.add(pubkey));
+    const id = subscribe(
+      { kinds: [0], authors, limit: authors.length },
+      {
+        onEvent(payload) {
+          const event = readEvent(payload, 0);
+          if (event !== null && wanted.has(event.pubkey)) {
+            const profile = parseObject(event.content);
+            const name =
+              cleanText(profile.display_name, MAX_NAME_CHARS) ||
+              cleanText(profile.name, MAX_NAME_CHARS);
+            names.set(event.pubkey, name);
+          }
+        },
+        onStoredEnd() {
+          unsubscribe(id);
+          forgetRequest();
+          authors.filter((pubkey) => !names.has(pubkey)).forEach((pubkey) => names.set(pubkey, ""));
+          view.posts.forEach(showName);
+        },
+        onRefused: forgetRequest,
+      },
+    );
+  }
+
+  function refreshControls() {
+    const isFeed = view.query === "";
+    const isFull = view.posts.size >= MAX_POSTS;
+    const canLoadOlder = isFeed && view.hasOlder && !isFull;
+    moreButton.hidden = !canLoadOlder && !view.isRefused;
+    moreButton.setAttribute("aria-disabled", String(view.isLoading));
+    moreButton.textContent = view.isLoading
+      ? "読み込んでいます…"
+      : view.isRefused
+        ? "もう一度試す"
+        : "さらに読み込む";
+    if (isFeed && !view.isLoading && !view.isRefused && !canLoadOlder && view.posts.size > 0) {
+      byId("ending").textContent = isFull
+        ? `表示できるのは ${MAX_POSTS} 件までです。`
+        : "これより古い投稿はありません。";
+    }
+  }
+
+  function showRefusal(message, reason) {
+    const lacksSearch =
+      view.query !== "" && supportedNips !== null && !supportedNips.includes(SEARCH_NIP);
+    view.isLoading = false;
+    view.isRefused = !lacksSearch;
+    const hint = lacksSearch ? "このリレーは、検索に対応していません。" : "";
+    byId("summary").textContent = `${message}${hint}\n理由：${reason}`;
+    refreshControls();
+  }
+
+  function startFeed() {
+    const stored = [];
+    let isLive = false;
+    view.isLoading = true;
+    view.isRefused = false;
+    subscribe(
+      { kinds: [1], limit: FEED_LIMIT },
+      {
+        onEvent(payload) {
+          const event = readEvent(payload, 1);
+          if (event === null) {
+            return;
+          }
+          if (isLive) {
+            showLivePost(event);
+          } else if (stored.length < MAX_POSTS) {
+            stored.push(event);
+          }
+        },
+        onStoredEnd() {
+          isLive = true;
+          showStoredPosts(stored);
+        },
+        onRefused(reason) {
+          showRefusal("リレーが、投稿の送信を止めました。", reason);
+        },
+      },
+    );
+  }
+
+  function showStoredPosts(stored) {
+    const mayHaveGap = !stored.some((event) => view.posts.has(event.id));
+    if (mayHaveGap && stored.length > 0) {
+      clearPosts();
+      view.cursor = stored.reduce((oldest, event) => Math.min(oldest, event.createdAt), Infinity);
+      view.hasOlder = true;
+    }
+    stored.reverse().forEach((event) => addPost(event, "prepend"));
+    dropOldestOverLimit();
+    view.isLoading = false;
+    byId("ending").textContent = "";
+    byId("summary").textContent = view.posts.size === 0 ? "投稿は、まだありません。" : "";
+    refreshControls();
+    requestNames();
+  }
+
+  function showLivePost(event) {
+    if (addPost(event, "prepend")) {
+      byId("summary").textContent = "";
+      dropOldestOverLimit();
+      refreshControls();
+      requestNamesSoon();
+    }
+  }
+
+  function dropOldestOverLimit() {
+    while (view.posts.size > MAX_POSTS && postList.lastElementChild !== null) {
+      view.posts.delete(postList.lastElementChild.dataset.id);
+      postList.lastElementChild.remove();
+    }
+  }
+
+  function loadOlder(until, emptyPagesLeft) {
+    let received = 0;
+    let added = 0;
+    let oldest = until;
+    const shownAtSameTime = Array.from(view.posts.values()).filter(
+      (post) => post.createdAt === until,
+    ).length;
+    view.isLoading = true;
+    refreshControls();
+    const id = subscribe(
+      { kinds: [1], until, limit: FEED_LIMIT + shownAtSameTime },
+      {
+        onEvent(payload) {
+          received += 1;
+          const event = readEvent(payload, 1);
+          if (event !== null && view.posts.size < MAX_POSTS) {
+            oldest = Math.min(oldest, event.createdAt);
+            added += addPost(event, "append") ? 1 : 0;
+          }
+        },
+        onStoredEnd() {
+          unsubscribe(id);
+          view.cursor = added > 0 ? oldest : Math.min(oldest, until - 1);
+          view.hasOlder = received > 0 && view.cursor >= 0;
+          if (view.hasOlder && added === 0 && emptyPagesLeft > 0) {
+            loadOlder(view.cursor, emptyPagesLeft - 1);
+            return;
+          }
+          view.isLoading = false;
+          byId("ending").textContent = "";
+          refreshControls();
+          requestNames();
+        },
+        onRefused(reason) {
+          view.isLoading = false;
+          byId("ending").textContent = `リレーが、古い投稿の読み込みを断りました。\n理由：${reason}`;
+          refreshControls();
+        },
+      },
+    );
+  }
+
+  function startSearch() {
+    clearPosts();
+    view.isLoading = true;
+    byId("summary").textContent = "検索しています…";
+    const id = subscribe(
+      { kinds: [1], search: view.query, limit: SEARCH_LIMIT },
+      {
+        onEvent(payload) {
+          const event = readEvent(payload, 1);
+          if (event !== null && view.posts.size < SEARCH_LIMIT && addPost(event, "append")) {
+            requestNamesSoon();
+          }
+        },
+        onStoredEnd() {
+          unsubscribe(id);
+          view.isLoading = false;
+          view.isSearched = true;
+          byId("ending").textContent = "";
+          byId("summary").textContent = describeResults(view.posts.size);
+          refreshControls();
+          requestNames();
+        },
+        onRefused(reason) {
+          view.isSearched = true;
+          showRefusal("リレーが、検索を断りました。", reason);
+        },
+      },
+    );
+  }
+
+  function describeResults(count) {
+    if (count === 0) {
+      return "一致する投稿は見つかりませんでした。";
+    }
+    return count < SEARCH_LIMIT
+      ? `${count} 件の投稿が見つかりました。`
+      : `${count} 件を表示しています。ほかにもあるときは、検索語を足して絞り込んでください。`;
+  }
+
+  function readQuery(value) {
+    const text = (value || "").replace(/\s+/g, " ").replace(INVISIBLE_CONTROLS, "").trim();
+    return Array.from(text).slice(0, MAX_QUERY_CHARS).join("");
+  }
+
+  function queryInAddress() {
+    return readQuery(new URLSearchParams(location.search).get("q"));
+  }
+
+  function openView(query) {
+    Array.from(subscriptions.keys()).forEach(unsubscribe);
+    requestedNames.clear();
+    view = newView(query);
+    clearPosts();
+    queryInput.value = query;
+    byId("heading").textContent = query === "" ? "新しい投稿" : `「${query}」の検索結果`;
+    byId("summary").textContent = "読み込んでいます…";
+    byId("ending").textContent = "";
+    showTitle();
+    refreshControls();
+    resumeView();
+  }
+
+  function resumeView() {
+    if (!isConnected()) {
+      return;
+    }
+    if (view.query === "") {
+      startFeed();
+    } else if (!view.isSearched) {
+      startSearch();
+    }
+  }
+
+  function showTitle() {
+    document.title = view.query === "" ? relayName : `${view.query} - ${relayName}`;
+  }
+
+  function connect() {
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    let opening;
+    try {
+      opening = new WebSocket(relayAddress);
+    } catch {
+      retryLater();
+      return;
+    }
+    let openedAt = Infinity;
+    socket = opening;
+    opening.addEventListener("open", () => {
+      openedAt = Date.now();
+      byId("connection").textContent = "";
+      resumeView();
+    });
+    opening.addEventListener("message", (message) => onMessage(message.data));
+    opening.addEventListener("close", () => {
+      const wasStable = Date.now() - openedAt >= LAST_RETRY_MS;
+      failures = wasStable ? 0 : failures;
+      socket = null;
+      subscriptions.clear();
+      requestedNames.clear();
+      retryLater();
+    });
+  }
+
+  function retryLater() {
+    const longest = Math.min(LAST_RETRY_MS, FIRST_RETRY_MS * 2 ** failures);
+    failures = Math.min(failures + 1, 10);
+    byId("connection").textContent = "リレーにつながっていません。自動でつなぎ直します。";
+    retryTimer = setTimeout(() => {
+      retryTimer = 0;
+      if (!document.hidden) {
+        connect();
+      }
+    }, longest * (0.5 + Math.random() / 2));
+  }
+
+  async function showInformation() {
+    let text;
+    try {
+      const response = await fetch(location.pathname, {
+        headers: { Accept: "application/nostr+json" },
+        cache: "no-store",
+      });
+      text = response.ok ? await response.text() : "";
+    } catch {
+      return;
+    }
+    if (text.length > MAX_INFORMATION_CHARS) {
+      return;
+    }
+    const information = parseObject(text);
+    const description = cleanText(information.description, MAX_DESCRIPTION_CHARS);
+    relayName = cleanText(information.name, MAX_NAME_CHARS) || relayName;
+    supportedNips = Array.isArray(information.supported_nips) ? information.supported_nips : null;
+    byId("relay-name").textContent = relayName;
+    byId("relay-description").textContent = description;
+    byId("relay-description").hidden = description === "";
+    showTitle();
+  }
+
+  byId("search").addEventListener("submit", (submission) => {
+    submission.preventDefault();
+    const query = readQuery(queryInput.value);
+    if (query !== queryInAddress()) {
+      const search = query === "" ? "" : `?${new URLSearchParams({ q: query })}`;
+      history.pushState(null, "", `${location.pathname}${search}`);
+    }
+    if (matchMedia("(pointer: coarse)").matches) {
+      queryInput.blur();
+    }
+    openView(query);
+  });
+  moreButton.addEventListener("click", () => {
+    if (view.isRefused) {
+      openView(view.query);
+    } else if (!view.isLoading && isConnected()) {
+      loadOlder(view.cursor, EMPTY_PAGES_TO_SKIP);
+    }
+  });
+  window.addEventListener("popstate", () => openView(queryInAddress()));
+  window.addEventListener("online", () => {
+    if (socket === null) {
+      connect();
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && socket === null && retryTimer === 0) {
+      connect();
+    }
+  });
+
+  byId("app").hidden = false;
+  openView(queryInAddress());
+  connect();
+  showInformation();
+})();
+</script>
+</body>
+</html>
