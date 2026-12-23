@@ -1,6 +1,7 @@
 mod auth;
 mod event;
 mod query;
+mod sync;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -8,12 +9,14 @@ use std::sync::Arc;
 use sabotenic_proto::{
     ClientMessage, ClientMessageError, ErrorReply, Event, RelayMessage, SubscriptionId,
 };
+use sabotenic_store::Viewer;
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
 use self::auth::Authentication;
 pub use self::auth::Denial;
 use self::query::{Registering, Subscription};
+use self::sync::OpenSync;
 use crate::access_log::Received;
 use crate::config::Limits;
 use crate::flow::{Client, LiveEvent};
@@ -51,6 +54,7 @@ pub struct Session {
     outbox: Outbox,
     subscriptions: Vec<Option<Subscription>>,
     registering: Option<Registering>,
+    syncs: Vec<OpenSync>,
     next_serial: u64,
     waiting_jobs: VecDeque<QueryJob>,
     slice_in_flight: bool,
@@ -60,6 +64,7 @@ pub struct Session {
     receipts_expected: usize,
     received: Received,
     authentication: Authentication,
+    viewer: Viewer,
     event_rate: ClientRate,
     req_rate: ClientRate,
     quota: Quota,
@@ -74,6 +79,7 @@ impl Session {
         send_memory: &MemoryTotal,
         source_load: SourceLoad,
         quota: Quota,
+        viewer: Viewer,
     ) -> Self {
         let now = Instant::now();
         let event_rate = RateLimit {
@@ -91,6 +97,7 @@ impl Session {
             outbox: Outbox::new(send_memory),
             subscriptions: Vec::new(),
             registering: None,
+            syncs: Vec::new(),
             next_serial: 0,
             waiting_jobs: VecDeque::new(),
             slice_in_flight: false,
@@ -100,6 +107,7 @@ impl Session {
             receipts_expected: 0,
             received: Received::default(),
             authentication: Authentication::default(),
+            viewer,
             event_rate: ClientRate::of_events(event_rate, quota.clone(), now),
             req_rate: ClientRate::of_requests(req_rate, quota.clone(), now),
             quota,
@@ -117,6 +125,10 @@ impl Session {
 
     pub fn quota(&self) -> &Quota {
         &self.quota
+    }
+
+    pub fn viewer(&self) -> &Viewer {
+        &self.viewer
     }
 
     pub fn outbox(&self) -> &Outbox {
@@ -165,6 +177,9 @@ impl Session {
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
             Ok(ClientMessage::Close(id)) => self.on_close(worker, &id),
             Ok(ClientMessage::Auth(event)) => self.on_auth(worker, &event),
+            Ok(ClientMessage::NegOpen(request)) => self.on_neg_open(worker, request),
+            Ok(ClientMessage::NegMsg(message)) => self.on_neg_msg(worker, message),
+            Ok(ClientMessage::NegClose(id)) => self.on_neg_close(worker, &id),
             Err(error) => self.on_unreadable(worker, text, &error),
         }
         None
@@ -191,7 +206,7 @@ impl Session {
         let label = ClientMessage::label_of(text);
         match label {
             Some("EVENT") => self.received.events += 1,
-            Some("REQ" | "COUNT") => self.received.queries += 1,
+            Some("REQ" | "COUNT" | "NEG-OPEN") => self.received.queries += 1,
             Some("AUTH") => self.note_malformed_auth(worker),
             _ => {}
         }
@@ -202,6 +217,9 @@ impl Session {
                 }
             }
             ErrorReply::Notice | ErrorReply::Ok(_) => {}
+            ErrorReply::NegErr { subscription_id } => {
+                self.on_malformed_sync_message(worker, label, subscription_id);
+            }
             ErrorReply::Closed {
                 request,
                 subscription_id,
@@ -277,6 +295,7 @@ impl Session {
         for slot in 0..self.subscriptions.len() {
             self.end_slot(worker, slot);
         }
+        self.syncs.clear();
         self.waiting_jobs.clear();
         self.load.give_back_everything();
     }

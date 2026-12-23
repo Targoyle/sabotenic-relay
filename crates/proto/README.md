@@ -17,9 +17,9 @@ Nostr プロトコルの型と処理。
 | `filter`   | `Filter`、その解析、イベントとの照合 |
 | `message`  | クライアントからのメッセージの解析、リレーからのメッセージのシリアライズ |
 | `kind`     | kind の分類 |
-| `hex`      | 小文字のみの 16 進数 |
+| `hex`      | 16 進数。長さの決まったものは小文字のみ、`decode_either_case` は大文字も受け付ける |
 | `hyperloglog` | `COUNT` の応答に添える HyperLogLog のレジスタ（NIP-45） |
-| `signing`  | 署名付きイベントを作る補助（feature `signing`） |
+| `signing`  | 秘密鍵の読み取りと、イベントへの署名（feature `signing`） |
 
 よく使う型はクレート直下からも利用できる。
 
@@ -181,7 +181,8 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
 | ---- | ---- | ------ |
 | `MessageLimits::max_bytes` | メッセージ全体のバイト数 | 256 KiB |
 | `MessageLimits::max_filters` | `REQ` と `COUNT` のフィルター数 | 32 |
-| `MessageLimits::max_total_values` | `REQ` と `COUNT` 1 件あたりのフィルター値総数 | 5,000 |
+| `MessageLimits::max_total_values` | `REQ`、`COUNT`、`NEG-OPEN` 1 件あたりのフィルター値総数 | 5,000 |
+| `MessageLimits::max_sync_message_bytes` | `NEG-OPEN` と `NEG-MSG` の Negentropy メッセージのバイト数（16 進数をデコードした後） | 64 KiB |
 | `EventLimits::max_bytes` | イベント JSON のバイト数 | 128 KiB |
 | `EventLimits::max_tags` | タグ数 | 2,000 |
 | `EventLimits::max_tag_elements` | タグ 1 つあたりの要素数（名前を含む） | 256 |
@@ -244,6 +245,10 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
 - 購読 ID の長さは Unicode スカラー値で数える。
   64 文字は最大で 256 バイトになる。
 - 余分な要素があればエラーにする。
+- `NEG-OPEN` と `NEG-MSG`（NIP-77）の Negentropy メッセージは、16 進数をデコードしたバイト列（`Vec<u8>`）で返す。
+  長さの上限（`max_sync_message_bytes`）はデコードの前に、文字数の半分で確認する。
+  NIP-77 は大文字と小文字を規定していないため、どちらも受け付ける。
+  バイト列の中身（バージョンや範囲）は検証しない。
 - 種別名（`EVENT` など）に JSON エスケープが使われていた場合は未知の種別として扱う。
 
 ## 解析失敗時の応答
@@ -254,6 +259,7 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
 | ------- | -------- | -------- |
 | `ErrorReply::Ok(id)` | `OK` の false | `EVENT` か `AUTH` が壊れていたが ID は読めた |
 | `ErrorReply::Closed { request, subscription_id }` | `CLOSED` | `REQ` か `COUNT` を拒否する。購読 ID は文字列として読めた |
+| `ErrorReply::NegErr { subscription_id }` | `NEG-ERR` | `NEG-OPEN` か `NEG-MSG` を拒否する。購読 ID は文字列として読めた |
 | `ErrorReply::Notice` | `NOTICE` | 対象を特定できない |
 
 - `write_reply` はこの表のとおりのメッセージを組み立てる。
@@ -263,6 +269,7 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
   `RequestKind::Req` なら、リレーは同じ ID の古い購読を削除する。
   クライアントは `REQ` で置き換えたつもりの購読が `CLOSED` で終わったとみなすためである。
   `RequestKind::Count` なら削除しない。
+- `NEG-ERR` を返したら、リレーは同じ ID の同期を閉じる（NIP-77）。
 - `subscription_id` は受け取った文字列そのままである。
   空文字列や 64 文字を超えるもののように `SubscriptionId` に変換できない値も入る。
   応答は受信メッセージと同程度の長さになりうるため、送信待ちバッファには実際のバイト数を計上する。
@@ -327,6 +334,7 @@ NIP-01 が定めているのは `rate-limited` のみで、待機すべき時間
 
 | `EoseHint` | 文字列 | 意味 |
 | --- | --- | --- |
+| `Auth` | `auth` | 認証（NIP-42）すれば、一致する保存済みイベントがほかにもある可能性がある |
 | `Finish` | `finish` | フィルターに一致する保存済みイベントをすべて送った |
 | `More` | `more` | 一致するのに送っていない保存済みイベントがある |
 
@@ -350,13 +358,21 @@ JSON のバイト列をコピーせずに共有したいときに使う。
 ## feature `signing`
 
 秘密鍵からイベントを組み立てて ID と署名を付与する。
-テストとベンチマーク用であり、リレー本体では有効にしない。
+リレー本体（リレー自身の鍵での署名）、テスト、ベンチマークで使用する。
 
+- `SigningKey::from_text` は、小文字の 16 進数 64 文字か `nsec1…`（NIP-19）を読む。前後の空白は許さない。
+  `nsec1…` は bech32（BIP-173）のチェックサムと余りのビットまで検証する。大文字だけの表記は BIP-173 では有効だが、受け付けない。
+  形式の誤りは `InvalidSecretKey::Format`、範囲外の値は `InvalidSecretKey::OutOfRange` になる。どちらにも入力の内容は含めない。
 - `SigningKey::from_seed` は番号から固定シードの鍵を生成する。
-  テストの鍵をファイルに書かずに済む。
-- 補助乱数を使わないため、同じ入力からは常に同じ署名が生成される。
-  本番用の鍵には使用しない。
+  テストの鍵をファイルに書かずに済む。本番用の鍵には使用しない。
+- `sign_event` は補助乱数を使わないため、同じ入力からは常に同じ署名が生成される。テスト向けである。
+- `sign_event_with_randomness` は、呼び出し側が渡した 32 バイトを補助乱数に使う。
+  BIP-340 が、サイドチャネル攻撃への対策として補助乱数の使用を推奨しているためである。本番用の鍵にはこちらを使う。
 - `Debug` は公開鍵だけを表示する。
+- 秘密鍵は、`SigningKey` をドロップするときと、`from_text` の作業用の領域を使い終えたときに消去する。
+  `erase` は、呼び出し側が持つバッファを同じ方法で消去する。
+  `unsafe` と依存の追加を避けるため、0 で埋めてから `std::hint::black_box` に渡す方法を採っている。
+  コンパイラが消去を省かないことを言語仕様として保証するものではなく、値の移動で生じた複製とレジスターの内容は対象にならない。
 
 ほかのクレートのテストから使う場合は `dev-dependencies` に記載する。
 

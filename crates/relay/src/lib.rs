@@ -20,23 +20,30 @@ mod icon;
 mod info;
 mod listen;
 mod load;
+mod management;
 mod memory;
+mod moderation;
 #[cfg(target_os = "linux")]
 mod open_files;
 mod outbox;
 mod policy;
 mod proof_of_work;
+mod publisher;
 mod query;
 mod quota;
 mod rate;
+mod read_rules;
 mod refused_events;
 mod relay;
+mod relay_key;
 mod repeated;
 mod search;
 mod search_page;
 mod session;
 pub mod signal;
 mod stream;
+mod sync;
+mod sync_memory;
 #[cfg(test)]
 mod test_support;
 #[cfg(unix)]
@@ -45,5 +52,7 @@ mod version;
 mod worker;
 mod writer;
 
-pub use relay::{Relay, StartError, StopError};
+pub use publisher::{Draft, Subject};
+pub use relay::{NoSecretKey, Relay, StartError, StopError};
+pub use relay_key::{KeyFileError, generate as generate_key};
 pub use version::version;

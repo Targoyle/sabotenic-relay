@@ -96,6 +96,11 @@ impl EventBudget {
             .ok()
     }
 
+    pub fn reserve_or_exceed(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        self.try_reserve(bytes)
+            .or_else(|| Arc::clone(&self.semaphore).try_acquire_many_owned(0).ok())
+    }
+
     pub async fn reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
         Arc::clone(&self.semaphore)
             .acquire_many_owned(self.at_most_everything(bytes))
@@ -115,30 +120,46 @@ impl EventBudget {
 #[derive(Debug)]
 pub struct EventReservation {
     _in_total: OwnedSemaphorePermit,
-    _of_source: OwnedSemaphorePermit,
+    _of_source: Option<OwnedSemaphorePermit>,
     _of_network: Option<OwnedSemaphorePermit>,
 }
 
 impl EventReservation {
-    pub fn new(
+    pub fn of_client(
         in_total: OwnedSemaphorePermit,
         of_source: OwnedSemaphorePermit,
         of_network: Option<OwnedSemaphorePermit>,
     ) -> Self {
         Self {
             _in_total: in_total,
-            _of_source: of_source,
+            _of_source: Some(of_source),
             _of_network: of_network,
+        }
+    }
+
+    pub fn of_relay(in_total: OwnedSemaphorePermit) -> Self {
+        Self {
+            _in_total: in_total,
+            _of_source: None,
+            _of_network: None,
         }
     }
 }
 
 #[derive(Debug)]
+pub enum Submitter {
+    Client {
+        client: Client,
+        charge: StorageCharge,
+    },
+    Relay,
+}
+
+#[derive(Debug)]
 pub struct IncomingEvent {
-    pub client: Client,
+    pub submitter: Submitter,
     pub live: LiveEvent,
     pub reservation: EventReservation,
-    pub charge: StorageCharge,
 }
 
 #[derive(Debug)]
@@ -177,6 +198,7 @@ pub enum Inbox {
     },
     Deliver(Arc<Delivery>),
     Slice(Box<Slice>),
+    CloseBlocked,
     Shutdown,
 }
 
@@ -232,6 +254,17 @@ mod tests {
         assert!(!budget.is_unused());
         drop(second);
         assert!(budget.is_unused());
+    }
+
+    #[test]
+    fn リレー自身のイベントは_枠が空いていれば予約し_無くても待たずに受け付ける() {
+        let budget = EventBudget::new(1000);
+        let first = budget.reserve_or_exceed(1000).unwrap();
+        assert!(budget.try_reserve(1000).is_none());
+        let second = budget.reserve_or_exceed(1000).unwrap();
+        assert_eq!((first.num_permits(), second.num_permits()), (1000, 0));
+        drop(first);
+        assert!(budget.try_reserve(1000).is_some());
     }
 
     #[test]

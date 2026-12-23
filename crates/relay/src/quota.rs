@@ -377,7 +377,7 @@ impl Quota {
             None => None,
         };
         let in_total = total.try_reserve(bytes)?;
-        Some(EventReservation::new(in_total, of_source, of_network))
+        Some(EventReservation::of_client(in_total, of_source, of_network))
     }
 
     pub async fn reserve(
@@ -392,7 +392,7 @@ impl Quota {
             None => None,
         };
         let in_total = total.reserve(bytes).await?;
-        Some(EventReservation::new(in_total, of_source, of_network))
+        Some(EventReservation::of_client(in_total, of_source, of_network))
     }
 
     pub fn take_event(&self, now: Instant) -> Result<(), WaitMillis> {

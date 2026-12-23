@@ -4,6 +4,7 @@ use crate::json::{Controls, write_hex, write_string, write_uint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EoseHint {
+    Auth,
     Finish,
     More,
 }
@@ -11,6 +12,7 @@ pub enum EoseHint {
 impl EoseHint {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auth => "auth",
             Self::Finish => "finish",
             Self::More => "more",
         }
@@ -49,6 +51,15 @@ pub enum RelayMessage<'a> {
     },
     Auth {
         challenge: &'a str,
+    },
+    NegMsg {
+        subscription_id: &'a str,
+        message: &'a [u8],
+    },
+    NegErr {
+        subscription_id: &'a str,
+        message: &'a str,
+        max_records: Option<u64>,
     },
 }
 
@@ -125,6 +136,32 @@ impl RelayMessage<'_> {
             Self::Auth { challenge } => {
                 out.extend_from_slice(b"[\"AUTH\",");
                 write_text(challenge, out);
+                out.push(b']');
+            }
+            Self::NegMsg {
+                subscription_id,
+                message,
+            } => {
+                out.reserve(message.len() * 2 + subscription_id.len() + 18);
+                out.extend_from_slice(b"[\"NEG-MSG\",");
+                write_text(subscription_id, out);
+                out.push(b',');
+                write_hex(message, out);
+                out.push(b']');
+            }
+            Self::NegErr {
+                subscription_id,
+                message,
+                max_records,
+            } => {
+                out.extend_from_slice(b"[\"NEG-ERR\",");
+                write_text(subscription_id, out);
+                out.push(b',');
+                write_text(message, out);
+                if let Some(max_records) = max_records {
+                    out.push(b',');
+                    write_uint(max_records, out);
+                }
                 out.push(b']');
             }
         }

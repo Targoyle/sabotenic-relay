@@ -9,26 +9,42 @@
 # NIP-01（基本プロトコル）と NIP-11（リレー情報）は、リレーとして動作するために必要なので、常に有効とし、キーを設けない。
 # 無効にしたときの動作の詳細は crates/relay/README.md の「NIP ごとの有効・無効」を参照。
 
+# 暗号化ダイレクトメッセージ（kind 4）の閲覧の制限。true の場合は、署名者と `p` タグの宛先だけに返す。nip42 も true にする。
+# false の場合は、kind 4 も通常のイベントとして誰にでも返す。本文は暗号化されているが、誰が誰に送ったかは見える。
+nip04 = false
 # 削除依頼（kind 5）。false の場合は、削除依頼を通常のイベントとして保存し、削除を適用しない。
 nip09 = true
 # Proof of Work の要求。true の場合は limits.min_pow_difficulty を 1 以上にする。片方だけを設定するとエラーになる。
 nip13 = false
+# 下書き（kind 31234）とその履歴（kind 1234）の閲覧の制限。true の場合は、署名者だけに返す。nip42 も true にする。
+nip37 = false
 # イベントの期限（`expiration` タグ）。false の場合はタグを無視して保存し、期限で消さない。
 nip40 = true
 # クライアントの認証（`AUTH`）。true の場合は server.public_url が必須になる。接続直後に challenge を送り、公開鍵の持ち主かどうかを署名で確認する。
-# false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip70 と [auth] で決まる。
+# false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip04、nip37、nip59、nip70、nip78 と [auth] で決まる。
 nip42 = false
 # 件数の問い合わせ（`COUNT`）。false の場合は CLOSED で拒否する。
 nip45 = true
 # 全文検索（フィルターの `search`）。false の場合は `search` を含むリクエストを CLOSED で拒否する。
 # 有効にして初回起動すると保存済みイベントからインデックスを構築する。詳細は [search] で設定する。
 nip50 = false
-# `EOSE` のヒント。保存済みイベントをすべて送ったか（"finish"）、まだ残っているか（"more"）を `EOSE` の 3 番目の要素で伝える。
+# gift wrap（kind 1059 と 21059）の閲覧の制限。NIP-17 のダイレクトメッセージもこの形式で送られる。
+# true の場合は、`p` タグの宛先と署名者だけに返し、supported_nips に 17 と 59 を載せる。nip42 も true にする。
+nip59 = false
+# `EOSE` のヒント。保存済みイベントをすべて送ったか（"finish"）、まだ残っているか（"more"）、認証すればほかにも返せる可能性があるか（"auth"）を `EOSE` の 3 番目の要素で伝える。
 # false の場合は付けない。
 nip67 = true
 # 保護されたイベント（`["-"]` タグ）。nip42 も true の場合だけ、認証済みの本人からの投稿を受け付ける。
 # nip42 が false の場合と、ここが false の場合は、誰からの投稿でも拒否する。
 nip70 = true
+# 差分の同期（Negentropy、`NEG-OPEN`）。false の場合は NEG-ERR で拒否する。詳細は [sync] で設定する。
+nip77 = false
+# アプリのデータ（kind 78 と 30078）の閲覧の制限。true の場合は、署名者だけに返し、認証していない接続からの投稿を拒否する。nip42 も true にする。
+# アプリの開発者が、利用者全員に設定を配る用途でこれらの kind を使う場合もある。true にすると、そのデータは署名者以外から読めなくなる。
+nip78 = false
+# 管理 API（リレーの URL への HTTP の POST）と、その認証に使う NIP-98。supported_nips には 86 と 98 を載せる。
+# 有効にする場合は server.public_url、management.admins、management.state_file も設定する。1 つでも欠けるとエラーになる。
+nip86 = false
 
 [server]
 # 待ち受けアドレス。TLS は終端しない。外部公開時は TLS を終端するリバースプロキシやトンネルの背後に配置する。
@@ -40,8 +56,9 @@ listen = "127.0.0.1:7777"
 unix_socket_mode = "660"
 # 利用者が接続に使うリレー自身の公開 URL。"wss://<ホスト>[:<ポート>][/<パス>]" の形式で指定する（開発用に "ws://" も使用可能）。空なら未設定。
 # 例："wss://relay.example/"。リバースプロキシの背後では、`listen` のアドレスではなく外部に公開している URL を書く。
-# 利用者のイベントに書かれた URL がこのリレーを指すかの確認に使用する。nips.nip42 が true の場合は必須。
-# 実際の公開 URL と異なる値を設定すると、クライアントの認証がすべて失敗する。
+# 利用者のイベントに書かれた URL がこのリレーを指すかの確認に使用する。nips.nip42 か nips.nip86 が true の場合は必須。
+# 実際の公開 URL と異なる値を設定すると、クライアントの認証と管理 API の認証がすべて失敗する。
+# 管理 API では文字列の完全一致で比較するため、クライアントに入力する URL と同じ表記（小文字のホスト名、既定のポート番号は省略）で書く。
 public_url = ""
 # ワーカー数。0 の場合は利用可能なコア数になる。
 workers = 0
@@ -58,6 +75,11 @@ pin_workers = false
 # limits の max_connections_per_ip と max_filter_values_per_ip がリレー全体の上限として機能する。
 client_ip_header = ""
 trusted_proxies = []
+# リレー自身の秘密鍵を書いたファイルのパス。空なら鍵を使わない。鍵の値は、このファイル（設定）には書けない。
+# 設定すると、NIP-11 リレー情報の `self` に公開鍵を載せ、リレーがイベントに署名できるようになる。
+# ファイルの内容は、小文字の 16 進数 64 文字か `nsec1...` の 1 行だけにする。`sabotenic-relay generate-key <ファイル>` で作成できる。
+# 所有者以外が読めないようにする（Unix では権限を 600 にする。ほかの利用者が読み書きできると、起動時に警告する）。
+secret_key_file = ""
 
 [access]
 # 許可する国コードの一覧。ISO 3166-1 の大文字 2 文字で指定する（例：["JP"]）。空なら国による制限を行わない。
@@ -79,7 +101,7 @@ unknown_country = "deny"
 [auth]
 # クライアントの認証（NIP-42）の設定。有効・無効は nips.nip42 で切り替える。無効のまま要求（required_to_*）を true にするとエラーになる。
 # 認証は「公開鍵の持ち主である」ことだけを確認する。どの公開鍵でも認証できるため、特定の人だけに限定する機能ではない。
-# 認証していない接続からの REQ と COUNT を CLOSED（auth-required:）で拒否する。
+# 認証していない接続からの REQ と COUNT を CLOSED（auth-required:）で、NEG-OPEN を NEG-ERR（auth-required:）で拒否する。
 # 認証に対応しないクライアントと、web.search_page の検索ページでは、投稿を読めなくなる。
 required_to_read = false
 # 認証していない接続からの EVENT を OK の false（auth-required:）で拒否する。投稿者と、認証した公開鍵が異なっていても受け付ける。
@@ -262,6 +284,27 @@ max_query_bytes = 256
 # 候補は保存の新しい順に確認するため、上限到達時は古いイベントが結果から漏れる。
 max_candidates = 10000
 
+[sync]
+# 差分の同期（NIP-77）の設定。有効・無効は nips.nip77 で切り替える。無効の場合は、以下の項目を使用しない。
+# `NEG-OPEN` を受信すると、フィルターに一致する全イベントの時刻と ID をメモリに集め、同期が終わるまで保持する。
+# 既定値の根拠は crates/relay/README.md の「差分の同期（NIP-77）」を参照。
+# 1 件の `NEG-OPEN` で集めるイベント数の上限（最大 10000000）。超過すると NEG-ERR の `blocked:` で拒否し、この値を返す。
+# 1 件あたり約 37 バイトを使う。storage.max_query_effort に先に達した場合も `blocked:` で拒否する。
+max_records = 500000
+# 接続 1 本が同時に開ける同期の数。
+max_syncs_per_connection = 8
+# 同期が使うメモリの上限（MiB）。リレー全体と、接続元アドレス 1 つあたり（0 は無制限）。
+# どちらも max_records 件の集合 1 個（1 件 41 バイトで計算）が収まる値にする。超過した同期は NEG-ERR で終了する。
+max_memory_mib = 128
+max_memory_per_ip_mib = 48
+# 受信する Negentropy メッセージと、返す Negentropy メッセージのサイズ上限（バイト、194 以上 1048576 以下）。
+# 16 進数に変換する前の大きさで数える。WebSocket メッセージはこの約 2 倍になる。
+# 受信できる大きさは limits.max_message_bytes でも決まり、小さい方が上限になる。
+max_request_bytes = 65536
+max_response_bytes = 60000
+# 応答を返してから次の `NEG-MSG` を受信するまでのタイムアウト（秒）。超過すると NEG-ERR の `closed:` で終了し、メモリを解放する。
+idle_timeout_secs = 120
+
 [info]
 # NIP-11 リレー情報として返す項目。空の項目は出力しない。
 # contact は連絡先の URI。例："mailto:admin@relay.example"、"https://relay.example/contact"。
@@ -284,6 +327,22 @@ terms_of_service = ""
 # true にすると、クライアントが利用者に「書き込める人が限られている」と警告を表示することがある。
 # 通知する値を変えるだけで、受け付けの動作は変わらない。limits.min_pow_difficulty が 1 以上なら、false でも true と通知する。
 restricted_writes = false
+
+[management]
+# 管理 API（nips.nip86）の設定と、管理 API で変更した内容の保存先。使い方は crates/relay/README.md の「管理 API」を参照。
+# 管理者の公開鍵（小文字の 16 進数 64 文字）の一覧。最大 64 個。この一覧にある鍵の持ち主は、管理 API のすべての操作を実行できる。
+# 管理 API からは変更できない。nips.nip86 が true の場合は 1 個以上必要。
+admins = []
+# 管理 API で変更した内容（禁止と許可の一覧、リレーの名前など）を保存する JSON ファイル。例："data/management.json"。
+# 設定した場合は、nips.nip86 が false でもファイルの内容を適用する。適用をやめるには、この項目を空にするかファイルを削除する。
+# ファイルが無ければ何も変更していない状態として起動し、内容が壊れていれば起動を中止する。
+state_file = ""
+# true の場合は、管理 API の allowpubkey で許可した公開鍵のイベントだけを受け付ける。1 個も許可していない間は、すべてのイベントを拒否する。
+# false の場合は、allowpubkey で許可しても、ほかの公開鍵のイベントを拒否しない。true にする場合は state_file も必要。
+# 許可した公開鍵の一覧は、このフラグだけで書き込みを制限する。NIP-11 の limitation.restricted_writes も true になる。
+only_allowed_pubkeys_can_write = false
+# 管理 API が受け取る本文の最大バイト数（1024 から 1048576）。超えた場合は本文を読まずに 413 で拒否する。
+max_body_bytes = 65536
 
 [web]
 # リレーの URL をブラウザーで開いたとき（`Accept` に `text/html` を含む `GET /`）に検索ページを返す。
