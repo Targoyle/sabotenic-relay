@@ -77,6 +77,7 @@ def with_every_nip(tables: Tables, folder: Path, admin_pubkey: str) -> Tables:
                 "workers": 3,
                 "client_ip_header": CLIENT_ADDRESS_HEADER,
                 "trusted_proxies": ["127.0.0.1"],
+                "secret_key_file": (folder / "relay.key").as_posix(),
             },
             "storage": {"path": (folder / "db").as_posix()},
             "management": {

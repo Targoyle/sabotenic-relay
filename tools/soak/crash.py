@@ -278,6 +278,7 @@ def run_crashes(binary: Path, folder: Path, rounds: int, seed: int) -> dict[str,
     relay = RelayProcess(binary, config, folder / "relay.log")
     crasher = Crasher(relay, tables, admin_key, seed)
     try:
+        relay.generate_key(Path(tables["server"]["secret_key_file"]))
         for _ in range(rounds):
             crasher.run_round()
         crasher.finish()

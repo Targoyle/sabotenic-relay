@@ -123,6 +123,17 @@ class RelayProcess:
             self._process.kill()
             self._process.wait()
 
+    def generate_key(self, path: Path) -> None:
+        made = subprocess.run(
+            [self.binary, "generate-key", path],
+            capture_output=True,
+            text=True,
+            timeout=COMMAND_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if made.returncode != 0:
+            raise RelayFailed(f"generate-key failed: {made.stderr.strip()}")
+
     def command(self, name: str, *options: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [self.binary, name, "--config", self.config, *options],

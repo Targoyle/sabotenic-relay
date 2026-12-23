@@ -214,6 +214,7 @@ def run_mixed(
     config.write_text(to_toml(tables), encoding="utf-8")
     relay = RelayProcess(binary, config, folder / "relay.log")
     try:
+        relay.generate_key(Path(tables["server"]["secret_key_file"]))
         relay.start()
         load = Load(relay.address, admin_key, seconds, seed)
         report, ledger, failures = asyncio.run(put_under_load(relay, tables, load, seconds, only))
