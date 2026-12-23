@@ -8,7 +8,8 @@ mod output_file;
 mod stop_flag;
 
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::fmt::Display;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -88,36 +89,48 @@ impl Command {
         }
     }
 
-    pub fn run(self, args: impl IntoIterator<Item = OsString>) -> ExitCode {
-        let args: Vec<OsString> = args.into_iter().collect();
+    fn result(self, args: Vec<OsString>) -> Result<Finding, CommandError> {
         if args.iter().any(|arg| arg == "--help") {
-            print!("{}", self.usage());
-            return ExitCode::SUCCESS;
+            print(self.usage())?;
+            return Ok(Finding::NoProblem);
         }
         let mut args = Arguments::new(args);
-        let result = match self {
+        match self {
             Self::Export => export::run(&mut args),
             Self::Import => import::run(&mut args),
             Self::CheckDatabase => check_database::run(&mut args),
             Self::DatabaseStats => database_stats::run(&mut args),
-        };
-        match result {
+        }
+    }
+
+    pub fn run(self, args: impl IntoIterator<Item = OsString>) -> ExitCode {
+        match self.result(args.into_iter().collect()) {
             Ok(Finding::NoProblem) => ExitCode::SUCCESS,
             Ok(Finding::Problems) => ExitCode::from(EXIT_FOUND_PROBLEMS),
             Err(error @ CommandError::Usage(_)) => {
-                eprintln!("{error}\n\n{}", self.usage());
+                print_diagnostic(format_args!("{error}\n\n{}", self.usage()));
                 ExitCode::from(EXIT_WRONG_USAGE)
             }
             Err(error @ CommandError::Config(_)) => {
-                eprintln!("{error}");
+                print_diagnostic(&error);
                 ExitCode::from(EXIT_WRONG_USAGE)
             }
             Err(error) => {
-                eprintln!("{error}");
+                print_diagnostic(&error);
                 ExitCode::from(EXIT_FAILED)
             }
         }
     }
+}
+
+fn print(text: &str) -> Result<(), CommandError> {
+    let mut output = io::stdout().lock();
+    output.write_all(text.as_bytes())?;
+    Ok(output.flush()?)
+}
+
+fn print_diagnostic(text: impl Display) {
+    let _ = writeln!(io::stderr(), "{text}");
 }
 
 fn load_config(path: Option<&Path>) -> Result<Config, ConfigError> {

@@ -273,8 +273,10 @@ async fn answer_call(worker: &Worker, mut stream: Stream, called: Called, write_
         visitor,
     } = called;
     let eraser = worker.eraser();
-    let answering =
-        spawn_blocking(move || management.answer(&call, &body, source, unix_now(), &eraser));
+    let store = worker.store().clone();
+    let answering = spawn_blocking(move || {
+        management.answer(&call, &body, source, unix_now(), &eraser, &store)
+    });
     let outcome = match answering.await {
         Ok(outcome) => outcome,
         Err(error) => {

@@ -460,6 +460,28 @@ proptest! {
     }
 
     #[test]
+    fn 先頭が同じ値が多くても_id_と著者を昇順にして重複を除く(
+        parts in vec((0..3u8, 0..32usize, any::<u8>()), 0..80),
+    ) {
+        let values: Vec<[u8; 32]> = parts
+            .iter()
+            .map(|&(first, at, byte)| {
+                let mut value = [first; 32];
+                value[at] = byte;
+                value
+            })
+            .collect();
+        let filter = Filter {
+            ids: Some(values.clone()),
+            authors: Some(values),
+            ..Filter::default()
+        };
+        let json = filter_value(&filter).to_string();
+        let parsed = Filter::from_json(json.as_bytes(), &FilterLimits::default()).unwrap();
+        prop_assert_eq!(parsed, normalized(&filter));
+    }
+
+    #[test]
     fn 照合は参照実装と一致する(
         mut filter in filter(),
         mut event in event(),

@@ -589,10 +589,11 @@ impl Worker {
                 }
                 Ok(())
             }
-            Submission::Membership(live) => {
+            Submission::Membership(live, charge) => {
                 let application = Application {
                     client,
                     live,
+                    charge,
                     reservation,
                 };
                 let desk = self.shared.membership_requests.as_ref();

@@ -3,7 +3,7 @@ mod parse;
 
 pub use parse::{FilterError, FilterField, FilterLimits};
 
-pub(crate) use parse::{FilterSeed, FilterState};
+pub(crate) use parse::{FilterSeed, FilterState, Sortable, sorted_set};
 
 use crate::event::{EventView, Id, Pubkey};
 

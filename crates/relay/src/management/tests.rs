@@ -15,7 +15,7 @@ use super::*;
 use crate::flow::WriterTask;
 use crate::moderation::{Decision, Identity, State};
 use crate::publisher::{Draft, Publisher};
-use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
+use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir, temporary_store};
 
 const NOW: u64 = 1_798_000_000;
 const ADMIN: u64 = 1;
@@ -30,7 +30,9 @@ struct Stage {
     management: Management,
     eraser: Eraser,
     ordered: Ordered,
+    store: Store,
     _dir: TemporaryDir,
+    _store_dir: TemporaryDir,
 }
 
 type Ordered = Arc<Mutex<Vec<Banned>>>;
@@ -71,12 +73,15 @@ impl Stage {
         adjust(&mut config);
         config.validate().unwrap();
         let (writer, ordered) = writer_reporting(Some(true));
+        let (store, store_dir) = temporary_store(8 << 20);
         Self {
             management: open(&config),
             config,
             eraser: Eraser::new(writer),
             ordered,
+            store,
             _dir: dir,
+            _store_dir: store_dir,
         }
     }
 
@@ -105,7 +110,7 @@ impl Stage {
 
     fn answer(&self, call: &IncomingCall, body: &[u8]) -> Outcome {
         self.management
-            .answer(call, body, caller(), NOW, &self.eraser)
+            .answer(call, body, caller(), NOW, &self.eraser, &self.store)
     }
 
     fn take_ordered(&self) -> Vec<Banned> {
@@ -521,14 +526,11 @@ fn 署名の検証に失敗し続けた接続元は_待ち時間を付けて断�
     let mut by_stranger = Signed::for_body(LIST);
     by_stranger.seed = STRANGER;
     let head = by_stranger.head(&by_stranger.authorization());
-    let mut refusals = 0;
-    let refused = loop {
-        match stage.accept_head(&head, NOW) {
-            Err(CallRefusal::Unauthorized) => refusals += 1,
-            other => break other.unwrap_err(),
-        }
-    };
-    assert_eq!(refusals, FAILURES_PER_SOURCE);
+    for _ in 0..FAILURES_PER_SOURCE {
+        let refused = stage.accept_head(&head, NOW);
+        assert_eq!(refused, Err(CallRefusal::Unauthorized));
+    }
+    let refused = stage.accept_head(&head, NOW).unwrap_err();
     assert_eq!(refused.status(), 429);
     assert!((1..=60).contains(&refused.retry_after_secs().unwrap()));
     assert_eq!(stage.accept(&valid).unwrap_err().status(), 429);
@@ -558,12 +560,12 @@ fn 本文が一致しない要求と_使用済みの認証イベントも_失敗
         let stage = Stage::new();
         let signed = Signed::for_body(LIST);
         let head = signed.head(&signed.authorization());
-        let refused = loop {
-            match stage.accept_head(&head, NOW) {
-                Ok(call) => drop(stage.answer(&call, body)),
-                Err(refusal) => break refusal,
-            }
-        };
+        let uses_before_failing = u32::from(body == LIST);
+        for _ in 0..FAILURES_PER_SOURCE + uses_before_failing {
+            let call = stage.accept_head(&head, NOW).unwrap();
+            stage.answer(&call, body);
+        }
+        let refused = stage.accept_head(&head, NOW).unwrap_err();
         assert_eq!(refused.status(), 429);
     }
 }

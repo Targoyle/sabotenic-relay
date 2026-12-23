@@ -7,7 +7,7 @@ use sabotenic_store::{Export, Progress, ReadOnlyStore};
 use super::arguments::{Arguments, UsageError, parse_number};
 use super::output_file::{Existing, OutputFile};
 use super::stop_flag::StopFlag;
-use super::{CommandError, Finding, load_config, open_read_only};
+use super::{CommandError, Finding, load_config, open_read_only, print_diagnostic};
 use crate::clock::unix_now;
 
 pub const USAGE: &str = "\
@@ -99,18 +99,23 @@ pub fn run(args: &mut Arguments) -> Result<Finding, CommandError> {
     let options = parse(args)?;
     let config = load_config(options.config.as_deref())?;
     let store = open_read_only(&config)?;
-    let stop = StopFlag::raised_by_signal()?;
-    let mut output = match options.output {
-        Some((path, existing)) => Output::File(OutputFile::create(&path, existing)?),
-        None => Output::Standard(io::stdout()),
+    let (mut output, stop) = match options.output {
+        Some((path, existing)) => {
+            let stop = StopFlag::raised_by_signal()?;
+            (Output::File(OutputFile::create(&path, existing)?), stop)
+        }
+        None => (Output::Standard(io::stdout()), StopFlag::default()),
     };
     let exported = export(&store, options.filter, unix_now(), &stop, |lines| {
         output.write_all(lines)
     })?;
     output.finish()?;
-    eprintln!("exported {} events", exported.events);
+    print_diagnostic(format_args!("exported {} events", exported.events));
     if exported.damaged > 0 {
-        eprintln!("left out {} damaged records", exported.damaged);
+        print_diagnostic(format_args!(
+            "left out {} damaged records",
+            exported.damaged
+        ));
         return Ok(Finding::Problems);
     }
     Ok(Finding::NoProblem)

@@ -148,7 +148,7 @@ impl<'a> Segment<'a> {
         (!self.is_empty()).then_some(self.last_id)
     }
 
-    pub(crate) fn id(&self, ordinal: u32) -> Option<u64> {
+    pub fn id(&self, ordinal: u32) -> Option<u64> {
         if ordinal >= self.doc_count {
             return None;
         }

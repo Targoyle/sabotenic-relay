@@ -13,6 +13,7 @@ const MAX_COMMIT_INTERVAL_MS: u64 = 1000;
 const INDEXER_READERS: usize = 1;
 const METRICS_READERS: usize = 1;
 const PUBLISHER_READERS: usize = 1;
+const MANAGEMENT_READERS: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -87,6 +88,9 @@ impl Config {
         }
         if !self.server.secret_key_file.as_os_str().is_empty() {
             other_readers += PUBLISHER_READERS;
+            if self.nips.nip86 {
+                other_readers += MANAGEMENT_READERS;
+            }
         }
         let readers_in_use = self.worker_count() + s.query_threads + other_readers;
         if usize::try_from(s.max_readers).is_ok_and(|max| max < readers_in_use) {
@@ -179,6 +183,12 @@ mod tests {
         const KEY: &str = "secret_key_file = \"relay.key\"\n";
         const SEARCH: &str = "[nips]\nnip50 = true\n";
         const SILENT: &str = "[metrics]\nlog_interval_secs = 0\n";
+        const URL: &str = "public_url = \"wss://relay.example\"\n";
+        let admin = "0a".repeat(32);
+        let management = format!(
+            "{SILENT}[nips]\nnip86 = true\n[management]\nadmins = [\"{admin}\"]\nstate_file = \"management.json\"\n"
+        );
+        let with_both = format!("{KEY}{URL}");
         for (server, others, least) in [
             ("", SILENT.to_owned(), 7),
             ("", String::new(), 8),
@@ -186,6 +196,8 @@ mod tests {
             (KEY, String::new(), 9),
             (KEY, format!("{SEARCH}{SILENT}"), 9),
             (KEY, SEARCH.to_owned(), 10),
+            (URL, management.clone(), 7),
+            (&with_both, management, 9),
         ] {
             let read = |max_readers: u32| {
                 Config::from_toml(&format!(

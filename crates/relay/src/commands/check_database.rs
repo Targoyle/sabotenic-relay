@@ -1,7 +1,7 @@
 use sabotenic_store::StoreError;
 
 use super::arguments::Arguments;
-use super::{CommandError, Finding, open_read_only, parse_config_only};
+use super::{CommandError, Finding, open_read_only, parse_config_only, print};
 
 pub const USAGE: &str = "\
 usage: sabotenic-relay check-database [options]
@@ -19,14 +19,14 @@ exit status: 0 if no problem was found, 1 on failure, 2 for wrong arguments or c
 pub fn run(args: &mut Arguments) -> Result<Finding, CommandError> {
     let config = parse_config_only(args)?;
     let store = open_read_only(&config)?;
-    println!("events: {}", store.stats()?.events);
+    print(&format!("events: {}\n", store.stats()?.events))?;
     match store.verify() {
         Ok(()) => {
-            println!("no problem was found");
+            print("no problem was found\n")?;
             Ok(Finding::NoProblem)
         }
         Err(StoreError::Corrupt(problem)) => {
-            println!("problem: {problem}");
+            print(&format!("problem: {problem}\n"))?;
             Ok(Finding::Problems)
         }
         Err(error) => Err(error.into()),

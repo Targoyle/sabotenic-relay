@@ -132,7 +132,7 @@ fn member_list(state: &State) -> Draft {
     }
 }
 
-fn change_of_member(kind: u16, member: &Key) -> Draft {
+pub fn change_of_member(kind: u16, member: &Key) -> Draft {
     Draft {
         subject: Subject::Pubkey {
             kinds: MEMBER_CHANGES,
