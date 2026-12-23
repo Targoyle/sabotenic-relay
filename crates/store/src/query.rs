@@ -336,6 +336,10 @@ impl Probe {
         });
     }
 
+    fn has_passed_all_before(&self, next: Tail) -> bool {
+        self.passed.is_none_or(|passed| passed.last < next)
+    }
+
     fn should_continue(&mut self, since: Option<u64>, remaining: Option<u64>) -> bool {
         let Some(passed) = self.passed else {
             return true;
@@ -477,11 +481,13 @@ impl Scan {
     }
 
     fn leaves_unpromising_probe(&mut self) -> bool {
-        if self.heads.is_empty() {
+        let Some(&Reverse(next)) = self.heads.peek() else {
             return false;
-        }
+        };
         let (since, remaining) = (self.filter.since, self.remaining);
-        let is_unpromising = |probe: &mut Box<Probe>| !probe.should_continue(since, remaining);
+        let is_unpromising = |probe: &mut Box<Probe>| {
+            probe.has_passed_all_before(next.tail) && !probe.should_continue(since, remaining)
+        };
         let Some(probe) = self.probe.take_if(is_unpromising) else {
             return false;
         };
@@ -1173,6 +1179,18 @@ mod tests {
             }
         }
         assert_eq!(hopeless_at, [4, 9, 13, 18]);
+    }
+
+    #[test]
+    fn 同じ順位の項目が残っている間は取り出し済みとみなさない() {
+        let filter = by_authors(9, Some(1));
+        let (_, mut probe) = Probe::new(&filter, Plan::new(&filter)).unwrap();
+        let at = |created_at, serial| Tail::new(created_at, &[0; 32], Slot::new(serial, false));
+        assert!(probe.has_passed_all_before(at(100, 1)));
+        probe.pass_group(at(100, 1));
+        assert!(!probe.has_passed_all_before(at(100, 1)));
+        assert!(!probe.has_passed_all_before(at(100, 2)));
+        assert!(probe.has_passed_all_before(at(99, 1)));
     }
 
     #[test]
