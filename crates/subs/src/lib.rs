@@ -26,7 +26,7 @@ use std::{
 
 use sabotenic_proto::{EventView, Filter};
 
-pub use crate::size::count_values;
+pub use crate::size::{count_values, estimate_memory};
 
 use crate::{
     draft::Draft,
@@ -42,6 +42,7 @@ use crate::{
 const TOLERATED_TIMES_IN_USE: usize = 3;
 const MOST_STEPS_OWED_PER_VALUE: usize = 6;
 const STEPS_AHEAD_PER_INSERTED_VALUE: usize = 2;
+const FEWEST_STEPS_PER_SLICE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inserted {
@@ -55,6 +56,7 @@ pub struct SubIndex<K> {
     vacating: Option<Vacating<K>>,
     insertions: HashMap<K, Insertion, RandomState>,
     insertions_heap_bytes: usize,
+    restarted_insertions: usize,
     is_tidy: bool,
     pace: Pace,
 }
@@ -71,6 +73,11 @@ impl Pace {
         tolerated_free_bytes: 64 * 1024,
         tolerated_backlog_bytes: 4 * 1024 * 1024,
         steps_per_call: 32,
+    };
+    const LEFT_TO_CALLER: Self = Self {
+        tolerated_backlog_bytes: usize::MAX,
+        steps_per_call: 0,
+        ..Self::USUAL
     };
 }
 
@@ -91,9 +98,28 @@ struct Insertion {
     next_filter: usize,
     compiled_filters: u32,
     draft: Draft,
+    is_restarted: bool,
 }
 
 impl Insertion {
+    fn new(size: Size, sub: u32) -> Self {
+        Self {
+            size,
+            next_filter: 0,
+            compiled_filters: 0,
+            draft: Draft::new(sub),
+            is_restarted: false,
+        }
+    }
+
+    fn restart(&mut self, sub: u32) -> Draft {
+        let restarted = Self {
+            is_restarted: true,
+            ..Self::new(self.size, sub)
+        };
+        std::mem::replace(self, restarted).draft
+    }
+
     fn is_complete(&self) -> bool {
         self.compiled_filters == self.size.filters && !self.draft.is_compiling()
     }
@@ -118,8 +144,16 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
             vacating: None,
             insertions: HashMap::default(),
             insertions_heap_bytes: 0,
+            restarted_insertions: 0,
             is_tidy: true,
             pace: Pace::USUAL,
+        }
+    }
+
+    pub fn tidied_by_caller() -> Self {
+        Self {
+            pace: Pace::LEFT_TO_CALLER,
+            ..Self::new()
         }
     }
 
@@ -131,11 +165,14 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         }
         let mut insertion = self.start_insertion(key, filters);
         self.continue_insertion(&mut insertion, filters, &mut Steps::unlimited());
-        self.finish_insertion(key, insertion)
+        let inserted = self.finish_insertion(key, insertion);
+        let replaced = inserted.replaced_values.map_or(0, work_of);
+        self.tidy_along(work_of(inserted.values).saturating_add(replaced));
+        inserted
     }
 
     pub fn insert_some(&mut self, key: K, filters: &[Filter], steps: usize) -> Option<Inserted> {
-        let steps = steps.max(1);
+        let steps = steps.max(FEWEST_STEPS_PER_SLICE);
         let ahead = if self.is_tidy { 0 } else { steps / 2 };
         self.tidy(ahead);
         let mut insertion =
@@ -147,9 +184,7 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
             self.discard(insertion.draft);
             insertion = self.start_insertion(key, filters);
         }
-        self.insertions_heap_bytes += insertion.draft.heap_bytes();
-        self.insertions.insert(key, insertion);
-        self.tidy_along(steps);
+        self.keep_insertion(key, insertion);
         None
     }
 
@@ -221,12 +256,7 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
 
     fn start_insertion(&mut self, key: K, filters: &[Filter]) -> Insertion {
         let size = Size::of(filters);
-        Insertion {
-            size,
-            next_filter: 0,
-            compiled_filters: 0,
-            draft: Draft::new(self.current.add_hidden_sub(key, size, true)),
-        }
+        Insertion::new(size, self.current.add_hidden_sub(key, size, true))
     }
 
     fn continue_insertion(
@@ -252,12 +282,17 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         let hash = self.hashing.hash_one(&key);
         let replaced_values = self.withdraw(hash, &key);
         self.current.publish(hash, insertion.draft.sub);
-        let values = insertion.size.values;
-        self.tidy_along(work_of(values) + replaced_values.map_or(0, work_of));
+        self.is_tidy &= !insertion.is_restarted;
         Inserted {
-            values,
+            values: insertion.size.values,
             replaced_values,
         }
+    }
+
+    fn keep_insertion(&mut self, key: K, insertion: Insertion) {
+        self.insertions_heap_bytes += insertion.draft.heap_bytes();
+        self.restarted_insertions += usize::from(insertion.is_restarted);
+        self.insertions.insert(key, insertion);
     }
 
     fn take_insertion(&mut self, key: &K) -> Option<Insertion> {
@@ -266,6 +301,7 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         }
         let insertion = self.insertions.remove(key)?;
         self.insertions_heap_bytes -= insertion.draft.heap_bytes();
+        self.restarted_insertions -= usize::from(insertion.is_restarted);
         if self.insertions.is_empty() {
             self.insertions = HashMap::default();
         }
@@ -336,9 +372,8 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
                 } else {
                     self.vacating = None;
                 }
-            } else if self
-                .current
-                .is_worth_vacating(self.pace.tolerated_free_bytes)
+            } else if self.restarted_insertions == 0
+                && (self.current).is_worth_vacating(self.pace.tolerated_free_bytes)
             {
                 self.start_vacating();
             } else {
@@ -348,13 +383,16 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
     }
 
     fn start_vacating(&mut self) {
-        for insertion in std::mem::take(&mut self.insertions).into_values() {
-            self.current.discard(insertion.draft);
+        let roomy = Part::new(self.current.terms_hashing().clone());
+        let mut part = std::mem::replace(&mut self.current, roomy);
+        for (key, insertion) in &mut self.insertions {
+            let sub = self.current.add_hidden_sub(*key, insertion.size, true);
+            part.discard(insertion.restart(sub));
         }
         self.insertions_heap_bytes = 0;
-        let roomy = Part::new(self.current.terms_hashing().clone());
+        self.restarted_insertions = self.insertions.len();
         self.vacating = Some(Vacating {
-            part: std::mem::replace(&mut self.current, roomy),
+            part,
             next_sub: 0,
             moving: None,
         });

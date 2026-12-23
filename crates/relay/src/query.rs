@@ -150,7 +150,7 @@ impl CountQuery {
     }
 }
 
-fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
+pub fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
     let values: usize = filters.iter().map(value_bytes).sum();
     QUERY_BYTES + filters.len() * FILTER_BYTES + values + weight.sources * SOURCE_BYTES
 }
@@ -232,7 +232,7 @@ fn next_job(jobs: &Mutex<mpsc::Receiver<QueryJob>>) -> Option<QueryJob> {
         .blocking_recv()
 }
 
-fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
+pub fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
     let mut frames = Vec::new();
     let progress = match &mut job.work {
         Work::Stored(stored) => stored.advance(store, limits, &mut frames),
