@@ -297,6 +297,17 @@ async def test_empty_tag_array_gets_a_reply(relay_url, key):
         await assert_connection_usable(client)
 
 
+@pytest.mark.nip("01")
+@pytest.mark.unspecified
+@pytest.mark.parametrize("tags", [[[]], [["t", "x"], []]])
+async def test_empty_tag_array_is_rejected(relay_url, key, tags):
+    async with await open_relay(relay_url) as client:
+        ok = await client.publish(make_event(key, tags=tags))
+        assert not ok.accepted
+        assert REASON_WITH_PREFIX.fullmatch(ok.message), ok.message
+        await assert_connection_usable(client)
+
+
 @pytest.mark.nip("01", level="DEFINITION")
 async def test_rejected_event_is_not_delivered(relay_url, key):
     good = make_event(key, content="good")

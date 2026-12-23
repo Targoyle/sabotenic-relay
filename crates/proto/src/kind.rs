@@ -1,4 +1,6 @@
 pub const KIND_DELETION: u16 = 5;
+pub const KIND_REPOST: u16 = 6;
+pub const KIND_GENERIC_REPOST: u16 = 16;
 pub const KIND_VANISH: u16 = 62;
 pub const KIND_GIFT_WRAP: u16 = 1059;
 

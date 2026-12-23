@@ -23,6 +23,9 @@ nip50 = false
 # 消去依頼（kind 62）。true の場合は、このリレーを指す依頼を受け取ると、依頼した公開鍵のイベントと、その公開鍵に宛てた gift wrap を消す。
 # server.public_url が必要。false の場合は依頼を通常のイベントとして保存するだけである。適用済みの消去は false に戻しても取り消されない。
 nip62 = false
+# `EOSE` のヒント。保存済みイベントをすべて送ったか（"finish"）、まだ残っているか（"more"）を `EOSE` の 3 番目の要素で伝える。
+# false の場合は付けない。
+nip67 = true
 # 保護されたイベント（`["-"]` タグ）。false の場合も拒否は続け、supported_nips に 70 を載せなくなるだけである。
 nip70 = true
 
@@ -87,6 +90,12 @@ max_deletion_marks = 1000000
 max_vanish_marks = 100000
 # 書き込み時の同期強度。"full"（毎回同期）、"no-meta-sync"（メタページの同期を遅延）、"no-sync"（同期しない）。
 durability = "full"
+# データベースを読むときに、OS が続きの部分もまとめて読み込む（先読み）のを許可する。変更は再起動後に有効になる。
+# 通常は true のままにする。データベース全体がメモリに収まる場合は、起動直後の読み込みが速くなる。
+# データベースがメモリより大きくなり、クエリの遅延とディスクの読み取り量が増えたときに false を試す。
+# クエリが読む場所は離れているため、先読みした部分は使われないまま、必要なページをメモリから追い出すことがある。
+# Windows では効果がない。
+read_ahead = true
 # クエリスレッド数。
 query_threads = 2
 # 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計より大きくする。
@@ -166,11 +175,13 @@ max_subscription_memory_mib = 256
 max_limit = 500
 default_limit = 500
 # created_at の許容範囲（秒）。現在時刻より過去方向・未来方向の許容秒数。0 は無制限。
+# 消去依頼（nips.nip62）には過去方向の制限を適用せず、未来方向は設定にかかわらず 900 秒までに制限する。
 created_at_past_secs = 0
 created_at_future_secs = 900
 # 受け付けるイベントの kind 一覧（0 から 65535、最大 256 個）。空なら全 kind を受け付ける。例：[0, 1, 3, 5, 7]。
 # 空でない場合、一覧に無い kind のイベントを拒否する。非保存 kind（20000 から 29999）にも適用され、拒否したものは配信しない。
-# 絞り込む場合は削除依頼（kind 5）も含めること。含めないと利用者が自分の投稿を削除できなくなる。
+# 絞り込む場合は削除依頼（kind 5）も含めること。含めないと利用者が自分の投稿を削除できなくなる（nips.nip09 が有効なら起動時に警告する）。
+# 消去依頼（kind 62）は、nips.nip62 が有効なら一覧に無くても受け付ける。
 # クエリ（REQ と COUNT）の動作は変わらない。既に保存済みのイベントは一覧を変更しても削除されない。
 # 絞り込んでも NIP-11 の restricted_writes は変わらない。対象を狭く絞ったリレーでは info.restricted_writes を true にする。
 allowed_kinds = []
@@ -228,9 +239,12 @@ max_candidates = 10000
 
 [info]
 # NIP-11 リレー情報として返す項目。空の項目は出力しない。
+# contact は連絡先の URI。例："mailto:admin@relay.example"、"https://relay.example/contact"。
 # software は動作ソフトウェアのホームページ URL。設定する場合は URL 形式にする（NIP-11 仕様）。
 # icon は画像 URL（正方形推奨）。指定した値をそのまま返す。
 # リレー自身に画像を配信させる場合は、web.icon にファイルパスを設定し、ここに "https://<公開ドメイン>/icon.png" と指定する。
+# terms_of_service は利用規約を書いたテキストファイルの URL。
+# software、icon、banner、terms_of_service が http または https の URL でない場合と、contact が URI でない場合は、起動時に警告する。
 name = "sabotenic-relay"
 description = ""
 pubkey = ""
@@ -238,6 +252,7 @@ contact = ""
 software = ""
 icon = ""
 banner = ""
+terms_of_service = ""
 # 書き込み前に方針を知っておく必要があるリレーかどうかを、NIP-11 の limitation.restricted_writes で通知する。
 # 許可した公開鍵だけが書き込める、特定の狭い kind や内容だけを受け付ける、といったリレーでは true にする。
 # 一般的な kind を誰からでも受け付け、それ以外の kind やスパムを拒否しているだけなら false のままにする。
@@ -251,6 +266,7 @@ restricted_writes = false
 # 検索機能の利用にはリレーが全文検索（NIP-50）に対応している必要がある。非対応でも最新投稿一覧は表示できる。
 search_page = false
 # リレーのアイコンに使用する PNG ファイルパス（最大 262144 バイト）。設定すると `GET /icon.png` で配信する。空なら 404 を返す。
+# 検索ページ（search_page）のアイコン（favicon）にも使われる。
 # 起動時に 1 回だけ読み込む。読めない・サイズ超過・PNG でない場合は起動を中止する。差し替え時は再起動する。
 # この項目のみでは NIP-11 リレー情報に出力されない。info.icon にも URL を設定する。
 icon = ""

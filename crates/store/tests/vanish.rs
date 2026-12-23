@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use common::*;
 use sabotenic_proto::{Event, EventView, Filter, Id, Pubkey};
 use sabotenic_store::WriteOutcome::*;
-use sabotenic_store::{Cleaned, Count, Progress, Query, StoreError, StoreOptions, WriteItem};
+use sabotenic_store::{
+    Cleaned, Completeness, Count, Progress, Query, StoreError, StoreOptions, WriteItem,
+};
 
 const OLD_DATABASES: [&str; 12] = [
     "meta",
@@ -595,6 +597,27 @@ fn 保存できる空きが無くなっても依頼を受け付けて領域を�
     let again = numbered(0, 2, 1, 1, &[]);
     assert_eq!(write_one(&t.store, &again, &body).unwrap(), Stored);
     t.verify();
+}
+
+#[test]
+fn 消去の途中のイベントが残っていることを_全件を返したかの判定で漏らさない() {
+    let t = TestStore::new();
+    t.write_many(&[event(1, 1, 1, 50, &[]), event(2, 2, 1, 60, &[])]);
+    let filter = Filter {
+        kinds: Some(vec![1]),
+        limit: Some(1),
+        ..Filter::default()
+    };
+    let completeness = || {
+        let (ids, query) = finished_query(&t.store, vec![filter.clone()], NOW, BUDGET);
+        assert_eq!(ids, [id(2)]);
+        t.store.completeness(&query).unwrap()
+    };
+    assert_eq!(completeness(), Completeness::HasMore);
+    accept(&t, &request(3, 1, 100), 0);
+    assert_eq!(completeness(), Completeness::Unknown);
+    t.clean_all(NOW);
+    assert_eq!(completeness(), Completeness::Complete);
 }
 
 #[test]
