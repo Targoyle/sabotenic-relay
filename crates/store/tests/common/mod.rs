@@ -16,6 +16,21 @@ pub const NOW: u64 = 1_000;
 pub const BUDGET: usize = 4_096;
 pub const MAP_SIZE: usize = 16 * 1024 * 1024;
 
+const OLD_DATABASES: [&str; 12] = [
+    "meta",
+    "events",
+    "deleted",
+    "removing",
+    "by_id",
+    "by_time",
+    "by_author",
+    "by_author_kind",
+    "by_kind",
+    "by_tag",
+    "by_replaceable",
+    "by_expiration",
+];
+
 pub struct TestStore {
     pub store: Store,
     pub dir: TempDir,
@@ -355,4 +370,10 @@ pub fn assert_only_visible(t: &TestStore, hidden: &[Event], visible: &[Id]) {
     let mut expected = visible.to_vec();
     expected.sort_unstable();
     assert_eq!(readable, expected);
+}
+
+pub fn copy_without_vanish_databases(from: &Path, to: &Path) {
+    for name in OLD_DATABASES {
+        put_all_raw(to, name, &read_raw(from, name));
+    }
 }

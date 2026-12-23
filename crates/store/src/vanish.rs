@@ -195,7 +195,7 @@ impl Writer<'_> {
             vanishing.delete(&mut self.txn, pubkey)?;
             return Ok(());
         };
-        Ok(vanishing.put(&mut self.txn, pubkey, &erasure.to_bytes())?)
+        vanishing.put(&mut self.txn, pubkey, &erasure.to_bytes())
     }
 
     pub(crate) fn erase_step(
@@ -229,10 +229,9 @@ impl Writer<'_> {
             until: mark.map_or(until, |mark| mark.until),
             refuses_wraps_until: Some(until),
         };
-        Ok(self
-            .dbs
+        self.dbs
             .vanished
-            .put(&mut self.txn, pubkey, &mark.to_bytes())?)
+            .put(&mut self.txn, pubkey, &mark.to_bytes())
     }
 
     fn find_vanished(&self, pubkey: &Pubkey, erasure: Erasure, budget: usize) -> Result<Vanished> {
@@ -477,6 +476,11 @@ impl ErasingKeys {
 
     fn is_empty(&self) -> bool {
         self.vanishing.is_empty() && self.banned.is_empty()
+    }
+
+    pub(crate) fn load_if_any(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<Option<Arc<Self>>> {
+        let keys = Self::load(dbs, txn)?;
+        Ok((!keys.is_empty()).then(|| Arc::new(keys)))
     }
 
     pub(crate) fn hides(&self, rec: &Record<'_>, slot: Slot) -> bool {

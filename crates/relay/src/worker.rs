@@ -24,6 +24,7 @@ use crate::flow::{
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
+use crate::job_queue::JobSender;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
@@ -101,7 +102,7 @@ pub struct Seat {
     pub inbox: mpsc::Receiver<Inbox>,
     pub source: ConnectionSource,
     pub writer: std::sync::mpsc::Sender<WriterTask>,
-    pub queries: mpsc::Sender<QueryJob>,
+    pub queries: JobSender<QueryJob>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -114,7 +115,7 @@ pub struct Worker {
     index: WorkerIndex,
     shared: Arc<Shared>,
     writer: std::sync::mpsc::Sender<WriterTask>,
-    queries: mpsc::Sender<QueryJob>,
+    queries: JobSender<QueryJob>,
     read_buffer: RefCell<Box<[u8]>>,
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
     subs: RefCell<SubIndex<SubKey>>,
@@ -179,7 +180,7 @@ impl Worker {
         index: WorkerIndex,
         shared: Arc<Shared>,
         writer: std::sync::mpsc::Sender<WriterTask>,
-        queries: mpsc::Sender<QueryJob>,
+        queries: JobSender<QueryJob>,
     ) -> Self {
         Self {
             index,
@@ -615,18 +616,11 @@ impl Worker {
     }
 
     pub fn try_query(&self, job: QueryJob) -> Option<QueryJob> {
-        match self.queries.try_send(job) {
-            Ok(()) => None,
-            Err(mpsc::error::TrySendError::Full(job) | mpsc::error::TrySendError::Closed(job)) => {
-                Some(job)
-            }
-        }
+        self.queries.try_send(job).err()
     }
 
     pub async fn query_when_free(&self, job: QueryJob) {
-        if self.queries.send(job).await.is_err() {
-            tracing::error!("query threads have stopped");
-        }
+        self.queries.send(job).await;
     }
 }
 
@@ -679,6 +673,7 @@ mod tests {
     use std::task::Poll;
 
     use bytes::Bytes;
+    use proptest::prelude::*;
     use sabotenic_proto::signing::SigningKey;
     use sabotenic_proto::{Event, TagFilter, hex};
     use sabotenic_store::{Completeness, StoreOptions};
@@ -696,6 +691,7 @@ mod tests {
     use crate::connection::serve;
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
+    use crate::job_queue::{JobReceiver, job_queue};
     use crate::load::Load;
     use crate::metrics::Metrics;
     use crate::policy;
@@ -715,7 +711,7 @@ mod tests {
         worker: Rc<Worker>,
         inbox: mpsc::Receiver<Inbox>,
         writer: std::sync::mpsc::Receiver<WriterTask>,
-        queries: mpsc::Receiver<QueryJob>,
+        queries: JobReceiver<QueryJob>,
         budget_of_others: EventBudget,
         _dir: TemporaryDir,
     }
@@ -732,7 +728,7 @@ mod tests {
         let store = Store::open(&config.storage.path, &StoreOptions::new(8 << 20)).unwrap();
         let (inbox_sender, inbox) = mpsc::channel(INBOX_MESSAGES);
         let (writer_sender, writer) = std::sync::mpsc::channel();
-        let (query_sender, queries) = mpsc::channel(1);
+        let (query_sender, queries) = job_queue(1);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
@@ -804,13 +800,18 @@ mod tests {
                 .unwrap();
         }
 
-        async fn finish_next_query(&mut self) {
+        async fn finish_next_query(&self) {
             let job = self.next_query().await;
             self.finish_query(job);
         }
 
-        async fn next_query(&mut self) -> QueryJob {
-            let job = timeout(PATIENCE, self.queries.recv()).await.unwrap();
+        async fn next_query(&self) -> QueryJob {
+            let mut job = None;
+            self.until("クエリが queue に入る", |stage| {
+                job = stage.queries.try_recv();
+                job.is_some()
+            })
+            .await;
             job.unwrap()
         }
 
@@ -1336,7 +1337,9 @@ mod tests {
             let mut first = Peer::join(&stage).await;
             first.send(&json!(["REQ", "q", {"kinds": [7]}])).await;
             stage
-                .until("queue が埋まる", |stage| stage.queries.len() == 1)
+                .until("queue が埋まる", |stage| {
+                    stage.queries.waiting_jobs().count() == 1
+                })
                 .await;
 
             let mut peer = Peer::subscribed_to(&stage, 1).await;
@@ -1348,8 +1351,7 @@ mod tests {
                 peer.expect_event(&fresh).await;
             }
             for expected in [first.id, peer.id] {
-                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
-                assert_eq!(job.unwrap().conn, expected);
+                assert_eq!(stage.next_query().await.conn, expected);
             }
         });
     }
@@ -1485,7 +1487,7 @@ mod tests {
                         values(&load) == 2 + 3 + 2 * 4096
                     })
                     .await;
-                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
+                let job = stage.next_query().await;
                 let id = leaving.id;
                 match ending {
                     "切断" => drop(leaving),
@@ -1503,7 +1505,7 @@ mod tests {
                 }
                 stage.until(ending, |_| values(&load) == 2).await;
                 let late = Slice {
-                    job: job.unwrap(),
+                    job,
                     frames: Bytes::new(),
                     end: SliceEnd::Done,
                     completeness: Completeness::Unknown,
@@ -1767,6 +1769,15 @@ mod tests {
         }
 
         fn received(&self) -> Vec<String> {
+            let messages = self.received_messages().into_iter();
+            let shown = messages.map(|message| match message[0].as_str().unwrap() {
+                "EVENT" => message[2]["content"].as_str().unwrap().to_owned(),
+                label => label.to_owned(),
+            });
+            shown.collect()
+        }
+
+        fn received_messages(&self) -> Vec<Value> {
             let mut session = self.session();
             let outbox = session.outbox_mut();
             let mut bytes = Vec::new();
@@ -1789,12 +1800,7 @@ mod tests {
                 let Message::Text(text) = message else {
                     panic!("テキストのはず: {message:?}");
                 };
-                let message: Value = serde_json::from_str(text).unwrap();
-                let shown = match message[0].as_str().unwrap() {
-                    "EVENT" => &message[2]["content"],
-                    _ => &message[0],
-                };
-                received.push(shown.as_str().unwrap().to_owned());
+                received.push(serde_json::from_str(text).unwrap());
             }
             received
         }
@@ -2221,11 +2227,6 @@ mod tests {
             .unwrap();
     }
 
-    async fn next_job(stage: &mut Stage) -> QueryJob {
-        let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
-        job.unwrap()
-    }
-
     const OPEN_A_SYNC: [&str; 2] = ["NEG-OPEN", "s"];
     const EMPTY_SET: &str = "6100000200";
 
@@ -2262,7 +2263,7 @@ mod tests {
                 peer.send(&json!([label, id, {}, EMPTY_SET])).await;
             }
             let used = |stage: &Stage| stage.worker.shared.syncs.memory.used();
-            let job = next_job(&mut stage).await;
+            let job = stage.next_query().await;
             stage
                 .until("2 件目も計上する", |stage| used(stage) >= 2 * 2048)
                 .await;
@@ -2287,7 +2288,7 @@ mod tests {
             let [label, id] = OPEN_A_SYNC;
             let open = json!([label, id, {}, EMPTY_SET]);
             peer.send(&open).await;
-            let first = next_job(&mut stage).await;
+            let first = stage.next_query().await;
             peer.send(&json!(["NEG-MSG", id, EMPTY_SET])).await;
             let refused = peer.next_text().await;
             assert_eq!((&refused[0], &refused[1]), (&json!("NEG-ERR"), &json!(id)));
@@ -2303,13 +2304,203 @@ mod tests {
             assert!(!stale.frames.is_empty());
             return_slice(&stage, stale);
 
-            let second = next_job(&mut stage).await;
+            let second = stage.next_query().await;
             peer.send(&json!(["REQ", "r", {"limit": 0}])).await;
             assert_eq!(peer.next_text().await, json!(["EOSE", "r"]));
             return_slice(&stage, one_slice_of(&stage, second));
-            let second = next_job(&mut stage).await;
+            let second = stage.next_query().await;
             return_slice(&stage, one_slice_of(&stage, second));
             assert_eq!(peer.next_text().await, json!(["NEG-MSG", id, "61"]));
         });
+    }
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        Req { conn: usize, id: u8, topics: usize },
+        Count { conn: usize, topics: usize },
+        Close { conn: usize, id: u8 },
+        NegOpen { conn: usize, id: u8, topics: usize },
+        NegMsg { conn: usize, id: u8 },
+        NegClose { conn: usize, id: u8 },
+        Register { conn: usize },
+        TakeQuery { conn: usize },
+        ReturnSlice { conn: usize },
+        Publish,
+        Reconnect { conn: usize },
+        Settle,
+    }
+
+    const CALLERS: usize = 3;
+
+    fn steps() -> impl Strategy<Value = Vec<Step>> {
+        let conn = || 0..CALLERS;
+        let id = || 0..3_u8;
+        let topics = || prop::sample::select(vec![1, 5, 300, 900, 1500]);
+        let step = prop_oneof![
+            5 => (conn(), id(), topics()).prop_map(|(conn, id, topics)| Step::Req { conn, id, topics }),
+            2 => (conn(), topics()).prop_map(|(conn, topics)| Step::Count { conn, topics }),
+            2 => (conn(), id()).prop_map(|(conn, id)| Step::Close { conn, id }),
+            3 => (conn(), id(), topics()).prop_map(|(conn, id, topics)| Step::NegOpen { conn, id, topics }),
+            2 => (conn(), id()).prop_map(|(conn, id)| Step::NegMsg { conn, id }),
+            1 => (conn(), id()).prop_map(|(conn, id)| Step::NegClose { conn, id }),
+            6 => conn().prop_map(|conn| Step::Register { conn }),
+            5 => conn().prop_map(|conn| Step::TakeQuery { conn }),
+            5 => conn().prop_map(|conn| Step::ReturnSlice { conn }),
+            2 => Just(Step::Publish),
+            1 => conn().prop_map(|conn| Step::Reconnect { conn }),
+            2 => Just(Step::Settle),
+        ];
+        prop::collection::vec(step, 1..60)
+    }
+
+    struct Tracked {
+        caller: Caller,
+        open: HashMap<String, usize>,
+        in_flight: Option<Slice>,
+    }
+
+    impl Tracked {
+        fn join(stage: &Stage, load: &SourceLoad) -> Self {
+            let source = IpAddr::from([127, 0, 0, 1]).into();
+            let registration =
+                stage
+                    .worker
+                    .register(source, load.clone(), Quota::unlimited(), None);
+            let load = load.clone();
+            Self {
+                caller: Caller { registration, load },
+                open: HashMap::new(),
+                in_flight: None,
+            }
+        }
+
+        fn read(&mut self) {
+            for message in self.caller.received_messages() {
+                if message[0] == "CLOSED" {
+                    self.open.remove(message[1].as_str().unwrap());
+                }
+            }
+        }
+
+        fn say(&mut self, stage: &Stage, message: &Value) -> bool {
+            self.read();
+            if !self.caller.session().accepts_messages() {
+                return false;
+            }
+            self.caller.send(stage, message);
+            true
+        }
+
+        fn take_query(&mut self, stage: &Stage) {
+            if self.in_flight.is_none() {
+                self.in_flight = self.caller.start_query(stage);
+            }
+        }
+
+        fn return_slice(&mut self, stage: &Stage) {
+            if let Some(slice) = self.in_flight.take() {
+                self.caller.session().on_slice(&stage.worker, slice);
+            }
+            self.read();
+        }
+
+        fn finish_work(&mut self, stage: &Stage) {
+            self.caller.finish_registering(stage);
+            loop {
+                self.return_slice(stage);
+                self.take_query(stage);
+                if self.in_flight.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::with_cases(64)
+        })]
+
+        #[test]
+        fn 要求と切断の順序によらず_接続元の負荷は開いている購読の分に一致し_終えれば_0_に戻る(
+            steps in steps(),
+        ) {
+            let stage = stage(|config| {
+                config.nips.nip45 = true;
+                config.nips.nip77 = true;
+            });
+            let empty = stage.worker.subs.borrow().memory_in_use();
+            let max = Load { values: 4000, bytes: 1 << 20 };
+            let load = SourceLoad::with_limit(max);
+            let mut callers: Vec<Tracked> =
+                (0..CALLERS).map(|_| Tracked::join(&stage, &load)).collect();
+            for step in steps.into_iter().chain([Step::Settle]) {
+                match step {
+                    Step::Req { conn, id, topics } => {
+                        let id = format!("s{id}");
+                        let req = json!(["REQ", id, many_topics(0, topics)]);
+                        if callers[conn].say(&stage, &req) {
+                            callers[conn].open.insert(id, topics);
+                            callers[conn].read();
+                        }
+                    }
+                    Step::Count { conn, topics } => {
+                        callers[conn].say(&stage, &json!(["COUNT", "c", many_topics(0, topics)]));
+                    }
+                    Step::Close { conn, id } => {
+                        let id = format!("s{id}");
+                        if callers[conn].say(&stage, &json!(["CLOSE", id])) {
+                            callers[conn].open.remove(&id);
+                        }
+                    }
+                    Step::NegOpen { conn, id, topics } => {
+                        let filter = many_topics(0, topics);
+                        let open = json!(["NEG-OPEN", format!("n{id}"), filter, EMPTY_SET]);
+                        callers[conn].say(&stage, &open);
+                    }
+                    Step::NegMsg { conn, id } => {
+                        let message = json!(["NEG-MSG", format!("n{id}"), EMPTY_SET]);
+                        callers[conn].say(&stage, &message);
+                    }
+                    Step::NegClose { conn, id } => {
+                        callers[conn].say(&stage, &json!(["NEG-CLOSE", format!("n{id}")]));
+                    }
+                    Step::Register { conn } => {
+                        callers[conn].caller.register_some(&stage);
+                        callers[conn].read();
+                    }
+                    Step::TakeQuery { conn } => callers[conn].take_query(&stage),
+                    Step::ReturnSlice { conn } => callers[conn].return_slice(&stage),
+                    Step::Publish => stage.publish(EPHEMERAL, "x"),
+                    Step::Reconnect { conn } => {
+                        callers[conn] = Tracked::join(&stage, &load);
+                    }
+                    Step::Settle => {
+                        for tracked in &mut callers {
+                            tracked.finish_work(&stage);
+                            for id in 0..3 {
+                                let close = json!(["NEG-CLOSE", format!("n{id}")]);
+                                prop_assert!(tracked.say(&stage, &close));
+                            }
+                        }
+                        let open = callers.iter().flat_map(|tracked| tracked.open.values());
+                        prop_assert_eq!(load.used().values, open.sum::<usize>());
+                        prop_assert_eq!(stage.worker.shared.syncs.memory.used(), 0);
+                    }
+                }
+                prop_assert!(load.used().values <= max.values && load.used().bytes <= max.bytes);
+            }
+            for tracked in &mut callers {
+                for id in 0..3 {
+                    let close = json!(["CLOSE", format!("s{id}")]);
+                    prop_assert!(tracked.say(&stage, &close));
+                }
+            }
+            prop_assert_eq!(load.used(), Load::default());
+            prop_assert!(stage.worker.subs.borrow().is_empty());
+            stage.finish_tidying();
+            prop_assert!(stage.worker.subscription_memory().used() <= empty);
+        }
     }
 }

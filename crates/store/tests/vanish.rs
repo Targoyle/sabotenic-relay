@@ -1,7 +1,6 @@
 mod common;
 
 use std::ops::ControlFlow;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::*;
@@ -10,21 +9,6 @@ use sabotenic_store::WriteOutcome::*;
 use sabotenic_store::{
     Cleaned, Completeness, Count, Progress, Query, StoreError, StoreOptions, WriteItem,
 };
-
-const OLD_DATABASES: [&str; 12] = [
-    "meta",
-    "events",
-    "deleted",
-    "removing",
-    "by_id",
-    "by_time",
-    "by_author",
-    "by_author_kind",
-    "by_kind",
-    "by_tag",
-    "by_replaceable",
-    "by_expiration",
-];
 
 fn request(n: u8, author: u8, created_at: u64) -> Event {
     event(n, author, 62, created_at, &[&["relay", "ALL_RELAYS"]])
@@ -732,12 +716,6 @@ fn 依頼の受け付けが返った後はどのスレッドからも消えた�
         });
     }
     t.verify();
-}
-
-fn copy_without_vanish_databases(from: &Path, to: &Path) {
-    for name in OLD_DATABASES {
-        put_all_raw(to, name, &read_raw(from, name));
-    }
 }
 
 #[test]

@@ -79,7 +79,7 @@ impl Writer<'_> {
     fn save_ban_erasure(&mut self, pubkey: &Pubkey, erasure: &BanErasure) -> Result<()> {
         self.changed = true;
         let value = erasure.to_bytes();
-        Ok(self.dbs.erasing_banned.put(&mut self.txn, pubkey, &value)?)
+        self.dbs.erasing_banned.put(&mut self.txn, pubkey, &value)
     }
 
     pub(crate) fn erase_banned_step(
