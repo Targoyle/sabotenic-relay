@@ -7,6 +7,7 @@ mod affinity;
 mod backlog;
 mod client_address;
 mod clock;
+pub mod commands;
 pub mod config;
 mod connection;
 mod country_database;

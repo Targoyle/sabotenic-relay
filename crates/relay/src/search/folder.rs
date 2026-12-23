@@ -128,6 +128,20 @@ fn name_of(serials: &Range<u64>) -> String {
     format!("{:020}-{:020}.{SEGMENT}", serials.start, serials.end)
 }
 
+pub fn has_segments(folder: &Path) -> io::Result<bool> {
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        if entry?.file_name().to_str().and_then(parse_name).is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn parse_name(name: &str) -> Option<Range<u64>> {
     let (start, end) = name
         .strip_suffix(SEGMENT)?

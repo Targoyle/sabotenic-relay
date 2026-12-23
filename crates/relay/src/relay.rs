@@ -278,7 +278,7 @@ fn new_runtime() -> io::Result<Runtime> {
         .build()
 }
 
-fn store_options(config: &Config) -> StoreOptions {
+pub(crate) fn store_options(config: &Config) -> StoreOptions {
     let storage = &config.storage;
     StoreOptions {
         reserved_size: config.reserved_size(),

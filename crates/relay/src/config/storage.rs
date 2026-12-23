@@ -85,8 +85,7 @@ impl Config {
                 "storage.reserved_size_mib must be at most half of storage.map_size_mib",
             );
         }
-        let max_write_budget =
-            self.reserved_size() / (WRITE_ROUNDS_KEPT_FREE * BYTES_PER_WRITE_UNIT);
+        let max_write_budget = self.max_write_budget();
         if s.write_budget == 0 || s.write_budget > max_write_budget {
             return invalid(format!(
                 "storage.write_budget must be between 1 and {max_write_budget} (the upper bound depends on the space reserved for cleanup)"
@@ -125,6 +124,10 @@ impl Config {
             0 => StoreOptions::new(self.map_size()).reserved_size,
             mib => mib.saturating_mul(MIB),
         }
+    }
+
+    pub fn max_write_budget(&self) -> usize {
+        self.reserved_size() / (WRITE_ROUNDS_KEPT_FREE * BYTES_PER_WRITE_UNIT)
     }
 }
 
