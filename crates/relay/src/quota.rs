@@ -263,14 +263,6 @@ pub enum StorageRefusal {
 }
 
 impl StorageRefusal {
-    pub fn name_in_log(self) -> &'static str {
-        match self {
-            Self::WriteCost(_) => "write_rate_limited",
-            Self::DailyAmount(_) => "daily_storage_limited",
-            Self::LargeWhileScarce | Self::ShareWhileScarce => "storage_scarce",
-        }
-    }
-
     pub fn wait(self) -> Option<WaitMillis> {
         match self {
             Self::WriteCost(wait) | Self::DailyAmount(wait) => Some(wait),

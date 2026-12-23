@@ -17,6 +17,7 @@ use self::methods::{Call, Change, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
+use crate::metrics::ManagementResult;
 use crate::moderation::{Key, Moderation};
 use crate::repeated::RepeatedReports;
 
@@ -75,26 +76,29 @@ pub struct ChangeRecord {
 pub struct Outcome {
     pub status: u16,
     pub json: Vec<u8>,
+    pub counted_as: ManagementResult,
     pub change: Option<ChangeRecord>,
     pub has_blocked_a_source: bool,
 }
 
 impl Outcome {
-    fn new(status: u16, json: Vec<u8>) -> Self {
+    fn new(status: u16, counted_as: ManagementResult, json: Vec<u8>) -> Self {
         Self {
             status,
             json,
+            counted_as,
             change: None,
             has_blocked_a_source: false,
         }
     }
 
-    fn result(value: &Value) -> Self {
-        Self::new(200, json!({ "result": value }).to_string().into_bytes())
+    fn result(counted_as: ManagementResult, value: &Value) -> Self {
+        let json = json!({ "result": value }).to_string().into_bytes();
+        Self::new(200, counted_as, json)
     }
 
-    fn error(status: u16, message: &str) -> Self {
-        Self::new(status, error_json(message))
+    fn error(status: u16, counted_as: ManagementResult, message: &str) -> Self {
+        Self::new(status, counted_as, error_json(message))
     }
 }
 
@@ -150,20 +154,22 @@ impl Management {
         let authorization = &call.authorization;
         if let Err(error) = self.use_authorization(authorization, body, now) {
             let refusal = self.refuse(error, source);
-            return Outcome::error(refusal.status(), &refusal.to_string());
+            return Outcome::error(refusal.status(), refusal.into(), &refusal.to_string());
         }
         let Ok(request) = serde_json::from_slice::<Request>(body) else {
-            return Outcome::error(400, NOT_A_REQUEST);
+            return Outcome::error(400, ManagementResult::Invalid, NOT_A_REQUEST);
         };
         match request.call() {
-            Ok(Call::SupportedMethods) => Outcome::result(&supported_methods()),
+            Ok(Call::SupportedMethods) => {
+                Outcome::result(ManagementResult::Answered, &supported_methods())
+            }
             Ok(Call::List(list)) => {
                 let configured_kinds = self.moderation.configured_kinds();
                 let listed = self.moderation.read(|state| list(state, configured_kinds));
-                Outcome::result(&listed)
+                Outcome::result(ManagementResult::Answered, &listed)
             }
             Ok(Call::Change(method, change)) => self.change(method, change, authorization, source),
-            Err(error) => Outcome::error(200, &error.to_string()),
+            Err(error) => Outcome::error(200, ManagementResult::Invalid, &error.to_string()),
         }
     }
 
@@ -207,13 +213,17 @@ impl Management {
                 .map(|()| *state = changed)
                 .map_err(|error| error.to_string()))
         });
-        let (result, mut outcome) = match saved {
-            Ok(Ok(())) => (ChangeResult::Done, Outcome::result(&Value::Bool(true))),
-            Ok(Err(message)) => (ChangeResult::Refused, Outcome::error(200, &message)),
+        let (result, answer) = match saved {
+            Ok(Ok(())) => (ChangeResult::Done, Ok(Value::Bool(true))),
+            Ok(Err(message)) => (ChangeResult::Refused, Err((200, message))),
             Err(error) => {
                 tracing::error!(method, %error, "cannot save a change by the management API");
-                (ChangeResult::NotSaved, Outcome::error(500, NOT_SAVED))
+                (ChangeResult::NotSaved, Err((500, NOT_SAVED.to_owned())))
             }
+        };
+        let mut outcome = match answer {
+            Ok(value) => Outcome::result(result.into(), &value),
+            Err((status, message)) => Outcome::error(status, result.into(), &message),
         };
         let admin = authorization.admin;
         tracing::info!(%admin, %source, method, ?target, ?result, "change by the management API");

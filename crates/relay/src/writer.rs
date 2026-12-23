@@ -10,6 +10,7 @@ use crate::clock::unix_now;
 use crate::fair_queue::FairQueue;
 use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult};
 use crate::free_space::{FreeSpace, SpaceWarnings};
+use crate::metrics;
 use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
@@ -208,6 +209,7 @@ impl Writer {
                 (vec![WriteResult::Failed], Backlog::Cleared)
             }
         };
+        metrics::observe_commit(started_at.elapsed(), results.len());
         self.announce(results);
         self.pace.note_write(started_at, self.waiting.len());
         backlog
@@ -226,6 +228,7 @@ impl Writer {
                 matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast());
             match incoming.submitter {
                 Submitter::Client { client, charge } => {
+                    metrics::count_event(result.into());
                     if let Some(log) = &self.access_log {
                         log.event(client, event, result.into());
                     }

@@ -119,6 +119,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::metrics::RefusalReason;
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
@@ -188,6 +189,13 @@ mod tests {
         for (line, refusal) in lines.iter().zip(ALL) {
             let reason = format!("reason={} ", refusal.name_in_log());
             assert!(line.contains(&reason), "{line}");
+        }
+    }
+
+    #[test]
+    fn ログの理由の名前は_計測値とアクセスログの理由の名前と一致する() {
+        for refusal in ALL {
+            assert_eq!(refusal.name_in_log(), RefusalReason::from(&refusal).name());
         }
     }
 
