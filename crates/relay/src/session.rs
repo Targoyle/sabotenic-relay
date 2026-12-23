@@ -365,6 +365,10 @@ impl Session {
                     "duplicate: a newer version of this event is already stored",
                 ),
                 WriteOutcome::Deleted => (false, "blocked: this event was deleted by its author"),
+                WriteOutcome::Vanished => (
+                    false,
+                    "blocked: this event was erased by a request to vanish",
+                ),
                 WriteOutcome::Expired => (false, "invalid: event has expired"),
                 WriteOutcome::Full => (false, "error: the relay is out of storage space"),
             },

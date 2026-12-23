@@ -1,7 +1,7 @@
 mod common;
 
 use common::*;
-use sabotenic_proto::Filter;
+use sabotenic_proto::{Event, Filter};
 use sabotenic_store::Cleaned;
 use sabotenic_store::WriteOutcome::*;
 
@@ -156,6 +156,78 @@ fn 削除依頼自体は別の削除依頼で消えない() {
     ]);
     assert_eq!(outcomes, [Stored, Stored, Stored, Deleted]);
     assert_eq!(t.all(), [id(3), id(2), id(1)]);
+}
+
+#[test]
+fn 消去依頼を対象にした削除依頼は効果が無い() {
+    let t = TestStore::new();
+    let request = event(1, 1, 62, 100, &[&["relay", "ALL_RELAYS"]]);
+    let deletion = event(2, 1, 5, 200, &[&["e", &hex(&id(1))], &["e", &hex(&id(3))]]);
+    let later = event(3, 1, 62, 101, &[&["relay", "ALL_RELAYS"]]);
+    let outcomes = t.write_many(&[request, deletion, later]);
+    assert_eq!(outcomes, [Stored; 3]);
+    assert_eq!(t.all(), [id(2), id(3), id(1)]);
+    t.verify();
+}
+
+#[test]
+fn gift_wrap_は宛先か署名者の削除依頼でだけ消える() {
+    const SENDER: u8 = 50;
+    const RECIPIENT: u8 = 1;
+    const ANOTHER: u8 = 2;
+    let recipient = hex(&[RECIPIENT; 32]);
+    let wrap = event(10, SENDER, 1059, 100, &[&["p", &recipient, "wss://x"]]);
+    let to_another = event(11, SENDER + 1, 1059, 100, &[&["p", &hex(&[ANOTHER; 32])]]);
+    let mention = event(12, SENDER, 1, 100, &[&["p", &recipient]]);
+    let events = [wrap, to_another, mention];
+    let kept = |t: &TestStore| -> Vec<u8> {
+        let is_kept = |ev: &&Event| t.store.contains(&ev.id).unwrap();
+        events.iter().filter(is_kept).map(|ev| ev.id[0]).collect()
+    };
+    for (requester, expected) in [
+        (RECIPIENT, vec![11, 12]),
+        (ANOTHER, vec![10, 12]),
+        (SENDER, vec![11]),
+        (3, vec![10, 11, 12]),
+    ] {
+        let request = request_for(20, requester, &events);
+        let expected_outcomes = events.each_ref().map(|ev| {
+            if expected.contains(&ev.id[0]) {
+                Stored
+            } else {
+                Deleted
+            }
+        });
+
+        let stored_first = TestStore::new();
+        stored_first.write_many(&events);
+        assert_eq!(stored_first.write(&request), Stored);
+        assert_eq!(kept(&stored_first), expected, "依頼者 {requester}");
+        stored_first.verify();
+
+        let requested_first = TestStore::new();
+        requested_first.write(&request);
+        assert_eq!(requested_first.write_many(&events), expected_outcomes);
+        assert_eq!(kept(&requested_first), expected, "依頼者 {requester}");
+        requested_first.verify();
+    }
+}
+
+#[test]
+fn 宛先が複数ある_gift_wrap_はどの宛先の依頼でも消える() {
+    let [first, second] = [1, 2].map(|n| hex(&[n; 32]));
+    let wrap = event(10, 50, 1059, 100, &[&["p", &first], &["p", &second]]);
+    for requester in [1, 2] {
+        let t = TestStore::new();
+        t.write(&wrap);
+        t.write(&request_for(20, requester, std::slice::from_ref(&wrap)));
+        assert!(!t.store.contains(&wrap.id).unwrap());
+        assert_eq!(t.write(&wrap), Deleted);
+
+        let t = TestStore::new();
+        t.write(&request_for(20, requester, std::slice::from_ref(&wrap)));
+        assert_eq!(t.write(&wrap), Deleted);
+    }
 }
 
 #[test]

@@ -1,4 +1,5 @@
 use std::ops::{Bound, Range};
+use std::sync::Arc;
 
 use heed::{RoTxn, WithoutTls};
 
@@ -7,11 +8,13 @@ use crate::StoreError;
 use crate::keys::Slot;
 use crate::record::Record;
 use crate::store::{Dbs, Store, read_next_serial};
+use crate::vanish::ErasingKeys;
 
 pub struct Snapshot<'s> {
     dbs: &'s Dbs,
     txn: RoTxn<'s, WithoutTls>,
     has_removing: bool,
+    erasing: Option<Arc<ErasingKeys>>,
 }
 
 impl std::fmt::Debug for Snapshot<'_> {
@@ -24,10 +27,12 @@ impl std::fmt::Debug for Snapshot<'_> {
 
 impl Store {
     pub fn snapshot(&self) -> Result<Snapshot<'_>> {
+        let erasing = self.erasing.current();
         let txn = self.env.read_txn()?;
         Ok(Snapshot {
             dbs: &self.dbs,
             has_removing: !self.dbs.removing.is_empty(&txn)?,
+            erasing,
             txn,
         })
     }
@@ -56,8 +61,17 @@ impl Snapshot<'_> {
         if self.is_removed(serial, false)? || self.is_removed(serial, true)? {
             return Ok(false);
         }
-        let key = Slot::new(serial, false).serial_key();
-        Ok(self.dbs.events.get(&self.txn, &key)?.is_some())
+        let slot = Slot::new(serial, false);
+        if let Some(erasing) = &self.erasing
+            && erasing.hides_slot(self.dbs, &self.txn, slot)?
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .dbs
+            .events
+            .get(&self.txn, &slot.serial_key())?
+            .is_some())
     }
 
     pub fn record(&self, serial: u64) -> Result<Option<Record<'_>>> {
@@ -66,8 +80,10 @@ impl Snapshot<'_> {
             return Ok(None);
         };
         let record = Record::parse(bytes)?;
-        let is_removed = self.is_removed(serial, record.expiration().is_some())?;
-        Ok((!is_removed).then_some(record))
+        let is_erased = |keys: &Arc<ErasingKeys>| keys.hides(&record);
+        let is_gone = self.is_removed(serial, record.expiration().is_some())?
+            || self.erasing.as_ref().is_some_and(is_erased);
+        Ok((!is_gone).then_some(record))
     }
 
     fn is_removed(&self, serial: u64, expires: bool) -> Result<bool> {

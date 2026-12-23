@@ -1,5 +1,6 @@
 use std::convert::Infallible;
 use std::path::Path;
+use std::sync::Arc;
 
 use heed::types::Bytes;
 use heed::{
@@ -9,6 +10,7 @@ use heed::{
 use sabotenic_proto::Id;
 
 use crate::keys::{Index, Slot, short};
+use crate::vanish::SharedErasingKeys;
 use crate::{Result, StoreError};
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
@@ -23,6 +25,7 @@ const RESERVED_FRACTION: usize = 8;
 const MIN_RESERVED_SIZE: usize = 256 * 1024;
 const MAX_DEFAULT_RESERVED_SIZE: usize = 512 * 1024 * 1024;
 const DEFAULT_MAX_DELETION_MARKS: u64 = 1_000_000;
+const DEFAULT_MAX_VANISH_MARKS: u64 = 100_000;
 
 const MAX_DATABASES: u32 = 16;
 
@@ -41,6 +44,7 @@ pub struct StoreOptions {
     pub map_size: usize,
     pub reserved_size: usize,
     pub max_deletion_marks: u64,
+    pub max_vanish_marks: u64,
     pub max_readers: u32,
     pub durability: Durability,
     pub read_ahead: bool,
@@ -52,6 +56,7 @@ impl StoreOptions {
             map_size,
             reserved_size: (map_size / RESERVED_FRACTION).min(MAX_DEFAULT_RESERVED_SIZE),
             max_deletion_marks: DEFAULT_MAX_DELETION_MARKS,
+            max_vanish_marks: DEFAULT_MAX_VANISH_MARKS,
             max_readers: 126,
             durability: Durability::default(),
             read_ahead: true,
@@ -64,6 +69,7 @@ pub struct Store {
     pub(crate) env: Env<WithoutTls>,
     pub(crate) dbs: Dbs,
     pub(crate) limits: Limits,
+    pub(crate) erasing: Arc<SharedErasingKeys>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +77,7 @@ pub(crate) struct Limits {
     pub(crate) save_pages: u64,
     pub(crate) deletion_request_pages: u64,
     pub(crate) deletion_marks: u64,
+    pub(crate) vanish_marks: u64,
 }
 
 impl Limits {
@@ -81,6 +88,7 @@ impl Limits {
             save_pages: pages(map_size.saturating_sub(reserved)),
             deletion_request_pages: pages(map_size.saturating_sub(reserved / 2)),
             deletion_marks: options.max_deletion_marks,
+            vanish_marks: options.max_vanish_marks,
         }
     }
 }
@@ -91,6 +99,8 @@ pub(crate) struct Dbs {
     pub(crate) events: Db,
     pub(crate) deleted: Db,
     pub(crate) removing: Db,
+    pub(crate) vanished: Db,
+    pub(crate) vanishing: Db,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -125,12 +135,14 @@ impl Dbs {
             .try_fold(0, |total, (_, db)| Ok(total + pages(&db.stat(txn)?)))
     }
 
-    fn named(&self) -> [(&'static str, Db); 12] {
+    fn named(&self) -> [(&'static str, Db); 14] {
         [
             ("meta", self.meta),
             ("events", self.events),
             ("deleted", self.deleted),
             ("removing", self.removing),
+            ("vanished", self.vanished),
+            ("vanishing", self.vanishing),
             ("by_id", self.by_id),
             ("by_time", self.by_time),
             ("by_author", self.by_author),
@@ -152,6 +164,8 @@ pub struct Stats {
     pub events: u64,
     pub removing: u64,
     pub deletion_marks: u64,
+    pub vanish_marks: u64,
+    pub vanishing: u64,
     pub map_size: u64,
     pub save_limit_bytes: u64,
     pub file_bytes: u64,
@@ -180,11 +194,13 @@ impl Store {
                 let meta = open_db(opener, txn, "meta")?;
                 let events = open_db(opener, txn, "events")?;
                 check_schema(txn, meta, events)?;
-                Ok(CommitOrAbort::Commit((
+                Ok(CommitOrAbort::Commit([
                     meta,
                     events,
                     open_db(opener, txn, "deleted")?,
                     open_db(opener, txn, "removing")?,
+                    open_db(opener, txn, "vanished")?,
+                    open_db(opener, txn, "vanishing")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -193,28 +209,34 @@ impl Store {
                     open_db(opener, txn, "by_tag")?,
                     open_db(opener, txn, "by_replaceable")?,
                     open_db(opener, txn, "by_expiration")?,
-                )))
+                ]))
             },
         )?;
-        let CommitOrAbort::Commit((
-            meta,
-            events,
-            deleted,
-            removing,
-            by_id,
-            by_time,
-            by_author,
-            by_author_kind,
-            by_kind,
-            by_tag,
-            by_replaceable,
-            by_expiration,
-        )) = opened;
+        let CommitOrAbort::Commit(
+            [
+                meta,
+                events,
+                deleted,
+                removing,
+                vanished,
+                vanishing,
+                by_id,
+                by_time,
+                by_author,
+                by_author_kind,
+                by_kind,
+                by_tag,
+                by_replaceable,
+                by_expiration,
+            ],
+        ) = opened;
         let dbs = Dbs {
             meta,
             events,
             deleted,
             removing,
+            vanished,
+            vanishing,
             by_id,
             by_time,
             by_author,
@@ -224,18 +246,33 @@ impl Store {
             by_replaceable,
             by_expiration,
         };
-        let page_size = {
+        let (page_size, erasing) = {
             let txn = env.read_txn()?;
-            dbs.meta.stat(&txn)?.page_size
+            (
+                dbs.meta.stat(&txn)?.page_size,
+                SharedErasingKeys::load(&dbs, &txn)?,
+            )
         };
         let limits = Limits::new(options, env.info().map_size, page_size);
-        Ok(Self { env, dbs, limits })
+        Ok(Self {
+            env,
+            dbs,
+            limits,
+            erasing: Arc::new(erasing),
+        })
     }
 
     pub fn contains(&self, id: &Id) -> Result<bool> {
+        let erasing = self.erasing.current();
         let txn = self.env.read_txn()?;
-        let found = self.dbs.index(Index::Id).get(&txn, &short(id))?;
-        Ok(found.map(parse_slot).transpose()?.is_some())
+        let Some(bytes) = self.dbs.index(Index::Id).get(&txn, &short(id))? else {
+            return Ok(false);
+        };
+        let slot = parse_slot(bytes)?;
+        match erasing {
+            Some(erasing) => Ok(!erasing.hides_slot(&self.dbs, &txn, slot)?),
+            None => Ok(true),
+        }
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -256,6 +293,8 @@ impl Store {
             events: self.dbs.events.len(&txn)?.saturating_sub(removing),
             removing,
             deletion_marks: self.dbs.deleted.len(&txn)?,
+            vanish_marks: self.dbs.vanished.len(&txn)?,
+            vanishing: self.dbs.vanishing.len(&txn)?,
             map_size: info.map_size as u64,
             save_limit_bytes: self.limits.save_pages * page_size,
             file_bytes: (info.last_page_number as u64 + 1) * page_size,

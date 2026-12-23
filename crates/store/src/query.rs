@@ -2,15 +2,17 @@ use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, VecDeque};
 use std::ops::{Bound, ControlFlow};
+use std::sync::Arc;
 use std::vec;
 
 use heed::types::Bytes;
 use heed::{RoRange, RoTxn};
-use sabotenic_proto::{EventView, Filter, Id};
+use sabotenic_proto::{EventView, Filter, Id, KIND_GIFT_WRAP};
 
 use crate::keys::{Index, Prefix, Short, Slot, Tail, short, tag_key};
 use crate::record::Record;
 use crate::store::{BYTES_PER_UNIT, Dbs, Store, parse_slot};
+use crate::vanish::ErasingKeys;
 use crate::{Result, StoreError};
 
 const MAX_AUTHOR_KIND_SOURCES: usize = 4096;
@@ -199,6 +201,7 @@ impl Engine {
         index_only: bool,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<()> {
+        let erasing = store.erasing.current();
         let txn = store.env.read_txn()?;
         let has_removing = !store.dbs.removing.is_empty(&txn)?;
         while meter.left > 0 {
@@ -217,6 +220,7 @@ impl Engine {
                 txn: &txn,
                 now: self.now,
                 has_removing,
+                erasing: erasing.as_ref(),
                 index_only,
                 earlier,
             };
@@ -233,6 +237,7 @@ struct Context<'a, 't, 'e> {
     txn: &'t RoTxn<'e>,
     now: u64,
     has_removing: bool,
+    erasing: Option<&'a Arc<ErasingKeys>>,
     index_only: bool,
     earlier: &'a [Scan],
 }
@@ -240,6 +245,16 @@ struct Context<'a, 't, 'e> {
 impl<'t> Context<'_, 't, '_> {
     fn is_removed(&self, slot: Slot) -> Result<bool> {
         Ok(self.has_removing && self.dbs.is_removed(self.txn, slot)?)
+    }
+
+    fn is_erased(&self, rec: &Record<'_>, meter: &mut Meter) -> bool {
+        let Some(erasing) = self.erasing else {
+            return false;
+        };
+        if rec.kind() == KIND_GIFT_WRAP {
+            meter.spend(rec.tag_count() / COMPARISONS_PER_UNIT);
+        }
+        erasing.hides(rec)
     }
 
     fn read_record(&self, slot: Slot) -> Result<Option<Record<'t>>> {
@@ -584,6 +599,9 @@ impl Scan {
             return Ok(None);
         };
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
+        if ctx.is_erased(&rec, meter) {
+            return Ok(None);
+        }
         Ok(rec.matches(&self.filter)?.then(|| Head {
             tail: Tail::new(rec.created_at(), rec.id(), slot),
             source,
@@ -758,7 +776,8 @@ impl Scan {
         if ctx.is_removed(slot)? {
             return Ok(ControlFlow::Continue(()));
         }
-        let settled_by_index = self.plan.settled_by_index && !slot.expires();
+        let settled_by_index =
+            self.plan.settled_by_index && !slot.expires() && ctx.erasing.is_none();
         if ctx.index_only && settled_by_index && ctx.earlier.is_empty() {
             return Ok(sink(None));
         }
@@ -777,7 +796,7 @@ impl Scan {
             meter.spend(1);
         }
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
-        if rec.is_expired(ctx.now) || !rec.matches(&self.filter)? {
+        if rec.is_expired(ctx.now) || ctx.is_erased(&rec, meter) || !rec.matches(&self.filter)? {
             return Ok(ControlFlow::Continue(()));
         }
 

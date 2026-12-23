@@ -2,9 +2,12 @@ use std::hash::{BuildHasher, RandomState};
 use std::ops::Bound;
 
 use heed::{PutFlags, RoTxn, RwTxn};
-use sabotenic_proto::{Event, EventView, KIND_DELETION, KindClass, Pubkey, classify};
+use sabotenic_proto::{
+    Event, EventView, KIND_DELETION, KIND_GIFT_WRAP, KIND_VANISH, KindClass, Pubkey, classify,
+};
 
 use crate::cleanup::Cleaned;
+use crate::gift_wrap::{gift_wrap_recipients, is_gift_wrap_for};
 use crate::keys::{
     Index, Mark, MarkKey, SHORT_LEN, Short, Slot, address_key, address_mark_key, id_mark_key,
     index_entries, short,
@@ -13,6 +16,7 @@ use crate::record::{Record, encode};
 use crate::store::{
     BYTES_PER_UNIT, Dbs, Limits, META_NEXT_SERIAL, Store, parse_slot, read_next_serial,
 };
+use crate::vanish::SharedErasingKeys;
 use crate::{Result, StoreError};
 
 const FIXED_ENTRIES: usize = 8;
@@ -26,6 +30,7 @@ pub enum WriteOutcome {
     Duplicate,
     Superseded,
     Deleted,
+    Vanished,
     Expired,
     Ephemeral,
     Full,
@@ -98,7 +103,8 @@ impl Store {
             }
             *started += 1;
             let outcome = writer.write(ev, json, cost, now)?;
-            spent = spent.saturating_add(if outcome.is_stored() { cost } else { 1 });
+            let has_read_all_tags = outcome.is_stored() || ev.kind == KIND_GIFT_WRAP;
+            spent = spent.saturating_add(if has_read_all_tags { cost } else { 1 });
             outcomes.push(outcome);
         }
         let left = if clean_too {
@@ -112,7 +118,7 @@ impl Store {
     }
 }
 
-fn writing_cost(ev: &Event, json: &[u8]) -> usize {
+pub(crate) fn writing_cost(ev: &Event, json: &[u8]) -> usize {
     let mut entries = FIXED_ENTRIES;
     let mut bytes = json.len();
     for (_, value) in ev.indexed_tags() {
@@ -133,7 +139,9 @@ pub(crate) struct Writer<'s> {
     pub(crate) dbs: Dbs,
     pub(crate) txn: RwTxn<'s>,
     pub(crate) changed: bool,
-    limits: Limits,
+    pub(crate) erasing_changed: bool,
+    pub(crate) limits: Limits,
+    erasing: &'s SharedErasingKeys,
     used_pages: Option<u64>,
     next_serial: u64,
     record: Vec<u8>,
@@ -147,7 +155,9 @@ impl<'s> Writer<'s> {
             dbs: store.dbs,
             txn,
             changed: false,
+            erasing_changed: false,
             limits: store.limits,
+            erasing: &store.erasing,
             used_pages: None,
             next_serial,
             record: Vec::new(),
@@ -164,6 +174,9 @@ impl<'s> Writer<'s> {
             META_NEXT_SERIAL,
             &self.next_serial.to_be_bytes(),
         )?;
+        if self.erasing_changed {
+            return self.erasing.commit(&self.dbs, self.txn);
+        }
         Ok(self.txn.commit()?)
     }
 
@@ -174,12 +187,15 @@ impl<'s> Writer<'s> {
         if classify(ev.kind) == KindClass::Ephemeral {
             return Ok(WriteOutcome::Ephemeral);
         }
+        if self.has_vanished(ev)? {
+            return Ok(WriteOutcome::Vanished);
+        }
         if self.find(Index::Id, &short(&ev.id))?.is_some() {
             return Ok(WriteOutcome::Duplicate);
         }
 
         let address = address_key(ev.kind, &ev.pubkey, ev.d_tag());
-        if ev.kind != KIND_DELETION && self.has_deletion_request(ev, address.as_ref())? {
+        if can_be_deleted(ev.kind) && self.has_deletion_request(ev, address.as_ref())? {
             return Ok(WriteOutcome::Deleted);
         }
 
@@ -192,10 +208,11 @@ impl<'s> Writer<'s> {
             let old = read_record(&self.dbs, &self.txn, slot)?;
             let is_same_address = old.pubkey() == &ev.pubkey && old.kind() == ev.kind;
             let old_wins = (ev.created_at, old.id()) < (old.created_at(), &ev.id);
-            if !is_same_address || !old.is_expired(now) && old_wins {
+            let old_is_gone = old.is_expired(now) || is_same_address && self.has_vanished(&old)?;
+            if !is_same_address || !old_is_gone && old_wins {
                 return Ok(WriteOutcome::Superseded);
             }
-            if !old.is_expired(now) {
+            if !old_is_gone {
                 outcome = WriteOutcome::Replaced;
             }
         }
@@ -219,6 +236,10 @@ impl<'s> Writer<'s> {
         } else {
             self.limits.save_pages
         };
+        self.has_room_below(limit, cost)
+    }
+
+    pub(crate) fn has_room_below(&mut self, limit: u64, cost: usize) -> Result<bool> {
         let after = |used: u64| used.saturating_add(cost as u64);
         let known = self.used_pages.map(after).filter(|used| *used <= limit);
         let used = match known {
@@ -229,7 +250,12 @@ impl<'s> Writer<'s> {
         Ok(used <= limit)
     }
 
-    fn insert(&mut self, ev: &Event, address: Option<&Short>, json: &[u8]) -> Result<()> {
+    pub(crate) fn insert(
+        &mut self,
+        ev: &Event,
+        address: Option<&Short>,
+        json: &[u8],
+    ) -> Result<()> {
         encode(&mut self.record, ev, address, json)?;
         let expiration = ev.expiration();
         let slot = Slot::new(self.next_serial, expiration.is_some());
@@ -250,7 +276,7 @@ impl<'s> Writer<'s> {
         Ok(())
     }
 
-    fn find(&self, index: Index, key: &Short) -> Result<Option<Slot>> {
+    pub(crate) fn find(&self, index: Index, key: &Short) -> Result<Option<Slot>> {
         let Some(bytes) = self.dbs.index(index).get(&self.txn, key)? else {
             return Ok(None);
         };
@@ -263,6 +289,12 @@ impl<'s> Writer<'s> {
         let by_id = id_mark_key(&ev.id, &ev.pubkey);
         if self.deletion_mark(&by_id, &ev.pubkey)?.is_some() {
             return Ok(true);
+        }
+        for recipient in gift_wrap_recipients(ev) {
+            let by_recipient = id_mark_key(&ev.id, &recipient);
+            if self.deletion_mark(&by_recipient, &recipient)?.is_some() {
+                return Ok(true);
+            }
         }
         let Some(address) = address else {
             return Ok(false);
@@ -290,9 +322,9 @@ impl<'s> Writer<'s> {
                     if let Some(id) = parse_hex32(value) {
                         let found = self.find(Index::Id, &short(&id))?;
                         let has_removed = self.discard_if(found, |rec| {
-                            rec.id() == &id
-                                && rec.pubkey() == &request.pubkey
-                                && rec.kind() != KIND_DELETION
+                            let is_requested_by_owner = rec.pubkey() == &request.pubkey
+                                || is_gift_wrap_for(rec, &request.pubkey);
+                            rec.id() == &id && is_requested_by_owner && can_be_deleted(rec.kind())
                         })?;
                         self.mark(&id_mark_key(&id, &request.pubkey), has_removed, request)?;
                     }
@@ -378,6 +410,10 @@ impl<'s> Writer<'s> {
             None => Ok(false),
         }
     }
+}
+
+fn can_be_deleted(kind: u16) -> bool {
+    kind != KIND_DELETION && kind != KIND_VANISH
 }
 
 fn read_record<'t>(dbs: &Dbs, txn: &'t RoTxn<'_>, slot: Slot) -> Result<Record<'t>> {

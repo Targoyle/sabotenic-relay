@@ -9,13 +9,14 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use sabotenic_proto::{Event, EventView, Filter, Id, KindClass, Pubkey, classify};
-use sabotenic_store::{Count, Progress, Query, WriteOutcome};
+use sabotenic_store::{Count, Progress, Query, VanishOutcome, WriteOutcome};
 
 #[derive(Default)]
 struct Model {
     events: Vec<Event>,
     deleted_ids: HashSet<(String, Pubkey)>,
     deleted_addresses: HashMap<String, u64>,
+    vanished_until: HashMap<Pubkey, u64>,
 }
 
 fn address(ev: &Event) -> Option<String> {
@@ -25,6 +26,20 @@ fn address(ev: &Event) -> Option<String> {
         _ => return None,
     };
     Some(format!("{}:{}:{d}", ev.kind, hex(&ev.pubkey)))
+}
+
+fn is_deletable(ev: &Event) -> bool {
+    ev.kind != 5 && ev.kind != 62
+}
+
+fn is_gift_wrap_for(ev: &Event, pubkey: &Pubkey) -> bool {
+    let recipient = hex(pubkey);
+    let has_recipient = |tag: &Vec<String>| tag.len() >= 2 && tag[0] == "p" && tag[1] == recipient;
+    ev.kind == 1059 && ev.tags.iter().any(has_recipient)
+}
+
+fn belongs_to(ev: &Event, pubkey: &Pubkey) -> bool {
+    ev.pubkey == *pubkey || is_gift_wrap_for(ev, pubkey)
 }
 
 fn alive(ev: &Event, now: u64) -> bool {
@@ -44,15 +59,21 @@ impl Model {
         if classify(ev.kind) == KindClass::Ephemeral {
             return WriteOutcome::Ephemeral;
         }
+        if self.has_vanished(ev) {
+            return WriteOutcome::Vanished;
+        }
         if self.events.iter().any(|old| old.id == ev.id) {
             return WriteOutcome::Duplicate;
         }
         let addr = address(ev);
-        if ev.kind != 5 {
+        if is_deletable(ev) {
             let until = addr
                 .as_ref()
                 .and_then(|addr| self.deleted_addresses.get(addr));
-            if self.deleted_ids.contains(&(hex(&ev.id), ev.pubkey))
+            let is_requested = |(id, requester): &(String, Pubkey)| {
+                *id == hex(&ev.id) && belongs_to(ev, requester)
+            };
+            if self.deleted_ids.iter().any(is_requested)
                 || until.is_some_and(|until| ev.created_at <= *until)
             {
                 return WriteOutcome::Deleted;
@@ -81,7 +102,9 @@ impl Model {
             if tag[0] == "e" {
                 self.deleted_ids.insert((value.clone(), request.pubkey));
                 self.events.retain(|old| {
-                    old.kind == 5 || old.pubkey != request.pubkey || hex(&old.id) != *value
+                    !is_deletable(old)
+                        || !belongs_to(old, &request.pubkey)
+                        || hex(&old.id) != *value
                 });
             } else if tag[0] == "a" && value.contains(&format!(":{}:", hex(&request.pubkey))) {
                 let until = self.deleted_addresses.entry(value.clone()).or_insert(0);
@@ -91,6 +114,33 @@ impl Model {
                 });
             }
         }
+    }
+
+    fn has_vanished(&self, ev: &Event) -> bool {
+        let covers =
+            |(pubkey, until): (&Pubkey, &u64)| ev.created_at <= *until && belongs_to(ev, pubkey);
+        ev.kind != 62 && self.vanished_until.iter().any(covers)
+    }
+
+    fn vanish(&mut self, request: &Event, now: u64) -> VanishOutcome {
+        self.events.retain(|old| alive(old, now));
+        if !alive(request, now) {
+            return VanishOutcome::Expired;
+        }
+        let is_stored = self.events.iter().any(|old| old.id == request.id);
+        let known_until = self.vanished_until.get(&request.pubkey);
+        if is_stored && known_until.is_some_and(|until| request.created_at <= *until) {
+            return VanishOutcome::Duplicate;
+        }
+        if !is_stored {
+            self.events.push(request.clone());
+        }
+        let until = self.vanished_until.entry(request.pubkey).or_insert(0);
+        *until = (*until).max(request.created_at);
+        let vanished: Vec<bool> = self.events.iter().map(|ev| self.has_vanished(ev)).collect();
+        let mut vanished = vanished.into_iter();
+        self.events.retain(|_| vanished.next() != Some(true));
+        VanishOutcome::Accepted
     }
 
     fn select(&self, filter: &Filter, now: u64) -> Vec<Id> {
@@ -121,7 +171,9 @@ impl Model {
     }
 }
 
-const KINDS: [u16; 11] = [0, 1, 1, 5, 5, 7, 10002, 20001, 30023, 30023, 30024];
+const KINDS: [u16; 14] = [
+    0, 1, 1, 5, 5, 7, 62, 1059, 1059, 10002, 20001, 30023, 30023, 30024,
+];
 const TIMES: [u64; 8] = [0, 100, 101, 102, 103, 104, 500, u64::MAX];
 
 const INDISTINCT_AUTHOR: Pubkey = [2; 32];
@@ -164,6 +216,7 @@ enum RawTag {
     Event(Index),
     AddressOfEvent(Index),
     Address(u16, Pubkey, String),
+    Recipient(Pubkey),
     Plain(&'static str, String),
     Expiration(u64),
     NoValue(&'static str),
@@ -178,6 +231,7 @@ fn tags() -> impl Strategy<Value = RawTag> {
         2 => (kinds, authors(), values()).prop_map(|(k, p, d)| {
             RawTag::Address(k, p, if k < 30000 { String::new() } else { d })
         }),
+        2 => authors().prop_map(RawTag::Recipient),
         4 => (plain, values()).prop_map(|(name, value)| RawTag::Plain(name, value)),
         1 => (995..1015u64).prop_map(RawTag::Expiration),
         1 => select(vec!["d", "e", "t"]).prop_map(RawTag::NoValue),
@@ -227,8 +281,23 @@ fn events() -> impl Strategy<Value = Vec<Event>> {
                 .map(|tag| build_tag(tag, &ids, &addresses))
                 .collect();
         }
+        let requests: Vec<Event> = events.iter().enumerate().map(vanish_request).collect();
+        events.extend(requests);
         events
     })
+}
+
+fn vanish_request((n, ev): (usize, &Event)) -> Event {
+    Event {
+        id: make_id(1_000 + n, ev.id[0], ev.id[8]),
+        kind: 62,
+        ..ev.clone()
+    }
+}
+
+fn pick_vanish_request(n: &Index, events: &[Event]) -> Event {
+    let requests: Vec<&Event> = events.iter().filter(|ev| ev.kind == 62).collect();
+    (*n.get(&requests)).clone()
 }
 
 fn build_tag(tag: &RawTag, ids: &[Id], addresses: &[Option<String>]) -> Vec<String> {
@@ -241,6 +310,7 @@ fn build_tag(tag: &RawTag, ids: &[Id], addresses: &[Option<String>]) -> Vec<Stri
         RawTag::Address(kind, pubkey, d) => {
             vec!["a".into(), format!("{kind}:{}:{d}", hex(pubkey))]
         }
+        RawTag::Recipient(pubkey) => vec!["p".into(), hex(pubkey)],
         RawTag::Plain(name, value) => vec![name.to_string(), value.clone()],
         RawTag::Expiration(at) => vec!["expiration".into(), at.to_string()],
         RawTag::NoValue(name) => vec![name.to_string()],
@@ -250,6 +320,7 @@ fn build_tag(tag: &RawTag, ids: &[Id], addresses: &[Option<String>]) -> Vec<Stri
 #[derive(Debug, Clone)]
 enum Op {
     Write(Vec<Index>, usize),
+    Vanish(Index, usize),
     CleanUp(usize),
     Tick,
 }
@@ -259,6 +330,8 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
         prop_oneof![
             6 => (vec(any::<Index>(), 1..24), select(vec![0, 5, 20, 60, BUDGET]))
                 .prop_map(|(batch, budget)| Op::Write(batch, budget)),
+            1 => (any::<Index>(), select(vec![0, 5, 20, 60, BUDGET]))
+                .prop_map(|(request, budget)| Op::Vanish(request, budget)),
             2 => (0..30usize).prop_map(Op::CleanUp),
             1 => Just(Op::Tick),
         ],
@@ -293,7 +366,7 @@ fn raw_filters() -> impl Strategy<Value = Vec<RawFilter>> {
         prop::option::weighted(0.4, vec(select(KINDS.to_vec()), 0..5)),
         prop_oneof![
             2 => Just(vec![]),
-            1 => vec((select(b"tttTdea".to_vec()), vec(tag_value, 0..5)), 1..3),
+            1 => vec((select(b"tttTdeap".to_vec()), vec(tag_value, 0..5)), 1..3),
         ],
         (times(), times(), prop::option::weighted(0.5, 0..12u64)),
     );
@@ -366,6 +439,13 @@ proptest! {
                     let expected: Vec<_> = batch.iter().map(|ev| model.write(ev, now)).collect();
                     prop_assert_eq!(write_in_steps(&t.store, &batch, now, budget), expected);
                 }
+                Op::Vanish(request, budget) => {
+                    let request = pick_vanish_request(&request, &events);
+                    let expected = model.vanish(&request, now);
+                    let written = t.store.vanish(&request, &json(&request), now, budget).unwrap();
+                    prop_assert_eq!(written.outcome, expected);
+                    prop_assert_eq!(written.cleaned.damaged, 0);
+                }
                 Op::CleanUp(budget) => {
                     let cleaned = t.store.clean_up(now, budget).unwrap();
                     prop_assert!(cleaned.removed as usize <= budget.max(1));
@@ -407,7 +487,8 @@ proptest! {
         t.verify();
         let stats = t.store.stats().unwrap();
         prop_assert_eq!(stats.events, model.count(&[Filter::default()], 2_000));
-        prop_assert_eq!(stats.removing, 0);
+        prop_assert_eq!((stats.removing, stats.vanishing), (0, 0));
+        prop_assert_eq!(stats.vanish_marks, model.vanished_until.len() as u64);
         prop_assert_eq!(t.entries("events"), stats.events);
     }
 }
@@ -419,7 +500,10 @@ proptest! {
     fn 走査中に更新しても整合性が保たれる(
         events in events(),
         initial in vec(any::<Index>(), 1..80),
-        between in vec((vec(any::<Index>(), 0..4), 0..20usize), 1..30),
+        between in vec(
+            (vec(any::<Index>(), 0..4), prop::option::weighted(0.1, any::<Index>()), 0..20usize),
+            1..30,
+        ),
         raw in raw_filters(),
         budget in 1..6usize,
     ) {
@@ -444,8 +528,12 @@ proptest! {
                 })
                 .unwrap();
             t.store.count_step(&mut count, budget).unwrap();
-            if let Some((batch, write_budget)) = between.next() {
+            if let Some((batch, request, write_budget)) = between.next() {
                 world.write(&t, &events, batch, *write_budget);
+                if let Some(request) = request {
+                    let request = pick_vanish_request(request, &events);
+                    world.vanish(&t, &request, *write_budget);
+                }
                 t.store.clean_up(NOW, *write_budget).unwrap();
             }
         }
@@ -497,11 +585,21 @@ impl World {
         let batch: Vec<Event> = batch.iter().map(|n| n.get(events).clone()).collect();
         for ev in &batch {
             self.model.write(ev, NOW);
-            let stored = self.stored();
-            self.always.retain(|id| stored.contains(id));
-            self.ever.extend(stored);
+            self.note_stored();
         }
         write_in_steps(&t.store, &batch, NOW, budget);
+    }
+
+    fn vanish(&mut self, t: &TestStore, request: &Event, budget: usize) {
+        let expected = self.model.vanish(request, NOW);
+        self.note_stored();
+        assert_eq!(t.vanish(request, budget).outcome, expected);
+    }
+
+    fn note_stored(&mut self) {
+        let stored = self.stored();
+        self.always.retain(|id| stored.contains(id));
+        self.ever.extend(stored);
     }
 
     fn start(&mut self) {

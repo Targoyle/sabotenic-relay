@@ -96,7 +96,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | 保存した、置き換えた、保存しない kind を配信した | `OK` の true |
 | 保存済み | `OK` の true、`duplicate:` |
 | より新しいイベントが保存済み | `OK` の false、`duplicate:` |
-| 削除済み | `OK` の false、`blocked:` |
+| 削除済み、消去依頼（NIP-62）の対象 | `OK` の false、`blocked:` |
 | 期限切れ、時刻範囲外、ID または署名エラー | `OK` の false、`invalid:` |
 | 非許可 kind（`limits.allowed_kinds`）、保護イベント（NIP-70） | `OK` の false、`blocked:` |
 | 長すぎる本文（`limits.max_content_length`） | `OK` の false、`invalid:` と上限文字数 |
@@ -454,6 +454,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `rate_limited` | レート制限超過 |
 | `superseded` | より新しいイベントが保存済み |
 | `deleted` | 削除済み |
+| `vanished` | 消去依頼（NIP-62）の対象 |
 | `storage_full` | 空き容量不足 |
 
 `close` の `reason`：
