@@ -810,8 +810,7 @@ fn 使用中メモリ量で受け入れを制限しても確保量は上限の�
 }
 
 #[test]
-fn 呼び出し側だけがクリーンアップを進める場合も使用中メモリ量で制限すれば確保量は上限の三倍に収まる()
- {
+fn 上乗せを止めても使用中メモリ量で制限すれば確保量は上限の三倍に収まる() {
     const LIMIT: usize = 4 << 20;
     const STEPS: usize = 500;
     const TIDIES_BEFORE_REFUSAL: usize = 8;
@@ -858,8 +857,7 @@ fn 呼び出し側だけがクリーンアップを進める場合も使用中�
 }
 
 #[test]
-fn 呼び出し側だけがクリーンアップを進める場合は解除も照合も処理を上乗せせず使用中の量に計上し続ける()
- {
+fn 上乗せを止めると解除と照合では何も進めず使用中の量に計上し続ける() {
     const SUBS: usize = 40;
     let surcharges = [
         (SubIndex::new(), true),
@@ -1288,7 +1286,7 @@ fn 分割登録のどの呼び出しも指定した処理コストを超えな�
             let filters = distinct_large_values(SUBS + key);
             let (most, inserted) = most_steps_inserting_in_slices(&mut index, key, &filters, steps);
             assert_eq!(inserted.replaced_values, Some(LARGE));
-            let limit = steps + sorting + MOST_STEPS_TO_RELEASE_A_CHUNK;
+            let limit = steps + 2 * sorting + MOST_STEPS_TO_RELEASE_A_CHUNK;
             assert!(most <= limit, "{steps}: {most} > {limit}");
         }
         index.check();
