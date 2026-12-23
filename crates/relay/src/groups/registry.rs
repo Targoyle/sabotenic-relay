@@ -179,9 +179,7 @@ impl Registry {
             now: at.now,
         };
         let decided = match event.kind {
-            kind if is_management_kind(kind) && event.created_at < group.founded_at => {
-                Err(GroupRefusal::OlderThanGroup)
-            }
+            _ if event.created_at < group.founded_at => Err(GroupRefusal::OlderThanGroup),
             KIND_PUT_USER => self.put_user(&scene),
             KIND_REMOVE_USER => self.remove_user(&scene),
             KIND_EDIT_METADATA => self.edit_metadata(&scene),

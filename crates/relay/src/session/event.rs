@@ -201,7 +201,10 @@ impl Session {
             return Some(EventRefusal::Group(GroupRefusal::StateEvent));
         }
         let is_accepted_from_anyone = matches!(event.kind, KIND_CREATE_GROUP | KIND_JOIN_REQUEST);
-        let id = event.tag_value("h")?;
+        let id = match groups::group_id(event, "h") {
+            Ok(id) => id?,
+            Err(refusal) => return Some(EventRefusal::Group(refusal)),
+        };
         if is_accepted_from_anyone || !groups.settled().requires_known_author(id) {
             return None;
         }
@@ -281,7 +284,9 @@ impl Session {
 
 fn refuse_broadcast_in_group(worker: &Worker, event: &Event) -> Option<EventRefusal> {
     let registry = worker.groups()?.settled();
-    event.tag_value("h")?;
+    if groups::group_id(event, "h") == Ok(None) {
+        return None;
+    }
     let snapshot = match worker.store().snapshot() {
         Ok(snapshot) => snapshot,
         Err(error) => {
