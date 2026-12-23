@@ -5,7 +5,7 @@ use sabotenic_proto::Id;
 use sabotenic_store::{Store, StoreError};
 
 use crate::flow::WriterTask;
-use crate::moderation::{Key, Moderation};
+use crate::moderation::{Key, Rules};
 
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -38,18 +38,14 @@ pub struct Eraser {
 }
 
 impl Banned {
-    pub fn erase_unless_unbanned(
-        self,
-        store: &Store,
-        moderation: &Moderation,
-    ) -> Result<bool, StoreError> {
+    pub fn erase_unless_unbanned(self, store: &Store, rules: &Rules) -> Result<bool, StoreError> {
         match self {
             Self::Event(id) => {
-                let is_banned = moderation.read(|state| state.events.bans(&id));
+                let is_banned = rules.read(|state| state.events.bans(&id));
                 Ok(is_banned && store.erase_event(id.bytes())?)
             }
             Self::Author(pubkey) => {
-                let allowed_events = moderation.read(|state| {
+                let allowed_events = rules.read(|state| {
                     let allowed = state.events.allowed.keys().map(|id| *id.bytes());
                     let is_banned = state.pubkeys.bans(&pubkey);
                     is_banned.then(|| allowed.collect::<Vec<Id>>())

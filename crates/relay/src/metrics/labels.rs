@@ -3,6 +3,7 @@ use sabotenic_proto::{ClientMessage, MessageErrorKind, VerifyError};
 use crate::access_log::EventResult;
 use crate::load::OverLimit;
 use crate::management::{CallRefusal, ChangeResult};
+use crate::membership::MalformedRequest;
 use crate::quota::StorageRefusal;
 use crate::refused_events::EventRefusal;
 
@@ -101,6 +102,8 @@ labels! {
         Broadcast => "broadcast",
         Refused => "refused",
         Failed => "failed",
+        Joined => "joined",
+        Left => "left",
     }
 
     enum RefusalReason {
@@ -108,6 +111,7 @@ labels! {
         CreatedAtTooOld => "created_at_too_old",
         CreatedAtTooNew => "created_at_too_new",
         AuthEvent => "auth_event",
+        OnlyFromTheRelay => "only_from_the_relay",
         EventBanned => "event_banned",
         PubkeyBanned => "pubkey_banned",
         PubkeyNotAllowed => "pubkey_not_allowed",
@@ -135,6 +139,12 @@ labels! {
         Vanished => "vanished",
         VanishLimit => "vanish_limit",
         StorageFull => "storage_full",
+        MembershipAuthRequired => "membership_auth_required",
+        MembershipWrongTime => "membership_wrong_time",
+        MembershipNoClaim => "membership_no_claim",
+        MembershipNotProtected => "membership_not_protected",
+        WrongClaim => "wrong_claim",
+        MemberListFull => "member_list_full",
     }
 
     enum AuthenticationFailure {
@@ -332,6 +342,8 @@ impl From<EventResult> for EventOutcome {
             EventResult::Broadcast => Self::Broadcast,
             EventResult::Refused(_) => Self::Refused,
             EventResult::Failed => Self::Failed,
+            EventResult::Joined => Self::Joined,
+            EventResult::Left => Self::Left,
         }
     }
 }
@@ -343,6 +355,7 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::TooOld => Self::CreatedAtTooOld,
             EventRefusal::TooNew => Self::CreatedAtTooNew,
             EventRefusal::AuthEvent => Self::AuthEvent,
+            EventRefusal::OnlyFromTheRelay => Self::OnlyFromTheRelay,
             EventRefusal::EventBanned => Self::EventBanned,
             EventRefusal::PubkeyBanned => Self::PubkeyBanned,
             EventRefusal::PubkeyNotAllowed => Self::PubkeyNotAllowed,
@@ -356,6 +369,16 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::DataUrl => Self::DataUrl,
             EventRefusal::Expired => Self::Expired,
             EventRefusal::NotForThisRelay => Self::NotForThisRelay,
+        }
+    }
+}
+
+impl From<MalformedRequest> for RefusalReason {
+    fn from(error: MalformedRequest) -> Self {
+        match error {
+            MalformedRequest::WrongTime { .. } => Self::MembershipWrongTime,
+            MalformedRequest::NoClaim => Self::MembershipNoClaim,
+            MalformedRequest::NotProtected => Self::MembershipNotProtected,
         }
     }
 }

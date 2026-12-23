@@ -16,7 +16,7 @@ use crate::flow::{
 };
 use crate::free_space::{FreeSpace, SpaceWarnings};
 use crate::metrics;
-use crate::moderation::Moderation;
+use crate::moderation::Rules;
 use crate::refused_events::EventRefusal;
 use crate::repeated::RepeatedReports;
 
@@ -38,7 +38,7 @@ pub struct Writer {
     inboxes: Vec<mpsc::Sender<Inbox>>,
     free_space: FreeSpace,
     access_log: Option<AccessLog>,
-    moderation: Arc<Moderation>,
+    rules: Arc<Rules>,
     waiting: FairQueue<QueuedFor, Box<IncomingEvent>>,
     pace: CommitPace,
     is_refusing: bool,
@@ -126,7 +126,7 @@ impl Writer {
         inboxes: Vec<mpsc::Sender<Inbox>>,
         free_space: FreeSpace,
         access_log: Option<AccessLog>,
-        moderation: Arc<Moderation>,
+        rules: Arc<Rules>,
     ) -> Self {
         Self {
             store,
@@ -135,7 +135,7 @@ impl Writer {
             inboxes,
             free_space,
             access_log,
-            moderation,
+            rules,
             waiting: FairQueue::default(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
@@ -255,9 +255,8 @@ impl Writer {
         match incoming.submitter {
             Submitter::Client { .. } if incoming.asks_to_vanish => None,
             Submitter::Client { .. } => {
-                let configured_kinds = self.moderation.configured_kinds();
-                self.moderation
-                    .refuse(configured_kinds, &incoming.live.event)
+                let configured_kinds = self.rules.configured_kinds();
+                self.rules.refuse(configured_kinds, &incoming.live.event)
             }
             Submitter::Relay => None,
         }
@@ -266,7 +265,7 @@ impl Writer {
     fn erase(&self, order: EraseOrder) {
         let banned = order.banned;
         let erased = banned
-            .erase_unless_unbanned(&self.store, &self.moderation)
+            .erase_unless_unbanned(&self.store, &self.rules)
             .and_then(|has_erased| self.sync_if_deferred().map(|()| has_erased));
         match &erased {
             Ok(has_erased) => tracing::info!(?banned, has_erased, "erasing banned events"),
@@ -424,7 +423,7 @@ mod tests {
     use crate::flow::{Client, EventBody, EventBudget};
     use crate::memory::MemoryTotal;
     use crate::metrics::{Metrics, RefusalReason};
-    use crate::moderation::Decision;
+    use crate::moderation::{Decision, Moderation};
     use crate::quota::{Quota, StorageCost, Usage, UsageLimits};
     use crate::test_support::{TemporaryDir, temporary_store};
 
@@ -482,7 +481,7 @@ mod tests {
                 senders,
                 FreeSpace::default(),
                 None,
-                Arc::clone(&moderation),
+                moderation.rules(),
             ),
             store,
             _dir: dir,

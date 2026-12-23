@@ -29,6 +29,7 @@ use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
 use crate::management::{ChangeRecord, ChangeResult};
+use crate::membership::MembershipAnswer;
 use crate::metrics::{self, RefusalReason};
 use crate::rate::RateLimit;
 
@@ -66,6 +67,8 @@ pub enum EventResult {
     Replaced,
     Duplicate,
     Broadcast,
+    Joined,
+    Left,
     Refused(RefusalReason),
     Failed,
 }
@@ -81,13 +84,18 @@ impl EventResult {
             Self::Replaced => "replaced",
             Self::Duplicate => "duplicate",
             Self::Broadcast => "broadcast",
+            Self::Joined => "joined",
+            Self::Left => "left",
             Self::Refused(_) => "refused",
             Self::Failed => "failed",
         }
     }
 
     fn is_always_recorded(self) -> bool {
-        matches!(self, Self::Stored | Self::Replaced)
+        matches!(
+            self,
+            Self::Stored | Self::Replaced | Self::Joined | Self::Left
+        )
     }
 
     fn reason(self) -> Option<&'static str> {
@@ -114,7 +122,25 @@ impl From<WriteResult> for EventResult {
                 WriteOutcome::Full => Self::Refused(RefusalReason::StorageFull),
             },
             WriteResult::Refused(refusal) => Self::Refused((&refusal).into()),
+            WriteResult::Membership(answer) => answer.into(),
             WriteResult::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<MembershipAnswer> for EventResult {
+    fn from(answer: MembershipAnswer) -> Self {
+        match answer {
+            MembershipAnswer::Joined => Self::Joined,
+            MembershipAnswer::Left => Self::Left,
+            MembershipAnswer::AlreadyMember | MembershipAnswer::NotAMember => Self::Duplicate,
+            MembershipAnswer::WrongClaim => Self::Refused(RefusalReason::WrongClaim),
+            MembershipAnswer::Banned => Self::Refused(RefusalReason::PubkeyBanned),
+            MembershipAnswer::Full => Self::Refused(RefusalReason::MemberListFull),
+            MembershipAnswer::TooManyWrongClaims(_) | MembershipAnswer::TooManyChanges(_) => {
+                Self::RATE_LIMITED
+            }
+            MembershipAnswer::NotSaved => Self::Failed,
         }
     }
 }

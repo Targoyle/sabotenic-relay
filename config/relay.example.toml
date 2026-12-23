@@ -23,6 +23,11 @@ nip40 = true
 # クライアントの認証（`AUTH`）。true の場合は server.public_url が必須になる。接続直後に challenge を送り、公開鍵の持ち主かどうかを署名で確認する。
 # false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip04、nip37、nip59、nip70、nip78 と [auth] で決まる。
 nip42 = false
+# メンバー管理。true の場合は、招待コードによる参加と離脱の申請を受け付け、メンバー一覧とロールをリレーの鍵で署名して公開する。
+# メンバーは管理 API の許可の一覧（allowpubkey）にある公開鍵で、true にするとこの一覧が誰でも見られるようになる。
+# メンバーだけが投稿できるようにするには、management.only_allowed_pubkeys_can_write も true にする。
+# 有効にする場合は nip42、nip70、server.secret_key_file、management.state_file も設定する。1 つでも欠けるとエラーになる。
+nip43 = false
 # 件数の問い合わせ（`COUNT`）。false の場合は CLOSED で拒否する。
 nip45 = true
 # 全文検索（フィルターの `search`）。false の場合は `search` を含むリクエストを CLOSED で拒否する。

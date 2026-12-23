@@ -13,20 +13,22 @@ use tokio::time::Instant;
 
 pub use self::authorization::Authorization;
 use self::authorization::{AuthorizationError, Verifier};
-use self::methods::{Call, Change, Request, supported_methods};
+use self::methods::{Call, Change, List, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
-use crate::erasure::Eraser;
+use crate::erasure::{Banned, Eraser};
 use crate::metrics::ManagementResult;
-use crate::moderation::{Key, Moderation};
+use crate::moderation::{ChangeError, Key, Moderation, State};
 use crate::repeated::RepeatedReports;
 
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
 const NOT_A_REQUEST: &str = "body is not a management request";
 const BLOCKS_THE_CALLER: &str = "this address is the one you are calling from";
+const BANS_THE_RELAY: &str = "this public key is the one of this relay itself";
 const NOT_SAVED: &str = "cannot save the change, so nothing was changed; see the log of the relay";
 const NOT_ERASED: &str = "the ban is in effect, but the relay cannot confirm that the stored events were erased; call this method again";
+const USE_NOT_SAVED: &str = "cannot save the use of this authorization, so the list is not returned; see the log of the relay";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CallRefusal {
@@ -171,15 +173,20 @@ impl Management {
         let Ok(request) = serde_json::from_slice::<Request>(body) else {
             return Outcome::error(400, ManagementResult::Invalid, NOT_A_REQUEST);
         };
-        match request.call() {
-            Ok(Call::SupportedMethods) => {
-                Outcome::result(ManagementResult::Answered, &supported_methods())
-            }
-            Ok(Call::List(list)) => {
-                let configured_kinds = self.moderation.configured_kinds();
-                let listed = self.moderation.read(|state| list(state, configured_kinds));
-                Outcome::result(ManagementResult::Answered, &listed)
-            }
+        let has_membership = self.moderation.has_membership();
+        match request.call(has_membership) {
+            Ok(Call::SupportedMethods) => Outcome::result(
+                ManagementResult::Answered,
+                &supported_methods(has_membership),
+            ),
+            Ok(Call::List(list)) => self.list(list),
+            Ok(Call::ListSecrets(list)) => match self.save_last_use(authorization) {
+                Ok(()) => self.list(list),
+                Err(error) => {
+                    tracing::error!(%error, "cannot save the last use of the management API");
+                    Outcome::error(500, ManagementResult::ChangeNotSaved, USE_NOT_SAVED)
+                }
+            },
             Ok(Call::Change(method, change)) => {
                 self.change(method, change, authorization, source, eraser)
             }
@@ -204,6 +211,19 @@ impl Management {
             .ok_or(AuthorizationError::Used)
     }
 
+    fn list(&self, list: List) -> Outcome {
+        let configured_kinds = self.moderation.configured_kinds();
+        let listed = self.moderation.read(|state| list(state, configured_kinds));
+        Outcome::result(ManagementResult::Answered, &listed)
+    }
+
+    fn save_last_use(&self, authorization: &Authorization) -> Result<(), ChangeError<Infallible>> {
+        self.moderation.change(|state| {
+            note_use(state, authorization);
+            Ok(())
+        })
+    }
+
     fn change(
         &self,
         method: &'static str,
@@ -213,15 +233,13 @@ impl Management {
         eraser: &Eraser,
     ) -> Outcome {
         let target = change.to_string();
-        let blocks_the_caller = source
-            .address()
-            .is_some_and(|address| change.blocks(address));
+        let refusal = self.refuse_harming_the_relay(&change, source);
         let blocks_a_source = matches!(change, Change::BlockIp(..));
         let to_erase = change.newly_banned().filter(|_| self.erases_banned_events);
         let saved = self.moderation.change(|state| {
-            state.last_authorized_at = state.last_authorized_at.max(authorization.created_at);
-            if blocks_the_caller {
-                return Ok::<_, Infallible>(Err(BLOCKS_THE_CALLER.to_owned()));
+            note_use(state, authorization);
+            if let Some(refusal) = refusal {
+                return Ok::<_, Infallible>(Err(refusal.to_owned()));
             }
             let mut changed = state.clone();
             let applied = change.apply(&mut changed);
@@ -259,6 +277,19 @@ impl Management {
         outcome
     }
 
+    fn refuse_harming_the_relay(&self, change: &Change, source: Source) -> Option<&'static str> {
+        let blocks = |address| change.blocks(address);
+        if source.address().is_some_and(blocks) {
+            return Some(BLOCKS_THE_CALLER);
+        }
+        match change.newly_banned() {
+            Some(Banned::Author(pubkey)) if self.moderation.is_relay(&pubkey) => {
+                Some(BANS_THE_RELAY)
+            }
+            _ => None,
+        }
+    }
+
     fn refuse(&self, error: AuthorizationError, source: Source) -> CallRefusal {
         tracing::debug!(%source, reason = %error, "refused a call of the management API");
         let due = self
@@ -276,6 +307,10 @@ impl Management {
         }
         CallRefusal::Unauthorized
     }
+}
+
+fn note_use(state: &mut State, authorization: &Authorization) {
+    state.last_authorized_at = state.last_authorized_at.max(authorization.created_at);
 }
 
 pub fn error_json(message: &str) -> Vec<u8> {

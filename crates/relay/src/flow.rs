@@ -7,6 +7,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client_address::Source;
 use crate::erasure::EraseOrder;
+use crate::membership::MembershipAnswer;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
 use crate::quota::StorageCharge;
@@ -215,6 +216,7 @@ impl Delivery {
 pub enum WriteResult {
     Decided(WriteOutcome),
     Refused(EventRefusal),
+    Membership(MembershipAnswer),
     Failed,
 }
 

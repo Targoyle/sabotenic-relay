@@ -17,9 +17,9 @@ use crate::sync::{set_of, synchronize};
 
 const ADMIN: u64 = 100;
 const URL: &str = "wss://relay.example/";
-const TRUE: Value = Value::Bool(true);
+pub const TRUE: Value = Value::Bool(true);
 
-fn with_management(config: &mut Config) {
+pub fn with_management(config: &mut Config) {
     config.nips.nip86 = true;
     config.server.public_url = Some("wss://relay.example".to_owned().try_into().unwrap());
     config.management.admins = vec![SigningKey::from_seed(ADMIN).pubkey()];
@@ -32,16 +32,16 @@ fn behind_proxy(config: &mut Config) {
     config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
 }
 
-struct Admin {
+pub struct Admin {
     next: u64,
 }
 
 impl Admin {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { next: now() - 50 }
     }
 
-    fn request(&mut self, method: &str, params: &Value) -> Vec<u8> {
+    pub fn request(&mut self, method: &str, params: &Value) -> Vec<u8> {
         self.request_from("", method, params)
     }
 
@@ -52,7 +52,7 @@ impl Admin {
         request(&format!("{authorization}{more}"), body.as_bytes())
     }
 
-    fn call(&mut self, relay: &TestRelay, method: &str, params: &Value) -> Value {
+    pub fn call(&mut self, relay: &TestRelay, method: &str, params: &Value) -> Value {
         let request = self.request(method, params);
         result_of(&send(relay, &request))
     }
@@ -83,7 +83,7 @@ fn request(headers: &str, body: &[u8]) -> Vec<u8> {
     request
 }
 
-fn send(relay: &TestRelay, request: &[u8]) -> String {
+pub fn send(relay: &TestRelay, request: &[u8]) -> String {
     let mut stream = relay.dial();
     stream.write_all(request).unwrap();
     read_to_end(stream)

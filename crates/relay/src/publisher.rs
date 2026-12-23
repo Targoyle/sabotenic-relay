@@ -18,7 +18,7 @@ use crate::metrics;
 const LONGEST_WAIT_SECS: u64 = 2;
 const REMEMBERED_SECS: u64 = 60 * 60;
 const MILLIS: u64 = 1000;
-const NO_LIMITS: EventLimits = EventLimits {
+pub const NO_LIMITS: EventLimits = EventLimits {
     max_bytes: usize::MAX,
     max_tags: usize::MAX,
     max_tag_elements: usize::MAX,
@@ -117,6 +117,12 @@ impl Draft {
 }
 
 impl Publisher {
+    #[cfg(test)]
+    pub fn recording() -> (Self, Receiver<Draft>) {
+        let (drafts, recorded) = channel();
+        (Self { drafts }, recorded)
+    }
+
     pub fn new(parts: PublisherParts) -> (Self, PublisherThread) {
         let PublisherParts {
             key,
