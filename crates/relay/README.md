@@ -150,7 +150,7 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 | より新しいイベントが保存済み | `OK` の false、`duplicate:` |
 | 削除済み | `OK` の false、`blocked:` |
 | 期限切れ、時刻範囲外、ID または署名エラー | `OK` の false、`invalid:` |
-| 非許可 kind（`limits.allowed_kinds`）、保護イベント（NIP-70） | `OK` の false、`blocked:` |
+| 非許可 kind（`limits.allowed_kinds`）、保護イベントとそれを埋め込んだリポスト（NIP-70） | `OK` の false、`blocked:` |
 | 長すぎる本文（`limits.max_content_length`） | `OK` の false、`invalid:` と上限文字数 |
 | base64 の data URL（`limits.refuse_data_urls`） | `OK` の false、`blocked:` |
 | Proof of Work 不足 | `OK` の false、`pow:` |
@@ -198,7 +198,9 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 - 絞り込んでも NIP-11 の `restricted_writes` は変わらない。示す場合は `info.restricted_writes` を true にする（「Proof of Work の下限（NIP-13）」の節）。
 
 `["-"]` が付与されたイベント（NIP-70）は、`nips.nip70` の値によらず拒否する。
-保護タグ（`["-"]`）の判定範囲と未対応点は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
+保護されたイベントを `content` に埋め込んだリポスト（kind 6 と 16）も同様に拒否する。
+埋め込みの判定は本文の長さ制限の後に、kind 6 と 16 だけを対象に行う。処理時間は `content` の長さに比例する。
+保護タグ（`["-"]`）の判定範囲は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
 
 いずれも時刻範囲の次に kind、保護タグの順で確認する。
 ID と署名の検証前であるため、ID が不正なイベントでも理由は `blocked:` になる。
@@ -242,7 +244,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   拒否総数は行数と `unreported` の合計になる。最終行以降に省略された分は次回出力まで不明であり、停止時には失われる。
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
-- `reason` は `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`content_too_long`、`data_url`、`expired` のいずれかである。
+- `reason` は `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`protected_repost`、`content_too_long`、`data_url`、`expired` のいずれかである。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
 ### Proof of Work の下限（NIP-13）
@@ -504,7 +506,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`protected_repost`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |

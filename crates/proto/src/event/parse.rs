@@ -172,7 +172,7 @@ impl State {
     }
 }
 
-struct KeySeed;
+pub(super) struct KeySeed;
 
 impl<'de> DeserializeSeed<'de> for KeySeed {
     type Value = Option<EventField>;

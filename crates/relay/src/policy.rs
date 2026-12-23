@@ -1,6 +1,6 @@
 use sabotenic_proto::{
-    ClientMessage, ErrorReply, Event, EventLimits, Filter, FilterLimits, MessageLimits,
-    RequestKind, SubscriptionId,
+    ClientMessage, ErrorReply, Event, EventLimits, Filter, FilterLimits, KIND_GENERIC_REPOST,
+    KIND_REPOST, MessageLimits, RequestKind, SubscriptionId, embeds_protected_event,
 };
 use sabotenic_store::{Count, Query};
 use sabotenic_subs::count_values;
@@ -79,6 +79,11 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
     }
     if let Some(refusal) = refuse_long_content(limits, event) {
         return Some(refusal);
+    }
+    if matches!(event.kind, KIND_REPOST | KIND_GENERIC_REPOST)
+        && embeds_protected_event(&event.content)
+    {
+        return Some(EventRefusal::ProtectedRepost);
     }
     if limits.refuse_data_urls && has_base64_data_url(event) {
         return Some(EventRefusal::DataUrl);
@@ -251,6 +256,37 @@ mod tests {
             assert_eq!(refusal(allowed_kinds), EventRefusal::Protected);
         }
         assert_eq!(refusal(&[0]), EventRefusal::KindNotAllowed);
+    }
+
+    #[test]
+    fn 保護されたイベントを埋め込んだリポストだけを_nip_70_の有効無効によらず拒否する() {
+        let without_nip70 = Nips {
+            nip70: false,
+            ..Nips::default()
+        };
+        let embed = |tags| {
+            let mut json = Vec::new();
+            event_at(NOW, tags).write_json(&mut json);
+            String::from_utf8(json).unwrap()
+        };
+        let protected = embed(vec![vec!["-".to_owned()]]);
+        let unprotected = embed(vec![vec!["t".to_owned(), "-".to_owned()]]);
+        for nips in [Nips::default(), without_nip70] {
+            let refusal = |kind, content: &str| {
+                let event = SigningKey::from_seed(2).sign_event(NOW, kind, vec![], content);
+                super::refuse_event(&Limits::default(), &nips, &event, NOW)
+            };
+            for kind in [6, 16] {
+                let refused = refusal(kind, &protected);
+                assert_eq!(refused, Some(EventRefusal::ProtectedRepost), "{kind}");
+                for content in ["", &unprotected, "JSON ではない本文"] {
+                    assert_eq!(refusal(kind, content), None, "{kind} {content}");
+                }
+            }
+            for kind in [1, 7, 30023] {
+                assert_eq!(refusal(kind, &protected), None, "{kind}");
+            }
+        }
     }
 
     #[test]

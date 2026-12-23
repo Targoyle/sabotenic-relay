@@ -125,10 +125,12 @@ sabotenic-relay の設計の正本。
 
 1. ワーカーが WebSocket メッセージをパースする。
    サイズ、`created_at` の範囲、許可 kind（`limits.allowed_kinds`）、保護タグ（`["-"]`、NIP-70）、
-   本文長（`limits.max_content_length`）、base64 の data URL（`limits.refuse_data_urls`）、期限（NIP-40）をこの順に確認する。
+   本文長（`limits.max_content_length`）、保護されたイベントを埋め込んだリポスト（NIP-70）、base64 の data URL（`limits.refuse_data_urls`）、
+   期限（NIP-40）をこの順に確認する。
    kind 判定は一覧比較だけなので、タグを走査する保護タグと期限の確認より先に行う。
    本文長と data URL の制限は、運用者が「長文投稿と Base64 エンコードされた画像を保存しない」方針を採るためのものであり、既定では無効である。
    本文長は kind ごとに個別設定できる（`limits.max_content_length_by_kind`）。暗号文やリポストなど本来長くなりやすい kind があるためである。
+   埋め込みは kind 6 と 16 の `content` だけを JSON として読み、`tags` 以外の値を保持せずに読み飛ばす。
    data URL は本文とタグ全体を 1 回だけ走査して検出する。処理コストは受信バイト数に比例する。
    ここで拒否したイベントは理由種別ごとにスロットリングしてログ出力し、省略件数を添える。
    ログ量が受信イベント数に比例しないようにするためである。カウントは拒否時のみのため受信イベントの処理コストは増えない。

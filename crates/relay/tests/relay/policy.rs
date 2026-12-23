@@ -40,6 +40,29 @@ fn 保護イベントはエフェメラルも拒否し_保存も配信もしな�
 }
 
 #[test]
+fn 保護されたイベントを埋め込んだリポストを拒否し_埋め込まないリポストは受け付ける() {
+    let relay = TestRelay::start(|_| {});
+    let mut client = relay.connect();
+    let repost = |kind, content: &str| {
+        let tags = vec![vec!["e".to_owned(), "0".repeat(64)]];
+        SigningKey::from_seed(2).sign_event(now(), kind, tags, content)
+    };
+    let mut json = Vec::new();
+    event_of(1, &[&["-"]]).write_json(&mut json);
+    let protected = String::from_utf8(json).unwrap();
+    for kind in [6, 16] {
+        let (accepted, reason) = client.publish(&repost(kind, &protected));
+        assert!(!accepted, "{kind}");
+        assert_eq!(
+            reason,
+            "blocked: reposts of protected events must not embed the reposted event"
+        );
+        client.publish_accepted(&repost(kind, ""));
+    }
+    assert_eq!(client.query("s", json!({"kinds": [6, 16]})).len(), 2);
+}
+
+#[test]
 fn 許可した_kind_のみ受理し_クエリと保存済みイベントには影響しない() {
     let mut relay = TestRelay::start(|_| {});
     assert_eq!(
