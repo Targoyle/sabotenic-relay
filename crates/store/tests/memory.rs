@@ -117,14 +117,11 @@ fn 生成時と範囲計算時はヒープ確保を行わない() {
 fn ステップ間で保持するメモリは処理中フィルターの範囲数で決まる() {
     for kinds in [64, 33] {
         let t = one_event_per_source(kinds);
-        let one_result = Filter {
-            limit: Some(1),
-            ..authors_and_kinds(kinds)
-        };
-        let sources = Query::sources_needed(std::slice::from_ref(&one_result));
+        let filter = authors_and_kinds(kinds);
+        let sources = Query::sources_needed(std::slice::from_ref(&filter));
         assert_eq!(sources, usize::from(AUTHORS) * usize::from(kinds));
 
-        let filters = vec![one_result; 3];
+        let filters = vec![filter; 3];
         let (mut query, held) = still_held_after(|| {
             let mut query = Query::new(filters, NOW);
             let progress = t.store.query_step(&mut query, sources, |_| unreachable!());
@@ -145,7 +142,7 @@ fn ステップ間で保持するメモリは処理中フィルターの範囲�
             step.unwrap();
         }
         let after = USAGE.get();
-        assert_eq!(found, 1);
+        assert_eq!(found, sources);
         let requested = after.requested - before.requested;
         let returned = after.returned - before.returned;
         assert!(
@@ -153,6 +150,48 @@ fn ステップ間で保持するメモリは処理中フィルターの範囲�
             "処理済みフィルターの範囲が残っている"
         );
     }
+}
+
+#[test]
+fn 先行走査が保持するメモリは_kind_の数で決まり切り替え後も範囲数の分を超えない() {
+    const KINDS: u16 = 16;
+    let t = one_event_per_source(KINDS);
+    let sources = usize::from(AUTHORS) * usize::from(KINDS);
+    let half_known = Filter {
+        authors: Some((AUTHORS / 2..AUTHORS / 2 * 3).map(|n| [n; 32]).collect()),
+        limit: Some(2 * sources as u64),
+        ..authors_and_kinds(KINDS)
+    };
+    let held_after = |effort: usize| {
+        let filters = vec![half_known.clone()];
+        let (query, held) = still_held_after(|| {
+            let mut query = Query::new(filters, NOW);
+            let step = t
+                .store
+                .query_step(&mut query, effort, |_| ControlFlow::Continue(()));
+            assert_eq!(step.unwrap(), Progress::More);
+            query
+        });
+        assert_eq!(query.effort(), effort as u64);
+        held
+    };
+
+    let to_open = usize::from(KINDS);
+    let of_kinds = usize::from(KINDS) * BYTES_PER_SOURCE;
+    let held = held_after(to_open);
+    assert!(
+        (of_kinds..=of_kinds + BYTES_PER_QUERY).contains(&held),
+        "{held}"
+    );
+
+    let examined = 2 * sources / 4;
+    let held = held_after(to_open + 2 * examined + sources);
+    let with_entries_left = (sources - examined) / 2;
+    assert!(held >= with_entries_left * BYTES_PER_SOURCE, "{held}");
+    assert!(
+        held <= sources * BYTES_PER_SOURCE + BYTES_PER_QUERY,
+        "{held}"
+    );
 }
 
 #[test]

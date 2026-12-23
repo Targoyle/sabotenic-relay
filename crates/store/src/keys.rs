@@ -157,8 +157,19 @@ impl Tail {
         }
     }
 
+    pub(crate) fn created_at(&self) -> u64 {
+        !self.inverted_created_at
+    }
+
     pub(crate) fn order(&self) -> (u64, u64) {
         (self.inverted_created_at, self.id_head)
+    }
+
+    pub(crate) fn last_of_same_order(self) -> Self {
+        Self {
+            slot: Slot(u64::MAX),
+            ..self
+        }
     }
 
     fn to_bytes(self) -> [u8; TAIL_LEN] {
@@ -387,6 +398,21 @@ mod tests {
             let t = tail(created_at, 7, 3);
             assert!(Tail::newest(Some(created_at)).to_bytes() <= t);
             assert!(t <= Tail::oldest(Some(created_at)).to_bytes());
+        }
+    }
+
+    #[test]
+    fn 同じ順位の最後の末尾キーは同じ順位のどの通し番号より後で次の順位より前になる() {
+        let mut next_id = [7; 32];
+        next_id[7] = 8;
+        for created_at in [0, 100, u64::MAX] {
+            let tail = Tail::new(created_at, &[7; 32], Slot::new(3, false));
+            let last = tail.last_of_same_order();
+            assert_eq!(last.order(), tail.order());
+            assert_eq!(last.created_at(), created_at);
+            let newest_slot = Slot::new(u64::MAX >> 1, false);
+            assert!(Tail::new(created_at, &[7; 32], newest_slot).to_bytes() < last.to_bytes());
+            assert!(last.to_bytes() < Tail::new(created_at, &next_id, Slot(0)).to_bytes());
         }
     }
 

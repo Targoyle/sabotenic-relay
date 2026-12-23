@@ -76,6 +76,14 @@ fn filters() -> impl Strategy<Value = Vec<Filter>> {
     vec(filter.prop_map(to_filter), 0..5)
 }
 
+fn without_probe(filter: &Filter) -> Filter {
+    Filter {
+        since: None,
+        limit: filter.limit.filter(|limit| *limit == 0),
+        ..filter.clone()
+    }
+}
+
 fn finish_query(store: &Store, filters: Vec<Filter>, budget: usize) -> u64 {
     let mut query = Query::new(filters, NOW);
     let mut before = 0;
@@ -118,11 +126,14 @@ proptest! {
     })]
 
     #[test]
-    fn 事前計算した範囲数は実際に開く数と一致する(all in vec(filters(), 8)) {
+    fn 事前計算した範囲数は実際に開く数と一致し先行走査で完了すればそれより少ない(all in vec(filters(), 8)) {
         let empty = TestStore::new();
         for filters in all {
             let opened = finish_query(&empty.store, filters.clone(), usize::MAX);
-            prop_assert_eq!(opened, Query::sources_needed(&filters) as u64);
+            prop_assert!(opened <= Query::sources_needed(&filters) as u64);
+            let without_probe: Vec<Filter> = filters.iter().map(without_probe).collect();
+            let opened = finish_query(&empty.store, without_probe.clone(), usize::MAX);
+            prop_assert_eq!(opened, Query::sources_needed(&without_probe) as u64);
             let opened = finish_count(&empty.store, filters.clone(), usize::MAX);
             prop_assert_eq!(opened, Count::sources_needed(&filters) as u64);
         }
@@ -149,10 +160,17 @@ fn 累計コストはステップごとに_budget_と見合い分割方法に依
         limit: Some(5),
         ..Default::default()
     };
+    let probed_first = Filter {
+        authors: Some((1..=10).map(|author| [author; 32]).collect()),
+        kinds: Some(vec![1]),
+        limit: Some(20),
+        ..Default::default()
+    };
     for filters in [
         vec![heavy.clone()],
         vec![by_author.clone()],
-        vec![some.clone(), heavy, by_author, some],
+        vec![probed_first.clone()],
+        vec![some.clone(), heavy, probed_first, by_author, some],
     ] {
         let at_once = finish_query(&t.store, filters.clone(), usize::MAX);
         let counted_at_once = finish_count(&t.store, filters.clone(), usize::MAX);
