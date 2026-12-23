@@ -533,6 +533,12 @@ mod tests {
             queries: 2,
         };
         let refused = EventResult::Refused("content_too_long");
+        let change = ChangeRecord {
+            admin: [0xef; 32].into(),
+            method: "changerelayname",
+            target: format!("\n{}", "x".repeat(1000)),
+            result: ChangeResult::NotSaved,
+        };
         let lines = recorded(|log| {
             log.answered(&visit, 200);
             log.answered(&without_headers, 404);
@@ -544,6 +550,8 @@ mod tests {
             log.query(client(), QueryVerb::Req, "sub", Some(2));
             log.query(client(), QueryVerb::Close, "sub", None);
             log.closed(client(), "closed", 12, received);
+            log.answered_call(source(), (&visit).into(), 401);
+            log.changed(source(), &change);
         });
 
         let (t, src) = ("2026-12-23T12:00:00.000Z", "192.0.2.1");
@@ -569,8 +577,14 @@ mod tests {
                 "verb": "CLOSE", "sub": "sub"}),
             json!({"t": t, "e": "close", "src": src, "conn": 7, "worker": 1,
                 "reason": "closed", "secs": 12, "events": 3, "queries": 2}),
+            json!({"t": t, "e": "http", "src": src, "method": "POST", "status": 401,
+                "path": "/", "ua": ua, "origin": origin, "country": "JP"}),
+            json!({"t": t, "e": "change", "src": src, "admin": "ef".repeat(32),
+                "method": "changerelayname", "target": lines[11]["target"], "result": "failed"}),
         ];
         assert_eq!(lines, expected);
+        let target = lines[11]["target"].as_str().unwrap();
+        assert!((200..=256).contains(&target.len()), "{target}");
     }
 
     #[test]

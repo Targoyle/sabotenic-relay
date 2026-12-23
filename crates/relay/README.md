@@ -41,7 +41,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 標準エラーログにアドレスが出力されるのはログレベルを `debug` 以上に詳細化したときのみである。
 その大半はソケットの対向（`peer`）アドレスであり、リバースプロキシ経由の場合は利用者ではなくプロキシのアドレスになる。
 利用者の接続元アドレス（`source`）が出力されるのは、国制限や接続元上限で拒否したときなどに限られる。
-例外は管理 API で、認証に失敗した要求の警告と変更の記録には、ログレベルによらず接続元アドレスを含める（「管理 API（NIP-86、NIP-98）」の節）。
+例外は管理 API で、認証に失敗した要求の警告（`warn`）と変更の記録（`info`）に接続元アドレスを含める（「管理 API（NIP-86、NIP-98）」の節）。
 受け入れた接続と投稿の接続元を記録するにはアクセスログを使用する（「アクセスログ」の節）。
 
 ライブラリとしては `Relay::start(Config)`、`Relay::local_addr()`、`Relay::stop()` を使用する。
@@ -350,7 +350,7 @@ state_file = "data/management.json"
 POST / HTTP/1.1
 Host: relay.example
 Content-Type: application/nostr+json+rpc
-Content-Length: 78
+Content-Length: <本文のバイト数>
 Authorization: Nostr <認証イベントの JSON を base64 にしたもの>
 
 {"method":"banpubkey","params":["<公開鍵>","spam"]}
@@ -406,11 +406,11 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
 - 使った認証イベントの ID を、時刻の許容範囲の間だけ記憶する。記憶する数は 1,024 件までで、超えたら最も古いものを忘れる。
   忘れるときは、その `created_at` 以前の認証イベントをすべて拒否するようにする。
 - 変更に使った認証イベントの最も新しい `created_at` は状態のファイルに保存し、再起動後はその時刻以前のものを拒否する。
-  一覧の取得だけに使ったものは保存しない。再起動の直後 60 秒以内に限り、通信を盗み見た相手が同じ一覧の取得を繰り返せる。変更はできない。
+  一覧の取得だけに使ったものは保存しない。そのため、通信を盗み見た相手は、再起動の直後に限り（`created_at` が許容範囲にある間）、同じ一覧の取得を繰り返せる。変更はできない。
 - 同じ秒に同じ内容の要求を 2 回送ると、認証イベントの ID が同じになり、2 回目は 401 になる。
   続けて送るクライアントは、認証イベントに毎回違う値の `nonce` などのタグを付ける。
 
-認証の失敗は、理由と接続元を付けて警告ログに出力する。理由ごとに 60 秒に 1 行までとし、省略した件数を `unreported` に入れる。
+認証の失敗は、理由と接続元を付けて警告ログに出力する。理由ごとに 60 秒に 1 行までとし、省略した件数を `unreported` に出力する。
 
 ```text
 WARN sabotenic_relay::management: refusing calls of the management API without valid authorization source=192.0.2.1 reason=public key is not in management.admins unreported=12
