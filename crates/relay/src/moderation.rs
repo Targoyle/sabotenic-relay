@@ -54,9 +54,16 @@ pub struct Moderation {
     base: Config,
     identity: Option<Identity>,
     file: Option<StateFile>,
+    rules: Arc<Rules>,
+    one_change_at_a_time: Mutex<()>,
+}
+
+#[derive(Debug)]
+pub struct Rules {
+    configured_kinds: Vec<u16>,
+    only_allowed_pubkeys_can_write: bool,
     judges_events: AtomicBool,
     live: RwLock<Live>,
-    one_change_at_a_time: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -106,32 +113,40 @@ impl Moderation {
             }
         }
         let live = Live::new(config, identity.as_ref(), state)?;
-        let moderation = Self {
+        let rules = Rules {
+            configured_kinds: config.limits.allowed_kinds.clone(),
+            only_allowed_pubkeys_can_write: config.management.only_allowed_pubkeys_can_write,
+            judges_events: AtomicBool::new(false),
+            live: RwLock::new(live),
+        };
+        rules.note_what_is_judged();
+        Ok(Self {
             base: config.clone(),
             identity,
             file,
-            judges_events: AtomicBool::new(false),
-            live: RwLock::new(live),
+            rules: Arc::new(rules),
             one_change_at_a_time: Mutex::new(()),
-        };
-        moderation.note_what_is_judged();
-        Ok(moderation)
+        })
+    }
+
+    pub fn rules(&self) -> Arc<Rules> {
+        Arc::clone(&self.rules)
     }
 
     pub fn information(&self) -> Arc<[u8]> {
-        Arc::clone(&self.live().information)
+        Arc::clone(&self.rules.live().information)
     }
 
     pub fn last_authorized_at(&self) -> u64 {
-        self.live().state.last_authorized_at
+        self.rules.live().state.last_authorized_at
     }
 
     pub fn configured_kinds(&self) -> &[u16] {
-        &self.base.limits.allowed_kinds
+        self.rules.configured_kinds()
     }
 
     pub fn read<T>(&self, read: impl FnOnce(&State) -> T) -> T {
-        read(&self.live().state)
+        self.rules.read(read)
     }
 
     pub fn change<T, R>(
@@ -150,13 +165,14 @@ impl Moderation {
             file.save(&next.state).map_err(ModerationError::from)?;
         }
         let announcements = self.announcements_of(&next.state);
-        let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
-        let previous = std::mem::replace(&mut *live, next);
-        drop(live);
-        drop(previous);
-        self.note_what_is_judged();
+        self.rules.replace(next);
         self.publish(announcements);
         Ok(changed)
+    }
+
+    pub fn is_relay(&self, pubkey: &Key) -> bool {
+        let identity = self.identity.as_ref();
+        identity.is_some_and(|identity| Key::from(identity.pubkey) == *pubkey)
     }
 
     pub fn has_membership(&self) -> bool {
@@ -190,8 +206,22 @@ impl Moderation {
     }
 
     pub fn blocks(&self, source: Source) -> bool {
-        let is_blocked = |address: IpAddr| self.live().state.blocks_ip(address);
+        let is_blocked = |address: IpAddr| self.read(|state| state.blocks_ip(address));
         source.address().is_some_and(is_blocked)
+    }
+
+    pub fn refuse(&self, configured_kinds: &[u16], event: &Event) -> Option<EventRefusal> {
+        self.rules.refuse(configured_kinds, event)
+    }
+}
+
+impl Rules {
+    pub fn configured_kinds(&self) -> &[u16] {
+        &self.configured_kinds
+    }
+
+    pub fn read<T>(&self, read: impl FnOnce(&State) -> T) -> T {
+        read(&self.live().state)
     }
 
     pub fn refuse(&self, configured_kinds: &[u16], event: &Event) -> Option<EventRefusal> {
@@ -212,7 +242,7 @@ impl Moderation {
             None
         } else if pubkeys.bans(&author) {
             Some(EventRefusal::PubkeyBanned)
-        } else if self.only_allowed_pubkeys_can_write() && !pubkeys.allows(&author) {
+        } else if self.only_allowed_pubkeys_can_write && !pubkeys.allows(&author) {
             Some(EventRefusal::PubkeyNotAllowed)
         } else if kinds.bans(&event.kind) {
             Some(EventRefusal::KindNotAllowed)
@@ -223,8 +253,12 @@ impl Moderation {
         }
     }
 
-    fn only_allowed_pubkeys_can_write(&self) -> bool {
-        self.base.management.only_allowed_pubkeys_can_write
+    fn replace(&self, next: Live) {
+        let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
+        let previous = std::mem::replace(&mut *live, next);
+        drop(live);
+        drop(previous);
+        self.note_what_is_judged();
     }
 
     fn live(&self) -> RwLockReadGuard<'_, Live> {
@@ -232,7 +266,7 @@ impl Moderation {
     }
 
     fn note_what_is_judged(&self) {
-        let is_restricted = self.only_allowed_pubkeys_can_write();
+        let is_restricted = self.only_allowed_pubkeys_can_write;
         let (has_rules, has_writers) = self.read(|state| {
             let has_rules = !state.pubkeys.banned.is_empty()
                 || !state.events.is_empty()

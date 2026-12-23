@@ -207,6 +207,7 @@ labels! {
         Changed => "changed",
         ChangeRefused => "change_refused",
         ChangeNotSaved => "change_not_saved",
+        NotErased => "not_erased",
         Invalid => "invalid",
         Unauthorized => "unauthorized",
     }
@@ -318,6 +319,7 @@ impl From<ChangeResult> for ManagementResult {
             ChangeResult::Done => Self::Changed,
             ChangeResult::Refused => Self::ChangeRefused,
             ChangeResult::NotSaved => Self::ChangeNotSaved,
+            ChangeResult::NotErased => Self::NotErased,
         }
     }
 }

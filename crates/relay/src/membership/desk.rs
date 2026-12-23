@@ -313,6 +313,26 @@ mod tests {
     }
 
     #[test]
+    fn 招待コードの照合と保存の間に禁止された公開鍵も参加できない() {
+        let mut stage = stage();
+        let banned = Key::from(SigningKey::from_seed(1).pubkey());
+        let moderation = Arc::clone(&stage.desk.parts.moderation);
+        let applicant = &mut stage;
+        let answer = std::thread::scope(|scope| {
+            let joining = moderation.change(|state| {
+                let joining = scope.spawn(move || applicant.join("192.0.2.1", 1, CODE));
+                std::thread::sleep(Duration::from_millis(200));
+                let decided = state.decide_pubkey(Decision::Ban, banned, String::new());
+                decided.map(|()| joining)
+            });
+            joining.unwrap().join().unwrap()
+        });
+        assert_eq!(answer, MembershipAnswer::Banned);
+        assert!(!stage.has_member(1));
+        assert!(moderation.read(|state| state.pubkeys.bans(&banned)));
+    }
+
+    #[test]
     fn 状態を保存できなければ_参加させずに失敗を返す() {
         let mut stage = stage();
         std::fs::remove_dir_all(stage.dir.path().join("state")).unwrap();

@@ -209,6 +209,7 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 | `handshake` | HTTP リクエスト応答。接続元、禁止した IP アドレス、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`call` は管理 API の応答、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
 | `management` | 管理 API（NIP-86）。`management/authorization.rs` は NIP-98 の検証、`management/replay.rs` は認証イベントの再利用の拒否、`management/methods.rs` はメソッドの一覧と引数の解析 |
 | `moderation` | 管理 API で変更した内容の保持と適用。`moderation/state.rs` は状態と件数の上限、`moderation/membership.rs` はロールと招待コード、`moderation/file.rs` はファイルの読み書き |
+| `erasure` | 禁止した公開鍵とイベントの、保存済みの分の消去。管理 API からライターへの依頼と、時間の上限を設けた完了待ち |
 | `membership` | メンバー管理（NIP-43）。申請の確認と応答文言。`membership/desk.rs` は申請を処理するスレッド、`membership/quota.rs` は回数の制限、`membership/announcements.rs` は状態の変化から発行するイベントの組み立て |
 | `search_page` | ブラウザー向けの検索ページとそのヘッダー |
 | `icon` | リレーアイコンのファイル読み込みと検証 |
@@ -822,7 +823,7 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
 - 認証できない要求の本文は読まない。`Expect: 100-continue` には、認証できたときだけ `100 Continue` を返す。
 - 本文の読み取りも `limits.handshake_timeout_secs` の制限時間に含める。間に合わなければ応答せずに切断する。
 - 応答は `{"result": ...}` または `{"result": null, "error": "<英語の理由>"}` の JSON である。
-  引数の誤りや対応しないメソッドは 200 と `error`、本文が要求の形でなければ 400、変更を保存できなければ 500 を返す。
+  引数の誤りや対応しないメソッドは 200 と `error`、本文が要求の形でなければ 400、変更を保存できない場合と、保存済みのイベントの消去を確認できない場合は 500 を返す。
 
 #### 認証
 
@@ -864,9 +865,9 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 | メソッド | 動作 |
 | --- | --- |
 | `supportedmethods` | ほかのメソッドの名前の一覧を返す |
-| `banpubkey`、`unbanpubkey`、`listbannedpubkeys` | 禁止した公開鍵のイベントを `blocked:` で拒否する |
+| `banpubkey`、`unbanpubkey`、`listbannedpubkeys` | 禁止した公開鍵のイベントを `blocked:` で拒否し、保存済みのイベントを消す |
 | `allowpubkey`、`unallowpubkey`、`listallowedpubkeys` | 許可した公開鍵の一覧。`management.only_allowed_pubkeys_can_write` が true のときだけ、一覧に無い公開鍵のイベントを `restricted:` で拒否する |
-| `banevent`、`unbanevent`、`listbannedevents` | 禁止した ID のイベントを `blocked:` で拒否する |
+| `banevent`、`unbanevent`、`listbannedevents` | 禁止した ID のイベントを `blocked:` で拒否し、保存済みであれば消す |
 | `allowevent`、`unallowevent`、`listallowedevents` | 許可した ID のイベントには、公開鍵と kind による拒否を適用しない |
 | `allowkind`、`disallowkind`、`listallowedkinds`、`listdisallowedkinds` | kind を許可または禁止する |
 | `blockip`、`unblockip`、`listblockedips` | IP アドレスからの接続と HTTP の要求を 403 で拒否する。接続中のものはコード 1008 で閉じる |
@@ -884,6 +885,8 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 `listeventsneedingmoderation` には対応しない。`supportedmethods` にも載せない。
 
 - 禁止すると許可の一覧から取り除き、許可すると禁止の一覧から取り除く。`unban...` と `unallow...` は、もう一方の一覧に加えない。
+- リレー自身の公開鍵（`server.secret_key_file` の鍵）は `banpubkey` で禁止できない。`error` を返し、何も変更しない。
+  リレーが発行したメンバーの一覧やロールの定義まで消えることを防ぐためである。
 - 許可の一覧は、それだけではほかの利用者を締め出さない。
   公開鍵は `management.only_allowed_pubkeys_can_write`、kind は `limits.allowed_kinds` という設定ファイルの項目が、一覧に無いものを拒否するかを決める。
   管理 API で 1 件許可しただけで、意図せずほかの全員が書き込めなくなることを防ぐためである。
@@ -898,10 +901,35 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 
 #### 保存済みのイベント
 
-`banpubkey` と `banevent` は、それ以後の投稿だけを拒否する。
-保存済みのイベントは消さず、問い合わせにも返し続ける。`export` も出力し、`import` は `--apply-limits` を付けない限り保存する。
-消すには、その作者による削除依頼（NIP-09）が必要である。
-公開鍵を禁止している間や kind 5 を禁止している間は、削除依頼も拒否する。作者に削除してもらう場合は、先に禁止を解除する。
+`banpubkey` と `banevent` は、保存済みのイベントも消す。消したイベントは、禁止を取り消しても戻らない。
+消さずに以後の投稿だけを拒否するには、`management.erase_banned_events` を false にする。その場合は、保存済みのイベントを問い合わせにも返し続け、`export` も出力する。
+
+| メソッド | 消すイベント |
+| --- | --- |
+| `banevent` | 指定した ID のイベント |
+| `banpubkey` | 指定した公開鍵が署名したイベントのすべて（kind 5 の削除依頼と kind 62 の消去依頼を含む）。`allowevent` で許可した ID のイベントは残す |
+
+- 成功（`true`）の応答を返した時点で、対象のイベントは `REQ`、`COUNT`、検索、同期（`NEG-OPEN`）の結果に出なくなっている。
+  ディスクからは、その後にクリーンアップの処理が少しずつ取り除く。件数が多くても、ほかの書き込みを長く止めない。
+  応答より前に始めた問い合わせと同期には、対象のイベントやその ID が残ることがある。
+- `export` も、ディスクから取り除く前の対象を出力しない。
+  `import` は、`--apply-limits` を付けない限り禁止を適用しない。消したイベントを含むファイルを取り込むと、そのイベントは戻る。
+- 投稿を受け付けた後、書き込む前に禁止されたイベントは、保存せずに `blocked:` で拒否する。
+- 消すのは、`banpubkey` を処理した時点で保存されていたイベントである。件数が多く、消している途中で `unbanpubkey` を呼んでも、その時点までの分は最後まで消す。
+  取り消した後に届いたイベントは、消したものと同じイベントでも新しい投稿として保存し、消さない。
+  途中で止めると、残るイベントが処理の進み具合で変わり、結果を予測できないためである。
+- 消した kind 5 と kind 62 のイベントによる削除と消去の効果は残る。作者が消したイベントが、再び投稿できるようになることはない。
+- `nips.nip62` が有効なときは、消した kind 62 が再び届くと、禁止が続いていても受け付けて保存する。消去依頼には禁止を適用しないためである。
+- その公開鍵を宛先とする gift wrap（NIP-59）は消さない。署名者が別であり、禁止した公開鍵の投稿ではないためである。
+- 許可した ID のイベントを残すのは、投稿の判定で ID の許可が公開鍵の禁止より優先するためである。それも消すには `banevent` を呼ぶ。
+- `banevent` は、リレーが署名したイベントも消せる。メンバーの一覧かロールの定義を消した場合は、次に内容を変更したときか、リレーの起動時に、新しい ID で発行し直す。
+- `disallowkind` は保存済みのイベントを消さない。kind 1 などを誤って禁止したときに失うものが大きいためである。
+- 起動時や、`erase_banned_events` を false から true に変えたときに、すでに禁止しているものを消すことはない。消すには、同じメソッドをもう一度呼ぶ。
+
+消去は書き込みスレッドが行い、管理 API はその完了を最大 10 秒待つ。
+完了を確認できなければ 500 を返す。この場合も禁止は有効で、以後の投稿は拒否する。
+同じメソッドをもう一度呼ぶと、消去をやり直す。応答を受け取れなかった場合も同じである。
+すでに消えていれば何もせずに成功するため、繰り返しても支障は無い。
 
 #### 状態の保存
 
@@ -985,6 +1013,8 @@ only_allowed_pubkeys_can_write = true
 - 読み取りはメンバーに限定できない。`auth.required_to_read` は、認証した相手であればメンバーでなくても許可する。
 - ロールは表示用の情報であり、書き込みの可否には影響しない。
 - 禁止した公開鍵は、正しい招待コードでも参加できない。`unbanpubkey` で解除してから参加してもらう。
+- `banpubkey` は、メンバーから外して一覧を発行し直し、その公開鍵の保存済みのイベントも消す（「保存済みのイベント」の節）。離脱の申請と `unallowpubkey` は、保存済みのイベントを消さない。
+  消去を確認できずに 500 を返した場合も、禁止とメンバーからの除外は有効で、一覧も発行し直す。状態を保存できずに 500 を返した場合は、どれも行わない。
 - 消去依頼（NIP-62）を受け付けても、メンバーからは外さない。消去するのは依頼した公開鍵のイベントとその公開鍵に宛てた gift wrap であり、リレーが署名した一覧は対象にならない。
   外れるには、離脱の申請が必要である。
 
@@ -1352,7 +1382,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `pubkey` | `auth` | 認証イベントの公開鍵。`refused` の行では送信側が申告した値。`malformed` には含めない |
 | `result`、`reason` | `auth` | `accepted`（認証した）または `refused`（拒否した）。`refused` には `reason` が付く（下記） |
 | `verb`、`sub`、`filters` | `query` | `REQ`・`COUNT`・`CLOSE`・`NEG-OPEN`・`NEG-CLOSE` のいずれか、購読または同期の ID、フィルター数。`CLOSE`、`NEG-CLOSE`、解析不能リクエストには `filters` を含めない |
-| `admin`、`method`、`target`、`result` | `change` | 管理 API による変更。管理者の公開鍵、メソッド、対象（公開鍵、イベント ID、kind、IP アドレス、ロールの ID、設定した文字列。招待コードは `(invite code)`）、結果。結果は `done`（適用した）、`refused`（件数の上限などで拒否した）、`failed`（保存できず取り消した）のいずれか |
+| `admin`、`method`、`target`、`result` | `change` | 管理 API による変更。管理者の公開鍵、メソッド、対象（公開鍵、イベント ID、kind、IP アドレス、ロールの ID、設定した文字列。招待コードは `(invite code)`）、結果。結果は `done`（適用した）、`refused`（件数の上限などで拒否した）、`failed`（保存できず取り消した）、`not_erased`（禁止は適用したが、保存済みのイベントの消去を確認できなかった）のいずれか |
 | `count` | `omitted`、`dropped` | `omitted` は行数の上限により省略した行数。`dropped` は書き込めず破棄した行数で、前日に上限超過で破棄した分も含む |
 | `from`、`to` | `omitted` | 省略した最初の行と最後の行の時刻。`t` と同じ形式 |
 | `max_mib` | `full` | その時点の `access_log.max_file_size_mib`。この行以降、その日の行は記録されない |
@@ -1643,7 +1673,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
   | `out_of_turn` | 前の `NEG-MSG` に応答する前に届いた `NEG-MSG` |
 
 - `management_calls_total` の `result` は、`answered`（一覧などの読み取り）、`changed`（変更を保存した）、`change_refused`（変更の内容を拒否した）、
-  `change_not_saved`（ファイルに保存できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）である。
+  `change_not_saved`（ファイルに保存できなかった）、`not_erased`（禁止は保存したが、保存済みのイベントの消去を確認できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）である。
   メソッド名と管理者は出力しない。変更の内容はログとアクセスログに、認証に失敗した理由はログに記録する。
 
 レイテンシ（ヒストグラム。境界は 0.1 ミリ秒から 10 秒までの 16 個で固定）
@@ -1700,6 +1730,7 @@ queue、メモリ、データベース
 | `events_refused_total{reason="not_for_this_relay"}` | 正規の利用者でも増える | `server.public_url` が、利用者が消去依頼の `relay` タグに書く URL と一致しているか |
 | `access_log_omitted_lines_total` | 正規の利用者の行も省略している | `access_log.line_rate_per_sec_per_ip`、`access_log.line_burst_per_ip` |
 | `management_calls_total{result="unauthorized"}` | 自分で呼び出していないのに増える | 管理 API を使わない間は `nips.nip86` を無効にする |
+| `management_calls_total{result="not_erased"}` | 0 でない | エラーログで理由を確認し、同じメソッドをもう一度呼び出す（「保存済みのイベント」） |
 | `memory_bytes` ÷ `memory_limit_bytes` | 1 に近い | `use` に対応する上限。`send` は、読み取りの遅い接続の切断が始まる目安でもある |
 | `event_ok_seconds` と `commit_seconds` の両方 | 遅い | ディスクの書き込みが遅い。`storage.durability` |
 | `event_ok_seconds` だけ | 遅い | `storage.commit_interval_ms` を小さくする。ただし書き込み回数は増える |
@@ -1747,7 +1778,11 @@ histogram_quantile(0.99, rate(sabotenic_event_ok_seconds_bucket[5m]))
   代わりに投入前に `EventBudget` でメモリ制限枠を確保する。
   確保した制限枠は配信完了後に `Delivery` がドロップされた時点で返却される。
 - `RefCell` を借用したまま `await` しない。
-- ライターがバッチ書き込み間隔を待機する際は必ずタイムアウト付きで待機する（「バッチ書き込みの間隔」）。
+- ワーカーは停止の通知で終わる。申請を処理するスレッド（`membership`）、リレーのイベントを発行するスレッド（`publisher`）、ライター、アクセスログのスレッドは、
+  自分のチャネルの送信側がすべて無くなると、届いた分をすべて処理してから、この順に終わる。
+  そのため、ある段階のスレッドに、同じ段階か、より前の段階への送信側を（ほかの値を通じた間接的なものも含めて）持たせない。互いの終了を待ち、リレーが停止しなくなる。
+  ワーカーの受信箱への送信側は、ワーカーが通知で終わるため対象外とする。
+  `Moderation` は `publisher` への送信側を含むので、ライターには、判定に使う `Rules` だけを渡す。
 
 例外として、重複判定（`store.contains`）のみワーカースレッド上で直接実行する。
 ID インデックスを 1 回ルックアップするだけで、再送イベントの署名検証を省略できるためである。

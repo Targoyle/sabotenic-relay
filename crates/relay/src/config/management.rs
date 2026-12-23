@@ -17,6 +17,7 @@ pub struct Management {
     pub state_file: PathBuf,
     pub only_allowed_pubkeys_can_write: bool,
     pub max_body_bytes: usize,
+    pub erase_banned_events: bool,
 }
 
 impl Default for Management {
@@ -26,6 +27,7 @@ impl Default for Management {
             state_file: PathBuf::new(),
             only_allowed_pubkeys_can_write: false,
             max_body_bytes: 64 * 1024,
+            erase_banned_events: true,
         }
     }
 }

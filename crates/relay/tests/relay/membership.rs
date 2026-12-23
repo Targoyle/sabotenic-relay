@@ -9,7 +9,7 @@ use tungstenite::Message;
 
 use crate::auth::authenticated_as;
 use crate::common::*;
-use crate::management::{Admin, TRUE, with_management};
+use crate::management::{Admin, TRUE, send, with_management};
 use crate::metrics::{page_where, read_metrics, serve_metrics};
 
 const CODE: &str = "a secret invite code";
@@ -105,6 +105,17 @@ fn wait_for_members(relay: &TestRelay, expected: &Value) {
         &format!("メンバー一覧が {expected} になる"),
         || members(relay) == *expected,
     );
+}
+
+fn stop_in_time(mut relay: TestRelay, situation: &str) -> TestRelay {
+    let (done, stopped) = mpsc::channel();
+    std::thread::spawn(move || {
+        relay.stop();
+        let _ = done.send(relay);
+    });
+    stopped
+        .recv_timeout(PATIENCE)
+        .unwrap_or_else(|_| panic!("停止が時間内に終わらない: {situation}"))
 }
 
 fn edit_state(relay: &TestRelay, edit: impl FnOnce(&mut Value)) {
@@ -549,4 +560,95 @@ fn 申請の処理中に停止しても時間内に終わり_応答した内容�
     relay.restart();
     let expected: Vec<_> = joined.iter().map(|key| json!(["member", key])).collect();
     assert_eq!(members(&relay), Value::from(expected));
+}
+
+#[test]
+fn メンバーを禁止すると_一覧から外れて投稿も消え_リレー自身の公開鍵は禁止できない() {
+    let (mut relay, mut admin) = start(|_| {});
+    for member in [ALICE, BOB] {
+        let member = json!([pubkey(member)]);
+        assert_eq!(admin.call(&relay, "allowpubkey", &member), TRUE);
+    }
+    let both = {
+        let mut keys = [pubkey(ALICE), pubkey(BOB)];
+        keys.sort_unstable();
+        json!([["member", keys[0]], ["member", keys[1]]])
+    };
+    wait_for_members(&relay, &both);
+    let mut client = relay.connect();
+    assert_eq!(client.recv()[0], "AUTH");
+    for author in [ALICE, BOB] {
+        client.publish_accepted(&signed(author, now(), 1, &[]));
+    }
+    let authors_of_notes = |relay: &TestRelay| {
+        let notes = stored(relay, 1);
+        notes
+            .iter()
+            .map(|note| note["pubkey"].clone())
+            .collect::<Vec<_>>()
+    };
+
+    let own_key = json!([relay.information()["self"]]);
+    let refused = admin.request("banpubkey", &own_key);
+    let response = send(&relay, &refused);
+    assert!(
+        response.contains("the one of this relay itself"),
+        "{response}"
+    );
+    assert_eq!(members(&relay), both);
+    assert_eq!(authors_of_notes(&relay).len(), 2);
+
+    let alice = json!([pubkey(ALICE)]);
+    assert_eq!(admin.call(&relay, "banpubkey", &alice), TRUE);
+    assert_eq!(authors_of_notes(&relay), [json!(pubkey(BOB))]);
+    wait_for_members(&relay, &json!([["member", pubkey(BOB)]]));
+    wait_until("メンバーから外したことを発行する", || {
+        stored(&relay, REMOVED).len() == 1
+    });
+    drop(client);
+    relay.restart();
+    assert_eq!(members(&relay), json!([["member", pubkey(BOB)]]));
+    assert_eq!(authors_of_notes(&relay), [json!(pubkey(BOB))]);
+}
+
+#[test]
+fn リレーの鍵を設定していても_機能の組み合わせによらず_停止は時間内に終わる() {
+    for (nip43, nip86) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (relay, mut admin) = start(|config| {
+            config.nips.nip43 = nip43;
+            config.nips.nip86 = nip86;
+        });
+        let mut client = relay.connect();
+        assert_eq!(client.recv()[0], "AUTH");
+        client.publish_accepted(&signed(ALICE, now(), 1, &[]));
+        if nip86 {
+            for (method, member) in [("allowpubkey", BOB), ("banpubkey", ALICE)] {
+                let member = json!([pubkey(member)]);
+                assert_eq!(admin.call(&relay, method, &member), TRUE);
+            }
+        }
+        drop(client);
+        stop_in_time(relay, &format!("nip43 = {nip43}, nip86 = {nip86}"));
+    }
+}
+
+#[test]
+fn 停止の直前に変えたメンバーの一覧は_発行と保存を終えてから止まる() {
+    let (relay, mut admin) = start(|_| {});
+    for (method, member) in [
+        ("allowpubkey", ALICE),
+        ("allowpubkey", BOB),
+        ("banpubkey", ALICE),
+    ] {
+        let member = json!([pubkey(member)]);
+        assert_eq!(admin.call(&relay, method, &member), TRUE);
+    }
+    let mut relay = stop_in_time(relay, "変更の直後");
+    relay.adjust(|config| config.nips.nip43 = false);
+    relay.restart();
+    assert_eq!(members(&relay), json!([["member", pubkey(BOB)]]));
+    let removed = stored(&relay, REMOVED);
+    assert_eq!(removed.len(), 1);
+    let of_alice = json!([["p", pubkey(ALICE)]]);
+    assert_eq!(from_relay(&relay, &removed[0]).1, of_alice);
 }

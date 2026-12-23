@@ -30,7 +30,13 @@ const DEFAULT_MAX_DELETION_MARKS: u64 = 1_000_000;
 const DEFAULT_MAX_VANISH_MARKS: u64 = 100_000;
 const DEFAULT_MAX_VANISHED_WRAPS: u64 = 1_000_000;
 
-const MAX_DATABASES: u32 = 16;
+const MAX_DATABASES: u32 = 32;
+const NAMED_DATABASES: usize = 16;
+
+const _: () = assert!(
+    NAMED_DATABASES <= MAX_DATABASES as usize,
+    "MAX_DATABASES is too small to open every database"
+);
 
 pub(crate) type Db = heed::Database<'static, Bytes, Bytes>;
 
@@ -130,6 +136,7 @@ pub(crate) struct Dbs {
     pub(crate) vanished: OptionalDb,
     pub(crate) vanishing: OptionalDb,
     pub(crate) vanished_wraps: OptionalDb,
+    pub(crate) erasing_banned: OptionalDb,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -152,6 +159,7 @@ impl Dbs {
             vanished: open_if_any("vanished")?,
             vanishing: open_if_any("vanishing")?,
             vanished_wraps: open_if_any("vanished_wraps")?,
+            erasing_banned: open_if_any("erasing_banned")?,
             by_id: open("by_id")?,
             by_time: open("by_time")?,
             by_author: open("by_author")?,
@@ -185,7 +193,7 @@ impl Dbs {
         existing.try_fold(0, |total, db| Ok(total + pages(&db.stat(txn)?)))
     }
 
-    fn named(&self) -> [(&'static str, Option<Db>); 15] {
+    fn named(&self) -> [(&'static str, Option<Db>); NAMED_DATABASES] {
         [
             ("meta", Some(self.meta)),
             ("events", Some(self.events)),
@@ -194,6 +202,7 @@ impl Dbs {
             ("vanished", self.vanished.db()),
             ("vanishing", self.vanishing.db()),
             ("vanished_wraps", self.vanished_wraps.db()),
+            ("erasing_banned", self.erasing_banned.db()),
             ("by_id", Some(self.by_id)),
             ("by_time", Some(self.by_time)),
             ("by_author", Some(self.by_author)),
@@ -218,6 +227,7 @@ pub struct Stats {
     pub vanish_marks: u64,
     pub vanishing: u64,
     pub vanished_wraps: u64,
+    pub erasing_banned: u64,
     pub map_size: u64,
     pub save_limit_bytes: u64,
     pub file_bytes: u64,
@@ -273,6 +283,7 @@ impl Store {
                     open_db(opener, txn, "vanished")?,
                     open_db(opener, txn, "vanishing")?,
                     open_db(opener, txn, "vanished_wraps")?,
+                    open_db(opener, txn, "erasing_banned")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -293,6 +304,7 @@ impl Store {
                 vanished,
                 vanishing,
                 vanished_wraps,
+                erasing_banned,
                 by_id,
                 by_time,
                 by_author,
@@ -311,6 +323,7 @@ impl Store {
             vanished: OptionalDb::new("vanished", Some(vanished)),
             vanishing: OptionalDb::new("vanishing", Some(vanishing)),
             vanished_wraps: OptionalDb::new("vanished_wraps", Some(vanished_wraps)),
+            erasing_banned: OptionalDb::new("erasing_banned", Some(erasing_banned)),
             by_id,
             by_time,
             by_author,
@@ -395,6 +408,7 @@ impl Store {
             vanish_marks: self.dbs.vanished.len(&txn)?,
             vanishing: self.dbs.vanishing.len(&txn)?,
             vanished_wraps: self.dbs.vanished_wraps.len(&txn)?,
+            erasing_banned: self.dbs.erasing_banned.len(&txn)?,
             map_size: info.map_size as u64,
             save_limit_bytes: self.limits.save_pages * page_size,
             file_bytes: (info.last_page_number as u64 + 1) * page_size,
@@ -519,4 +533,35 @@ pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {
         }
     }
     Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 作成するデータベースはすべて名前の一覧にある() {
+        let test_binary = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(test_binary.parent().unwrap()).unwrap();
+        let store = Store::open(dir.path(), &StoreOptions::new(16 * 1024 * 1024)).unwrap();
+        let txn = store.env.read_txn().unwrap();
+        let unnamed = store
+            .env
+            .open_databases_and_commit(store.env.read_txn().unwrap(), |opener, txn| -> Result<_> {
+                Ok(match opener.open_database::<Bytes, Bytes>(txn, None)? {
+                    Some(db) => CommitOrAbort::Commit(db),
+                    None => CommitOrAbort::Abort(()),
+                })
+            })
+            .unwrap()
+            .unwrap_commit();
+        let existing: Vec<&[u8]> = unnamed
+            .iter(&txn)
+            .unwrap()
+            .map(|entry| entry.unwrap().0)
+            .collect();
+        let mut named = store.dbs.named().map(|(name, _)| name.as_bytes());
+        named.sort_unstable();
+        assert_eq!(existing, named);
+    }
 }

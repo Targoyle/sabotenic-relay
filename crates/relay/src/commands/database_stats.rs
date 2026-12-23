@@ -35,6 +35,10 @@ fn report(stats: &Stats, kind_counts: &BTreeMap<u16, u64>) -> String {
         ("vanish marks", stats.vanish_marks),
         ("public keys whose events are being erased", stats.vanishing),
         ("marks of erased gift wraps", stats.vanished_wraps),
+        (
+            "banned public keys whose events are being erased",
+            stats.erasing_banned,
+        ),
         ("file bytes", stats.file_bytes),
         ("used bytes", stats.used_bytes),
         ("unused bytes in the file", unused),
