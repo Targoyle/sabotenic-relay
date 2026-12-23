@@ -278,7 +278,7 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
-| `test_regular_events_are_all_stored` | 01 | 定義 | 通常の kind は、すべて保存されると期待される。 |
+| `test_regular_events_are_all_stored` | 01 | 定義 | 通常の kind は、すべて保存されると期待される。kind 4 は当事者だけに返すリレーがある（NIP-04、NIP-42）ため、可能なら投稿者の鍵で認証してから読む。 |
 | `test_newer_version_is_stored` | 01 | MUST | 置き換えできる kind とアドレスで指す kind は、最新の 1 件を保存する。クエリの結果に最新が含まれることを調べる。 |
 | `test_older_version_does_not_displace_newer` | 01 | MUST | あとから古いバージョンが届いても、最新を保存し続ける。 |
 | `test_only_newest_version_is_returned` | 01 | SHOULD | クエリには最新の 1 件だけを返す。届く順序の両方を調べる。 |
@@ -476,7 +476,7 @@ NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップ
 | --- | --- | --- | --- |
 | `test_finish_is_sent_only_with_every_match` | 67 | 定義 | `finish` は一致する保存済みイベントをすべて送ったこと、`more` は送っていないものがあることを表す。省略は許す。 |
 | `test_finish_is_sent_when_matches_are_fewer_than_limit` | 67 | 決まらない | 一致が `limit` より少なければ `finish` を付ける。本文はヒントを付けることを MAY としている。 |
-| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。 |
+| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。閲覧を制限するリレーは、読めないイベントを含み得る範囲で `more` を付けないことがあるため、`kinds` で kind 1 だけに絞る。 |
 | `test_capped_limit_is_not_finished` | 67 | 定義 | 要求した `limit` をリレーの上限で切り詰めたときに `finish` を付けない。`until` でさかのぼり、`finish` までに全件が届くことも調べる。NIP-11 の `max_limit` が無いか 1,000 を超えるリレーではスキップする。 |
 | `test_limit_zero_is_not_finished_while_events_are_stored` | 67 | 定義 | `limit: 0` では一致する保存済みイベントを送らないので、`finish` を付けない。 |
 | `test_hint_does_not_stop_delivery` | 01、67 | 定義 | ヒントは保存済みイベントだけを対象とし、新しいイベントの配信に影響しない。 |
@@ -757,6 +757,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
   [limits]
   max_connections_per_ip = 0
   max_filter_values_per_ip = 0
+  max_subscription_memory_percent_per_ip = 0
   event_rate_per_sec = 0
   event_burst = 0
   req_rate_per_sec = 0

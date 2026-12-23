@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use sabotenic_proto::{Event, Id, RelayMessage};
-use sabotenic_store::WriteOutcome;
+use sabotenic_store::{WriteItem, WriteOutcome};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client_address::Source;
@@ -108,8 +108,17 @@ impl EventBudget {
             .ok()
     }
 
+    pub fn capacity(&self) -> usize {
+        self.capacity as usize
+    }
+
+    pub fn used(&self) -> usize {
+        self.capacity()
+            .saturating_sub(self.semaphore.available_permits())
+    }
+
     pub fn is_unused(&self) -> bool {
-        self.semaphore.available_permits() == self.capacity as usize
+        self.used() == 0
     }
 
     fn at_most_everything(&self, bytes: usize) -> u32 {
@@ -159,7 +168,18 @@ pub enum Submitter {
 pub struct IncomingEvent {
     pub submitter: Submitter,
     pub live: LiveEvent,
+    pub asks_to_vanish: bool,
     pub reservation: EventReservation,
+}
+
+impl IncomingEvent {
+    pub fn to_write(&self) -> WriteItem<'_> {
+        let LiveEvent { event, body } = &self.live;
+        match self.asks_to_vanish {
+            true => WriteItem::vanish_request(event, body.json()),
+            false => WriteItem::event(event, body.json()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -247,7 +267,9 @@ mod tests {
         let budget = EventBudget::new(2000);
         assert!(budget.is_unused());
         let first = budget.try_reserve(1000).unwrap();
+        assert_eq!(budget.used(), 1000);
         let second = budget.try_reserve(1000).unwrap();
+        assert_eq!(budget.used(), budget.capacity());
         assert!(budget.try_reserve(1).is_none());
         drop(first);
         assert!(budget.try_reserve(1000).is_some());

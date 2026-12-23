@@ -34,7 +34,7 @@ impl Formatter for OneLine {
         fragment: &str,
     ) -> io::Result<()> {
         let mut rest = fragment;
-        while let Some(at) = rest.find(can_break_a_line_or_a_terminal) {
+        while let Some(at) = rest.find(changes_how_a_line_is_shown) {
             let (plain, from_found) = rest.split_at(at);
             writer.write_all(plain.as_bytes())?;
             let mut following = from_found.chars();
@@ -47,8 +47,19 @@ impl Formatter for OneLine {
     }
 }
 
-fn can_break_a_line_or_a_terminal(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+fn changes_how_a_line_is_shown(c: char) -> bool {
+    c.is_control() || is_line_separator(c) || is_bidirectional_control(c)
+}
+
+fn is_line_separator(c: char) -> bool {
+    matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+fn is_bidirectional_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{61C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
 }
 
 #[cfg(test)]
@@ -91,13 +102,21 @@ mod tests {
     }
 
     #[test]
-    fn 引用符_制御文字_行区切り文字をエスケープする() {
+    fn 引用符_制御文字_行区切り文字_双方向制御文字をエスケープする() {
         for (text, expected) in [
             ("a\"b\\c", r#""a\"b\\c""#),
             ("a\nb\r\tc", r#""a\nb\r\tc""#),
             ("\0\u{1b}[31m", r#""\u0000\u001b[31m""#),
             ("\u{7f}\u{85}\u{9b}x", r#""\u007f\u0085\u009bx""#),
             ("a\u{2028}b\u{2029}", r#""a\u2028b\u2029""#),
+            ("\u{202a}a\u{202e}b\u{202c}", r#""\u202aa\u202eb\u202c""#),
+            (
+                "\u{2066}a\u{2069}b\u{2065}\u{206a}",
+                "\"\\u2066a\\u2069b\u{2065}\u{206a}\"",
+            ),
+            ("\u{61c}a\u{200e}b\u{200f}", r#""\u061ca\u200eb\u200f""#),
+            ("اللغة العربية", "\"اللغة العربية\""),
+            ("👨\u{200d}👩", "\"👨\u{200d}👩\""),
             ("日本語🌵", "\"日本語🌵\""),
             ("", "\"\""),
         ] {

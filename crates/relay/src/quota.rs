@@ -7,6 +7,7 @@ use tokio::time::Instant;
 use crate::config::Limits;
 use crate::flow::{EventBudget, EventReservation, LiveEvent};
 use crate::free_space::ScarceSpace;
+use crate::metrics::WriteQueueShare;
 use crate::rate::WaitMillis;
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -14,6 +15,7 @@ const SECS_PER_DAY: f64 = 24.0 * 60.0 * 60.0;
 const ROUNDING_ERROR: f64 = 1e-6;
 const KIND_DELETION_REQUEST: u16 = 5;
 const SHORT_EVENT_BYTES: usize = 8 * 1024;
+const UNITS_TO_FIND_EVENTS_TO_ERASE: usize = 1000;
 const KINDS_ACCEPTED_LIKE_SHORT_EVENTS: [u16; 5] = [0, 3, KIND_DELETION_REQUEST, 62, 10002];
 const SOURCES_SHARING_WRITE_QUEUE: usize = 8;
 const NETWORKS_SHARING_WRITE_QUEUE: usize = 4;
@@ -249,6 +251,15 @@ impl StorageCost {
             requests_deletion: event.kind == KIND_DELETION_REQUEST,
         }
     }
+
+    pub fn of_vanish_request(request: &Event, json: &[u8]) -> Self {
+        let cost = Self::of(request, json);
+        Self {
+            units: cost.units.saturating_add(UNITS_TO_FIND_EVENTS_TO_ERASE),
+            requests_deletion: true,
+            ..cost
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -266,14 +277,6 @@ pub enum StorageRefusal {
 }
 
 impl StorageRefusal {
-    pub fn name_in_log(self) -> &'static str {
-        match self {
-            Self::WriteCost(_) => "write_rate_limited",
-            Self::DailyAmount(_) => "daily_storage_limited",
-            Self::LargeWhileScarce | Self::ShareWhileScarce => "storage_scarce",
-        }
-    }
-
     pub fn wait(self) -> Option<WaitMillis> {
         match self {
             Self::WriteCost(wait) | Self::DailyAmount(wait) => Some(wait),
@@ -369,15 +372,20 @@ impl Quota {
         })
     }
 
-    pub fn try_reserve(&self, total: &EventBudget, event: &LiveEvent) -> Option<EventReservation> {
+    pub fn try_reserve(
+        &self,
+        total: &EventBudget,
+        event: &LiveEvent,
+    ) -> Result<EventReservation, WriteQueueShare> {
         let bytes = event.memory_estimate();
-        let of_source = self.source.queued_events.try_reserve(bytes)?;
+        let reserve = |budget: &EventBudget, share| budget.try_reserve(bytes).ok_or(share);
+        let of_source = reserve(&self.source.queued_events, WriteQueueShare::Source)?;
         let of_network = match &self.network {
-            Some(network) => Some(network.queued_events.try_reserve(bytes)?),
+            Some(network) => Some(reserve(&network.queued_events, WriteQueueShare::Network)?),
             None => None,
         };
-        let in_total = total.try_reserve(bytes)?;
-        Some(EventReservation::of_client(in_total, of_source, of_network))
+        let in_total = reserve(total, WriteQueueShare::Relay)?;
+        Ok(EventReservation::of_client(in_total, of_source, of_network))
     }
 
     pub async fn reserve(
@@ -842,6 +850,36 @@ mod tests {
     }
 
     #[test]
+    fn 消去依頼は_空きが無くても受け付け_続けて送れる回数を書き込みコストで制限する() {
+        let start = Instant::now();
+        let request = SigningKey::from_seed(1).sign_event(1, 62, vec![], "");
+        let mut json = Vec::new();
+        request.write_json(&mut json);
+        let as_ordinary_event = StorageCost::of(&request, &json);
+        let as_vanish_request = StorageCost::of_vanish_request(&request, &json);
+
+        let full = scarce(0);
+        let quota = quota(&Limits::default(), start);
+        let refused = keep(quota.charge(as_ordinary_event, full, start));
+        assert_eq!(refused, Err(StorageRefusal::ShareWhileScarce));
+        let charge = |now| keep(quota.charge(as_vanish_request, full, now));
+        let burst = accepted(|| charge(start).is_ok());
+        assert!((15..=20).contains(&burst), "{burst}");
+        assert!(matches!(charge(start), Err(StorageRefusal::WriteCost(_))));
+        assert_eq!(charge(start + Duration::from_secs(3)), Ok(()));
+    }
+
+    #[test]
+    fn 書き込みコストの上限が小さくても_消去依頼を受け付ける() {
+        let start = Instant::now();
+        let request = SigningKey::from_seed(1).sign_event(1, 62, vec![], "");
+        let quota = quota(&limits(), start);
+        let cost = StorageCost::of_vanish_request(&request, b"");
+        assert!(cost.units > 100);
+        assert_eq!(keep(quota.charge(cost, None, start)), Ok(()));
+    }
+
+    #[test]
     fn 拒否の文言は_どの上限かを区別できる() {
         let refusals = [
             StorageRefusal::WriteCost(WaitMillis(1)),
@@ -894,7 +932,11 @@ mod tests {
         }
 
         fn fill(&self, quota: &Quota, event: &LiveEvent) -> Vec<EventReservation> {
-            std::iter::from_fn(|| quota.try_reserve(&self.total, event)).collect()
+            std::iter::from_fn(|| quota.try_reserve(&self.total, event).ok()).collect()
+        }
+
+        fn full_share_for(&self, quota: &Quota, event: &LiveEvent) -> Option<WriteQueueShare> {
+            quota.try_reserve(&self.total, event).err()
         }
     }
 
@@ -913,11 +955,16 @@ mod tests {
             .collect();
         let counts: Vec<usize> = held.iter().map(Vec::len).collect();
         assert_eq!(counts, [4, 4, 0, 0]);
+        let full = [&sources[0], &sources[2]].map(|source| queue.full_share_for(source, &event));
+        let expected = [WriteQueueShare::Source, WriteQueueShare::Network];
+        assert_eq!(full, expected.map(Some));
         let elsewhere: Vec<_> = (0..10)
             .map(|_| queue.fill(&queue.source_elsewhere(), &event))
             .collect();
         let counts: Vec<usize> = elsewhere.iter().map(Vec::len).collect();
         assert_eq!(counts, [4, 4, 4, 4, 4, 4, 0, 0, 0, 0]);
+        let full = queue.full_share_for(&queue.source_elsewhere(), &event);
+        assert_eq!(full, Some(WriteQueueShare::Relay));
         drop((held, elsewhere));
         assert!(queue.total.is_unused() && !queue.network.has_queued_events());
         assert_eq!(queue.fill(&sources[3], &event).len(), 4);
@@ -938,7 +985,7 @@ mod tests {
             for _ in 0..3 {
                 let held = queue.fill(&quota, &large);
                 assert_eq!(held.len(), 1, "{queue_bytes}");
-                assert!(quota.try_reserve(&queue.total, &small).is_none());
+                assert!(quota.try_reserve(&queue.total, &small).is_err());
                 drop(held);
                 let held = quota.try_reserve(&queue.total, &small).unwrap();
                 let mut waiting = pin!(quota.reserve(&queue.total, &large));
@@ -965,12 +1012,12 @@ mod tests {
         assert!(poll(second.as_mut()).is_pending());
         assert!(poll(third.as_mut()).is_pending());
         for other in [queue.source_in_network(), queue.source_elsewhere()] {
-            assert!(other.try_reserve(&queue.total, &event).is_some());
+            assert!(other.try_reserve(&queue.total, &event).is_ok());
         }
         held.pop();
         assert!(poll(second.as_mut()).is_pending());
         assert!(poll(first.as_mut()).is_pending());
-        assert!(quota.try_reserve(&queue.total, &small).is_none());
+        assert!(quota.try_reserve(&queue.total, &small).is_err());
         held.pop();
         assert!(poll(third.as_mut()).is_pending());
         let Poll::Ready(Some(first)) = poll(first.as_mut()) else {

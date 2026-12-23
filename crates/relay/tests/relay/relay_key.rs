@@ -6,7 +6,8 @@ use sabotenic_relay::config::Config;
 use sabotenic_relay::{Draft, NoSecretKey, Relay, StartError, Subject};
 use serde_json::{Value, json};
 
-use crate::common::{TestRelay, now, small_config, temporary_dir};
+use crate::common::{TestRelay, event_message, note, now, small_config, temporary_dir};
+use crate::metrics::{page_where, read_metrics, serve_metrics};
 
 const LIST: u16 = 13534;
 
@@ -142,6 +143,35 @@ fn リレーが署名したイベントは_利用者向けの制限を受けず�
     assert!(created_at(&kept[0]) > event.created_at);
     relay.publish(list("e"));
     reader.expect_silence();
+}
+
+#[test]
+fn リレーが署名したイベントは_書き込みの計測値に数え_利用者の投稿の結果には数えない() {
+    let relay = TestRelay::start(|config| {
+        use_key(config);
+        serve_metrics(config);
+        config.storage.commit_interval_ms = 1_000;
+    });
+    let mut client = relay.connect();
+    assert!(client.query("s", json!({"kinds": [LIST]})).is_empty());
+    relay.publish(list("a"));
+    client.recv();
+    let page = read_metrics(&relay);
+    assert_eq!(page.value("sabotenic_commit_events_total"), 1.0);
+    assert_eq!(page.value("sabotenic_event_deliveries_total"), 1.0);
+    assert_eq!(page.sum("sabotenic_events_total"), 0.0);
+    assert_eq!(page.value("sabotenic_event_ok_seconds_count"), 0.0);
+
+    client.send_text(event_message(&note(1, now(), "")));
+    page_where(
+        &relay,
+        "利用者のイベントが書き込みを待つ",
+        |page| page.value("sabotenic_write_queue_events") == 1.0,
+    );
+    assert_eq!(client.recv()[2], true);
+    let page = read_metrics(&relay);
+    assert_eq!(page.value("sabotenic_write_queue_events"), 0.0);
+    assert_eq!(page.labeled("sabotenic_events_total", "stored"), 1.0);
 }
 
 fn created_at(event: &Value) -> u64 {

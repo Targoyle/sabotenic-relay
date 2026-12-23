@@ -122,8 +122,9 @@ NIP-42 の条件（kind、`challenge`、`relay`）も呼び出し側で確認す
 | `Addressable` | 公開鍵、kind、`d` タグの値の組ごとに最新の 1 件だけを保存する |
 
 NIP-01 が範囲を定めていない kind は `Regular` として扱う。
-`KIND_DELETION`（5）は削除依頼である（NIP-09）。`KIND_REPOST`（6）と `KIND_GENERIC_REPOST`（16）はリポストである（NIP-18）。
-`KIND_AUTHENTICATION`（22242）は認証イベントである（NIP-42）。
+`KIND_DELETION`（5）は削除依頼（NIP-09）、`KIND_REPOST`（6）と `KIND_GENERIC_REPOST`（16）はリポスト（NIP-18）、
+`KIND_VANISH`（62）は消去依頼（NIP-62）、`KIND_GIFT_WRAP`（1059）は gift wrap（NIP-59）、
+`KIND_AUTHENTICATION`（22242）は認証イベント（NIP-42）である。
 
 ## 2 つのシリアライズ形式
 

@@ -7,7 +7,7 @@ use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions};
 use sabotenic_proto::{Event, EventView, Filter, Id, TagFilter};
 use sabotenic_store::{
-    Cleaned, Durability, Progress, Query, Store, StoreError, StoreOptions, WriteOutcome,
+    Cleaned, Durability, Progress, Query, Store, StoreError, StoreOptions, WriteItem, WriteOutcome,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -90,6 +90,10 @@ impl TestStore {
         write_all(&self.store, std::slice::from_ref(ev), now)[0]
     }
 
+    pub fn vanish(&self, request: &Event, budget: usize) -> (WriteOutcome, Cleaned) {
+        request_vanish(&self.store, request, &json(request), NOW, budget).unwrap()
+    }
+
     pub fn write_many(&self, events: &[Event]) -> Vec<WriteOutcome> {
         write_all(&self.store, events, NOW)
     }
@@ -139,6 +143,18 @@ pub fn write_one(store: &Store, ev: &Event, json: &[u8]) -> Result<WriteOutcome,
     let written = store.write_batch([(ev, json)], NOW, BUDGET)?;
     assert_eq!(written.outcomes.len(), 1);
     Ok(written.outcomes[0])
+}
+
+pub fn request_vanish(
+    store: &Store,
+    request: &Event,
+    json: &[u8],
+    now: u64,
+    budget: usize,
+) -> Result<(WriteOutcome, Cleaned), StoreError> {
+    let written = store.write_batch([WriteItem::vanish_request(request, json)], now, budget)?;
+    assert_eq!(written.outcomes.len(), 1);
+    Ok((written.outcomes[0], written.cleaned))
 }
 
 pub fn clean_all(store: &Store, now: u64, budget: usize) -> Cleaned {
@@ -267,4 +283,13 @@ pub fn read_raw(dir: &Path, name: &str) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 pub fn hash_key(parts: &[&[u8]]) -> Vec<u8> {
     Sha256::digest(parts.concat())[..16].to_vec()
+}
+
+pub fn put_all_raw(dir: &Path, name: &str, entries: &[(Vec<u8>, Vec<u8>)]) {
+    let (env, db) = open_raw(dir, name);
+    let mut txn = env.write_txn().unwrap();
+    for (key, value) in entries {
+        db.put(&mut txn, key, value).unwrap();
+    }
+    txn.commit().unwrap();
 }
