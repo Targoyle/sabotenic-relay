@@ -122,6 +122,10 @@ pub fn refuse_heavy_request(limits: &Limits, weight: Weight) -> Option<String> {
     })
 }
 
+pub fn searches_only_new_events(filter: &Filter) -> bool {
+    filter.search.is_some() && filter.limit == Some(0)
+}
+
 pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
     for filter in filters {
         let asked = filter.limit.unwrap_or(limits.default_limit);

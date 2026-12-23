@@ -15,6 +15,8 @@ use crate::worker::{SubKey, Worker};
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
 const COUNT_TURNED_OFF: &str = "unsupported: this relay does not support COUNT";
 const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
+const SEARCH_FOR_NEW_EVENTS: &str =
+    "unsupported: `search` returns stored events only, so it cannot be combined with `limit` 0";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
 
 #[derive(Debug)]
@@ -39,6 +41,9 @@ impl Session {
     pub(super) fn on_req(&mut self, worker: &Worker, request: Request) {
         self.note_request(worker, RequestKind::Req, &request);
         self.end_subscription(worker, request.id.as_str());
+        if request.filters.iter().any(policy::searches_only_new_events) {
+            return self.refuse_unsupported(&request.id, SEARCH_FOR_NEW_EVENTS);
+        }
         let weight = Weight::of_req(&request.filters);
         if !self.admits(worker, &request.id, weight) {
             return;
@@ -99,10 +104,7 @@ impl Session {
             true => has_search.then_some(COUNT_OF_SEARCH),
         };
         if let Some(reason) = unsupported {
-            if self.is_within_rate_or_closed(&request.id) {
-                self.reply_closed(&request.id, reason);
-            }
-            return;
+            return self.refuse_unsupported(&request.id, reason);
         }
         let weight = Weight::of_count(&request.filters);
         if !self.admits(worker, &request.id, weight) {
@@ -153,6 +155,12 @@ impl Session {
                 RequestKind::Count => QueryVerb::Count,
             };
             log.query(self.client, verb, id, filters);
+        }
+    }
+
+    fn refuse_unsupported(&mut self, id: &SubscriptionId, reason: &str) {
+        if self.is_within_rate_or_closed(id) {
+            self.reply_closed(id, reason);
         }
     }
 

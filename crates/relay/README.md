@@ -159,7 +159,7 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 | 保存失敗、空き容量不足 | `OK` の false、`error:` |
 | 購読数、値数・範囲数、購読・問い合わせメモリ上限 | `CLOSED`、`error:` |
 | 問い合わせの累計コスト上限 | `CLOSED`、`error:`。それまでに送信したイベントはそのまま |
-| 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search` | `CLOSED`、`unsupported:` |
+| 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search`、`limit: 0` と `search` | `CLOSED`、`unsupported:` |
 | 長すぎる `search` | `CLOSED`、`invalid:` |
 | `AUTH` | `OK` の false、`error:` |
 | バイナリメッセージ | `NOTICE`。接続は切断しない |
@@ -390,6 +390,7 @@ NIP-11 文書には国制限を記載しない。
 - `search` を含まないフィルターを先に実行し、`search` を含むフィルターを記載順に後続実行する。
 - 複数フィルターに一致したイベントは 1 回のみ返却する。重複として除外した分も該当フィルターの `limit` に計上する。
 - `search` のみの `REQ` も `CLOSE` 受信まで購読数と値数に計上する。
+- `limit: 0` と `search` を両方持つフィルターが 1 つでもあれば、`REQ` 全体を `CLOSED` で拒否する。理由は `docs/interop.md` の「検索フィルターと新規受信イベント」にある。
 
 ### 検索ページ
 

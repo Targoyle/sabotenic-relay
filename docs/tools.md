@@ -427,6 +427,7 @@ NIP-11 の `supported_nips` に 50 が無いリレーではすべてスキップ
 | `test_all_words_are_required_as_substrings` | 50 | 決まらない | 空白（全角を含む）で区切った語をすべて部分文字列として含むものが一致する（`docs/architecture.md` の「全文検索」）。 |
 | `test_width_case_and_combining_marks_are_folded` | 50 | 決まらない | 大文字と小文字、全角と半角、濁点結合の違いを区別しない。 |
 | `test_limit_keeps_last_stored_first` | 50 | 決まらない | 保存の新しい順に返し、`limit` もその順で数える。本文は関連度順を SHOULD とし、決定方法は実装に任せている。 |
+| `test_search_with_limit_zero_is_closed_or_delivers_new_events` | 01、50 | MUST | `limit: 0` の購読は、`EOSE` の後に届いた一致するイベントのために続ける。応じられない `REQ` には `CLOSED` を返す。どちらでもよい。 |
 | `test_search_does_not_deliver_new_events` | 50 | 決まらない | `EOSE` の後に届いたイベントは、検索フィルターに一致しても配信しない。混在するほかのフィルターは配信する（`docs/interop.md`）。 |
 | `test_deleted_event_is_not_found` | 09、50 | 決まらない | 削除で公開を停止したイベントは検索でも返さない。NIP-50 は削除に触れていない。 |
 | `test_search_without_words_applies_other_conditions` | 50 | 決まらない | 語の無い検索は検索条件が無いものとして扱う。 |
