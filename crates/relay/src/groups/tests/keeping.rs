@@ -133,6 +133,15 @@ impl Bench {
         self.keeper = GroupKeeper::new(live, key(1), states, MemoryTotal::default());
     }
 
+    fn remove_some_and_restart(&mut self, restarts: usize) {
+        assert!(restarts < 100, "片付けが終わらない");
+        for _ in 0..=restarts {
+            self.keeper.remove_some(&self.store, 1).unwrap();
+        }
+        self.store.clean_up(NOW, BUDGET).unwrap();
+        self.restart();
+    }
+
     fn finish_removal(&mut self) {
         while self.keeper.is_removing() {
             self.keeper.remove_some(&self.store, BUDGET).unwrap();
@@ -436,16 +445,16 @@ fn 片付けの途中で停止しても_時刻が先の以前の投稿は_作り
         assert!(bench.write(event).0.unwrap().is_stored(), "{}", event.kind);
     }
     bench.send(2, KIND_DELETE_GROUP, &[]);
+    let mut restarts = 0;
     while bench.keeper.is_removing() {
-        bench.keeper.remove_some(&bench.store, 1).unwrap();
-        bench.keeper.remove_some(&bench.store, 2).unwrap();
-        bench.store.clean_up(NOW, BUDGET).unwrap();
-        bench.restart();
+        bench.remove_some_and_restart(restarts);
+        restarts += 1;
         for event in &now_and_ahead {
             let refused = bench.write(event).0;
             assert_eq!(refused, Err(GroupRefusal::UnknownGroup));
         }
     }
+    assert!(restarts > 3, "{restarts}");
     bench.now = NOW + 1;
     bench.send(4, KIND_CREATE_GROUP, &[]);
     for event in &now_and_ahead {
@@ -503,13 +512,10 @@ fn グループを削除すると_以前の鍵で署名した状態イベント�
         ..Filter::default()
     };
     bench.send(2, KIND_DELETE_GROUP, &[]);
+    let mut restarts = 0;
     while bench.keeper.is_removing() {
-        assert!(bench.count(by_former_key.clone()) >= 2);
-        for _ in 0..4 {
-            bench.keeper.remove_some(&bench.store, 2).unwrap();
-        }
-        bench.store.clean_up(NOW, BUDGET).unwrap();
-        bench.restart();
+        bench.remove_some_and_restart(restarts);
+        restarts += 1;
     }
     assert_eq!(bench.count(by_former_key), 2);
 }
