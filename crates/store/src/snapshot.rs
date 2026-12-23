@@ -5,7 +5,8 @@ use heed::{RoTxn, WithoutTls};
 
 use crate::Result;
 use crate::StoreError;
-use crate::keys::Slot;
+use crate::judge::Stored;
+use crate::keys::{SHORT_LEN, Slot};
 use crate::record::Record;
 use crate::store::{Dbs, Store, read_next_serial};
 use crate::vanish::ErasingKeys;
@@ -50,9 +51,7 @@ impl Snapshot<'_> {
             .transpose()?;
         Ok(entries.into_iter().flatten().map(|entry| {
             let (key, _) = entry?;
-            key.try_into()
-                .map(u64::from_be_bytes)
-                .map_err(|_| StoreError::Corrupt("wrong length of a record key"))
+            parse_serial(key)
         }))
     }
 
@@ -85,7 +84,31 @@ impl Snapshot<'_> {
         Ok((!is_gone).then_some(record))
     }
 
+    pub fn journal_in_order(&self) -> Result<Vec<&[u8]>> {
+        let entries = self.dbs.journal.iter(&self.txn)?.map(|entry| {
+            let (key, text) = entry?;
+            let serial = key.get(SHORT_LEN..).unwrap_or_default();
+            Ok((parse_serial(serial)?, text))
+        });
+        let mut entries: Vec<(u64, &[u8])> = entries.collect::<Result<_>>()?;
+        entries.sort_by_key(|(serial, _)| *serial);
+        Ok(entries.into_iter().map(|(_, text)| text).collect())
+    }
+
+    pub fn stored(&self) -> Stored<'_, '_> {
+        Stored {
+            dbs: self.dbs,
+            txn: &self.txn,
+        }
+    }
+
     fn is_removed(&self, serial: u64, expires: bool) -> Result<bool> {
         Ok(self.has_removing && self.dbs.is_removed(&self.txn, Slot::new(serial, expires))?)
     }
+}
+
+fn parse_serial(key: &[u8]) -> Result<u64> {
+    key.try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| StoreError::Corrupt("wrong length of a record key"))
 }

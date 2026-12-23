@@ -52,6 +52,7 @@ pub struct StoreOptions {
     pub read_ahead: bool,
     pub apply_deletion_requests: bool,
     pub apply_expirations: bool,
+    pub kinds_kept_by_authors_requests: &'static [u16],
 }
 
 impl StoreOptions {
@@ -67,6 +68,7 @@ impl StoreOptions {
             read_ahead: true,
             apply_deletion_requests: true,
             apply_expirations: true,
+            kinds_kept_by_authors_requests: &[],
         }
     }
 }
@@ -86,6 +88,7 @@ pub(crate) type Reading<'s> = (Option<Arc<ErasingKeys>>, RoTxn<'s, WithoutTls>);
 pub(crate) struct Rules {
     pub(crate) apply_deletion_requests: bool,
     pub(crate) apply_expirations: bool,
+    pub(crate) kinds_kept_by_authors_requests: &'static [u16],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -120,6 +123,7 @@ pub(crate) struct Dbs {
     pub(crate) vanished: Db,
     pub(crate) vanishing: Db,
     pub(crate) vanished_wraps: Db,
+    pub(crate) journal: Db,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -154,7 +158,7 @@ impl Dbs {
             .try_fold(0, |total, (_, db)| Ok(total + pages(&db.stat(txn)?)))
     }
 
-    fn named(&self) -> [(&'static str, Db); 15] {
+    fn named(&self) -> [(&'static str, Db); 16] {
         [
             ("meta", self.meta),
             ("events", self.events),
@@ -163,6 +167,7 @@ impl Dbs {
             ("vanished", self.vanished),
             ("vanishing", self.vanishing),
             ("vanished_wraps", self.vanished_wraps),
+            ("journal", self.journal),
             ("by_id", self.by_id),
             ("by_time", self.by_time),
             ("by_author", self.by_author),
@@ -241,6 +246,7 @@ impl Store {
                     open_db(opener, txn, "vanished")?,
                     open_db(opener, txn, "vanishing")?,
                     open_db(opener, txn, "vanished_wraps")?,
+                    open_db(opener, txn, "journal")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -261,6 +267,7 @@ impl Store {
                 vanished,
                 vanishing,
                 vanished_wraps,
+                journal,
                 by_id,
                 by_time,
                 by_author,
@@ -279,6 +286,7 @@ impl Store {
             vanished,
             vanishing,
             vanished_wraps,
+            journal,
             by_id,
             by_time,
             by_author,
@@ -299,6 +307,7 @@ impl Store {
         let rules = Rules {
             apply_deletion_requests: options.apply_deletion_requests,
             apply_expirations: options.apply_expirations,
+            kinds_kept_by_authors_requests: options.kinds_kept_by_authors_requests,
         };
         Ok(Self {
             env,

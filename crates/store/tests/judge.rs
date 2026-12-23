@@ -1,0 +1,284 @@
+mod common;
+
+use common::*;
+use sabotenic_proto::{Event, EventView, Filter, KIND_VANISH};
+use sabotenic_store::WriteOutcome::*;
+use sabotenic_store::{
+    Addition, Consequences, JournalEntry, Judge, Progress, Removal, Store, StoreError,
+    StoreOptions, Stored, WriteItem, WriteOutcome,
+};
+
+const TOPIC: u8 = b'h';
+const REFUSED: u16 = 666;
+const RECORDED: u16 = 9000;
+
+#[derive(Debug, Default)]
+struct Notebook {
+    additions: Vec<Event>,
+    removals: Vec<Removal>,
+    seen_before: Vec<bool>,
+    judged: Vec<u8>,
+    stored: Vec<Consequences>,
+    restarts: usize,
+    commits: usize,
+}
+
+impl Judge for Notebook {
+    type Refusal = &'static str;
+
+    fn start_over(&mut self) {
+        self.judged.clear();
+        self.stored.clear();
+        self.seen_before.clear();
+        self.restarts += 1;
+    }
+
+    fn judge(
+        &mut self,
+        item: WriteItem<'_>,
+        stored: &Stored<'_, '_>,
+    ) -> Result<Consequences, &'static str> {
+        let event = item.event_to_store();
+        self.judged.push(event.id[0]);
+        let previous = stored.event(&id(event.id[0] - 1)).unwrap();
+        self.seen_before.push(previous.is_some());
+        if event.kind == REFUSED {
+            return Err("refused");
+        }
+        if event.kind != RECORDED && !item.asks_to_vanish() {
+            return Ok(Consequences::default());
+        }
+        let topic = event.tag_value("h").unwrap_or("a").as_bytes().to_vec();
+        Ok(Consequences {
+            entries: vec![JournalEntry {
+                topic: (TOPIC, topic),
+                text: vec![event.id[0]],
+            }],
+            additions: self
+                .additions
+                .iter()
+                .map(|event| Addition {
+                    event: event.clone(),
+                    json: json(event),
+                })
+                .collect(),
+            removals: self.removals.clone(),
+        })
+    }
+
+    fn note_stored(&mut self, consequences: Consequences) {
+        self.stored.push(consequences);
+    }
+
+    fn before_commit(&mut self) {
+        self.commits += 1;
+    }
+}
+
+type Outcomes = Vec<Result<WriteOutcome, &'static str>>;
+
+fn try_write(
+    store: &Store,
+    events: &[Event],
+    judge: &mut Notebook,
+) -> Result<Outcomes, StoreError> {
+    let jsons: Vec<_> = events.iter().map(json).collect();
+    let items = events
+        .iter()
+        .zip(&jsons)
+        .map(|(event, json)| match event.kind == KIND_VANISH {
+            true => WriteItem::vanish_request(event, json),
+            false => WriteItem::event(event, json),
+        });
+    let judged = store.write_judged_batch(items, NOW, BUDGET, judge)?;
+    Ok(judged.outcomes)
+}
+
+fn write(t: &TestStore, events: &[Event], judge: &mut Notebook) -> Outcomes {
+    try_write(&t.store, events, judge).unwrap()
+}
+
+fn journal(store: &Store) -> Vec<u8> {
+    let snapshot = store.snapshot().unwrap();
+    let entries = snapshot.journal_in_order().unwrap();
+    entries.concat()
+}
+
+fn recorded(n: u8, topic: &str) -> Event {
+    event(n, 1, RECORDED, 100, &[&["h", topic]])
+}
+
+#[test]
+fn 順に判定し_先に保存した分を見て_拒否したものだけを保存しない() {
+    let t = TestStore::new();
+    let events = [
+        event(1, 1, 1, 100, &[]),
+        event(2, 1, REFUSED, 101, &[]),
+        event(3, 1, 1, 102, &[]),
+        event(4, 1, 1, 103, &[]),
+    ];
+    let mut judge = Notebook::default();
+    let outcomes = write(&t, &events, &mut judge);
+    assert_eq!(
+        outcomes,
+        [Ok(Stored), Err("refused"), Ok(Stored), Ok(Stored)]
+    );
+    assert_eq!(judge.judged, [1, 2, 3, 4]);
+    assert_eq!(judge.seen_before, [false, true, false, true]);
+    assert_eq!((judge.stored.len(), judge.commits), (3, 1));
+    assert_eq!(t.all(), [id(4), id(3), id(1)]);
+    t.verify();
+}
+
+#[test]
+fn 保存しなかったイベントの結果は_記録も通知もしない() {
+    let t = TestStore::new();
+    let mut judge = Notebook {
+        additions: vec![event(20, 9, 1, 100, &[])],
+        ..Notebook::default()
+    };
+    let first = [recorded(1, "a")];
+    assert_eq!(write(&t, &first, &mut judge), [Ok(Stored)]);
+    assert_eq!(judge.stored.len(), 1);
+    assert_eq!(write(&t, &first, &mut judge), [Ok(Duplicate)]);
+    assert!(judge.stored.is_empty());
+    assert_eq!(journal(&t.store), [1]);
+    assert_eq!(t.all(), [id(1), id(20)]);
+}
+
+#[test]
+fn 記録は話題を問わず保存した順に読め_話題ごとに少しずつ消せる() {
+    let t = TestStore::new();
+    let mut judge = Notebook::default();
+    let events: Vec<_> = (1..=9)
+        .map(|n| recorded(n, ["a", "b", "c"][usize::from(n % 3)]))
+        .collect();
+    write(&t, &events, &mut judge);
+    let t = t.reopen();
+    assert_eq!(journal(&t.store), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    let topic = (TOPIC, &b"b"[..]);
+    assert_eq!(t.store.forget_journal(topic, 2).unwrap(), Progress::More);
+    assert_eq!(journal(&t.store), [2, 3, 5, 6, 7, 8, 9]);
+    assert_eq!(t.store.forget_journal(topic, 2).unwrap(), Progress::Done);
+    assert_eq!(t.store.forget_journal(topic, 2).unwrap(), Progress::Done);
+    assert_eq!(journal(&t.store), [2, 3, 5, 6, 8, 9]);
+    assert_eq!(t.all().len(), 9);
+    t.verify();
+}
+
+#[test]
+fn 記録は_元のイベントを消去や置き換えで失っても残る() {
+    let t = TestStore::new();
+    let mut judge = Notebook::default();
+    write(&t, &[recorded(1, "a")], &mut judge);
+    let request = event(3, 1, KIND_VANISH, 500, &[&["relay", "ALL_RELAYS"]]);
+    assert_eq!(write(&t, &[request], &mut judge), [Ok(Stored)]);
+    t.clean_all(NOW);
+    assert_eq!(t.all(), [id(3)]);
+    assert_eq!(journal(&t.store), [1, 3]);
+    t.verify();
+}
+
+#[test]
+fn 判定で決まったイベントの追加と削除は_元のイベントと同じ時点で見える() {
+    let t = TestStore::new();
+    let post = event(10, 2, 1, 50, &[&["h", "a"]]);
+    let state = event(11, 7, 39000, 50, &[&["d", "a"]]);
+    t.write_many(&[post.clone(), state.clone()]);
+    let mut judge = Notebook {
+        additions: vec![event(20, 7, 9001, 100, &[&["h", "a"]])],
+        removals: vec![
+            Removal::Event(post.id),
+            Removal::Event(id(99)),
+            Removal::Address {
+                kind: 39000,
+                pubkey: state.pubkey,
+                identifier: "a".to_owned(),
+            },
+        ],
+        ..Notebook::default()
+    };
+    assert_eq!(write(&t, &[recorded(1, "a")], &mut judge), [Ok(Stored)]);
+    assert_eq!(t.all(), [id(1), id(20)]);
+    assert_eq!(t.write(&post), Deleted);
+    assert_eq!(t.write(&state), Stored);
+    t.verify();
+}
+
+#[test]
+fn 追加のイベントを保存できなければ_元のイベントと記録も保存しない() {
+    let t = TestStore::new();
+    t.write(&event(20, 7, 1, 100, &[]));
+    let mut judge = Notebook {
+        additions: vec![event(20, 7, 1, 100, &[])],
+        ..Notebook::default()
+    };
+    let events = [event(1, 1, 1, 100, &[]), recorded(2, "a")];
+    assert_eq!(write(&t, &events, &mut judge), [Ok(Stored)]);
+    let error = try_write(&t.store, &events[1..], &mut judge).unwrap_err();
+    assert!(matches!(error, StoreError::Incomplete), "{error}");
+    assert!(judge.judged.is_empty() && judge.stored.is_empty());
+    assert!(journal(&t.store).is_empty());
+    assert_eq!(t.all(), [id(1), id(20)]);
+    t.verify();
+}
+
+#[test]
+fn 容量が足りなければ_判定をやり直せる状態に戻して_full_を返す() {
+    let t = TestStore::with(&StoreOptions {
+        reserved_size: MAP_SIZE - 80 * 4096,
+        ..options()
+    });
+    let large = |n: u8| with_many_tags(recorded(n, "a"), 300);
+    let mut judge = Notebook {
+        additions: vec![with_many_tags(event(200, 9, 1, 100, &[]), 1000)],
+        ..Notebook::default()
+    };
+    let mut stored = 0;
+    let refused = (1..100).find(|n| {
+        judge.additions[0].id = id(200 - n);
+        let outcome = write(&t, &[large(*n)], &mut judge)[0];
+        stored += u8::from(outcome == Ok(Stored));
+        outcome == Ok(Full)
+    });
+    let refused = refused.expect("いつか容量が足りなくなる");
+    assert!(judge.stored.is_empty(), "{refused}");
+    assert_eq!(journal(&t.store).len(), usize::from(stored));
+    assert_eq!(t.all().len(), 2 * usize::from(stored));
+    t.verify();
+}
+
+#[test]
+fn タグで選んだイベントを_残すものを除いて_少しずつ消せる() {
+    let t = TestStore::new();
+    let mut events: Vec<_> = (1..=20)
+        .map(|n| event(n, 1, 1, u64::from(n), &[&["h", "a"]]))
+        .collect();
+    events.push(event(30, 1, 9008, 100, &[&["h", "a"]]));
+    events.push(event(31, 1, 1, 100, &[&["h", "b"]]));
+    t.write_many(&events);
+    let step = || {
+        let tag = (TOPIC, &b"a"[..]);
+        let is_kept = |record: &sabotenic_store::Record<'_>| record.kind() == 9008;
+        t.store.discard_tagged(tag, 8, is_kept).unwrap()
+    };
+    assert_eq!([step(), step()], [Progress::More; 2]);
+    assert_eq!(t.all().len(), 6);
+    assert_eq!([step(), step()], [Progress::Done; 2]);
+    assert_eq!(t.query(Filter::default()), [id(30), id(31)]);
+    t.clean_all(NOW);
+    t.verify();
+    assert_eq!(t.entries("events"), 2);
+}
+
+#[test]
+fn 指定した_kind_は_作者の削除依頼を受け付けても消さない() {
+    let t = TestStore::with(&StoreOptions {
+        kinds_kept_by_authors_requests: &[9009],
+        ..options()
+    });
+    let events = [event(1, 1, 9009, 100, &[]), event(2, 1, 1, 100, &[])];
+    t.write_many(&events);
+    assert_eq!(t.write(&request_for(3, 1, &events)), Stored);
+    assert_eq!(t.all(), [id(3), id(1)]);
+}

@@ -1,10 +1,13 @@
 use sabotenic_proto::{EventView, Pubkey};
 
-use crate::keys::{Index, IndexEntry, Slot, index_entries, parse_expiration_key};
+use crate::keys::{
+    Index, IndexEntry, Prefix, Slot, Tail, index_entries, parse_expiration_key, tag_key,
+};
+use crate::query::Progress;
 use crate::record::Record;
 use crate::store::Store;
 use crate::vanish::Erasure;
-use crate::write::Writer;
+use crate::write::{Writer, read_record};
 use crate::{Result, StoreError};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,6 +26,60 @@ impl Store {
                 result => return result,
             }
         }
+    }
+
+    pub fn discard_tagged(
+        &self,
+        tag: (u8, &[u8]),
+        most: usize,
+        is_kept: impl Fn(&Record<'_>) -> bool,
+    ) -> Result<Progress> {
+        let mut most = most.max(1);
+        loop {
+            match self.try_discard_tagged(tag, most, &is_kept) {
+                Err(StoreError::MapFull) if most > 1 => most /= 2,
+                result => return result,
+            }
+        }
+    }
+
+    fn try_discard_tagged(
+        &self,
+        tag: (u8, &[u8]),
+        most: usize,
+        is_kept: impl Fn(&Record<'_>) -> bool,
+    ) -> Result<Progress> {
+        let mut writer = Writer::begin(self)?;
+        let slots = writer.find_tagged(tag, most, is_kept)?;
+        for slot in &slots {
+            writer.discard(*slot)?;
+        }
+        writer.commit()?;
+        Ok(match slots.len() < most {
+            true => Progress::Done,
+            false => Progress::More,
+        })
+    }
+
+    pub fn forget_journal(&self, topic: (u8, &[u8]), most: usize) -> Result<Progress> {
+        let most = most.max(1);
+        let mut writer = Writer::begin(self)?;
+        let journal = writer.dbs.journal;
+        let topic = tag_key(topic.0, topic.1);
+        let keys: Vec<Vec<u8>> = journal
+            .prefix_iter(&writer.txn, &topic)?
+            .take(most)
+            .map(|entry| Ok(entry?.0.to_vec()))
+            .collect::<Result<_>>()?;
+        for key in &keys {
+            journal.delete(&mut writer.txn, key)?;
+        }
+        writer.changed |= !keys.is_empty();
+        writer.commit()?;
+        Ok(match keys.len() < most {
+            true => Progress::Done,
+            false => Progress::More,
+        })
     }
 
     fn try_clean_up(&self, now: u64, budget: usize) -> Result<Cleaned> {
@@ -51,6 +108,35 @@ impl Writer<'_> {
         };
         let by_id = IndexEntry::by_id(rec.id(), slot);
         self.remove_entry(&by_id)
+    }
+
+    fn find_tagged(
+        &self,
+        (name, value): (u8, &[u8]),
+        most: usize,
+        is_kept: impl Fn(&Record<'_>) -> bool,
+    ) -> Result<Vec<Slot>> {
+        let prefix = Prefix::tag(&tag_key(name, value));
+        let entries = self.dbs.index(Index::Tag);
+        let mut found = Vec::new();
+        for entry in entries.prefix_iter(&self.txn, prefix.as_slice())? {
+            let (key, _) = entry?;
+            let slot = Tail::parse(key, prefix.len())
+                .ok_or(StoreError::Corrupt("malformed index entry"))?
+                .slot;
+            if self.dbs.is_removed(&self.txn, slot)? {
+                continue;
+            }
+            let record = read_record(&self.dbs, &self.txn, slot)?;
+            let has_tag = record.indexed_tags().any(|tag| tag == (name, value));
+            if has_tag && !is_kept(&record) {
+                found.push(slot);
+                if found.len() >= most {
+                    break;
+                }
+            }
+        }
+        Ok(found)
     }
 
     pub(crate) fn clean(&mut self, now: u64, budget: usize) -> Result<Cleaned> {

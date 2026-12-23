@@ -3,14 +3,15 @@ use std::ops::Bound;
 
 use heed::{PutFlags, RoTxn, RwTxn};
 use sabotenic_proto::{
-    Event, EventView, KIND_DELETION, KIND_GIFT_WRAP, KIND_VANISH, KindClass, Pubkey, classify,
+    Event, EventView, Id, KIND_DELETION, KIND_GIFT_WRAP, KIND_VANISH, KindClass, Pubkey, classify,
 };
 
 use crate::cleanup::Cleaned;
 use crate::gift_wrap::{gift_wrap_recipients, is_gift_wrap_for};
+use crate::judge::{AcceptsAll, Consequences, JournalEntry, Judge, Removal, Stored};
 use crate::keys::{
     Index, Mark, MarkKey, SHORT_LEN, Short, Slot, address_key, address_mark_key, id_mark_key,
-    index_entries, short,
+    index_entries, journal_key, short, tag_key,
 };
 use crate::record::{Record, encode};
 use crate::store::{
@@ -70,6 +71,14 @@ impl<'a> WriteItem<'a> {
             asks_to_vanish: true,
         }
     }
+
+    pub fn event_to_store(&self) -> &'a Event {
+        self.event
+    }
+
+    pub fn asks_to_vanish(&self) -> bool {
+        self.asks_to_vanish
+    }
 }
 
 impl<'a, 'e: 'a, 'j: 'a> From<(&'e Event, &'j [u8])> for WriteItem<'a> {
@@ -85,26 +94,70 @@ pub struct Written {
     pub cleaned: Cleaned,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "may cover fewer items than given; pass the rest again"]
+pub struct Judged<R> {
+    pub outcomes: Vec<std::result::Result<WriteOutcome, R>>,
+    pub cleaned: Cleaned,
+}
+
 impl Store {
     pub fn write_batch<'a, I>(&self, items: I, now: u64, budget: usize) -> Result<Written>
     where
         I: IntoIterator<Item: Into<WriteItem<'a>>, IntoIter: Clone>,
     {
+        let judged = self.write_judged_batch(items, now, budget, &mut AcceptsAll)?;
+        let Judged { outcomes, cleaned } = judged;
+        Ok(Written {
+            outcomes: outcomes.into_iter().map(|Ok(outcome)| outcome).collect(),
+            cleaned,
+        })
+    }
+
+    pub fn write_judged_batch<'a, I, J>(
+        &self,
+        items: I,
+        now: u64,
+        budget: usize,
+        judge: &mut J,
+    ) -> Result<Judged<J::Refusal>>
+    where
+        I: IntoIterator<Item: Into<WriteItem<'a>>, IntoIter: Clone>,
+        J: Judge,
+    {
         let items = items.into_iter().map(Into::into);
+        let result = self.write_until_it_fits(items, now, budget, judge);
+        let is_stored = |judged: &Judged<J::Refusal>| {
+            !matches!(judged.outcomes.as_slice(), [Ok(WriteOutcome::Full)])
+        };
+        if !result.as_ref().is_ok_and(is_stored) {
+            judge.start_over();
+        }
+        result
+    }
+
+    fn write_until_it_fits<'a, J: Judge>(
+        &self,
+        items: impl Iterator<Item = WriteItem<'a>> + Clone,
+        now: u64,
+        budget: usize,
+        judge: &mut J,
+    ) -> Result<Judged<J::Refusal>> {
         let mut max_items = usize::MAX;
         let mut clean_too = true;
         loop {
             let mut started = 0;
             let batch = items.clone().take(max_items);
-            match self.try_write_batch(batch, now, budget, clean_too, &mut started) {
+            judge.start_over();
+            match self.try_write_batch(batch, now, budget, clean_too, &mut started, judge) {
                 Ok(written) => return Ok(written),
                 Err(_) if clean_too || started > 1 => {
                     max_items = (started / 2).max(1);
                     clean_too = false;
                 }
                 Err(StoreError::MapFull) if started == 1 => {
-                    return Ok(Written {
-                        outcomes: vec![WriteOutcome::Full],
+                    return Ok(Judged {
+                        outcomes: vec![Ok(WriteOutcome::Full)],
                         cleaned: Cleaned {
                             has_backlog: true,
                             ..Cleaned::default()
@@ -116,38 +169,27 @@ impl Store {
         }
     }
 
-    fn try_write_batch<'a>(
+    fn try_write_batch<'a, J: Judge>(
         &self,
         items: impl Iterator<Item = WriteItem<'a>>,
         now: u64,
         budget: usize,
         clean_too: bool,
         started: &mut usize,
-    ) -> Result<Written> {
+        judge: &mut J,
+    ) -> Result<Judged<J::Refusal>> {
         let mut writer = Writer::begin(self)?;
         let mut outcomes = Vec::new();
         let mut spent = 0usize;
         for item in items {
-            let WriteItem {
-                event: ev,
-                json,
-                asks_to_vanish,
-            } = item;
-            let cost = writing_cost(ev, json);
+            let cost = writing_cost(item.event, item.json);
             if spent > 0 && spent.saturating_add(cost) > budget {
                 break;
             }
             *started += 1;
-            let (outcome, searched) = if asks_to_vanish {
-                let left = budget.saturating_sub(spent.saturating_add(cost));
-                writer.accept_vanish_request(ev, json, cost, now, left)?
-            } else {
-                (writer.write(ev, json, cost, now)?, 0)
-            };
-            let has_read_all_tags = outcome.is_stored() || ev.kind == KIND_GIFT_WRAP;
-            spent = spent
-                .saturating_add(if has_read_all_tags { cost } else { 1 })
-                .saturating_add(searched);
+            let left = budget.saturating_sub(spent);
+            let (outcome, cost) = writer.write_judged(item, cost, now, left, judge)?;
+            spent = spent.saturating_add(cost);
             outcomes.push(outcome);
         }
         let left = if clean_too {
@@ -156,8 +198,9 @@ impl Store {
             0
         };
         let cleaned = writer.clean(now, left)?;
+        judge.before_commit();
         writer.commit()?;
-        Ok(Written { outcomes, cleaned })
+        Ok(Judged { outcomes, cleaned })
     }
 }
 
@@ -169,6 +212,10 @@ pub fn writing_cost(ev: &Event, json: &[u8]) -> usize {
         bytes = bytes.saturating_add(value.len());
     }
     entries + bytes / BYTES_PER_UNIT
+}
+
+pub(crate) fn units_of(journal_text: &[u8]) -> usize {
+    1 + journal_text.len() / BYTES_PER_UNIT
 }
 
 pub(crate) fn deletion_targets(ev: &Event) -> usize {
@@ -226,6 +273,95 @@ impl<'s> Writer<'s> {
             return self.erasing.commit(&self.dbs, self.txn);
         }
         Ok(self.txn.commit()?)
+    }
+
+    fn write_judged<J: Judge>(
+        &mut self,
+        item: WriteItem<'_>,
+        cost: usize,
+        now: u64,
+        budget: usize,
+        judge: &mut J,
+    ) -> Result<(std::result::Result<WriteOutcome, J::Refusal>, usize)> {
+        let stored = Stored {
+            dbs: &self.dbs,
+            txn: &self.txn,
+        };
+        let consequences = match judge.judge(item, &stored) {
+            Ok(consequences) => consequences,
+            Err(refusal) => return Ok((Err(refusal), 1)),
+        };
+        let WriteItem {
+            event,
+            json,
+            asks_to_vanish,
+        } = item;
+        let added_cost = consequences.cost();
+        if added_cost > 0 && !self.has_room(asks_to_vanish, cost.saturating_add(added_cost))? {
+            return Ok((Ok(WriteOutcome::Full), 1));
+        }
+        let (outcome, searched) = if asks_to_vanish {
+            let left = budget.saturating_sub(cost);
+            self.accept_vanish_request(event, json, cost, now, left)?
+        } else {
+            (self.write(event, json, cost, now)?, 0)
+        };
+        let has_read_all_tags = outcome.is_stored() || event.kind == KIND_GIFT_WRAP;
+        let spent = searched.saturating_add(if has_read_all_tags { cost } else { 1 });
+        if !outcome.is_stored() {
+            return Ok((Ok(outcome), spent));
+        }
+        self.apply(&consequences, event, now)?;
+        judge.note_stored(consequences);
+        Ok((Ok(outcome), spent.saturating_add(added_cost)))
+    }
+
+    fn apply(&mut self, consequences: &Consequences, cause: &Event, now: u64) -> Result<()> {
+        let serial = self.next_serial.saturating_sub(1);
+        for JournalEntry { topic, text } in &consequences.entries {
+            let key = journal_key(&tag_key(topic.0, &topic.1), serial);
+            self.dbs.journal.put(&mut self.txn, &key, text)?;
+        }
+        for addition in &consequences.additions {
+            let (event, json) = (&addition.event, addition.json.as_slice());
+            let cost = writing_cost(event, json);
+            if !self.write(event, json, cost, now)?.is_stored() {
+                return Err(StoreError::Incomplete);
+            }
+        }
+        for removal in &consequences.removals {
+            match removal {
+                Removal::Event(id) => self.remove_for_author(id, cause.created_at)?,
+                Removal::Address {
+                    kind,
+                    pubkey,
+                    identifier,
+                } => {
+                    if let Some(address) = address_key(*kind, pubkey, identifier) {
+                        let found = self.find(Index::Replaceable, &address)?;
+                        self.discard_if(found, |rec| {
+                            rec.kind() == *kind && rec.pubkey() == pubkey
+                        })?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_for_author(&mut self, id: &Id, requested_at: u64) -> Result<()> {
+        let Some(slot) = self.find(Index::Id, &short(id))? else {
+            return Ok(());
+        };
+        let author = match read_record(&self.dbs, &self.txn, slot) {
+            Ok(record) => *record.pubkey(),
+            Err(StoreError::Corrupt(_)) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if self.discard_if(Some(slot), |rec| rec.id() == id)? {
+            self.mark(&id_mark_key(id, &author), true, requested_at, &author)?;
+        }
+        Ok(())
     }
 
     fn write(&mut self, ev: &Event, json: &[u8], cost: usize, now: u64) -> Result<WriteOutcome> {
@@ -370,6 +506,8 @@ impl<'s> Writer<'s> {
     }
 
     fn apply_deletion_request(&mut self, request: &Event) -> Result<()> {
+        let kept_kinds = self.rules.kinds_kept_by_authors_requests;
+        let can_be_deleted = |kind| can_be_deleted(kind) && !kept_kinds.contains(&kind);
         for tag in &request.tags {
             let [name, value, ..] = tag.as_slice() else {
                 continue;
@@ -383,7 +521,12 @@ impl<'s> Writer<'s> {
                                 || is_gift_wrap_for(rec, &request.pubkey);
                             rec.id() == &id && is_requested_by_owner && can_be_deleted(rec.kind())
                         })?;
-                        self.mark(&id_mark_key(&id, &request.pubkey), has_removed, request)?;
+                        self.mark(
+                            &id_mark_key(&id, &request.pubkey),
+                            has_removed,
+                            request.created_at,
+                            &request.pubkey,
+                        )?;
                     }
                 }
                 "a" => {
@@ -394,7 +537,12 @@ impl<'s> Writer<'s> {
                                 && rec.pubkey() == &request.pubkey
                                 && rec.created_at() <= request.created_at
                         })?;
-                        self.mark(&address_mark_key(&address), has_removed, request)?;
+                        self.mark(
+                            &address_mark_key(&address),
+                            has_removed,
+                            request.created_at,
+                            &request.pubkey,
+                        )?;
                     }
                 }
                 _ => {}
@@ -420,11 +568,17 @@ impl<'s> Writer<'s> {
         Ok(true)
     }
 
-    fn mark(&mut self, key: &MarkKey, has_removed: bool, request: &Event) -> Result<()> {
+    fn mark(
+        &mut self,
+        key: &MarkKey,
+        has_removed: bool,
+        requested_at: u64,
+        requester: &Pubkey,
+    ) -> Result<()> {
         let mark = Mark {
             has_removed,
-            requested_at: request.created_at,
-            requester: short(&request.pubkey),
+            requested_at,
+            requester: short(requester),
         };
         let old = self.dbs.deleted.get(&self.txn, key)?;
         let is_new = old.is_none();
@@ -473,7 +627,7 @@ fn can_be_deleted(kind: u16) -> bool {
     kind != KIND_DELETION && kind != KIND_VANISH
 }
 
-fn read_record<'t>(dbs: &Dbs, txn: &'t RoTxn<'_>, slot: Slot) -> Result<Record<'t>> {
+pub(crate) fn read_record<'t>(dbs: &Dbs, txn: &'t RoTxn<'_>, slot: Slot) -> Result<Record<'t>> {
     let bytes = dbs
         .events
         .get(txn, &slot.serial_key())?
