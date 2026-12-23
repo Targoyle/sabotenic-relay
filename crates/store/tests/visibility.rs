@@ -404,6 +404,37 @@ fn 先行走査を続けても打ち切っても_続きの有無の判定は変�
 }
 
 #[test]
+fn 先行走査から切り替えた後の範囲だけに読めないイベントが並んでも_続きの有無の判定は変わらない() {
+    const OUTSIDER: u8 = 250;
+    let kinds = 2001..=2040;
+    let by_outsider = |n: u8| event(n, OUTSIDER, 2001, 1000 - u64::from(n), &[]);
+    let by_listed = |n: u8| event(n + 160, n, 2001, 400 - 2 * u64::from(n), &[]);
+    let by_carol = |n: u8| event(n + 200, CAROL, APP_DATA, 399 - 2 * u64::from(n), &[]);
+    let readable: Vec<Event> = (0..160)
+        .map(by_outsider)
+        .chain((0..20).map(by_listed))
+        .collect();
+    let expected = TestStore::new();
+    expected.write_many(&readable);
+    for hidden in [1, 2, 10, 40] {
+        let found = TestStore::new();
+        found.write_many(&readable);
+        found.write_many(&(0..hidden).map(by_carol).collect::<Vec<_>>());
+        for limit in 1..=21 {
+            let filters = [Filter {
+                authors: Some((0..200).map(|author| [author; 32]).collect()),
+                kinds: Some(kinds.clone().collect()),
+                limit: Some(limit),
+                ..Filter::default()
+            }];
+            let [found, expected] = [&found, &expected]
+                .map(|t| answer(&t.store, &filters, &viewer(&[ALICE]), usize::MAX));
+            assert_eq!(found, expected, "{hidden} {limit}");
+        }
+    }
+}
+
+#[test]
 fn 認証すれば読めるイベントがあり得るかはフィルターだけで決まる() {
     let empty = TestStore::new();
     let full = mixed_store();

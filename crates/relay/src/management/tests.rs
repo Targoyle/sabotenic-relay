@@ -9,6 +9,7 @@ use sabotenic_ws::parse_request;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
+use crate::moderation::{Decision, State};
 use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
 const NOW: u64 = 1_798_000_000;
@@ -384,6 +385,34 @@ fn 拒否した変更に使った認証イベントも再起動しても使え�
     assert_eq!(stage.call_at(NOW, "blockip", &own_address).status, 401);
     let listed = stage.call_at(NOW + 1, "listblockedips", &json!([]));
     assert_eq!(result_of(&listed), json!([]));
+}
+
+#[test]
+fn 許可の一覧が上限に達して拒否した変更は_禁止の一覧も変えない() {
+    let mut stage = Stage::new();
+    let target = json!([hex::encode(&SigningKey::from_seed(STRANGER).pubkey())]);
+    let banned = json!([{"pubkey": target[0]}]);
+    assert_eq!(stage.call_at(NOW, "banpubkey", &target).status, 200);
+    let fill = |state: &mut State| {
+        let is_full = (0_u64..).any(|n| {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&n.to_be_bytes());
+            let added = state
+                .pubkeys
+                .decide(Decision::Allow, key.into(), String::new());
+            added.is_err()
+        });
+        Ok::<_, Infallible>(is_full)
+    };
+    assert!(stage.management.moderation.change(fill).unwrap());
+    let refused = stage.call_at(NOW + 1, "allowpubkey", &target);
+    assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+    let listed = |created_at, stage: &Stage| {
+        result_of(&stage.call_at(created_at, "listbannedpubkeys", &json!([])))
+    };
+    assert_eq!(listed(NOW + 2, &stage), banned);
+    stage.restart();
+    assert_eq!(listed(NOW + 3, &stage), banned);
 }
 
 #[test]
