@@ -10,6 +10,7 @@ use sabotenic_proto::{Event, hex};
 use sabotenic_ws::parse_request;
 use sha2::{Digest as _, Sha256};
 
+use super::failures::FAILURES_PER_SOURCE;
 use super::*;
 use crate::flow::WriterTask;
 use crate::moderation::{Decision, Identity, State};
@@ -511,6 +512,60 @@ fn 許可の一覧が上限に達して拒否した変更は_禁止の一覧も�
     assert_eq!(listed(NOW + 2, &stage), banned);
     stage.restart();
     assert_eq!(listed(NOW + 3, &stage), banned);
+}
+
+#[test]
+fn 署名の検証に失敗し続けた接続元は_待ち時間を付けて断り_ほかの接続元は受け付ける() {
+    let stage = Stage::new();
+    let valid = Signed::for_body(LIST);
+    let mut by_stranger = Signed::for_body(LIST);
+    by_stranger.seed = STRANGER;
+    let head = by_stranger.head(&by_stranger.authorization());
+    let mut refusals = 0;
+    let refused = loop {
+        match stage.accept_head(&head, NOW) {
+            Err(CallRefusal::Unauthorized) => refusals += 1,
+            other => break other.unwrap_err(),
+        }
+    };
+    assert_eq!(refusals, FAILURES_PER_SOURCE);
+    assert_eq!(refused.status(), 429);
+    assert!((1..=60).contains(&refused.retry_after_secs().unwrap()));
+    assert_eq!(stage.accept(&valid).unwrap_err().status(), 429);
+    let head = valid.head(&valid.authorization());
+    let request = parse_request(head.as_bytes(), 1 << 20).unwrap().unwrap();
+    let elsewhere = IpAddr::from([192, 0, 2, 10]).into();
+    assert!(stage.management.accept(&request, elsewhere, NOW).is_ok());
+}
+
+#[test]
+fn 計算を伴わない認証の失敗は_回数に数えない() {
+    let stage = Stage::new();
+    let mut outdated = Signed::for_body(LIST);
+    outdated.created_at = NOW - 61;
+    for authorization in [String::new(), outdated.authorization()] {
+        for _ in 0..=FAILURES_PER_SOURCE {
+            let refused = stage.accept_head(&outdated.head(&authorization), NOW);
+            assert_eq!(refused, Err(CallRefusal::Unauthorized));
+        }
+    }
+    assert!(stage.accept(&Signed::for_body(LIST)).is_ok());
+}
+
+#[test]
+fn 本文が一致しない要求と_使用済みの認証イベントも_失敗として数える() {
+    for body in [LIST, b"{}"] {
+        let stage = Stage::new();
+        let signed = Signed::for_body(LIST);
+        let head = signed.head(&signed.authorization());
+        let refused = loop {
+            match stage.accept_head(&head, NOW) {
+                Ok(call) => drop(stage.answer(&call, body)),
+                Err(refusal) => break refusal,
+            }
+        };
+        assert_eq!(refused.status(), 429);
+    }
 }
 
 #[test]

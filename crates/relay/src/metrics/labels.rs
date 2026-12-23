@@ -210,6 +210,7 @@ labels! {
         NotErased => "not_erased",
         Invalid => "invalid",
         Unauthorized => "unauthorized",
+        TooManyFailures => "too_many_failures",
     }
 
     enum WriteQueueShare {
@@ -331,6 +332,7 @@ impl From<CallRefusal> for ManagementResult {
                 Self::Invalid
             }
             CallRefusal::Unauthorized => Self::Unauthorized,
+            CallRefusal::TooManyFailures(_) => Self::TooManyFailures,
         }
     }
 }

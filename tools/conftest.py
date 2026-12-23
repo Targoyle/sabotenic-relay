@@ -3,6 +3,8 @@ import inspect
 
 import pytest
 
+from .nostr.exchanges import recorded_exchanges
+
 ASYNC_TEST_TIMEOUT_SECONDS = 30
 
 
@@ -37,5 +39,10 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
         return None
     names = pyfuncitem._fixtureinfo.argnames
     arguments = {name: pyfuncitem.funcargs[name] for name in names}
-    asyncio.run(_with_timeout(function(**arguments)))
+    with recorded_exchanges() as exchanges:
+        try:
+            asyncio.run(_with_timeout(function(**arguments)))
+        except (Exception, pytest.fail.Exception):
+            pyfuncitem.add_report_section("call", "送受信したメッセージ", exchanges.describe())
+            raise
     return True

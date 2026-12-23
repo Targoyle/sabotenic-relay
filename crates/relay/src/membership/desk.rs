@@ -6,7 +6,7 @@ use sabotenic_proto::Event;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 
-use super::quota::{Quota, QuotaLimit};
+use super::quota::{Quota, QuotaLimit, WhenFull};
 use super::{MembershipAnswer, MembershipRequest, claim_of, join, leave, standing};
 use crate::access_log::AccessLog;
 use crate::admission::SourceKey;
@@ -20,12 +20,14 @@ const WRONG_CLAIMS: QuotaLimit = QuotaLimit {
     window: Duration::from_secs(10 * 60),
     keys: 1_024,
     keys_per_network: 128,
+    when_full: WhenFull::RefuseNewKeys,
 };
 const CHANGES: QuotaLimit = QuotaLimit {
     uses: 4,
     window: Duration::from_secs(10 * 60),
     keys: 10_000,
     keys_per_network: 10_000,
+    when_full: WhenFull::RefuseNewKeys,
 };
 
 #[derive(Debug)]
