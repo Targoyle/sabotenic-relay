@@ -668,6 +668,21 @@ fn 非公開のグループが残っていれば_無効にしたままでは起�
 }
 
 #[test]
+fn 招待コードが残っていれば_公開のグループだけでも_無効にしたままでは起動しない() {
+    let mut relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["closed"]);
+    operator.send(9009, TECH, &[&["code", "pizza"]]);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    assert!(outsider.sees(json!({"kinds": [9009]})).is_empty());
+    drop((operator, outsider));
+    relay.stop();
+    relay.adjust(|config| config.nips.nip29 = false);
+    let reason = relay.reason_not_to_start();
+    assert!(reason.contains("invite codes"), "{reason}");
+}
+
+#[test]
 fn 書き出したイベントだけから復元すると_グループの台帳が無いため起動しない() {
     let mut original = start(support_groups);
     let mut operator = Person::join(&original, OPERATOR);

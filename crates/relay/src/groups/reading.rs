@@ -52,10 +52,10 @@ impl Registry {
         self.group(id).is_none_or(Group::is_for_members_only)
     }
 
-    pub(super) fn has_groups_for_members_only(&self) -> bool {
+    pub(super) fn has_events_not_for_everyone(&self) -> bool {
         let removed = self.being_removed.values().flatten();
         let mut groups = self.groups.values().chain(removed);
-        groups.any(|group| group.is_for_members_only())
+        groups.any(|group| group.is_for_members_only() || !group.invites.is_empty())
     }
 
     fn has_operator_among(&self, readers: &[Pubkey]) -> bool {

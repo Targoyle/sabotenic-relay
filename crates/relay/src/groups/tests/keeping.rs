@@ -570,7 +570,7 @@ fn 基本の情報に知らない項目があっても_省略できる項目が�
 }
 
 #[test]
-fn 無効にして起動するときは_閲覧を制限したグループが残っていれば中止する() {
+fn 無効にして起動するときは_閲覧を制限したグループか招待コードが残っていれば中止する() {
     for (flags, is_guarded) in [
         (&[][..], false),
         (&[&["restricted"][..], &["closed"]], false),
@@ -591,6 +591,21 @@ fn 無効にして起動するときは_閲覧を制限したグループが残�
         bench.finish_removal();
         assert!(!refuses(&bench), "{flags:?}");
     }
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    bench.send(2, KIND_EDIT_METADATA, &[&["closed"]]);
+    let invite = bench.event(2, KIND_CREATE_INVITE, &[&["code", "pizza"]]);
+    assert_eq!(bench.write(&invite).0, Ok(WriteOutcome::Stored));
+    let refused = refuse_to_expose_groups(&bench.store, NOW);
+    assert!(matches!(refused, Err(RestoreError::WouldExpose)));
+    bench.send(2, KIND_DELETE_EVENT, &[&["e", &hex::encode(&invite.id)]]);
+    refuse_to_expose_groups(&bench.store, NOW).unwrap();
+    bench.send(2, KIND_CREATE_INVITE, &[&["code", "pasta"]]);
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    let refused = refuse_to_expose_groups(&bench.store, NOW);
+    assert!(matches!(refused, Err(RestoreError::WouldExpose)));
+    bench.finish_removal();
+    refuse_to_expose_groups(&bench.store, NOW).unwrap();
     let bench = private_group();
     bench.put_row(vec![BASICS], Some(b"broken".to_vec()));
     let refused = refuse_to_expose_groups(&bench.store, NOW);
