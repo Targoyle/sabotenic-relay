@@ -91,6 +91,7 @@ impl<'a, 'e: 'a, 'j: 'a> From<(&'e Event, &'j [u8])> for WriteItem<'a> {
 #[must_use = "may cover fewer items than given; pass the rest again"]
 pub struct Written {
     pub outcomes: Vec<WriteOutcome>,
+    pub spent: usize,
     pub cleaned: Cleaned,
 }
 
@@ -98,6 +99,7 @@ pub struct Written {
 #[must_use = "may cover fewer items than given; pass the rest again"]
 pub struct Judged<R> {
     pub outcomes: Vec<std::result::Result<WriteOutcome, R>>,
+    pub spent: usize,
     pub cleaned: Cleaned,
 }
 
@@ -107,9 +109,14 @@ impl Store {
         I: IntoIterator<Item: Into<WriteItem<'a>>, IntoIter: Clone>,
     {
         let judged = self.write_judged_batch(items, now, budget, &mut AcceptsAll)?;
-        let Judged { outcomes, cleaned } = judged;
+        let Judged {
+            outcomes,
+            spent,
+            cleaned,
+        } = judged;
         Ok(Written {
             outcomes: outcomes.into_iter().map(|Ok(outcome)| outcome).collect(),
+            spent,
             cleaned,
         })
     }
@@ -164,6 +171,7 @@ impl Store {
                 Err(StoreError::MapFull) if started == 1 => {
                     return Ok(Judged {
                         outcomes: vec![Ok(WriteOutcome::Full)],
+                        spent: 0,
                         cleaned: Cleaned {
                             has_backlog: true,
                             ..Cleaned::default()
@@ -199,14 +207,20 @@ impl Store {
             outcomes.push(outcome);
         }
         let left = if clean_too {
-            budget.saturating_sub(spent)
+            budget
+                .saturating_sub(spent)
+                .min(self.limits.cleaning_while_writing)
         } else {
             0
         };
         let cleaned = writer.clean(now, left)?;
         judge.before_commit();
         writer.commit()?;
-        Ok(Judged { outcomes, cleaned })
+        Ok(Judged {
+            outcomes,
+            spent,
+            cleaned,
+        })
     }
 }
 

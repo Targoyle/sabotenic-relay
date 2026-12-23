@@ -40,12 +40,11 @@ use crate::relay_key;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex, has_segments};
 use crate::sync::SyncRules;
 use crate::worker::{Seat, Shared, run_worker};
-use crate::writer::{Writer, WriterOptions};
+use crate::writer::{CLEANING_BUDGET, Writer, WriterOptions};
 
 const INBOX_MESSAGES: usize = 256;
 const QUERY_QUEUE_JOBS: usize = 1024;
 const SERIALS_PER_SEARCH_SEGMENT: u64 = 250_000;
-const MAX_CLEANING_BUDGET: usize = 1_024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -108,7 +107,7 @@ impl Relay {
         let countries = CountryRules::load(&config.access)?;
         let key = relay_key::load(&config.server).map_err(ConfigError::from)?;
         let store_options = StoreOptions {
-            max_cleaning_budget: MAX_CLEANING_BUDGET,
+            max_cleaning_while_writing: CLEANING_BUDGET,
             ..store_options(&config)
         };
         let store = Store::open(&config.storage.path, &store_options)?;

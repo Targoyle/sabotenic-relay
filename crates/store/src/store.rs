@@ -56,7 +56,7 @@ pub struct StoreOptions {
     pub max_deletion_marks: u64,
     pub max_vanish_marks: u64,
     pub max_vanished_wraps: u64,
-    pub max_cleaning_budget: usize,
+    pub max_cleaning_while_writing: usize,
     pub max_readers: u32,
     pub durability: Durability,
     pub read_ahead: bool,
@@ -73,7 +73,7 @@ impl StoreOptions {
             max_deletion_marks: DEFAULT_MAX_DELETION_MARKS,
             max_vanish_marks: DEFAULT_MAX_VANISH_MARKS,
             max_vanished_wraps: DEFAULT_MAX_VANISHED_WRAPS,
-            max_cleaning_budget: usize::MAX,
+            max_cleaning_while_writing: usize::MAX,
             max_readers: 126,
             durability: Durability::default(),
             read_ahead: true,
@@ -117,7 +117,7 @@ pub(crate) struct Limits {
     pub(crate) deletion_marks: u64,
     pub(crate) vanish_marks: u64,
     pub(crate) vanished_wraps: u64,
-    pub(crate) cleaning_budget: usize,
+    pub(crate) cleaning_while_writing: usize,
 }
 
 impl Limits {
@@ -130,7 +130,7 @@ impl Limits {
             deletion_marks: options.max_deletion_marks,
             vanish_marks: options.max_vanish_marks,
             vanished_wraps: options.max_vanished_wraps,
-            cleaning_budget: options.max_cleaning_budget,
+            cleaning_while_writing: options.max_cleaning_while_writing,
         }
     }
 }

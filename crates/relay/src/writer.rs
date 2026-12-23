@@ -21,6 +21,7 @@ use crate::moderation::Rules;
 use crate::refused_events::EventRefusal;
 use crate::repeated::RepeatedReports;
 
+pub const CLEANING_BUDGET: usize = 1_024;
 const MAX_WAITING_EVENTS: usize = 1024;
 const COST_OF_RELAY_EVENTS: usize = 1;
 const UNKNOWN_GROUP: WriteResult =
@@ -44,6 +45,7 @@ pub struct Writer {
     rules: Arc<Rules>,
     waiting: FairQueue<QueuedFor, Box<IncomingEvent>>,
     pace: CommitPace,
+    just_written: usize,
     is_refusing: bool,
     vanish_limit_reports: RepeatedReports<()>,
     refusal_reports: RepeatedReports<bool>,
@@ -108,6 +110,10 @@ fn next_step(until_write: Option<Duration>, until_clean_up: Duration) -> (Step, 
     }
 }
 
+fn cleaning_budget(write_budget: usize, just_written: usize) -> usize {
+    write_budget.min(CLEANING_BUDGET).max(just_written)
+}
+
 fn in_order_of_arrival(
     refusals: Vec<Option<EventRefusal>>,
     written: Vec<WriteResult>,
@@ -142,6 +148,7 @@ impl Writer {
             rules,
             waiting: FairQueue::default(),
             pace: CommitPace::new(options.commit_interval),
+            just_written: 0,
             is_refusing: false,
             vanish_limit_reports: RepeatedReports::default(),
             refusal_reports: RepeatedReports::default(),
@@ -239,21 +246,23 @@ impl Writer {
             .filter(|(_, refusal)| refusal.is_none())
             .map(|(incoming, _)| incoming.to_write());
         let budget = self.options.budget;
-        let written: Result<(Vec<WriteResult>, Cleaned), StoreError> = match &mut self.groups {
+        let written: Result<(Vec<WriteResult>, usize, Cleaned), StoreError> = match &mut self.groups
+        {
             None => self.store.write_batch(items, now, budget).map(|written| {
                 let results = written.outcomes.into_iter().map(WriteResult::Decided);
-                (results.collect(), written.cleaned)
+                (results.collect(), written.spent, written.cleaned)
             }),
             Some(groups) => self
                 .store
                 .write_judged_batch(items, now, budget, groups.at(now))
                 .map(|judged| {
                     let results = judged.outcomes.into_iter().map(WriteResult::from);
-                    (results.collect(), judged.cleaned)
+                    (results.collect(), judged.spent, judged.cleaned)
                 }),
         };
         let (written, backlog) = match written {
-            Ok((results, cleaned)) => {
+            Ok((results, spent, cleaned)) => {
+                self.just_written = spent;
                 self.note_results(&results);
                 (results, self.backlog_after(cleaned))
             }
@@ -357,7 +366,9 @@ impl Writer {
     }
 
     fn clean_up(&mut self, now: u64) -> Backlog {
-        match self.store.clean_up(now, self.options.budget) {
+        let just_written = std::mem::take(&mut self.just_written);
+        let budget = cleaning_budget(self.options.budget, just_written);
+        match self.store.clean_up(now, budget) {
             Ok(cleaned) if cleaned.has_backlog => self.backlog_after(cleaned),
             Ok(cleaned) => {
                 self.backlog_after(cleaned);
@@ -380,7 +391,7 @@ impl Writer {
         if !groups.is_removing() {
             return Backlog::Cleared;
         }
-        match groups.remove_some(&self.store, self.options.budget) {
+        match groups.remove_some(&self.store, cleaning_budget(self.options.budget, 0)) {
             Ok(_) => Backlog::Remains,
             Err(error) => {
                 tracing::error!(%error, "cannot remove the events of a deleted group");
@@ -962,6 +973,55 @@ mod tests {
         let stats = store.stats().unwrap();
         assert_eq!(stats.events, 41);
         assert!(stats.removing < 40, "{stats:?}");
+    }
+
+    #[test]
+    fn クリーンアップの処理量は_直前の書き込みが多いときだけ_書いた分まで増やす() {
+        for (write_budget, just_written, expected) in [
+            (4_096, 0, 1_024),
+            (4_096, 1_024, 1_024),
+            (4_096, 3_000, 3_000),
+            (4_096, 5_000, 5_000),
+            (256, 0, 256),
+            (256, 300, 300),
+        ] {
+            assert_eq!(cleaning_budget(write_budget, just_written), expected);
+        }
+    }
+
+    #[test]
+    fn 置き換えを上限いっぱいまで書き込み続けても_消し終えていないイベントが増え続けない() {
+        const ADDRESSES: u32 = 1_000;
+        const ROUNDS: u32 = 8;
+        let mut bench = bench(64 * 1024 * 1024, 4 * CLEANING_BUDGET);
+        bench.inboxes.clear();
+        for n in 0..ADDRESSES * ROUNDS {
+            let mut id = [0; 32];
+            id[..4].copy_from_slice(&n.to_be_bytes());
+            let replacement = Event {
+                id,
+                pubkey: [1; 32],
+                created_at: u64::from(n),
+                kind: 10_000 + (n % ADDRESSES) as u16,
+                tags: vec![],
+                content: String::new(),
+                sig: [0; 64],
+            };
+            bench.send(0, 1, replacement);
+        }
+        let mut left = Vec::new();
+        loop {
+            if bench.writer.write_waiting(1_000_000) == Backlog::Remains {
+                bench.writer.clean_up(1_000_000);
+            }
+            left.push(bench.store.stats().unwrap().removing);
+            if bench.writer.waiting.is_empty() {
+                break;
+            }
+        }
+        assert!(left.len() > 10, "{left:?}");
+        assert!(left.iter().all(|left| *left < 100), "{left:?}");
+        assert_eq!(bench.store.stats().unwrap().events, u64::from(ADDRESSES));
     }
 
     fn receipts_in_order(bench: Bench) -> Vec<Receipt> {

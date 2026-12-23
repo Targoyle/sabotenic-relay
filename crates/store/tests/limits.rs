@@ -96,6 +96,36 @@ fn 多数イベント対象の削除依頼は即時反映され段階的にク�
 }
 
 #[test]
+fn 置き換えを上限まで書き込み続けても_書いた分と同じコストのクリーンアップで残りが無くなる() {
+    const ADDRESSES: u32 = 200;
+    const ROUNDS: u32 = 5;
+    const BUDGET: usize = 400;
+    for tags in [0, 3] {
+        let t = TestStore::new();
+        let events: Vec<Event> = (0..ADDRESSES * ROUNDS)
+            .map(|n| {
+                let kind = 10_000 + (n % ADDRESSES) as u16;
+                numbered(n, kind, tags)
+            })
+            .collect();
+        let jsons: Vec<Vec<u8>> = events.iter().map(json).collect();
+        let mut done = 0;
+        while done < events.len() {
+            let items = events.iter().zip(jsons.iter().map(Vec::as_slice));
+            let written = t.store.write_batch(items.skip(done), NOW, BUDGET);
+            let written = written.unwrap();
+            assert!((1..=BUDGET).contains(&written.spent), "{}", written.spent);
+            done += written.outcomes.len();
+            let cleaned = t.store.clean_up(NOW, written.spent).unwrap();
+            assert!(!cleaned.has_backlog, "{done} 件目");
+            assert_eq!(t.entries("removing"), 0, "{done} 件目");
+        }
+        assert_eq!(t.entries("events"), u64::from(ADDRESSES));
+        t.verify();
+    }
+}
+
+#[test]
 fn クリーンアップ途中で閉じても再オープンして続きから進める() {
     let mut t = TestStore::new();
     let events = heavy_events(2, &[]);
