@@ -48,6 +48,7 @@ from .hostile import (
 from .ledger import Event, Ledger, Plan
 from .settings import SERVICE_URL
 
+NOTES_BEFORE_A_BAN = 20
 PATIENCE_SECONDS = 20.0
 PROBE_INTERVAL_SECONDS = 0.25
 LISTING_SECONDS = 1.0
@@ -404,8 +405,10 @@ async def administrator(load: Load, _index: int) -> None:
     author = Author(Key.from_secret(load.rng.randbytes(32)), load.rng, load.ledger)
     blocked_source = f"203.0.113.{load.rng.randint(100, 200)}"
     async with load.client("203.0.113.2") as client, load.client(blocked_source) as doomed:
-        await publish(load, client, [author.note()])
-        await admin.call("banpubkey", author.key.pubkey, "soak")
+        await publish(load, client, [author.note() for _ in range(NOTES_BEFORE_A_BAN)])
+        erased = await admin.ban_author(author.key.pubkey, load.ledger)
+        if erased and await request(load, client, [{"ids": list(erased)}]) == []:
+            load.note("rounds of events erased by banpubkey")
         ok = await client.publish(author.note().event)
         if ok.accepted:
             load.fault("an event of a banned public key was accepted")
@@ -638,6 +641,7 @@ NEEDED = (
     "syncs finished",
     "syncs left open",
     "rounds of the management API",
+    "rounds of events erased by banpubkey",
     "connections closed by blockip",
     "slow readers finished",
     "closed after broken frames",

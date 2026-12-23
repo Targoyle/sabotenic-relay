@@ -30,6 +30,8 @@ STOP_SECONDS = 20.0
 SEARCH_READY = re.compile(r"opened the search index")
 WAITING_FOR_REMOVAL = "events waiting for removal"
 VANISHING = "public keys whose events are being erased"
+ERASING_BANNED = "banned public keys whose events are being erased"
+LEFT_TO_REMOVE = (WAITING_FOR_REMOVAL, VANISHING, ERASING_BANNED)
 UNFINISHED_SEGMENTS = "search/*.unfinished"
 WRITERS = 4
 DOOMED_EVENTS = 150
@@ -101,14 +103,20 @@ class Crasher:
                 doomed.append(Plan(mined_event(author.key, KIND_NOTE, "doomed", topics)))
             doomed += [author.gift_wrap(author.key.pubkey) for _ in range(20)]
             self.check_accepted(await publish_plans(client, doomed, self.ledger))
-            if self.rng.random() < 0.5:
-                request = author.vanish_request(plan.id for plan in doomed)
-                self.seen["vanish requests"] += 1
+            way = self.rng.choice(("vanish requests", "large deletion requests", "large bans"))
+            self.seen[way] += 1
+            if way == "large bans":
+                admin = Admin(self.relay.url, self.admin_key, "192.0.2.8")
+                await admin.ban_author(author.key.pubkey, self.ledger)
+                self.banned.add(author.key.pubkey)
             else:
                 own = [plan.id for plan in doomed if plan.event["pubkey"] == author.key.pubkey]
-                request = author.deletion(own)
-                self.seen["large deletion requests"] += 1
-            self.check_accepted(await publish_plans(client, [request], self.ledger))
+                request = (
+                    author.vanish_request(plan.id for plan in doomed)
+                    if way == "vanish requests"
+                    else author.deletion(own)
+                )
+                self.check_accepted(await publish_plans(client, [request], self.ledger))
             self.removed.append(doomed[0].event)
             removed.set()
 
@@ -155,7 +163,7 @@ class Crasher:
         figures = self.relay.database_figures()
         self.failures += ledger_problems(self.relay, self.ledger)
         unfinished = len(list(self.database.glob(UNFINISHED_SEGMENTS)))
-        waiting = figures[WAITING_FOR_REMOVAL] + figures[VANISHING]
+        waiting = sum(figures[name] for name in LEFT_TO_REMOVE)
         self.seen["kills with removals left"] += waiting > 0
         self.seen["kills with an unfinished segment"] += unfinished > 0
         return {
@@ -229,7 +237,7 @@ class Crasher:
         started_at = time.monotonic()
         while time.monotonic() < started_at + PATIENCE_SECONDS:
             figures = await asyncio.to_thread(self.relay.database_figures)
-            if figures[WAITING_FOR_REMOVAL] + figures[VANISHING] == 0:
+            if not any(figures[name] for name in LEFT_TO_REMOVE):
                 return time.monotonic() - started_at
             await asyncio.sleep(0.1)
         self.failures.append("removals did not finish after the restart")

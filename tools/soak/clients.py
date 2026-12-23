@@ -77,3 +77,11 @@ class Admin:
 
     async def call(self, method: str, *params: Any) -> Any:
         return await asyncio.to_thread(self._call, method, params)
+
+    async def ban_author(self, pubkey: str, ledger: Ledger) -> tuple[str, ...]:
+        stored = tuple(id_ for id_, event in ledger.kept.items() if event["pubkey"] == pubkey)
+        ban = Plan({"id": f"ban of {pubkey}"}, removes=stored, is_stored=False)
+        ledger.sending(ban)
+        await self.call("banpubkey", pubkey, "soak")
+        ledger.accepted(ban)
+        return stored

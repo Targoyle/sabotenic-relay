@@ -1,3 +1,4 @@
+import asyncio
 import json
 import tomllib
 from random import Random
@@ -6,6 +7,7 @@ import pytest
 
 from ..nostr.event import Key, compute_id, verify_signature_over_id
 from ..soak.authors import Author, broken_event, mixed_batch
+from ..soak.clients import Admin
 from ..soak.hostile import masked, mutated
 from ..soak.ledger import Ledger, Plan
 from ..soak.mixed import OPEN_COUNTS, left_over
@@ -98,6 +100,22 @@ def test_refused_removal_keeps_its_targets():
     ledger.sending(removal)
     ledger.refused(removal)
     assert ledger.compare(set(), now=0).lost == ["a"]
+
+
+def test_events_of_a_banned_author_are_gone_only_after_the_answer():
+    class SilentAdmin(Admin):
+        async def call(self, method, *params):
+            assert (method, params[0]) == ("banpubkey", "banned")
+            assert not ledger.kept.keys() & {"1"}
+            assert not ledger.gone
+
+    ledger = Ledger()
+    for id_, pubkey in (("1", "banned"), ("2", "other")):
+        accept(ledger, Plan({"id": id_, "pubkey": pubkey}))
+    admin = SilentAdmin("ws://relay.example", Key.from_label("admin"), "192.0.2.1")
+    assert asyncio.run(admin.ban_author("banned", ledger)) == ("1",)
+    assert ledger.kept.keys() == {"2"}
+    assert ledger.compare(["1", "2"], now=0).revived == ["1"]
 
 
 def test_expiring_event_may_be_missing_and_must_be_gone_after_its_time():
