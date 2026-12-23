@@ -589,8 +589,7 @@ impl Scan {
     fn new(mut filter: Filter, viewer: &Viewer, purpose: Purpose, is_first: bool) -> Self {
         sort_values(&mut filter);
         let is_restricted = viewer.may_be_denied_in(Range::of(&filter));
-        let mut without_probe = Plan::new(&filter);
-        without_probe.settled_by_index &= !is_restricted;
+        let without_probe = Plan::new(&filter);
         let returns_events = purpose == Purpose::Return;
         let probing = if returns_events {
             Probe::new(&filter, without_probe)
@@ -662,7 +661,7 @@ impl Scan {
                 if let Some(probe) = &mut self.probe {
                     meter.spend(probe.count_candidate());
                 }
-                if self.examine(ctx, slot, meter, sink)?.is_break() {
+                if (self.examine(ctx, slot, self.is_restricted, meter, sink)?).is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             } else if self.counts_by_source
@@ -791,6 +790,14 @@ impl Scan {
         }
     }
 
+    fn kind_of_source(&self, source: usize) -> Option<u16> {
+        let kinds = match self.plan.sources {
+            Sources::AuthorKinds | Sources::Kinds => self.filter.kinds.as_deref()?,
+            _ => return None,
+        };
+        kinds.get(source.checked_rem(kinds.len())?).copied()
+    }
+
     fn look_up_id(
         &self,
         ctx: &Context<'_, '_, '_>,
@@ -917,6 +924,10 @@ impl Scan {
         meter: &mut Meter,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>> {
+        let is_open = next
+            .and_then(|head| self.kind_of_source(head.source))
+            .is_some_and(|kind| !ctx.viewer.restricts(kind));
+        let may_be_unreadable = self.is_restricted && !is_open;
         while meter.left > 0
             && let Some(head) = *next
         {
@@ -927,7 +938,8 @@ impl Scan {
                 self.pending.extend((!head.skip).then_some(head.tail.slot));
                 return Err(DAMAGED_ENTRY);
             }
-            if !head.skip && self.examine(ctx, head.tail.slot, meter, sink)?.is_break() {
+            let slot = head.tail.slot;
+            if !head.skip && (self.examine(ctx, slot, may_be_unreadable, meter, sink)?).is_break() {
                 return Ok(ControlFlow::Break(()));
             }
         }
@@ -1012,6 +1024,7 @@ impl Scan {
         &mut self,
         ctx: &Context<'_, '_, '_>,
         slot: Slot,
+        may_be_unreadable: bool,
         meter: &mut Meter,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>> {
@@ -1022,8 +1035,10 @@ impl Scan {
         if ctx.is_removed(slot)? {
             return Ok(ControlFlow::Continue(()));
         }
-        let settled_by_index =
-            self.plan.settled_by_index && !slot.expires() && ctx.erasing.is_none();
+        let settled_by_index = self.plan.settled_by_index
+            && !may_be_unreadable
+            && !slot.expires()
+            && ctx.erasing.is_none();
         if settled_by_index && ctx.earlier.is_empty() {
             match ctx.purpose {
                 Purpose::Return => {}
