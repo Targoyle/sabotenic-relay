@@ -29,6 +29,9 @@ nip67 = true
 # 保護されたイベント（`["-"]` タグ）。nip42 も true の場合だけ、認証済みの本人からの投稿を受け付ける。
 # nip42 が false の場合と、ここが false の場合は、誰からの投稿でも拒否する。
 nip70 = true
+# 管理 API（リレーの URL への HTTP の POST）と、その認証に使う NIP-98。supported_nips には 86 と 98 を載せる。
+# 有効にする場合は server.public_url、management.admins、management.state_file も設定する。1 つでも欠けるとエラーになる。
+nip86 = false
 
 [server]
 # 待ち受けアドレス。TLS は終端しない。外部公開時は TLS を終端するリバースプロキシやトンネルの背後に配置する。
@@ -40,8 +43,9 @@ listen = "127.0.0.1:7777"
 unix_socket_mode = "660"
 # 利用者が接続に使うリレー自身の公開 URL。"wss://<ホスト>[:<ポート>][/<パス>]" の形式で指定する（開発用に "ws://" も使用可能）。空なら未設定。
 # 例："wss://relay.example/"。リバースプロキシの背後では、`listen` のアドレスではなく外部に公開している URL を書く。
-# 利用者のイベントに書かれた URL がこのリレーを指すかの確認に使用する。nips.nip42 が true の場合は必須。
-# 実際の公開 URL と異なる値を設定すると、クライアントの認証がすべて失敗する。
+# 利用者のイベントに書かれた URL がこのリレーを指すかの確認に使用する。nips.nip42 か nips.nip86 が true の場合は必須。
+# 実際の公開 URL と異なる値を設定すると、クライアントの認証と管理 API の認証がすべて失敗する。
+# 管理 API では文字列の完全一致で比較するため、クライアントに入力する URL と同じ表記（小文字のホスト名、既定のポート番号は省略）で書く。
 public_url = ""
 # ワーカー数。0 の場合は利用可能なコア数になる。
 workers = 0
@@ -275,6 +279,22 @@ terms_of_service = ""
 # true にすると、クライアントが利用者に「書き込める人が限られている」と警告を表示することがある。
 # 通知する値を変えるだけで、受け付けの動作は変わらない。limits.min_pow_difficulty が 1 以上なら、false でも true と通知する。
 restricted_writes = false
+
+[management]
+# 管理 API（nips.nip86）の設定と、管理 API で変更した内容の保存先。使い方は crates/relay/README.md の「管理 API」を参照。
+# 管理者の公開鍵（小文字の 16 進数 64 文字）の一覧。最大 64 個。この一覧にある鍵の持ち主は、管理 API のすべての操作を実行できる。
+# 管理 API からは変更できない。nips.nip86 が true の場合は 1 個以上必要。
+admins = []
+# 管理 API で変更した内容（禁止と許可の一覧、リレーの名前など）を保存する JSON ファイル。例："data/management.json"。
+# 設定した場合は、nips.nip86 が false でもファイルの内容を適用する。適用をやめるには、この項目を空にするかファイルを削除する。
+# ファイルが無ければ何も変更していない状態として起動し、内容が壊れていれば起動を中止する。
+state_file = ""
+# true の場合は、管理 API の allowpubkey で許可した公開鍵のイベントだけを受け付ける。1 個も許可していない間は、すべてのイベントを拒否する。
+# false の場合は、allowpubkey で許可しても、ほかの公開鍵のイベントを拒否しない。true にする場合は state_file も必要。
+# 許可した公開鍵の一覧は、このフラグだけで書き込みを制限する。NIP-11 の limitation.restricted_writes も true になる。
+only_allowed_pubkeys_can_write = false
+# 管理 API が受け取る本文の最大バイト数（1024 から 1048576）。超えた場合は本文を読まずに 413 で拒否する。
+max_body_bytes = 65536
 
 [web]
 # リレーの URL をブラウザーで開いたとき（`Accept` に `text/html` を含む `GET /`）に検索ページを返す。

@@ -1,7 +1,7 @@
 # sabotenic-relay
 
 リレー本体。
-接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、42、45、50、67、70 に対応する。
+接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、42、45、50、67、70、86、98 に対応する。
 01 と 11 以外は設定で有効・無効を切り替えられる（「NIP ごとの有効・無効」の節）。
 
 設計全体は `docs/architecture.md` にある。
@@ -16,7 +16,7 @@ cargo run --release -p sabotenic-relay -- --config config/relay.local.toml
 | オプション | 意味 |
 | --- | --- |
 | `--config <ファイル>` | 設定ファイル（TOML）。指定がなければ既定値で起動する |
-| `--check-config` | 設定を読み込んで検証し、起動せずに終了する。有効な NIP の番号と、注意点があれば警告を表示する。`web.icon` と `server.secret_key_file` のファイルも確認する |
+| `--check-config` | 設定を読み込んで検証し、起動せずに終了する。有効な NIP の番号と、注意点があれば警告を表示する。`web.icon`、`server.secret_key_file`、`management.state_file` のファイルも確認する |
 | `--version`、`--help` | バージョンとヘルプを表示する |
 | `generate-key <ファイル>` | リレーの秘密鍵を新しく作ってファイルに書き、公開鍵だけを表示する（「リレーの鍵」の節）。他のオプションとは併用できない |
 
@@ -42,6 +42,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 標準エラーログにアドレスが出力されるのはログレベルを `debug` 以上に詳細化したときのみである。
 その大半はソケットの対向（`peer`）アドレスであり、リバースプロキシ経由の場合は利用者ではなくプロキシのアドレスになる。
 利用者の接続元アドレス（`source`）が出力されるのは、国制限や接続元上限で拒否したときなどに限られる。
+例外は管理 API で、認証に失敗した要求の警告（`warn`）と変更の記録（`info`）に接続元アドレスを含める（「管理 API（NIP-86、NIP-98）」の節）。
 受け入れた接続と投稿の接続元を記録するにはアクセスログを使用する（「アクセスログ」の節）。
 
 ライブラリとしては `Relay::start(Config)`、`Relay::local_addr()`、`Relay::stop()` を使用する。
@@ -64,7 +65,9 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `stream` | TCP と Unix ドメインソケットの接続を同一インターフェースで読み書きする |
 | `admission` | 接続数上限（全体・接続元ごと）と接続元ごとの購読クォータ割り当て |
 | `load` | 購読と問い合わせが消費する値数を接続ごと・接続元ごとに集計 |
-| `handshake` | HTTP リクエスト応答。接続元、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
+| `handshake` | HTTP リクエスト応答。接続元、禁止した IP アドレス、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`call` は管理 API の応答、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
+| `management` | 管理 API（NIP-86）。`management/authorization.rs` は NIP-98 の検証、`management/replay.rs` は認証イベントの再利用の拒否、`management/methods.rs` はメソッドの一覧と引数の解析 |
+| `moderation` | 管理 API で変更した内容の保持と適用。`moderation/state.rs` は状態と件数の上限、`moderation/file.rs` はファイルの読み書き |
 | `search_page` | ブラウザー向けの検索ページとそのヘッダー |
 | `icon` | リレーアイコンのファイル読み込みと検証 |
 | `client_address` | リバースプロキシが付与したヘッダーから接続元アドレスを決定 |
@@ -111,6 +114,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip50` | false | `search` を含むリクエストを `CLOSED`（`unsupported:`）で拒否する。インデックスの更新もしない |
 | `nip67` | true | `EOSE` にヒントを付けず、`["EOSE", <購読 ID>]` の形で返す。全件を送ったかの判定もしない |
 | `nip70` | true | `["-"]` の付いたイベントを、`nip42` が有効でも、認証済みの本人からも含めて拒否する |
+| `nip86` | false | `/` への `POST` を 405 で拒否する。管理 API で変更した内容は、`management.state_file` を設定している限り適用し続ける。有効にすると `supported_nips` に 86 と 98 を載せる |
 
 設定を切り替えたときの保存済みデータの扱いは次のとおり。
 
@@ -138,10 +142,11 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 `supported_nips`、起動ログ、`--check-config` の出力、キーと番号の対応の検査、設定サンプルの網羅の検査には、この 1 行だけで反映される。
 機能の側では、接続の処理は `Worker::nips()`、起動時の組み立ては `Config::nips` からフラグを読む。
 空にできない設定（`Option` の項目）がある NIP は、`nip42: 42 = false, needs server.public_url;` のように書く。有効なのに項目が空なら設定エラーになる。
+1 つのキーで複数の NIP を載せる場合は、`nip86: 86 and 98 = false;` のように書く。
 
 ### リレーの公開 URL
 
-`server.public_url` に、利用者が接続に使う URL を設定する。既定は空（未設定）で、`nips.nip42` を有効にする場合は必須である。
+`server.public_url` に、利用者が接続に使う URL を設定する。既定は空（未設定）で、`nips.nip42` か `nips.nip86` を有効にする場合は必須である。
 認証などのイベントには接続先の URL が書かれるため、それがこのリレーを指すかを `PublicUrl::matches` で判定する。
 設定できるのは `wss://` と `ws://`（開発用）で、形式が違えば起動を中止する。
 
@@ -149,6 +154,8 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 - 暗号化の有無（`wss` と `ws`）、ホスト、ポート、パスの違いは別の URL とみなす。パスは大文字と小文字を区別し、パーセントエンコーディングは変換せずに比較する。
 - クエリ、フラグメント、ユーザー情報（`user@`）の付いた URL、ASCII 以外の文字や空白を含む URL、1024 バイトを超える URL は一致させない。
   国際化ドメイン名は Punycode（`xn--`）で書く。
+
+管理 API の認証（NIP-98）だけは `matches` を使わず、`PublicUrl::spellings` が返す 4 つの表記との完全一致で判定する（「管理 API（NIP-86、NIP-98）」の節）。
 
 ### リレーの鍵
 
@@ -310,6 +317,7 @@ sabotenic-relay generate-key relay.key
 - すでに保存済みのイベントは設定変更後も削除しない。
   同一イベントが再送された場合は重複ではなく `blocked:` で拒否する。
 - 指定できる上限は重複除去後で 256 個までである。
+- 管理 API の `allowkind` と `disallowkind` で変更した kind には、この一覧より変更した内容を優先する（「管理 API（NIP-86、NIP-98）」の節）。
 - 絞り込んでも NIP-11 の `restricted_writes` は変わらない。示す場合は `info.restricted_writes` を true にする（「Proof of Work の下限（NIP-13）」の節）。
 
 認証イベント（kind 22242）が `EVENT` で届いた場合は、`limits.allowed_kinds` と `nips.nip42` の値によらず拒否する。
@@ -320,7 +328,7 @@ sabotenic-relay generate-key relay.key
 埋め込みの判定は本文の長さ制限の後に、kind 6 と 16 だけを対象に行う。処理時間は `content` の長さに比例する。
 保護タグ（`["-"]`）の判定範囲は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
 
-いずれも時刻範囲の次に kind、保護タグの順で確認する。
+いずれも時刻範囲の次に、管理 API による禁止と kind、保護タグの順で確認する。
 ID と署名の検証前であるため、ID が不正なイベントでも理由は `blocked:`、`auth-required:`、`restricted:` のいずれかになる。
 
 ### 認証（NIP-42）
@@ -390,7 +398,7 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
 
 ### 拒否したイベントのログ
 
-認証の要求・時刻・kind・保護タグ・本文長・data URL・期限のいずれかで拒否すると、`info` ログに `refusing events` 行を出力する。
+認証の要求・時刻・管理 API による禁止・kind・保護タグ・本文長・data URL・期限のいずれかで拒否すると、`info` ログに `refusing events` 行を出力する。
 
 ```text
 INFO sabotenic_relay::refused_events: refusing events reason=content_too_long kind=1 characters=6120 max_characters=5000 unreported=37
@@ -400,7 +408,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   拒否総数は行数と `unreported` の合計になる。最終行以降に省略された分は次回出力まで不明であり、停止時には失われる。
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
-- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`kind_not_allowed`、`protected`、`protected_repost`、
+- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
   `protected_auth_required`、`protected_not_the_author`、`content_too_long`、`data_url`、`expired` のいずれかである。
   `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
@@ -446,7 +454,7 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
 
 ### HTTP リクエストへの応答仕様
 
-HTTP リクエストには接続元（400）、国（403）、パス（404）、接続元上限（429）、アップグレード（101）の順に判定して応答する。
+HTTP リクエストには接続元（400）、管理 API で禁止した IP アドレス（403）、国（403）、パス（404）、接続元上限（429）、アップグレード（101）の順に判定して応答する。
 許可パスは `/` のみである。`web.icon` を設定した場合は `/icon.png` も許可する（後述の「アイコン」）。
 非アップグレードの `GET` および `HEAD` への応答は `Accept` ヘッダーで決定する。上から順に評価する。
 
@@ -462,8 +470,14 @@ HTTP リクエストには接続元（400）、国（403）、パス（404）、
 全体上限を超えた接続にはリクエストを読まずに 503 を返す。
 ヘッダーを読まない接続は接続元が先に判明しているため、接続元上限超過もリクエストを読まずに 429 で拒否する。
 
+`GET`、`HEAD`、`OPTIONS` 以外のメソッドは 405 で拒否する。
+`nips.nip86` が有効な場合だけ、`/` への `POST` を管理 API の要求として扱う（「管理 API（NIP-86、NIP-98）」の節）。
+
 アップグレード（101）以外の応答にはステータスコードにかかわらず CORS の 3 ヘッダーを付与する。
 ブラウザー上のスクリプトが拒否理由（ステータスコード）を読み取れるようにするためである。
+
+- `Access-Control-Allow-Headers` は `*, Authorization` とする。Fetch の仕様では、`*` は `Authorization` を含まない。
+- `Access-Control-Allow-Methods` は `GET, HEAD, OPTIONS` とし、管理 API が有効なときの `/` への `OPTIONS` と管理 API の応答だけ `POST` を加える。
 
 リクエストを読まずに拒否するときは、応答を書き出した後に書き込み側だけを閉じ、対向が閉じるまで受信データを読み捨てる（最大 1 秒または 256 KiB）。
 接続終了時も同じ手順を用いる（`connection::finish_writing`）。
@@ -476,6 +490,177 @@ NIP-11 文書の `name`、`description`、`banner`、`icon`、`pubkey`、`contac
   確認するのは形だけで、リンク先には接続しない。形が違っても起動し、値はそのまま返す。
 - 日本語などの ASCII 以外の文字は、パーセントエンコーディングで書く。そのまま書くと警告の対象になる。
 - `self`、`payments_url`、`fees` には対応していない。リレーは自身の鍵を持たず、支払いも扱わないためである。
+
+### 管理 API（NIP-86、NIP-98）
+
+`nips.nip86` を true にすると、リレーの URL への HTTP の `POST` で、禁止と許可の一覧やリレーの名前を変更できる。
+既定は無効である。インターネットに公開するリレーで有効にする前に、この節の「危険な操作と復旧」を読むこと。
+
+#### 準備
+
+```toml
+[nips]
+nip86 = true
+
+[server]
+public_url = "wss://relay.example"
+
+[management]
+admins = ["<管理者の公開鍵（小文字の 16 進数 64 文字）>"]
+state_file = "data/management.json"
+```
+
+- `public_url`、`admins`、`state_file` のどれかが欠けていると設定エラーになる。`admins` が空のまま有効にはできない。
+- 管理者には、投稿に使う鍵とは別の、管理専用の鍵を用意することを勧める。
+  リレーに書くのは公開鍵だけである。秘密鍵はリレーの設定にもサーバーにも置かず、管理用のクライアントだけが持つ。
+- `npub1...` の形式の公開鍵は使用できない。16 進数に変換して書く。
+- `admins` の鍵の持ち主は、すべてのメソッドを実行できる。メソッドごとの権限の区別は無い。
+  管理者かどうかは `admins` だけで決まる。管理者の公開鍵を `banpubkey` で禁止しても、投稿できなくなるだけで管理 API は使える。
+- `public_url` は、クライアントに入力する URL と同じ表記で書く。表記の違いは、次の「認証」の範囲だけを許容する。
+
+#### 要求の形式
+
+```http
+POST / HTTP/1.1
+Host: relay.example
+Content-Type: application/nostr+json+rpc
+Content-Length: <本文のバイト数>
+Authorization: Nostr <認証イベントの JSON を base64 にしたもの>
+
+{"method":"banpubkey","params":["<公開鍵>","spam"]}
+```
+
+このリポジトリの Python クライアントからは次のように呼び出す。
+
+```python
+import os
+
+from tools.nostr.event import Key
+from tools.nostr.nip86 import call
+
+key = Key.from_secret(bytes.fromhex(os.environ["RELAY_ADMIN_SECRET"]))
+print(call("wss://relay.example", key, "supportedmethods"))
+print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
+```
+
+本文を読む前に、次の順に確認する。
+
+| 確認 | 満たさないときの応答 |
+| --- | --- |
+| `Content-Type` が 1 つだけあり、`application/nostr+json+rpc` である（パラメーターは無視する） | 415 |
+| `Transfer-Encoding` が無い | 501 |
+| `Content-Length` がある | 411 |
+| `Content-Length` が 1 つの数である | 400 |
+| 長さが `management.max_body_bytes`（既定は 65536）以下である | 413 |
+| `Authorization` が有効である | 401 |
+
+- 認証できない要求の本文は読まない。`Expect: 100-continue` には、認証できたときだけ `100 Continue` を返す。
+- 本文の読み取りも `limits.handshake_timeout_secs` の制限時間に含める。間に合わなければ応答せずに切断する。
+- 応答は `{"result": ...}` または `{"result": null, "error": "<英語の理由>"}` の JSON である。
+  引数の誤りや対応しないメソッドは 200 と `error`、本文が要求の形でなければ 400、変更を保存できなければ 500 を返す。
+
+#### 認証
+
+認証イベントは、次の条件をすべて満たすものだけを受け付ける。1 つでも満たさなければ、どの条件かによらず同じ 401 を返す。
+
+- `Authorization` ヘッダーが 1 つだけで、方式が `Nostr` である。base64 の末尾の `=` は省略できる。
+- kind が 27235 で、`created_at` がリレーの時計の前後 60 秒以内である。
+- `u`、`method`、`payload` のタグがそれぞれ 1 つだけあり、値も 1 つである。
+- `u` は、`server.public_url` から作る 4 つの表記（`wss://` と `https://`、末尾の `/` の有無）のどれかと完全に一致する。`Host` ヘッダーは参照しない。
+  リクエストの対象は `/` だけとし、`/?a=1` のようにクエリが付いていれば拒否する。
+- `method` は `POST` である。
+- `payload` は本文の SHA-256（小文字の 16 進数）で、受け取った本文と一致する。
+- ID と署名が正しく、公開鍵が `management.admins` にある。
+- まだ使っていない認証イベントである。
+
+管理者でない公開鍵も同じ 401 とし、署名を検証した後で判定する。応答と所要時間のどちらからも、ほかの公開鍵が管理者かどうかは分からない。
+
+再利用の拒否は次の仕組みで行う。
+
+- 使った認証イベントの ID を、時刻の許容範囲の間だけ記憶する。記憶する数は 1,024 件までで、超えたら最も古いものを忘れる。
+  忘れるときは、その `created_at` 以前の認証イベントをすべて拒否するようにする。
+- 変更に使った認証イベントの最も新しい `created_at` は状態のファイルに保存し、再起動後はその時刻以前のものを拒否する。
+  一覧の取得だけに使ったものは保存しない。そのため、通信を盗み見た相手は、再起動の直後に限り（`created_at` が許容範囲にある間）、同じ一覧の取得を繰り返せる。変更はできない。
+- 同じ秒に同じ内容の要求を 2 回送ると、認証イベントの ID が同じになり、2 回目は 401 になる。
+  続けて送るクライアントは、認証イベントに毎回違う値の `nonce` などのタグを付ける。
+
+認証の失敗は、理由と接続元を付けて警告ログに出力する。理由ごとに 60 秒に 1 行までとし、省略した件数を `unreported` に出力する。
+
+```text
+WARN sabotenic_relay::management: refusing calls of the management API without valid authorization source=192.0.2.1 reason=public key is not in management.admins unreported=12
+```
+
+1 行に出る接続元は、その行の契機となった 1 件だけである。すべての失敗の接続元を調べるには、アクセスログで `status` が 401 の行を見るか、ログレベルを `debug` にする。
+
+#### メソッド
+
+| メソッド | 動作 |
+| --- | --- |
+| `supportedmethods` | ほかのメソッドの名前の一覧を返す |
+| `banpubkey`、`unbanpubkey`、`listbannedpubkeys` | 禁止した公開鍵のイベントを `blocked:` で拒否する |
+| `allowpubkey`、`unallowpubkey`、`listallowedpubkeys` | 許可した公開鍵の一覧。`management.only_allowed_pubkeys_can_write` が true のときだけ、一覧に無い公開鍵のイベントを `restricted:` で拒否する |
+| `banevent`、`unbanevent`、`listbannedevents` | 禁止した ID のイベントを `blocked:` で拒否する |
+| `allowevent`、`unallowevent`、`listallowedevents` | 許可した ID のイベントには、公開鍵と kind による拒否を適用しない |
+| `allowkind`、`disallowkind`、`listallowedkinds`、`listdisallowedkinds` | kind を許可または禁止する |
+| `blockip`、`unblockip`、`listblockedips` | IP アドレスからの接続と HTTP の要求を 403 で拒否する。接続中のものはコード 1008 で閉じる |
+| `changerelayname`、`changerelaydescription`、`changerelayicon` | NIP-11 の `name`、`description`、`icon` を変更する。空文字列を渡すと `[info]` の値に戻す |
+
+ロール（`createrole` など）、招待コード（`listclaims` など）、`listeventsneedingmoderation` には対応しない。`supportedmethods` にも載せない。
+
+- 禁止すると許可の一覧から取り除き、許可すると禁止の一覧から取り除く。`unban...` と `unallow...` は、もう一方の一覧に加えない。
+- 許可の一覧は、それだけではほかの利用者を締め出さない。
+  公開鍵は `management.only_allowed_pubkeys_can_write`、kind は `limits.allowed_kinds` という設定ファイルの項目が、一覧に無いものを拒否するかを決める。
+  管理 API で 1 件許可しただけで、意図せずほかの全員が書き込めなくなることを防ぐためである。
+- kind は、管理 API で変更したものにはその変更を、それ以外には `limits.allowed_kinds` を適用する。
+  `listallowedkinds` は両方を合わせた結果を返す。`limits.allowed_kinds` が空（すべて許可）のときは、`allowkind` で許可した kind だけを返す。
+- イベントの判定は、イベント ID の禁止、イベント ID の許可、公開鍵の禁止、公開鍵の許可（フラグが true の場合）、kind の順に行い、最初に決まった結果を使う。
+  許可した ID でも、時刻、本文の長さ、Proof of Work、ID と署名の検証、レート制限は適用する。
+- IPv6 のアドレスは、先頭 64 ビットが同じ範囲をまとめて禁止する。接続元ごとの上限と同じ単位である。一覧には範囲の先頭のアドレスを載せる。
+- 理由（省略可）は 512 バイトまでの 1 行で、管理者向けの一覧だけに載せる。拒否した利用者には表示しない。
+- 一覧はそれぞれ 10,000 件までで、超える追加はエラーになる。名前は 256 バイト、説明は 8 KiB、アイコンの URL は 1 KiB まで。
+
+#### 保存済みのイベント
+
+`banpubkey` と `banevent` は、それ以後の投稿だけを拒否する。
+保存済みのイベントは消さず、問い合わせにも返し続ける。
+消すには、その作者による削除依頼（NIP-09）が必要である。
+公開鍵を禁止している間や kind 5 を禁止している間は、削除依頼も拒否する。作者に削除してもらう場合は、先に禁止を解除する。
+
+#### 状態の保存
+
+変更は `management.state_file` の JSON に保存し、保存できてから適用する。
+
+- 変更のたびに全体を `<state_file>.unfinished` へ書き、同期してから名前を変更する。途中で停止しても、変更の前か後のどちらかの内容が残る。
+- 保存できなければ変更を取り消し、500 を返す。理由はエラーログに出力する。
+- Unix では 0600 で作成する。ファイルの所有者を変えずに置き換えられるよう、ディレクトリへの書き込みの権限が必要である。
+- 起動時に読み込めないか内容が不正であれば、起動を中止する。禁止した内容が気づかないうちに無くなることを防ぐためである。`--check-config` でも確認する。
+- ファイルが無ければ、何も変更していない状態で起動する。`nips.nip86` が true のときは空の状態を書き、書き込めなければ起動を中止する。
+- リレーの動作中に編集しても反映せず、次の変更で上書きする。編集はリレーを止めてから行う。
+- `nips.nip86` を false にしても、`state_file` を設定していれば禁止などの内容は適用する。
+
+状態の項目（`moderation/state.rs` の `State`）を増やすときは、次の規則に従う。
+
+- 新しい項目には `#[serde(default)]` を付け、`version` は 1 のままにする。項目の無い既存のファイルを、空として読み込めるようにするためである。
+  既存の項目には付けない。編集の誤りで項目が消えたファイルを、禁止が 1 件も無い状態として読み込まないためである。
+- 既存の項目の意味や形を変えるときだけ `version` を増やし、以前の形式からの変換を用意する。
+- 知らない項目のあるファイルは読み込まない。以前のバージョンのリレーに戻したときに、新しい項目を消して上書きすることを防ぐためである。
+- 値の上限と形式は `State::check` で確認する。読み込むときと保存するときの両方で適用するため、起動できなくなる内容は保存されない。
+- 変更は `Moderation::change` で行う。渡した処理が `Err` を返すと、保存せずに `ChangeError::Refused` で理由を返す。`Ok` の値は、保存できた後に返す。
+  ファイルへの書き込みを待つため、ワーカーのイベントループから直接呼ばず、`spawn_blocking` を使う。
+- 変更のたびにファイル全体を書き直す。利用者の要求で変更する項目を加える場合は、頻度と件数の上限を設ける。
+- 秘密鍵は、このファイルに保存しない。
+
+変更 1 件ごとに、管理者、接続元、メソッド、対象、結果を `info` ログに出力する。アクセスログを有効にしていれば `change` の行にも記録する。
+
+#### 危険な操作と復旧
+
+- 利用者の全員が書き込めなくなる操作：`only_allowed_pubkeys_can_write` が true のときに許可した公開鍵をすべて取り除く、`disallowkind` で一般的な kind を禁止する。
+- 自分が接続できなくなる操作：`blockip`。要求の接続元そのものは禁止できないようにしているが、別の回線や、同じアドレスを共有する利用者は対象になる。
+  `server.client_ip_header` を設定していなければ、接続元はリバースプロキシのアドレスになるため、`blockip` は効果が無い。
+- 管理者の秘密鍵が漏れた場合：`management.admins` から公開鍵を取り除いて再起動する。変更された内容はアクセスログの `change` の行で確認する。
+- 管理 API で元に戻せない場合は、リレーを止め、`state_file` の該当する項目を消してから起動する。すべて取り消すならファイルを削除する。
+- リレーの時計が進んでいた間に変更すると、時計を戻した後もその時刻まで 401 になることがある。リレーを止め、`state_file` の `last_authorized_at` を 0 にして起動する。
+- TLS を終端するリバースプロキシは必須である。`Authorization` ヘッダーをログに残さない設定にする。
 
 ### 国による制限
 
@@ -675,6 +860,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 {"t":"2026-12-23T05:06:02.950Z","e":"auth","src":"192.0.2.1","conn":12,"worker":0,"pubkey":"<64 桁の 16 進数>","result":"refused","reason":"wrong_challenge"}
 {"t":"2026-12-23T05:06:03.020Z","e":"query","src":"192.0.2.1","conn":12,"worker":0,"verb":"REQ","sub":"feed","filters":2}
 {"t":"2026-12-23T05:07:10.555Z","e":"close","src":"192.0.2.1","conn":12,"worker":0,"reason":"closed","secs":68,"events":2,"queries":1}
+{"t":"2026-12-23T05:07:10.800Z","e":"change","src":"192.0.2.9","admin":"<64 桁の 16 進数>","method":"banpubkey","target":"<64 桁の 16 進数>","result":"done"}
 {"t":"2026-12-23T05:07:11.000Z","e":"dropped","count":37}
 {"t":"2026-12-23T18:20:45.210Z","e":"full","max_mib":1024}
 ```
@@ -697,6 +883,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `pubkey` | `auth` | 認証イベントの公開鍵。`refused` の行では送信側が申告した値。`malformed` には含めない |
 | `result`、`reason` | `auth` | `accepted`（認証した）または `refused`（拒否した）。`refused` には `reason` が付く（下記） |
 | `verb`、`sub`、`filters` | `query` | `REQ`・`COUNT`・`CLOSE` のいずれか、購読 ID、フィルター数。`CLOSE` と解析不能リクエストには `filters` を含めない |
+| `admin`、`method`、`target`、`result` | `change` | 管理 API による変更。管理者の公開鍵、メソッド、対象（公開鍵、イベント ID、kind、IP アドレス、設定した文字列）、結果。結果は `done`（適用した）、`refused`（件数の上限などで拒否した）、`failed`（保存できず取り消した）のいずれか |
 | `count` | `dropped` | 書き込めず破棄した行数。前日に上限超過で破棄した分も含む |
 | `max_mib` | `full` | その時点の `access_log.max_file_size_mib`。この行以降、その日の行は記録されない |
 
@@ -711,6 +898,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 - `http` はアップグレードせず応答を返したリクエストである。解析不能なリクエストおよび接続数上限で読まずに拒否したものには `method` と `path` が含まれない。
   これらと接続元不明で 400 を返したものの `src` はソケットの対向（リバースプロキシがあればそのアドレス）になる。
 - リクエスト完了前に切断された接続やタイムアウトした接続は応答を返していないため記録しない。
+- 管理 API の要求は、`POST` の `http` 行として記録する。変更であれば `change` 行も記録する。一覧の取得と、引数の誤りでは `change` 行を書かない。
 
 `event` の `result`：
 
@@ -727,7 +915,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
@@ -772,7 +960,7 @@ jq -cR 'fromjson? | select(.src == "192.0.2.1")' access-2026-12-23.jsonl
 - `AUTH` の challenge、URL、時刻、イベント ID
 - 未知のメッセージ種別
 
-外部から届いた値（`method`、`path`、`ua`、`origin`、`sub`）は文字境界で 256 バイト以内に切り詰め、不正な UTF-8 バイトは U+FFFD へ置換する。
+外部から届いた値（`method`、`path`、`ua`、`origin`、`sub`、`target`）は文字境界で 256 バイト以内に切り詰め、不正な UTF-8 バイトは U+FFFD へ置換する。
 引用符、バックスラッシュ、制御文字（U+0080〜U+009F を含む）、行区切り文字（U+2028、U+2029）は必ずエスケープする。
 どのような入力が来ても 1 行が複数行に分割されることはない。
 
@@ -1187,6 +1375,8 @@ event_burst = 0
 req_rate_per_sec = 0
 req_burst = 0
 ```
+
+管理 API の適合性テストには、`nips.nip86` を有効にした設定と、環境変数 `RELAY_ADMIN_SECRET` が必要である（`docs/tools.md` の「適合性テスト」）。
 
 検索の適合性テストも実行するには `[nips]` に `nip50 = true` を追加する。未設定なら該当テストはスキップされる。
 

@@ -88,6 +88,7 @@ impl Session {
         policy::refuse_event(
             &self.limits,
             worker.nips(),
+            worker.moderation(),
             authenticated,
             event,
             unix_now(),

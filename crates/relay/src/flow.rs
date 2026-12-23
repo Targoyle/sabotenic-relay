@@ -163,6 +163,7 @@ pub enum Inbox {
     },
     Deliver(Arc<Delivery>),
     Slice(Box<Slice>),
+    CloseBlocked,
     Shutdown,
 }
 

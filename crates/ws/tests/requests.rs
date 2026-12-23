@@ -1,6 +1,6 @@
 use sabotenic_ws::{
-    DEFAULT_MAX_HEAD_BYTES, MAX_HEADERS, Request, RequestError, SingleHeader, Upgrade,
-    UpgradeError, parse_request, write_response,
+    BodyLengthError, DEFAULT_MAX_HEAD_BYTES, MAX_HEADERS, Request, RequestError, SingleHeader,
+    Upgrade, UpgradeError, parse_request, write_response,
 };
 
 const VALID: &[(&str, &str)] = &[
@@ -274,6 +274,81 @@ fn upgrades_that_announce_a_body_are_rejected() {
         upgrade("GET / HTTP/1.1", &hidden_in_second_line),
         Err(UpgradeError::Body)
     );
+}
+
+#[test]
+fn body_length_is_one_plain_number() {
+    use BodyLengthError::{Invalid, Missing, TransferEncoding};
+    const LENGTH: &str = "Content-Length";
+    type Headers = &'static [(&'static str, &'static str)];
+    let cases: [(Headers, Result<u64, BodyLengthError>); 16] = [
+        (&[(LENGTH, "0")], Ok(0)),
+        (&[("content-length", "65536")], Ok(65536)),
+        (&[(LENGTH, "18446744073709551615")], Ok(u64::MAX)),
+        (&[(LENGTH, "18446744073709551616")], Err(Invalid)),
+        (&[(LENGTH, "")], Err(Invalid)),
+        (&[(LENGTH, "+5")], Err(Invalid)),
+        (&[(LENGTH, "-5")], Err(Invalid)),
+        (&[(LENGTH, "0x5")], Err(Invalid)),
+        (&[(LENGTH, "5 5")], Err(Invalid)),
+        (&[(LENGTH, "5, 5")], Err(Invalid)),
+        (&[(LENGTH, "5"), (LENGTH, "5")], Err(Invalid)),
+        (&[], Err(Missing)),
+        (&[("Transfer-Encoding", "chunked")], Err(TransferEncoding)),
+        (&[("Transfer-Encoding", "")], Err(TransferEncoding)),
+        (
+            &[(LENGTH, "5"), ("Transfer-Encoding", "chunked")],
+            Err(TransferEncoding),
+        ),
+        (
+            &[("transfer-encoding", "identity"), (LENGTH, "5")],
+            Err(TransferEncoding),
+        ),
+    ];
+    for (headers, expected) in cases {
+        let bytes = head_with_host("POST / HTTP/1.1", headers);
+        assert_eq!(parse(&bytes).body_length(), expected, "{headers:?}");
+    }
+    let statuses = [TransferEncoding, Missing, Invalid].map(BodyLengthError::status);
+    assert_eq!(statuses, [501, 411, 400]);
+}
+
+#[test]
+fn media_type_of_the_body_must_be_given_once() {
+    const TYPE: &str = "Content-Type";
+    let cases: [(&[(&str, &str)], bool); 8] = [
+        (&[(TYPE, "application/nostr+json+rpc")], true),
+        (
+            &[(TYPE, "Application/Nostr+JSON+RPC ; charset=utf-8")],
+            true,
+        ),
+        (&[(TYPE, "application/nostr+json")], false),
+        (&[(TYPE, "text/plain; x=application/nostr+json+rpc")], false),
+        (&[(TYPE, "application/nostr+json+rpc, text/plain")], false),
+        (
+            &[(TYPE, "application/nostr+json+rpc"), (TYPE, "text/plain")],
+            false,
+        ),
+        (&[("Accept", "application/nostr+json+rpc")], false),
+        (&[], false),
+    ];
+    for (headers, expected) in cases {
+        let bytes = head_with_host("POST / HTTP/1.1", headers);
+        let has_it = parse(&bytes).has_media_type("application/nostr+json+rpc");
+        assert_eq!(has_it, expected, "{headers:?}");
+    }
+}
+
+#[test]
+fn only_http_1_1_requests_can_expect_continue() {
+    let expects = |request_line: &str, headers: &[(&str, &str)]| {
+        parse(&head_with_host(request_line, headers)).expects_continue()
+    };
+    let expect = [("Expect", "100-Continue")];
+    assert!(expects("POST / HTTP/1.1", &expect));
+    assert!(!expects("POST / HTTP/1.0", &expect));
+    assert!(!expects("POST / HTTP/1.1", &[("Expect", "x")]));
+    assert!(!expects("POST / HTTP/1.1", &[]));
 }
 
 #[test]

@@ -7,6 +7,7 @@ use sabotenic_subs::count_values;
 
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
+use crate::moderation::Moderation;
 use crate::refused_events::EventRefusal;
 use crate::session::Denial;
 
@@ -66,6 +67,7 @@ pub fn message_limits(config: &Config) -> MessageLimits {
 pub fn refuse_event(
     limits: &Limits,
     nips: &Nips,
+    moderation: &Moderation,
     authenticated: &[Pubkey],
     event: &Event,
     now: u64,
@@ -81,8 +83,8 @@ pub fn refuse_event(
     if event.kind == KIND_AUTHENTICATION {
         return Some(EventRefusal::AuthEvent);
     }
-    if !limits.allowed_kinds.is_empty() && !limits.allowed_kinds.contains(&event.kind) {
-        return Some(EventRefusal::KindNotAllowed);
+    if let Some(refusal) = moderation.refuse(&limits.allowed_kinds, event) {
+        return Some(refusal);
     }
     if let Some(refusal) = refuse_protected(nips, authenticated, event) {
         return Some(refusal);
@@ -198,7 +200,8 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
 
     fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
-        super::refuse_event(limits, &Nips::default(), &[], event, now)
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        super::refuse_event(limits, &Nips::default(), &moderation, &[], event, now)
     }
 
     fn event_at(created_at: u64, tags: Vec<Vec<String>>) -> Event {
@@ -246,8 +249,10 @@ mod tests {
             ..Nips::default()
         };
         let expired = event_at(NOW, vec![vec!["expiration".to_owned(), "1".to_owned()]]);
-        let refusal =
-            |nips: &Nips| super::refuse_event(&Limits::default(), nips, &[], &expired, NOW);
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        let refusal = |nips: &Nips| {
+            super::refuse_event(&Limits::default(), nips, &moderation, &[], &expired, NOW)
+        };
         assert_eq!(refusal(&Nips::default()), Some(EventRefusal::Expired));
         assert_eq!(refusal(&nips), None);
     }
@@ -296,12 +301,20 @@ mod tests {
             event_at(NOW, tags).write_json(&mut json);
             String::from_utf8(json).unwrap()
         };
+        let moderation = Moderation::open(&Config::default()).unwrap();
         let protected = embed(vec![vec!["-".to_owned()]]);
         let unprotected = embed(vec![vec!["t".to_owned(), "-".to_owned()]]);
         for nips in [Nips::default(), without_nip70] {
             let refusal = |kind, content: &str| {
                 let event = SigningKey::from_seed(2).sign_event(NOW, kind, vec![], content);
-                super::refuse_event(&Limits::default(), &nips, &[event.pubkey], &event, NOW)
+                super::refuse_event(
+                    &Limits::default(),
+                    &nips,
+                    &moderation,
+                    &[event.pubkey],
+                    &event,
+                    NOW,
+                )
             };
             for kind in [6, 16] {
                 let refused = refusal(kind, &protected);
@@ -318,6 +331,7 @@ mod tests {
 
     #[test]
     fn 保護されたイベントは_nip_42_と_nip_70_が有効なら_認証済みの本人からだけ受け付ける() {
+        let moderation = Moderation::open(&Config::default()).unwrap();
         let protected = event_at(NOW, vec![vec!["-".to_owned()]]);
         let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
         let refusal = |nip42: bool, nip70: bool, authenticated: &[Pubkey]| {
@@ -326,7 +340,14 @@ mod tests {
                 nip70,
                 ..Nips::default()
             };
-            super::refuse_event(&Limits::default(), &nips, authenticated, &protected, NOW)
+            super::refuse_event(
+                &Limits::default(),
+                &nips,
+                &moderation,
+                authenticated,
+                &protected,
+                NOW,
+            )
         };
         for (authenticated, expected) in [
             (&[][..], Some(EventRefusal::AuthorNotAuthenticated)),
@@ -346,6 +367,7 @@ mod tests {
 
     #[test]
     fn 認証イベントは_許可する_kind_に含めても_認証の有効無効によらず拒否する() {
+        let moderation = Moderation::open(&Config::default()).unwrap();
         let event = SigningKey::from_seed(1).sign_event(NOW, KIND_AUTHENTICATION, vec![], "");
         for nip42 in [true, false] {
             for allowed_kinds in [vec![], vec![1], vec![KIND_AUTHENTICATION]] {
@@ -358,7 +380,7 @@ mod tests {
                     ..Nips::default()
                 };
                 assert_eq!(
-                    super::refuse_event(&limits, &nips, &[event.pubkey], &event, NOW),
+                    super::refuse_event(&limits, &nips, &moderation, &[event.pubkey], &event, NOW),
                     Some(EventRefusal::AuthEvent)
                 );
             }

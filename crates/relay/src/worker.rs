@@ -8,6 +8,7 @@ use std::time::Duration;
 use sabotenic_proto::{Filter, MessageLimits};
 use sabotenic_store::Store;
 use sabotenic_subs::{SubIndex, count_values};
+use sabotenic_ws::CloseCode;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::task::{spawn_local, yield_now};
 use tokio::time::{Instant, sleep};
@@ -23,6 +24,7 @@ use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
+use crate::moderation::Moderation;
 use crate::query::QueryJob;
 use crate::refused_events::RefusedEvents;
 use crate::search::SearchIndex;
@@ -39,6 +41,7 @@ const REGISTRATION_STEPS_PER_TURN: usize = 500;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ENDED_BY_FORCE: &str = "aborted";
+const BLOCKED_SOURCE: &str = "blocked: this address is blocked";
 
 #[derive(Debug)]
 pub struct Shared {
@@ -215,6 +218,24 @@ impl Worker {
         &self.shared.subscription_memory
     }
 
+    pub fn moderation(&self) -> &Moderation {
+        &self.shared.rules.moderation
+    }
+
+    pub fn close_if_blocked(&self, conn: &Conn) {
+        if self.moderation().blocks(conn.client.source) {
+            let mut session = conn.session.borrow_mut();
+            session.begin_close(self, Some(CloseCode::POLICY_VIOLATION), BLOCKED_SOURCE);
+            conn.wake();
+        }
+    }
+
+    pub async fn close_blocked_connections_everywhere(&self) {
+        for inbox in &self.shared.inboxes {
+            let _ = inbox.send(Inbox::CloseBlocked).await;
+        }
+    }
+
     pub fn nips(&self) -> &Nips {
         &self.shared.config.nips
     }
@@ -370,6 +391,11 @@ impl Worker {
             Inbox::Slice(slice) => {
                 if let Some(conn) = self.find(slice.job.conn) {
                     self.push_to(&conn, |session| session.on_slice(self, *slice));
+                }
+            }
+            Inbox::CloseBlocked => {
+                for conn in self.conns.borrow().values() {
+                    self.close_if_blocked(conn);
                 }
             }
             Inbox::Shutdown => {
@@ -663,11 +689,10 @@ mod tests {
             message_limits: policy::message_limits(&config),
             rules: HandshakeRules::new(
                 &config,
-                None,
+                Arc::new(Moderation::open(&config).unwrap()),
                 CountryRules::load(&config.access).unwrap(),
                 None,
-            )
-            .unwrap(),
+            ),
             store,
             search: None,
             admission: Admission::new(&config.limits),
