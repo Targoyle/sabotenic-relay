@@ -231,6 +231,7 @@ max_candidates = 10000
 # software は動作ソフトウェアのホームページ URL。設定する場合は URL 形式にする（NIP-11 仕様）。
 # icon は画像 URL（正方形推奨）。指定した値をそのまま返す。
 # リレー自身に画像を配信させる場合は、web.icon にファイルパスを設定し、ここに "https://<公開ドメイン>/icon.png" と指定する。
+# terms_of_service は利用規約を書いたテキストファイルの URL。
 name = "sabotenic-relay"
 description = ""
 pubkey = ""
@@ -238,6 +239,7 @@ contact = ""
 software = ""
 icon = ""
 banner = ""
+terms_of_service = ""
 # 書き込み前に方針を知っておく必要があるリレーかどうかを、NIP-11 の limitation.restricted_writes で通知する。
 # 許可した公開鍵だけが書き込める、特定の狭い kind や内容だけを受け付ける、といったリレーでは true にする。
 # 一般的な kind を誰からでも受け付け、それ以外の kind やスパムを拒否しているだけなら false のままにする。

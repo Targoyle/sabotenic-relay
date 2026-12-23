@@ -12,6 +12,7 @@ pub struct Info {
     pub software: String,
     pub icon: String,
     pub banner: String,
+    pub terms_of_service: String,
     pub restricted_writes: bool,
 }
 
@@ -25,6 +26,7 @@ impl Default for Info {
             software: String::new(),
             icon: String::new(),
             banner: String::new(),
+            terms_of_service: String::new(),
             restricted_writes: false,
         }
     }
