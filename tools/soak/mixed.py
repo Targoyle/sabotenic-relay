@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from ..loadgen.stats import summarize_ms
+from ..nostr.client import Closed, ProtocolError
 from ..nostr.event import Key
 from .authors import mined_event
 from .clients import open_client, publish_plans
 from .ledger import Ledger, Plan
-from .load import KIND_NOTE, PATIENCE_SECONDS, Load, run_load
+from .load import INTERRUPTIONS, KIND_NOTE, PATIENCE_SECONDS, Load, run_load
 from .relay_process import RelayFailed, RelayProcess, count_warnings, problem_lines
 from .settings import (
     MIB,
@@ -92,12 +93,17 @@ async def wait_until_released(relay: RelayProcess, allowed: int) -> dict[str, fl
         await asyncio.sleep(0.1)
 
 
-async def is_still_serving(relay: RelayProcess, ledger: Ledger) -> bool:
+async def trouble_with_one_more_event(relay: RelayProcess, ledger: Ledger) -> str | None:
     plan = Plan(mined_event(Key.from_label("soak last"), KIND_NOTE, "after the load"))
-    async with await open_client(relay.url, "192.0.2.250", PATIENCE_SECONDS) as client:
-        ((_, ok),) = await publish_plans(client, [plan], ledger)
-        events = await client.req("last", {"ids": [plan.id]})
-    return ok.accepted and [event["id"] for event in events] == [plan.id]
+    try:
+        async with await open_client(relay.url, "192.0.2.250", PATIENCE_SECONDS) as client:
+            ((_, ok),) = await publish_plans(client, [plan], ledger)
+            events = await client.req("last", {"ids": [plan.id]})
+    except (Closed, ProtocolError, TimeoutError, *INTERRUPTIONS) as error:
+        return f"{type(error).__name__}: {error}"
+    if not ok.accepted:
+        return ok.message
+    return None if [event["id"] for event in events] == [plan.id] else "it was not returned"
 
 
 def exported_ids(relay: RelayProcess) -> set[str]:
@@ -145,8 +151,9 @@ async def put_under_load(
     left = await wait_until_released(relay, allowed)
     if left:
         failures.append(f"still counted {SETTLE_SECONDS} seconds after the load: {left}")
-    if not await is_still_serving(relay, load.ledger):
-        failures.append("the relay did not store and return an event after the load")
+    trouble = await trouble_with_one_more_event(relay, load.ledger)
+    if trouble is not None:
+        failures.append(f"an event could not be stored and read after the load: {trouble}")
     peaks.add(relay.memory(), {})
 
     counted = memory_limit(tables)
