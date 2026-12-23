@@ -175,6 +175,35 @@ fn 書き込みを待つイベントの数とメモリを出し_書き終われ�
 }
 
 #[test]
+fn 書き込みの枠の空きを待ったイベントを_満杯だった枠ごとに数える() {
+    let relay = start(|config| {
+        config.storage.write_queue_bytes = config.limits.max_message_bytes;
+        config.storage.commit_interval_ms = 200;
+    });
+    let mut client = relay.connect();
+    client.publish_accepted(&note(1, now(), "a"));
+    let waits = |page: &Page, share| page.labeled("sabotenic_write_queue_waits_total", share);
+    let page = read_metrics(&relay);
+    assert_eq!(page.sum("sabotenic_write_queue_waits_total"), 0.0);
+    let share_of_source = Config::default().limits.max_message_bytes / 8;
+    let more_than_half_with_its_json = "x".repeat(share_of_source / 4);
+    for seed in 1..=3 {
+        client.send_text(event_message(&note(
+            seed,
+            now(),
+            more_than_half_with_its_json.clone(),
+        )));
+    }
+    for _ in 0..3 {
+        assert_eq!(client.recv()[2], true);
+    }
+    let page = read_metrics(&relay);
+    assert_eq!(waits(&page, "source"), 2.0);
+    assert_eq!((waits(&page, "network"), waits(&page, "relay")), (0.0, 0.0));
+    assert_eq!(page.labeled("sabotenic_events_total", "stored"), 4.0);
+}
+
+#[test]
 fn 値の多い購読も_登録が終われば_1_件として数え_置き換えても今の数は増えない() {
     let relay = start(|_| {});
     let mut client = relay.connect();
@@ -387,6 +416,7 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
         ("sabotenic_syncs_opened_total", Kind::Counter),
         ("sabotenic_syncs_refused_total", Kind::Counter),
         ("sabotenic_write_queue_events", Kind::Gauge),
+        ("sabotenic_write_queue_waits_total", Kind::Counter),
     ];
     assert_eq!(page.kinds(), expected.into_iter().collect());
     let limit = |of| page.labeled("sabotenic_memory_limit_bytes", of);

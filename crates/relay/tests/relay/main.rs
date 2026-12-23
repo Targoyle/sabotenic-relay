@@ -1,5 +1,6 @@
 mod access_log;
 mod auth;
+mod commands;
 mod common;
 mod completeness;
 mod countries;

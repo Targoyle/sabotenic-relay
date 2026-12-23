@@ -200,6 +200,12 @@ labels! {
         Unauthorized => "unauthorized",
     }
 
+    enum WriteQueueShare {
+        Source => "source",
+        Network => "network",
+        Relay => "relay",
+    }
+
     enum MemoryUse {
         Send => "send",
         SubscriptionsAndQueries => "subscriptions_and_queries",
@@ -407,6 +413,7 @@ mod tests {
             names::<ClosedReason>(),
             names::<SyncRefusalReason>(),
             names::<ManagementResult>(),
+            names::<WriteQueueShare>(),
             names::<MemoryUse>(),
         ] {
             assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len());
