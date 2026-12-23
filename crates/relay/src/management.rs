@@ -16,6 +16,7 @@ use self::methods::{Call, Change, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
+use crate::erasure::Eraser;
 use crate::moderation::{ChangeError, Key, Moderation};
 use crate::repeated::RepeatedReports;
 
@@ -23,6 +24,7 @@ pub const JSON_RPC: &str = "application/nostr+json+rpc";
 const NOT_A_REQUEST: &str = "body is not a management request";
 const BLOCKS_THE_CALLER: &str = "this address is the one you are calling from";
 const NOT_SAVED: &str = "cannot save the change, so nothing was changed; see the log of the relay";
+const NOT_ERASED: &str = "the ban is in effect, but the relay cannot confirm that the stored events were erased; call this method again";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CallRefusal {
@@ -60,6 +62,7 @@ pub enum ChangeResult {
     Done,
     Refused,
     NotSaved,
+    NotErased,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +105,7 @@ pub struct Management {
     moderation: Arc<Moderation>,
     verifier: Verifier,
     max_body_bytes: usize,
+    erases_banned_events: bool,
     used: Mutex<UsedAuthorizations>,
     refusals: Mutex<RepeatedReports<AuthorizationError>>,
 }
@@ -112,6 +116,7 @@ impl Management {
         config.nips.nip86.then(|| Self {
             verifier: Verifier::new(config.management.admins.clone(), url.spellings().to_vec()),
             max_body_bytes: config.management.max_body_bytes,
+            erases_banned_events: config.management.erase_banned_events,
             used: Mutex::new(UsedAuthorizations::refusing_until(
                 moderation.last_authorized_at(),
             )),
@@ -145,7 +150,14 @@ impl Management {
         })
     }
 
-    pub fn answer(&self, call: &IncomingCall, body: &[u8], source: Source, now: u64) -> Outcome {
+    pub fn answer(
+        &self,
+        call: &IncomingCall,
+        body: &[u8],
+        source: Source,
+        now: u64,
+        eraser: &Eraser,
+    ) -> Outcome {
         let authorization = &call.authorization;
         if let Err(error) = self.use_authorization(authorization, body, now) {
             let refusal = self.refuse(error, source);
@@ -161,7 +173,9 @@ impl Management {
                 let listed = self.moderation.read(|state| list(state, configured_kinds));
                 Outcome::result(&listed)
             }
-            Ok(Call::Change(method, change)) => self.change(method, change, authorization, source),
+            Ok(Call::Change(method, change)) => {
+                self.change(method, change, authorization, source, eraser)
+            }
             Err(error) => Outcome::error(200, &error.to_string()),
         }
     }
@@ -189,12 +203,14 @@ impl Management {
         change: Change,
         authorization: &Authorization,
         source: Source,
+        eraser: &Eraser,
     ) -> Outcome {
         let target = change.to_string();
         let blocks_the_caller = source
             .address()
             .is_some_and(|address| change.blocks(address));
         let blocks_a_source = matches!(change, Change::BlockIp(..));
+        let to_erase = change.newly_banned().filter(|_| self.erases_banned_events);
         let changed = if blocks_the_caller {
             Err((ChangeResult::Refused, BLOCKS_THE_CALLER.to_owned()))
         } else {
@@ -211,13 +227,20 @@ impl Management {
                         (ChangeResult::NotSaved, NOT_SAVED.to_owned())
                     }
                 })
+                .and_then(|()| {
+                    to_erase.map_or(Ok(()), |banned| eraser.erase(banned))
+                        .map_err(|error| {
+                            tracing::error!(method, %error, "cannot confirm that the banned events were erased");
+                            (ChangeResult::NotErased, NOT_ERASED.to_owned())
+                        })
+                })
         };
         let (result, mut outcome) = match changed {
             Ok(()) => (ChangeResult::Done, Outcome::result(&Value::Bool(true))),
-            Err((ChangeResult::NotSaved, message)) => {
-                (ChangeResult::NotSaved, Outcome::error(500, &message))
+            Err((ChangeResult::Refused, message)) => {
+                (ChangeResult::Refused, Outcome::error(200, &message))
             }
-            Err((result, message)) => (result, Outcome::error(200, &message)),
+            Err((result, message)) => (result, Outcome::error(500, &message)),
         };
         let admin = authorization.admin;
         tracing::info!(%admin, %source, method, ?target, ?result, "change by the management API");

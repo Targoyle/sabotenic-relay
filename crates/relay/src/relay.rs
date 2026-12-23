@@ -154,6 +154,7 @@ impl Relay {
             inboxes.clone(),
             shared.free_space.clone(),
             shared.access_log.clone(),
+            Arc::clone(&shared.rules.moderation),
         );
         if let Some(recorder) = recorder {
             relay.spawn("access-log".to_owned(), move || recorder.run())?;

@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::common::*;
+use crate::sync::{set_of, synchronize};
 
 const ADMIN: u64 = 100;
 const URL: &str = "wss://relay.example/";
@@ -130,10 +131,8 @@ fn 管理_api_は_有効にするまで存在しないリレーと同じ応答�
 fn 禁止した公開鍵の投稿を拒否し_解除すると受け付ける() {
     let relay = TestRelay::start(with_management);
     let mut admin = Admin::new();
-    let before = note(1, now(), "before");
     let mut client = relay.connect();
-    client.publish_accepted(&before);
-    let reason = json!([author(&before), "secret reason"]);
+    let reason = json!([author(&note(1, 0, "")), "secret reason"]);
     assert_eq!(admin.call(&relay, "banpubkey", &reason), TRUE);
     let banned = note(1, now(), "after");
     let (is_accepted, message) = client.publish(&banned);
@@ -144,12 +143,8 @@ fn 禁止した公開鍵の投稿を拒否し_解除すると受け付ける() {
     );
     client.publish_accepted(&note(2, now(), "other"));
     assert_eq!(
-        client.query("s", json!({"ids": [hex_id(&before)]})).len(),
-        1
-    );
-    assert_eq!(
         admin.call(&relay, "listbannedpubkeys", &json!([])),
-        json!([{"pubkey": author(&before), "reason": "secret reason"}])
+        json!([{"pubkey": author(&banned), "reason": "secret reason"}])
     );
     assert_eq!(admin.call(&relay, "unbanpubkey", &reason), TRUE);
     client.publish_accepted(&banned);
@@ -180,6 +175,131 @@ fn 禁止したイベントを拒否し_許可したイベントは_kind_の制�
         ..reaction
     };
     assert!(refusal(&relay, &forged).starts_with("invalid: "));
+}
+
+fn with_every_way_to_read(config: &mut Config) {
+    with_management(config);
+    config.nips.nip50 = true;
+    config.search.memory_mib = 1;
+    config.nips.nip77 = true;
+}
+
+fn publish_notes(client: &mut Client, seed: u64, count: u64) -> Vec<Event> {
+    let start = now() - count;
+    let notes = (0..count).map(|n| note(seed, start + n, format!("サボテン {n}")));
+    let notes: Vec<Event> = notes.collect();
+    for event in &notes {
+        client.publish_accepted(event);
+    }
+    notes
+}
+
+fn found_in_every_way(client: &mut Client, author: &str) -> [u64; 4] {
+    let filter = json!({"authors": [author]});
+    let stored = client.query("stored", filter.clone()).len();
+    client.send(json!(["COUNT", "count", filter]));
+    let counted = client.recv()[2]["count"].as_u64().unwrap();
+    let search = json!({"authors": [author], "search": "サボテン"});
+    let searched = client.query("search", search).len();
+    let synchronized = synchronize(client, "sync", &filter, &set_of([]), 60_000);
+    let [stored, searched, synchronized] =
+        [stored, searched, synchronized.need.len()].map(|found| u64::try_from(found).unwrap());
+    for id in ["stored", "search"] {
+        client.send(json!(["CLOSE", id]));
+    }
+    [stored, counted, searched, synchronized]
+}
+
+#[test]
+fn 禁止した公開鍵の保存済みのイベントは_応答した時点で_どの方法でも読めない() {
+    const COUNT: u64 = 100;
+    let mut relay = TestRelay::start(|config| {
+        with_every_way_to_read(config);
+        config.storage.write_budget = 1;
+    });
+    let mut client = relay.connect();
+    let banned = publish_notes(&mut client, 1, COUNT);
+    let others = publish_notes(&mut client, 2, 3);
+    let (banned_author, other_author) = (author(&banned[0]), author(&others[0]));
+    wait_until("検索で見つかる", || {
+        found_in_every_way(&mut client, &banned_author) == [COUNT; 4]
+            && found_in_every_way(&mut client, &other_author) == [3; 4]
+    });
+
+    let mut admin = Admin::new();
+    let params = json!([banned_author]);
+    assert_eq!(admin.call(&relay, "banpubkey", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &banned_author), [0; 4]);
+    assert_eq!(found_in_every_way(&mut client, &other_author), [3; 4]);
+
+    assert_eq!(admin.call(&relay, "unbanpubkey", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &banned_author), [0; 4]);
+    for event in &banned[..2] {
+        client.publish_accepted(event);
+    }
+    wait_until("投稿し直したものだけが見つかる", || {
+        found_in_every_way(&mut client, &banned_author) == [2; 4]
+    });
+    drop(client);
+    relay.restart();
+    let mut client = relay.connect();
+    wait_until("再起動しても変わらない", || {
+        found_in_every_way(&mut client, &banned_author) == [2; 4]
+    });
+    assert_eq!(found_in_every_way(&mut client, &other_author), [3; 4]);
+}
+
+#[test]
+fn 禁止したイベントは_応答した時点で_どの方法でも読めない() {
+    let relay = TestRelay::start(with_every_way_to_read);
+    let mut client = relay.connect();
+    let notes = publish_notes(&mut client, 1, 3);
+    let author = author(&notes[0]);
+    wait_until("検索で見つかる", || {
+        found_in_every_way(&mut client, &author) == [3; 4]
+    });
+    let mut admin = Admin::new();
+    let params = json!([hex_id(&notes[1])]);
+    assert_eq!(admin.call(&relay, "banevent", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &author), [2; 4]);
+    assert!(refusal(&relay, &notes[1]).starts_with("blocked: "));
+    assert_eq!(admin.call(&relay, "unbanevent", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &author), [2; 4]);
+    client.publish_accepted(&notes[1]);
+}
+
+#[test]
+fn 許可したイベントは_投稿した公開鍵を禁止しても残る() {
+    let relay = TestRelay::start(with_management);
+    let mut client = relay.connect();
+    let notes = publish_notes(&mut client, 1, 3);
+    let mut admin = Admin::new();
+    let allowed = json!([hex_id(&notes[1])]);
+    assert_eq!(admin.call(&relay, "allowevent", &allowed), TRUE);
+    let params = json!([author(&notes[0])]);
+    assert_eq!(admin.call(&relay, "banpubkey", &params), TRUE);
+    let left = client.query("s", json!({}));
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["id"], hex_id(&notes[1]));
+}
+
+#[test]
+fn 消さない設定なら_禁止しても保存済みのイベントを返し続ける() {
+    let relay = TestRelay::start(|config| {
+        with_management(config);
+        config.management.erase_banned_events = false;
+    });
+    let mut client = relay.connect();
+    let notes = publish_notes(&mut client, 1, 3);
+    let mut admin = Admin::new();
+    for (method, key) in [
+        ("banpubkey", author(&notes[0])),
+        ("banevent", hex_id(&notes[0])),
+    ] {
+        assert_eq!(admin.call(&relay, method, &json!([key])), TRUE);
+    }
+    assert!(refusal(&relay, &note(1, now(), "")).starts_with("blocked: "));
+    assert_eq!(client.query("s", json!({})).len(), 3);
 }
 
 #[test]

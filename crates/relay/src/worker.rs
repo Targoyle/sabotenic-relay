@@ -17,8 +17,10 @@ use crate::access_log::{AccessLog, Visitor};
 use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
+use crate::erasure::Eraser;
 use crate::flow::{
     Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, Submitter, WorkerIndex,
+    WriterTask,
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
@@ -97,7 +99,7 @@ pub struct Seat {
     pub shared: Arc<Shared>,
     pub inbox: mpsc::Receiver<Inbox>,
     pub source: ConnectionSource,
-    pub writer: std::sync::mpsc::Sender<IncomingEvent>,
+    pub writer: std::sync::mpsc::Sender<WriterTask>,
     pub queries: mpsc::Sender<QueryJob>,
 }
 
@@ -110,7 +112,7 @@ struct Turn {
 pub struct Worker {
     index: WorkerIndex,
     shared: Arc<Shared>,
-    writer: std::sync::mpsc::Sender<IncomingEvent>,
+    writer: std::sync::mpsc::Sender<WriterTask>,
     queries: mpsc::Sender<QueryJob>,
     read_buffer: RefCell<Box<[u8]>>,
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
@@ -175,7 +177,7 @@ impl Worker {
     fn new(
         index: WorkerIndex,
         shared: Arc<Shared>,
-        writer: std::sync::mpsc::Sender<IncomingEvent>,
+        writer: std::sync::mpsc::Sender<WriterTask>,
         queries: mpsc::Sender<QueryJob>,
     ) -> Self {
         Self {
@@ -226,6 +228,10 @@ impl Worker {
 
     pub fn moderation(&self) -> &Moderation {
         &self.shared.rules.moderation
+    }
+
+    pub fn eraser(&self) -> Eraser {
+        Eraser::new(self.writer.clone())
     }
 
     pub fn close_if_blocked(&self, conn: &Conn) {
@@ -553,7 +559,7 @@ impl Worker {
                     live,
                     budget,
                 };
-                if self.writer.send(incoming).is_err() {
+                if self.writer.send(WriterTask::Store(incoming)).is_err() {
                     tracing::error!("cannot store an event because the writer has stopped");
                 }
                 Ok(())
@@ -685,7 +691,7 @@ mod tests {
     struct Stage {
         worker: Rc<Worker>,
         inbox: mpsc::Receiver<Inbox>,
-        writer: std::sync::mpsc::Receiver<IncomingEvent>,
+        writer: std::sync::mpsc::Receiver<WriterTask>,
         queries: mpsc::Receiver<QueryJob>,
         budget_of_others: EventBudget,
         _dir: TemporaryDir,
@@ -1170,7 +1176,10 @@ mod tests {
                     arrived.is_some()
                 })
                 .await;
-            assert_eq!(arrived.unwrap().live.event.id, mine.id);
+            let Some(WriterTask::Store(arrived)) = arrived else {
+                panic!("イベントが届くはず: {arrived:?}");
+            };
+            assert_eq!(arrived.live.event.id, mine.id);
         });
     }
 

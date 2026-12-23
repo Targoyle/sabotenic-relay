@@ -11,6 +11,10 @@ impl Key {
     pub fn from_hex(text: &str) -> Option<Self> {
         hex::decode(text.as_bytes()).map(Self)
     }
+
+    pub fn bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
 }
 
 impl From<[u8; 32]> for Key {

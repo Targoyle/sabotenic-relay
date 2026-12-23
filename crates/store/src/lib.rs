@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod ban;
 mod cleanup;
 mod error;
 mod keys;

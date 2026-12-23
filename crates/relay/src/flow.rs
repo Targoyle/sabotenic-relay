@@ -6,9 +6,11 @@ use sabotenic_store::WriteOutcome;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client_address::Source;
+use crate::erasure::EraseOrder;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
 use crate::quota::StorageCharge;
+use crate::refused_events::EventRefusal;
 
 const EVENT_OVERHEAD_BYTES: usize = 512;
 const TAG_ELEMENT_OVERHEAD_BYTES: usize = 64;
@@ -132,6 +134,12 @@ pub struct IncomingEvent {
 }
 
 #[derive(Debug)]
+pub enum WriterTask {
+    Store(IncomingEvent),
+    Erase(EraseOrder),
+}
+
+#[derive(Debug)]
 pub struct Delivery {
     pub events: Vec<LiveEvent>,
     _budget_until_every_worker_is_done: OwnedSemaphorePermit,
@@ -149,6 +157,7 @@ impl Delivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteResult {
     Decided(WriteOutcome),
+    Refused(EventRefusal),
     Failed,
 }
 

@@ -9,7 +9,7 @@ use sabotenic_proto::{classify, hex};
 use sabotenic_store::{Store, StoreError};
 
 use crate::clock::Clock;
-use crate::flow::{EventBody, EventBudget, IncomingEvent, LiveEvent, Submitter};
+use crate::flow::{EventBody, EventBudget, IncomingEvent, LiveEvent, Submitter, WriterTask};
 use crate::memory::MemoryTotal;
 
 const LONGEST_WAIT_SECS: u64 = 2;
@@ -54,7 +54,7 @@ pub struct PublisherThread {
     event_budget: EventBudget,
     send_memory: MemoryTotal,
     drafts: Receiver<Draft>,
-    writer: Sender<IncomingEvent>,
+    writer: Sender<WriterTask>,
     waiting: Vec<Draft>,
     published_at: HashMap<Subject, u64>,
 }
@@ -65,7 +65,7 @@ pub struct PublisherParts {
     pub clock: Clock,
     pub event_budget: EventBudget,
     pub send_memory: MemoryTotal,
-    pub writer: Sender<IncomingEvent>,
+    pub writer: Sender<WriterTask>,
 }
 
 impl Subject {
@@ -264,7 +264,7 @@ impl PublisherThread {
             budget,
             live,
         };
-        if self.writer.send(incoming).is_err() {
+        if self.writer.send(WriterTask::Store(incoming)).is_err() {
             tracing::error!("cannot store an event of the relay because the writer has stopped");
         }
     }
@@ -294,7 +294,7 @@ mod tests {
     struct Bench {
         thread: PublisherThread,
         publisher: Publisher,
-        written: Receiver<IncomingEvent>,
+        written: Receiver<WriterTask>,
         store: Store,
         millis: Arc<AtomicU64>,
         _dir: TemporaryDir,
@@ -380,6 +380,17 @@ mod tests {
         );
     }
 
+    fn event_of_the_relay(task: WriterTask) -> Event {
+        match task {
+            WriterTask::Store(IncomingEvent {
+                submitter: Submitter::Relay,
+                live,
+                ..
+            }) => live.event,
+            other => panic!("リレーのイベントが届くはず: {other:?}"),
+        }
+    }
+
     impl Bench {
         fn ask(&mut self, drafts: impl IntoIterator<Item = Draft>) -> Vec<Event> {
             for draft in drafts {
@@ -397,12 +408,7 @@ mod tests {
         }
 
         fn store_all(&self) -> Vec<Event> {
-            let events: Vec<Event> = self
-                .written
-                .try_iter()
-                .inspect(|incoming| assert!(matches!(incoming.submitter, Submitter::Relay)))
-                .map(|incoming| incoming.live.event)
-                .collect();
+            let events: Vec<Event> = self.written.try_iter().map(event_of_the_relay).collect();
             for event in &events {
                 store_signed(&self.store, event);
             }
@@ -556,7 +562,7 @@ mod tests {
         publisher.publish(role("a", ""));
         drop(publisher);
         running.join().unwrap();
-        let events: Vec<_> = written.iter().map(|incoming| incoming.live.event).collect();
+        let events: Vec<_> = written.iter().map(event_of_the_relay).collect();
         let last_list = events.iter().rfind(|event| event.kind == LIST).unwrap();
         assert_eq!(last_list.tags, list("c").tags);
         assert_eq!(events.iter().filter(|event| event.kind == ROLE).count(), 1);

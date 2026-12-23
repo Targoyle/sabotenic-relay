@@ -12,6 +12,7 @@ mod connection;
 mod country_database;
 mod country_rules;
 mod data_url;
+mod erasure;
 mod fair_queue;
 mod flow;
 mod free_space;

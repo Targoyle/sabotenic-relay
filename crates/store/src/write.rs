@@ -266,7 +266,7 @@ impl<'s> Writer<'s> {
         Ok(())
     }
 
-    fn find(&self, index: Index, key: &Short) -> Result<Option<Slot>> {
+    pub(crate) fn find(&self, index: Index, key: &Short) -> Result<Option<Slot>> {
         let Some(bytes) = self.dbs.index(index).get(&self.txn, key)? else {
             return Ok(None);
         };
