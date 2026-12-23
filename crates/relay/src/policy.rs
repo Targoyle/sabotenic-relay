@@ -6,6 +6,8 @@ use sabotenic_store::{Count, Query};
 use sabotenic_subs::count_values;
 
 use crate::config::{Config, Limits};
+use crate::data_url::contains_base64_data_url;
+use crate::refused_events::EventRefusal;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weight {
@@ -60,25 +62,49 @@ pub fn message_limits(config: &Config) -> MessageLimits {
     }
 }
 
-pub fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<&'static str> {
+pub fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
     let past = limits.created_at_past_secs;
     let future = limits.created_at_future_secs;
     if past != 0 && event.created_at < now.saturating_sub(past) {
-        return Some("invalid: event creation date is too far in the past");
+        return Some(EventRefusal::TooOld);
     }
     if future != 0 && event.created_at > now.saturating_add(future) {
-        return Some("invalid: event creation date is too far in the future");
+        return Some(EventRefusal::TooNew);
     }
     if !limits.allowed_kinds.is_empty() && !limits.allowed_kinds.contains(&event.kind) {
-        return Some("blocked: this relay does not accept events of this kind");
+        return Some(EventRefusal::KindNotAllowed);
     }
     if event.is_protected() {
-        return Some("blocked: this relay does not accept protected events");
+        return Some(EventRefusal::Protected);
+    }
+    if let Some(refusal) = refuse_long_content(limits, event) {
+        return Some(refusal);
+    }
+    if limits.refuse_data_urls && has_base64_data_url(event) {
+        return Some(EventRefusal::DataUrl);
     }
     if event.expiration().is_some_and(|at| at <= now) {
-        return Some("invalid: event has expired");
+        return Some(EventRefusal::Expired);
     }
     None
+}
+
+fn refuse_long_content(limits: &Limits, event: &Event) -> Option<EventRefusal> {
+    let max_characters = limits.max_content_length_of(event.kind)?;
+    if event.content.len() <= max_characters {
+        return None;
+    }
+    let characters = event.content.chars().count();
+    (characters > max_characters).then_some(EventRefusal::ContentTooLong {
+        characters,
+        max_characters,
+    })
+}
+
+fn has_base64_data_url(event: &Event) -> bool {
+    std::iter::once(&event.content)
+        .chain(event.tags.iter().flatten())
+        .any(|text| contains_base64_data_url(text))
 }
 
 pub fn refuse_subscription_id(limits: &Limits, id: &SubscriptionId) -> Option<String> {
@@ -173,8 +199,7 @@ mod tests {
         for kind in [0, 1, 5, 7, 20001, 30023, u16::MAX] {
             assert_eq!(refusal(&[], kind), None, "{kind}");
             assert_eq!(refusal(&[u16::MAX, 30023, 20001, 7, 5, 1, 0], kind), None);
-            let reason = refusal(&[3], kind).unwrap();
-            assert!(reason.starts_with("blocked: "), "{reason}");
+            assert_eq!(refusal(&[3], kind), Some(EventRefusal::KindNotAllowed));
         }
     }
 
@@ -189,15 +214,136 @@ mod tests {
             refuse_event(&limits, &protected, NOW).unwrap()
         };
         for allowed_kinds in [&[][..], &[1]] {
+            assert_eq!(refusal(allowed_kinds), EventRefusal::Protected);
+        }
+        assert_eq!(refusal(&[0]), EventRefusal::KindNotAllowed);
+    }
+
+    #[test]
+    fn 本文の長さを_文字の数で比較し_上限を超えたら断る() {
+        const MAX: usize = 4;
+        let limits = Limits {
+            max_content_length: MAX,
+            ..Limits::default()
+        };
+        let characters_refused = |limits: &Limits, content: &str| {
+            let event = SigningKey::from_seed(1).sign_event(NOW, 1, vec![], content);
+            refuse_event(limits, &event, NOW).map(|refusal| match refusal {
+                EventRefusal::ContentTooLong {
+                    characters,
+                    max_characters: MAX,
+                } => characters,
+                other => panic!("長さで断るはず: {other:?}"),
+            })
+        };
+        for content in ["", "abcd", "日本語だ", "🌵🌵🌵🌵", "👨‍👩", "e\u{301}e\u{301}"]
+        {
+            assert_eq!(characters_refused(&limits, content), None, "{content}");
+        }
+        for (content, characters) in [
+            ("abcde", 5),
+            ("日本語です", 5),
+            ("🌵🌵🌵🌵🌵", 5),
+            ("👨‍👩‍👧", 5),
+            ("a\n\n\n\n\n", 6),
+        ] {
             assert_eq!(
-                refusal(allowed_kinds),
-                "blocked: this relay does not accept protected events"
+                characters_refused(&limits, content),
+                Some(characters),
+                "{content}"
             );
         }
         assert_eq!(
-            refusal(&[0]),
-            "blocked: this relay does not accept events of this kind"
+            characters_refused(&Limits::default(), &"長".repeat(40_000)),
+            None
         );
+    }
+
+    #[test]
+    fn 本文の長さは_kind_ごとの値を優先し_リポストも同じ決まりで数える() {
+        let limits = Limits {
+            max_content_length: 10,
+            max_content_length_by_kind: [(1, 5), (6, 20), (30023, 0)].into(),
+            ..Limits::default()
+        };
+        let is_refused = |kind: u16, characters: usize| {
+            let content = "x".repeat(characters);
+            let event = SigningKey::from_seed(1).sign_event(NOW, kind, vec![], content);
+            refuse_event(&limits, &event, NOW).is_some()
+        };
+        for (kind, max) in [(1, 5), (6, 20), (16, 10), (0, 10), (20001, 10)] {
+            assert!(!is_refused(kind, max), "{kind}");
+            assert!(is_refused(kind, max + 1), "{kind}");
+        }
+        assert!(!is_refused(30023, 100_000));
+    }
+
+    #[test]
+    fn data_url_は_本文とタグのどの要素にあっても_設定したときだけ断る() {
+        let limits = Limits {
+            refuse_data_urls: true,
+            ..Limits::default()
+        };
+        let url = |payload: usize| format!("data:image/png;base64,{}", "A".repeat(payload));
+        let events = |url: &str| {
+            let sign = |tags: Vec<Vec<String>>, content: String| {
+                SigningKey::from_seed(1).sign_event(NOW, 1, tags, content)
+            };
+            let tag = |elements: &[&str]| elements.iter().map(|&e| e.to_owned()).collect();
+            [
+                sign(vec![], format!("画像です {url} どうぞ")),
+                sign(vec![tag(&["t", "x"]), tag(&["image", url])], String::new()),
+                sign(vec![tag(&[url])], String::new()),
+                sign(
+                    vec![tag(&["imeta", "m image/png", &format!("url {url}")])],
+                    String::new(),
+                ),
+            ]
+        };
+        for event in events(&url(64)) {
+            assert_eq!(
+                refuse_event(&limits, &event, NOW),
+                Some(EventRefusal::DataUrl)
+            );
+            assert_eq!(refuse_event(&Limits::default(), &event, NOW), None);
+        }
+        for event in events(&url(63)) {
+            assert_eq!(refuse_event(&limits, &event, NOW), None);
+        }
+    }
+
+    #[test]
+    fn 時刻_kind_保護_長さ_data_url_期限の順に確認する() {
+        let tags = ["-", "expiration"].map(|name| vec![name.to_owned(), "1".to_owned()]);
+        let content = format!("data:;base64,{}", "A".repeat(64));
+        let mut event = SigningKey::from_seed(1).sign_event(NOW + 11, 1, tags.into(), content);
+        let mut limits = Limits {
+            created_at_future_secs: 10,
+            allowed_kinds: vec![0],
+            max_content_length: 10,
+            refuse_data_urls: true,
+            ..Limits::default()
+        };
+        let refusal = |limits: &Limits, event: &Event| refuse_event(limits, event, NOW);
+        assert_eq!(refusal(&limits, &event), Some(EventRefusal::TooNew));
+        event.created_at = NOW;
+        assert_eq!(refusal(&limits, &event), Some(EventRefusal::KindNotAllowed));
+        limits.allowed_kinds.clear();
+        assert_eq!(refusal(&limits, &event), Some(EventRefusal::Protected));
+        event.tags.remove(0);
+        assert_eq!(
+            refusal(&limits, &event),
+            Some(EventRefusal::ContentTooLong {
+                characters: 77,
+                max_characters: 10
+            })
+        );
+        limits.max_content_length = 0;
+        assert_eq!(refusal(&limits, &event), Some(EventRefusal::DataUrl));
+        event.content.clear();
+        assert_eq!(refusal(&limits, &event), Some(EventRefusal::Expired));
+        event.tags.clear();
+        assert_eq!(refusal(&limits, &event), None);
     }
 
     #[test]

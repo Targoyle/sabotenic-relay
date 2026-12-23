@@ -40,6 +40,7 @@ rustix = { version = "1", features = ["process", "thread"] }
 [dev-dependencies]
 sabotenic-geoip = { workspace = true, features = ["compose"] }
 sabotenic-proto = { workspace = true, features = ["signing"] }
+proptest.workspace = true
 tempfile.workspace = true
 # 結合のテストで、クライアントとして使う。
 tungstenite = "0.30"

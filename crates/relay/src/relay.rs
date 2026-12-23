@@ -19,6 +19,7 @@ use crate::listen::Listening;
 use crate::memory::MemoryTotal;
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
+use crate::refused_events::RefusedEvents;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
 use crate::worker::{Seat, Shared, run_worker};
 use crate::writer::{Writer, WriterOptions};
@@ -106,6 +107,7 @@ impl Relay {
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
+            refused_events: RefusedEvents::default(),
             inboxes: inboxes.clone(),
             config,
         });
