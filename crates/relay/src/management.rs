@@ -205,7 +205,7 @@ impl Management {
                     change.apply(state)
                 })
                 .map_err(|error| match error {
-                    ChangeError::ListIsFull(error) => (ChangeResult::Refused, error.to_string()),
+                    ChangeError::Refused(error) => (ChangeResult::Refused, error.to_string()),
                     ChangeError::NotSaved(error) => {
                         tracing::error!(method, %error, "cannot save a change by the management API");
                         (ChangeResult::NotSaved, NOT_SAVED.to_owned())

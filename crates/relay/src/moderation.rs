@@ -31,10 +31,10 @@ pub enum ModerationError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum ChangeError {
-    #[error(transparent)]
-    ListIsFull(#[from] ListIsFull),
-    #[error(transparent)]
+pub enum ChangeError<R> {
+    #[error("{0}")]
+    Refused(R),
+    #[error("{0}")]
     NotSaved(#[from] ModerationError),
 }
 
@@ -115,16 +115,16 @@ impl Moderation {
         read(&self.live().state)
     }
 
-    pub fn change(
+    pub fn change<T, R>(
         &self,
-        change: impl FnOnce(&mut State) -> Result<(), ListIsFull>,
-    ) -> Result<(), ChangeError> {
+        change: impl FnOnce(&mut State) -> Result<T, R>,
+    ) -> Result<T, ChangeError<R>> {
         let _until_published = self
             .one_change_at_a_time
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let mut state = self.read(State::clone);
-        change(&mut state)?;
+        let changed = change(&mut state).map_err(ChangeError::Refused)?;
         let next = Live::new(&self.base, state).map_err(ModerationError::from)?;
         if let Some(file) = &self.file {
             file.save(&next.state).map_err(ModerationError::from)?;
@@ -134,7 +134,7 @@ impl Moderation {
         drop(live);
         drop(previous);
         self.note_what_is_judged();
-        Ok(())
+        Ok(changed)
     }
 
     pub fn blocks(&self, source: Source) -> bool {

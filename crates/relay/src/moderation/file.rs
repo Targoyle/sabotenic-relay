@@ -84,6 +84,7 @@ impl StateFile {
     }
 
     fn write(&self, state: &State) -> Result<(), StateFileTrouble> {
+        state.check()?;
         let mut json = serde_json::to_vec_pretty(state)?;
         json.push(b'\n');
         check_size(&json)?;

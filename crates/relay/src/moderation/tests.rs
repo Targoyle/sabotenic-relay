@@ -199,6 +199,82 @@ fn 保存できない変更は取り消し_判定も応答も変えない() {
 }
 
 #[test]
+fn 起動時に拒否する内容は_保存もしない() {
+    let stage = stage();
+    let moderation = stage.open();
+    decide_pubkey(&moderation, Decision::Ban, &event(1, 1));
+    let before = moderation.read(State::clone);
+    let result = moderation.change(|state| {
+        state
+            .events
+            .decide(Decision::Ban, [1; 32].into(), "a\nb".to_owned())
+    });
+    assert!(matches!(result, Err(ChangeError::NotSaved(_))));
+    assert_eq!(moderation.read(State::clone), before);
+    assert_eq!(stage.open().read(State::clone), before);
+}
+
+#[test]
+fn 変更の中で拒否した場合は理由を返し_途中までの変更を残さない() {
+    let stage = stage();
+    let moderation = stage.open();
+    let refused = moderation.change(|state| {
+        state.last_authorized_at = 1;
+        Err::<(), _>("already a member")
+    });
+    assert!(matches!(
+        refused,
+        Err(ChangeError::Refused("already a member"))
+    ));
+    assert_eq!(moderation.read(State::clone), State::default());
+    assert!(!stage.path().exists());
+    let previous = moderation.change(|state| {
+        let previous = state.last_authorized_at;
+        state.last_authorized_at = 2;
+        Ok::<_, ListIsFull>(previous)
+    });
+    assert_eq!(previous.unwrap(), 0);
+    assert_eq!(moderation.last_authorized_at(), 2);
+}
+
+#[test]
+fn 最初の形式で保存したファイルを読み込める() {
+    let stage = stage();
+    let saved = json!({
+        "version": 1,
+        "last_authorized_at": 1234,
+        "name": "relay",
+        "description": null,
+        "icon": null,
+        "pubkeys": {"banned": {"01".repeat(32): "spam"}, "allowed": {"02".repeat(32): ""}},
+        "events": {"banned": {}, "allowed": {"03".repeat(32): ""}},
+        "kinds": {"banned": {"4": ""}, "allowed": {"30023": ""}},
+        "blocked_ips": {"192.0.2.1": "", "2001:db8::": "spam"},
+    });
+    std::fs::write(stage.path(), saved.to_string()).unwrap();
+    let ban = |reason: &str| (Decision::Ban, reason.to_owned());
+    let allow = || (Decision::Allow, String::new());
+    let mut expected = State::default();
+    expected.last_authorized_at = 1234;
+    expected.name = Some("relay".to_owned());
+    for (byte, (decision, reason)) in [(1, ban("spam")), (2, allow())] {
+        let key = [byte; 32].into();
+        expected.pubkeys.decide(decision, key, reason).unwrap();
+    }
+    for (kind, (decision, reason)) in [(4, ban("")), (30023, allow())] {
+        expected.kinds.decide(decision, kind, reason).unwrap();
+    }
+    let event = [3; 32].into();
+    let (decision, reason) = allow();
+    expected.events.decide(decision, event, reason).unwrap();
+    for (address, reason) in [("192.0.2.1", ""), ("2001:db8::", "spam")] {
+        let address = address.parse().unwrap();
+        expected.block_ip(address, reason.to_owned()).unwrap();
+    }
+    assert_eq!(stage.open().read(State::clone), expected);
+}
+
+#[test]
 fn 管理_api_を有効にすると_起動時に状態のファイルを作れるか確認する() {
     let mut stage = stage();
     stage.config.nips.nip86 = true;
@@ -282,12 +358,12 @@ fn 一覧の件数には上限があり_登録済みの項目は上限でも変�
                     .pubkeys
                     .decide(Decision::Ban, key.into(), String::new())?;
             }
-            Ok(())
+            Ok::<_, ListIsFull>(())
         })
         .unwrap();
     assert!(matches!(
         ban(MAX_ENTRIES_PER_LIST),
-        Err(ChangeError::ListIsFull(_))
+        Err(ChangeError::Refused(ListIsFull))
     ));
     ban(0).unwrap();
     let count = moderation.read(|state| state.pubkeys.banned.len());
@@ -305,7 +381,7 @@ fn リレーの名前と説明とアイコンは_変更した項目だけが設�
         .change(|state| {
             state.name = Some("changed".to_owned());
             state.icon = Some("https://relay.example/icon.png".to_owned());
-            Ok(())
+            Ok::<_, ListIsFull>(())
         })
         .unwrap();
     assert_eq!(document()["name"], "changed");
@@ -314,7 +390,7 @@ fn リレーの名前と説明とアイコンは_変更した項目だけが設�
     moderation
         .change(|state| {
             state.name = None;
-            Ok(())
+            Ok::<_, ListIsFull>(())
         })
         .unwrap();
     assert_eq!(document()["name"], "configured");
@@ -339,7 +415,7 @@ fn ip_アドレスの禁止は_ipv6_では_64_ビットの範囲に効く() {
     moderation
         .change(|state| {
             state.unblock_ip("2001:db8:0:1::9".parse().unwrap());
-            Ok(())
+            Ok::<_, ListIsFull>(())
         })
         .unwrap();
     assert!(!moderation.blocks(source("2001:db8:0:1::5")));
