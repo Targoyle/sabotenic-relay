@@ -13,10 +13,10 @@ pub mod signing;
 
 pub use event::{
     Event, EventError, EventField, EventLimits, EventView, Id, Pubkey, Sig, VerifyError,
-    verify_schnorr,
+    embeds_protected_event, verify_schnorr,
 };
 pub use filter::{Filter, FilterError, FilterField, FilterLimits, TagFilter};
-pub use kind::{KIND_DELETION, KindClass, classify};
+pub use kind::{KIND_DELETION, KIND_GENERIC_REPOST, KIND_REPOST, KindClass, classify};
 pub use message::{
     ClientMessage, ClientMessageError, EoseHint, ErrorReply, InvalidSubscriptionId,
     MessageErrorKind, MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,

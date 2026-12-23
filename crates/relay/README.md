@@ -151,16 +151,16 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 | より新しいイベントが保存済み | `OK` の false、`duplicate:` |
 | 削除済み | `OK` の false、`blocked:` |
 | 期限切れ、時刻範囲外、ID または署名エラー | `OK` の false、`invalid:` |
-| 非許可 kind（`limits.allowed_kinds`）、保護イベント（NIP-70） | `OK` の false、`blocked:` |
+| 非許可 kind（`limits.allowed_kinds`）、保護イベントとそれを埋め込んだリポスト（NIP-70） | `OK` の false、`blocked:` |
 | 長すぎる本文（`limits.max_content_length`） | `OK` の false、`invalid:` と上限文字数 |
 | base64 の data URL（`limits.refuse_data_urls`） | `OK` の false、`blocked:` |
 | Proof of Work 不足 | `OK` の false、`pow:` |
-| レート制限（`EVENT`、`REQ`、`COUNT`） | `OK` の false または `CLOSED`、`rate-limited:` と待機時間（ミリ秒） |
-| レート制限（`AUTH`、解析不能メッセージ） | `NOTICE`、`rate-limited:` |
+| レート制限（`EVENT`、`REQ`、`COUNT`。解析に失敗しても ID を読み取れたものを含む） | `OK` の false または `CLOSED`、`rate-limited:` と待機時間（ミリ秒） |
+| レート制限（`AUTH`、ID を読み取れないメッセージ、バイナリメッセージ） | `NOTICE`、`rate-limited:` |
 | 保存失敗、空き容量不足 | `OK` の false、`error:` |
 | 購読数、値数・範囲数、購読・問い合わせメモリ上限 | `CLOSED`、`error:` |
 | 問い合わせの累計コスト上限 | `CLOSED`、`error:`。それまでに送信したイベントはそのまま |
-| 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search` | `CLOSED`、`unsupported:` |
+| 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search`、`limit: 0` と `search` | `CLOSED`、`unsupported:` |
 | 長すぎる `search` | `CLOSED`、`invalid:` |
 | `REQ` の保存済みイベントを送り終えた | `EOSE`。`nips.nip67` が有効で、全件を送ったか分かればヒントを付ける（下述） |
 | `AUTH` | `OK` の false、`error:` |
@@ -179,8 +179,13 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
   - 付けない理由と仕様本文との差異は `docs/interop.md` の「`EOSE` のヒント」にある。
 - `AUTH`、解析失敗メッセージ、バイナリメッセージは `REQ`・`COUNT` と同じレート制限枠で計上する。
   いずれも応答を返すため、計上しないと無制限の処理負荷になり得る。
-  上限超過時は内容に応じた応答を生成せず `NOTICE` のみを返す。
-  `CLOSED` を返さないため、解析不能な `REQ` と同一 ID の購読があっても残存する。
+- 解析に失敗した `REQ`・`COUNT`・`EVENT` も、レート制限の超過時は `CLOSED` か `OK` の false で拒否する（NIP-01 と NIP-45 の MUST）。
+  - 宛先にするのは、1 文字から 64 文字の購読 ID と、64 桁の 16 進数として読めたイベント ID だけである。どちらも読み取れなければ `NOTICE` を返す。
+    64 文字を超える購読 ID は、そのまま返すと応答が受信メッセージと同じ長さになるため対象にしない。
+  - 応答の量は、正しい `REQ` や `EVENT` を拒否する場合と変わらない。`NOTICE` の 44 バイトに対し、`CLOSED` は最大 54 バイトと購読 ID、`OK` は最大 120 バイトになる。
+    ID は受信メッセージに書かれていたものなので、応答は最大でも受信メッセージより 48 バイト長いだけである。
+    読まれていない応答が 64 KiB に達した接続からは読み取りを停止するため、蓄積する量の上限も変わらない。
+  - `REQ` を `CLOSED` で拒否するため、同一 ID の既存購読も終了させる。
 - `CLOSE` はレート制限に含めない。リソースを解放する操作であり、拒否すると購読が残り続けるためである。
 - 保存しない kind は重複排除を行わない。
   同一イベントが再送されるたびに配信する。
@@ -192,7 +197,7 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 `limits.allowed_kinds` に kind を指定すると、一覧にない kind のイベントを拒否する。空（既定）であればすべての kind を受け入れる。
 
 - 保存しない kind にも削除依頼（kind 5）にも適用する。
-  5 を含めずに制限すると利用者が自分の投稿を削除できなくなる。
+  5 を含めずに制限すると利用者が自分の投稿を削除できなくなる。`nips.nip09` が有効なままなら、起動時と `--check-config` で警告を表示する。
 - `REQ` と `COUNT` には適用しない。一覧外の kind への問い合わせも拒否せず、保存済みのものがあれば返す。
 - すでに保存済みのイベントは設定変更後も削除しない。
   同一イベントが再送された場合は重複ではなく `blocked:` で拒否する。
@@ -200,7 +205,9 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 - 絞り込んでも NIP-11 の `restricted_writes` は変わらない。示す場合は `info.restricted_writes` を true にする（「Proof of Work の下限（NIP-13）」の節）。
 
 `["-"]` が付与されたイベント（NIP-70）は、`nips.nip70` の値によらず拒否する。
-保護タグ（`["-"]`）の判定範囲と未対応点は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
+保護されたイベントを `content` に埋め込んだリポスト（kind 6 と 16）も同様に拒否する。
+埋め込みの判定は本文の長さ制限の後に、kind 6 と 16 だけを対象に行う。処理時間は `content` の長さに比例する。
+保護タグ（`["-"]`）の判定範囲は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
 
 いずれも時刻範囲の次に kind、保護タグの順で確認する。
 ID と署名の検証前であるため、ID が不正なイベントでも理由は `blocked:` になる。
@@ -244,7 +251,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   拒否総数は行数と `unreported` の合計になる。最終行以降に省略された分は次回出力まで不明であり、停止時には失われる。
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
-- `reason` は `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`content_too_long`、`data_url`、`expired` のいずれかである。
+- `reason` は `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`protected_repost`、`content_too_long`、`data_url`、`expired` のいずれかである。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
 ### Proof of Work の下限（NIP-13）
@@ -309,6 +316,13 @@ HTTP リクエストには接続元（400）、国（403）、パス（404）、
 接続終了時も同じ手順を用いる（`connection::finish_writing`）。
 即座に両方向を閉じると、未読リクエストのために接続がリセットされ応答が相手に届かない場合がある。
 同時に読み捨てる接続数は待ち受け 1 つにつき最大 16 本とし、超過分は応答書き出し後に即座に閉じる。
+
+NIP-11 文書の `name`、`description`、`banner`、`icon`、`pubkey`、`contact`、`software`、`terms_of_service` には、`[info]` の値をそのまま載せる。空の項目は載せない。
+
+- `software`、`icon`、`banner`、`terms_of_service` が `http://` か `https://` の URL でない場合と、`contact` が URI でない場合は、起動時と `--check-config` で警告を表示する。
+  確認するのは形だけで、リンク先には接続しない。形が違っても起動し、値はそのまま返す。
+- 日本語などの ASCII 以外の文字は、パーセントエンコーディングで書く。そのまま書くと警告の対象になる。
+- `self`、`payments_url`、`fees` には対応していない。リレーは自身の鍵を持たず、支払いも扱わないためである。
 
 ### 国による制限
 
@@ -392,6 +406,7 @@ NIP-11 文書には国制限を記載しない。
 - `search` を含まないフィルターを先に実行し、`search` を含むフィルターを記載順に後続実行する。
 - 複数フィルターに一致したイベントは 1 回のみ返却する。重複として除外した分も該当フィルターの `limit` に計上する。
 - `search` のみの `REQ` も `CLOSE` 受信まで購読数と値数に計上する。
+- `limit: 0` と `search` を両方持つフィルターが 1 つでもあれば、`REQ` 全体を `CLOSED` で拒否する。理由は `docs/interop.md` の「検索フィルターと新規受信イベント」にある。
 
 ### 検索ページ
 
@@ -421,7 +436,11 @@ NIP-11 文書には国制限を記載しない。
   再接続集中を避けるため、間隔の半分までの範囲で乱数ジッターを減算する。60 秒以上継続した接続が切れた場合は 1 秒へリセットする。
   ページが非表示の間は再接続せず、再表示時に接続する。
 
+`web.icon` を設定すると、起動時にページの `<head>` へ `<link rel="icon" href="/icon.png">` を追加し、CSP に `img-src 'self'` を加える。
+未設定ならどちらも付けない。画像の読み込みは禁止したままである。
+
 1 ユーザーがページを開くと HTTP 接続を 2 本（HTML ページと NIP-11 文書）と WebSocket 接続を 1 本使用する。
+ブラウザーはこのほかにアイコン（`/icon.png`、未設定なら `/favicon.ico`）を 1 回要求する。
 HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限に計上する。
 
 ### アイコン
@@ -434,6 +453,8 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 - データは接続ごとのバッファへコピーせず、共有メモリから直接書き出す。メモリ使用量は全体で 1 つ分（最大 256 KiB）のみである。
 - 送信完了までの時間は他 HTTP 応答と同様に `limits.handshake_timeout_secs` の対象となる。
   ファイルサイズが大きいと低速回線で途中切断されるため、小さい画像を用意すること。
+- 検索ページのアイコン（favicon）にも使う（「検索ページ」の節）。
+- `/favicon.ico` には、設定によらず 404 を返す。
 - 検証対象はファイルサイズと先頭 8 バイトの PNG シグネチャ（マジックバイト）のみである。画像データとしての妥当性は検査しない。
 - ファイルを差し替えても再起動までは旧画像を返す。
   キャッシュ有効期間は 1 日のため、即時反映したい場合は `info.icon` の URL に `?v=2` のようなキャッシュバスターを付与する。リレー側は `?` 以降を無視する。
@@ -505,7 +526,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `created_at_too_old`、`created_at_too_new`、`kind_not_allowed`、`protected`、`protected_repost`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
@@ -840,6 +861,8 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
   既定設定では 1 スレッドあたり最大 700 KB 程度である（`crates/store/README.md` の「メモリ」からの見積もり）。
 - ソケットバッファはカーネルが別途確保する。Linux では `net.ipv4.tcp_mem` などで決まる。
 - データベースページはメモリ不足時にカーネルが解放するため式には含めない。
+  データベースがメモリに収まらない場合は `storage.read_ahead` を false にすると、OS の先読みが使わないページを読み込まなくなる（Windows では効果がない）。
+  既定は true である。この規模での効果は未計測のため、切り替えるときは前後のクエリの遅延とディスクの読み取り量を比較する。
 
 ## 待ち受け
 

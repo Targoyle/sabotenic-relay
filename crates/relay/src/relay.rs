@@ -289,6 +289,7 @@ fn store_options(config: &Config) -> StoreOptions {
             Durability::NoMetaSync => StoreDurability::DeferMeta,
             Durability::NoSync => StoreDurability::None,
         },
+        read_ahead: storage.read_ahead,
         apply_deletion_requests: config.nips.nip09,
         apply_expirations: config.nips.nip40,
         ..StoreOptions::new(config.map_size())
@@ -307,5 +308,25 @@ fn writer_options(config: &Config) -> WriterOptions {
 fn warn_if_pinning_is_unavailable(config: &Config) {
     if config.server.pin_workers && !cfg!(target_os = "linux") {
         tracing::warn!("server.pin_workers only works on Linux");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 保存の設定を_保存層の設定に反映する() {
+        let options = |text: &str| store_options(&Config::from_toml(text).unwrap());
+        let default = options("");
+        assert_eq!(default.map_size, 1024 * 1024 * 1024);
+        assert_eq!(default.durability, StoreDurability::Full);
+        assert!(default.read_ahead);
+
+        let changed =
+            options("[storage]\nread_ahead = false\ndurability = \"no-sync\"\nmax_readers = 200\n");
+        assert!(!changed.read_ahead);
+        assert_eq!(changed.durability, StoreDurability::None);
+        assert_eq!(changed.max_readers, 200);
     }
 }

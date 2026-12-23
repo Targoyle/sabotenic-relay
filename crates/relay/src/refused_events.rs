@@ -15,6 +15,8 @@ pub enum EventRefusal {
     KindNotAllowed,
     #[error("blocked: this relay does not accept protected events")]
     Protected,
+    #[error("blocked: reposts of protected events must not embed the reposted event")]
+    ProtectedRepost,
     #[error("invalid: event content is longer than {max_characters} characters")]
     ContentTooLong {
         characters: usize,
@@ -33,6 +35,7 @@ impl EventRefusal {
             Self::TooNew => "created_at_too_new",
             Self::KindNotAllowed => "kind_not_allowed",
             Self::Protected => "protected",
+            Self::ProtectedRepost => "protected_repost",
             Self::ContentTooLong { .. } => "content_too_long",
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
@@ -85,11 +88,12 @@ mod tests {
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 7] = [
+    const ALL: [EventRefusal; 8] = [
         EventRefusal::TooOld,
         EventRefusal::TooNew,
         EventRefusal::KindNotAllowed,
         EventRefusal::Protected,
+        EventRefusal::ProtectedRepost,
         too_long(11),
         EventRefusal::DataUrl,
         EventRefusal::Expired,
