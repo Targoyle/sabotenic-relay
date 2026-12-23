@@ -89,8 +89,8 @@ fn 接続直後に_接続ごとに異なる_challenge_を_1_回だけ送る() {
         let (mut client, challenge) = challenged(&relay);
         assert!(challenge.len() * 4 >= 128, "{challenge}");
         challenges.insert(challenge);
-        assert!(client.query("s", json!({"kinds": [1]})).is_empty());
-        client.publish_accepted(&note(1, now(), "x"));
+        assert!(client.query("s", json!({"kinds": [7]})).is_empty());
+        client.publish_accepted(&note(1, now(), challenges.len().to_string()));
     }
     assert_eq!(challenges.len(), 10);
 }

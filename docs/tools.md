@@ -458,7 +458,7 @@ NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップ
 | `test_protected_event_is_rejected` | 70 | MUST | `["-"]` を含むイベントを拒否する。保護タグ（`["-"]`）がどの位置にあっても同様。拒否したものは保存しない。 |
 | `test_protected_event_is_not_delivered` | 70 | MUST | 拒否したイベントは配信しない。保存しない kind でも同様。 |
 | `test_other_tags_do_not_protect` | 70 | 定義 | 保護タグは最初の要素が `-` のタグである。ほかの位置の `-` や `-` で始まる別名は保護タグではない。 |
-| `test_protected_event_reason_is_blocked` | 70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。認証を求めるリレーなら `auth-required:` もありうる。 |
+| `test_protected_event_reason_tells_whether_auth_helps` | 42、70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。`supported_nips` に 42 があるリレーでは、認証した本人から受け付ける場合の `auth-required:` も認める。 |
 | `test_tag_with_more_elements_also_protects` | 70 | 決まらない | 後ろに要素が続くタグも保護タグとみなす（`docs/interop.md`）。本文の形式は要素が 1 つの `["-"]` である。 |
 | `test_support_is_announced` | 11、70 | 決まらない | 拒否のみのリレーも、`nips.nip70` が有効なら `supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
 

@@ -856,6 +856,7 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 | 受信途中のメッセージ | `max_message_bytes` | 128 KiB |
 | 読み取り済み未処理バイト | 64 KiB（固定） | 64 KiB |
 | 制限枠待ちのイベント | 1 件。`max_message_bytes × 2 + タグ要素数 × 64 バイト` | 256 KiB + 要素分 |
+| 認証済みの公開鍵 | `auth.max_pubkeys_per_connection × 32 バイト` | 512 バイト |
 | 応答 | 64 KiB（固定）+ 超過時の 1 件分 | 約 64 KiB |
 | 問い合わせ結果 | `query_slice_bytes × 3 + max_message_bytes × 2` | 448 KiB |
 | 配信ヘッダーと購読 ID | イベント 1 件あたり約 110 バイト + 購読 ID 長 | 配信量の 7 割まで |
