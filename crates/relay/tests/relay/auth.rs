@@ -291,8 +291,11 @@ fn 書き込みに認証を求めると_認証するまで投稿だけを拒否�
 }
 
 #[test]
-fn 読み取りに認証を求めると_認証するまで_req_と_count_を_closed_で拒否する() {
-    let relay = start(|config| config.auth.required_to_read = true);
+fn 読み取りに認証を求めると_認証するまで_req_と_count_と_neg_open_を拒否する() {
+    let relay = start(|config| {
+        config.auth.required_to_read = true;
+        config.nips.nip77 = true;
+    });
     let limitation = relay.information()["limitation"].clone();
     assert_eq!(limitation["auth_required"], false);
 
@@ -307,6 +310,9 @@ fn 読み取りに認証を求めると_認証するまで_req_と_count_を_clo
         client.send(request.clone());
         assert_eq!(client.recv(), json!(["CLOSED", id, READING_REFUSED]));
     }
+    let open = json!(["NEG-OPEN", "s", {"kinds": [1]}, "6100000200"]);
+    client.send(open.clone());
+    assert_eq!(client.recv(), json!(["NEG-ERR", "s", READING_REFUSED]));
     client.publish_accepted(&note(1, now(), "拒否した購読には届かない"));
     client.expect_silence();
 
@@ -315,6 +321,8 @@ fn 読み取りに認証を求めると_認証するまで_req_と_count_を_clo
     assert_eq!(client.query("r", json!({"kinds": [1]})).len(), 2);
     client.send(count);
     assert_eq!(client.recv(), json!(["COUNT", "c", {"count": 2}]));
+    client.send(open);
+    assert_eq!(client.recv()[0], "NEG-MSG");
 }
 
 #[test]

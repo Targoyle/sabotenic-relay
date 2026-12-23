@@ -53,6 +53,7 @@ pub fn message_limits(config: &Config) -> MessageLimits {
         max_bytes: limits.max_message_bytes,
         max_filters: limits.max_filters,
         max_total_values: limits.max_filter_values_per_request,
+        max_sync_message_bytes: config.sync.max_request_bytes,
         event: EventLimits {
             max_bytes: limits.max_message_bytes,
             max_tags: limits.max_event_tags,
@@ -181,7 +182,8 @@ pub fn reply_over_rate(reply: &ErrorReply) -> &ErrorReply {
         ErrorReply::Ok(_) => true,
         ErrorReply::Closed {
             subscription_id, ..
-        } => SubscriptionId::new(subscription_id).is_ok(),
+        }
+        | ErrorReply::NegErr { subscription_id } => SubscriptionId::new(subscription_id).is_ok(),
     };
     match has_id_to_echo {
         true => reply,
@@ -633,6 +635,8 @@ mod tests {
             format!(r#"["REQ","{longest}",{{"limit":-1}}]"#),
             format!(r#"["EVENT",{{"id":"{id}"}}]"#),
             format!(r#"["AUTH",{{"id":"{id}"}}]"#),
+            r#"["NEG-OPEN","s",{"limit":-1},"61"]"#.to_owned(),
+            r#"["NEG-MSG","s","zz"]"#.to_owned(),
         ] {
             let reply = reply_to_unreadable(&message);
             assert_ne!(reply, ErrorReply::Notice, "{message}");
@@ -647,6 +651,7 @@ mod tests {
             r#"["CLOSE","s","x"]"#.to_owned(),
             format!(r#"["REQ","{longest}x",{{}}]"#),
             format!(r#"["COUNT","{}",{{}}]"#, "x".repeat(10_000)),
+            format!(r#"["NEG-MSG","{longest}x","zz"]"#),
         ] {
             let reply = reply_to_unreadable(&message);
             assert_eq!(reply_over_rate(&reply), &ErrorReply::Notice, "{message}");
@@ -661,6 +666,7 @@ mod tests {
         assert_eq!(ended(r#"["REQ","s",{"search":"x"}]"#).as_deref(), Some("s"));
         assert_eq!(ended(r#"["COUNT","s",{"limit":-1}]"#), None);
         assert_eq!(ended(r#"["CLOSE","s","x"]"#), None);
+        assert_eq!(ended(r#"["NEG-OPEN","s",{"limit":-1},"61"]"#), None);
     }
 
     #[test]

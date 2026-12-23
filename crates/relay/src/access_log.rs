@@ -124,6 +124,10 @@ pub enum QueryVerb {
     Req,
     Count,
     Close,
+    #[serde(rename = "NEG-OPEN")]
+    NegOpen,
+    #[serde(rename = "NEG-CLOSE")]
+    NegClose,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

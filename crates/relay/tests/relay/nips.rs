@@ -16,7 +16,7 @@ fn enable_authentication(config: &mut Config) {
     config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
 }
 
-const SWITCHES: [(u16, Switch); 15] = [
+const SWITCHES: [(u16, Switch); 16] = [
     (4, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip04 = is_enabled;
@@ -47,6 +47,7 @@ const SWITCHES: [(u16, Switch); 15] = [
     }),
     (67, |config, is_enabled| config.nips.nip67 = is_enabled),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),
+    (77, |config, is_enabled| config.nips.nip77 = is_enabled),
     (78, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip78 = is_enabled;

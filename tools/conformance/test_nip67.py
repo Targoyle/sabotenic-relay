@@ -99,9 +99,10 @@ async def test_finish_is_sent_when_matches_are_fewer_than_limit(relay_url, key):
 async def test_exactly_limit_matches_are_finished(relay_url, key):
     async with await open_relay(relay_url) as client:
         await publish_accepted(client, *_notes(key, 3))
-        _, hints = await _stored(client, {"authors": [key.pubkey], "limit": 3})
+        notes = {"authors": [key.pubkey], "kinds": [1]}
+        _, hints = await _stored(client, {**notes, "limit": 3})
         assert hints == ["finish"]
-        _, hints = await _stored(client, {"authors": [key.pubkey], "limit": 2})
+        _, hints = await _stored(client, {**notes, "limit": 2})
         assert hints == ["more"]
 
 
