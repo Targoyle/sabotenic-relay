@@ -56,6 +56,12 @@ struct SourceUse {
     usage: Arc<Usage>,
 }
 
+impl SourceUse {
+    fn is_in_use(&self) -> bool {
+        self.connections > 0 || self.usage.has_queued_events()
+    }
+}
+
 #[derive(Debug)]
 struct Sources {
     uses: HashMap<SourceKey, SourceUse>,
@@ -80,7 +86,7 @@ impl Sources {
         };
         let of_key = entry.get_mut();
         of_key.connections = of_key.connections.saturating_sub(1);
-        if of_key.connections == 0 && of_key.usage.secs_until_forgettable(now) <= 0.0 {
+        if !of_key.is_in_use() && of_key.usage.secs_until_forgettable(now) <= 0.0 {
             entry.remove();
         }
     }
@@ -91,7 +97,7 @@ impl Sources {
         }
         let mut idle = Vec::new();
         self.uses.retain(|key, of_key| {
-            if of_key.connections > 0 {
+            if of_key.is_in_use() {
                 return true;
             }
             let secs = of_key.usage.secs_until_forgettable(now);
@@ -126,11 +132,15 @@ pub struct Admission {
 }
 
 impl Admission {
-    pub fn new(limits: &Limits) -> Arc<Self> {
-        Self::remembering(MAX_REMEMBERED_SOURCES, limits)
+    pub fn new(limits: &Limits, write_queue_bytes: usize) -> Arc<Self> {
+        Self::remembering(MAX_REMEMBERED_SOURCES, limits, write_queue_bytes)
     }
 
-    fn remembering(max_idle_sources: usize, limits: &Limits) -> Arc<Self> {
+    fn remembering(
+        max_idle_sources: usize,
+        limits: &Limits,
+        write_queue_bytes: usize,
+    ) -> Arc<Self> {
         let max_per_source = match limits.max_connections_per_ip {
             0 => usize::MAX,
             max => max,
@@ -144,8 +154,8 @@ impl Admission {
             max_per_source,
             max_per_network,
             max_load_per_source: limits.max_load_per_source(),
-            usage_per_source: Arc::new(UsageLimits::per_source(limits)),
-            usage_per_network: Arc::new(UsageLimits::per_network(limits)),
+            usage_per_source: Arc::new(UsageLimits::per_source(limits, write_queue_bytes)),
+            usage_per_network: Arc::new(UsageLimits::per_network(limits, write_queue_bytes)),
             total: AtomicUsize::new(0),
             sources: Mutex::new(Sources {
                 uses: HashMap::new(),
@@ -265,8 +275,14 @@ impl Drop for ConnectionPermit {
 
 #[cfg(test)]
 mod tests {
+    use sabotenic_proto::signing::SigningKey;
+
     use super::*;
+    use crate::flow::{EventBody, EventBudget, LiveEvent};
     use crate::load::ConnectionLoad;
+    use crate::memory::MemoryTotal;
+
+    const WRITE_QUEUE: usize = 16 * 1024 * 1024;
 
     const MAX_VALUES: Load = Load {
         values: 10,
@@ -282,12 +298,15 @@ mod tests {
     }
 
     fn admission(max_connections: usize, max_connections_per_ip: usize) -> Arc<Admission> {
-        Admission::new(&Limits {
-            max_connections,
-            max_connections_per_ip,
-            max_filter_values_per_ip: MAX_VALUES.values,
-            ..Limits::default()
-        })
+        Admission::new(
+            &Limits {
+                max_connections,
+                max_connections_per_ip,
+                max_filter_values_per_ip: MAX_VALUES.values,
+                ..Limits::default()
+            },
+            WRITE_QUEUE,
+        )
     }
 
     #[test]
@@ -371,12 +390,15 @@ mod tests {
 
     #[test]
     fn 接続し直しても_使った分が回復するまでは上限を引き継ぐ() {
-        let admission = Admission::new(&Limits {
-            max_connections_per_ip: 1,
-            event_rate_per_sec: 1,
-            event_burst: 2,
-            ..Limits::default()
-        });
+        let admission = Admission::new(
+            &Limits {
+                max_connections_per_ip: 1,
+                event_rate_per_sec: 1,
+                event_burst: 2,
+                ..Limits::default()
+            },
+            WRITE_QUEUE,
+        );
         let now = Instant::now();
         let later = now + std::time::Duration::from_secs(1000);
         for address in ["192.0.2.1", "2001:db8:1:2::1"] {
@@ -398,11 +420,14 @@ mod tests {
     #[test]
     fn ipv6_は先頭_48_ビットの合計にも_倍数で決めた上限がある() {
         let admission = |ipv6_48_limit_multiple| {
-            Admission::new(&Limits {
-                max_connections_per_ip: 2,
-                ipv6_48_limit_multiple,
-                ..Limits::default()
-            })
+            Admission::new(
+                &Limits {
+                    max_connections_per_ip: 2,
+                    ipv6_48_limit_multiple,
+                    ..Limits::default()
+                },
+                WRITE_QUEUE,
+            )
         };
         let accepted = |admission: &Arc<Admission>, network: &str| -> Vec<ConnectionPermit> {
             (0..20)
@@ -432,6 +457,7 @@ mod tests {
                 event_burst: 50,
                 ..Limits::default()
             },
+            WRITE_QUEUE,
         );
         let now = Instant::now();
         let use_up = |address: &str, events: usize| {
@@ -452,5 +478,40 @@ mod tests {
         let of_staying = SourceKey::from(ip("198.51.100.1"));
         assert_eq!(admission.sources().connections_of(of_staying), 1);
         drop(staying);
+    }
+
+    #[test]
+    fn 接続し直しても_書き込みを待つイベントの分は接続元の枠を占有する() {
+        let event = SigningKey::from_seed(1).sign_event(1, 20_000, vec![], "x".repeat(1000));
+        let live = LiveEvent {
+            event,
+            body: EventBody::from_json(Vec::new(), &MemoryTotal::default()),
+        };
+        let write_queue = live.memory_estimate() * 8;
+        let limits = Limits {
+            max_connections_per_ip: 1,
+            write_cost_per_sec_per_ip: 0,
+            write_cost_burst_per_ip: 0,
+            max_stored_mib_per_day_per_ip: 0,
+            ..Limits::default()
+        };
+        let admission = Admission::new(&limits, write_queue);
+        let total = EventBudget::new(write_queue);
+        for address in ["192.0.2.1", "2001:db8:1:2::1"] {
+            let reserve = || {
+                let permit = permit_from(&admission, address).unwrap();
+                permit.quota().try_reserve(&total, &live)
+            };
+            let queued = reserve().unwrap();
+            assert!(reserve().is_err(), "{address}");
+            admission.sources().sweep_at = 0;
+            assert!(reserve().is_err(), "{address}");
+            drop(queued);
+            assert!(reserve().is_ok(), "{address}");
+        }
+        assert!(total.is_unused());
+        permit_from(&admission, "192.0.2.1").unwrap();
+        permit_from(&admission, "2001:db8:1:2::1").unwrap();
+        assert!(admission.sources().uses.is_empty());
     }
 }

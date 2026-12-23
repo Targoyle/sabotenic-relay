@@ -10,6 +10,7 @@ use tungstenite::Message;
 use crate::auth::authenticated_as;
 use crate::common::*;
 use crate::management::{Admin, TRUE, with_management};
+use crate::metrics::{page_where, read_metrics, serve_metrics};
 
 const CODE: &str = "a secret invite code";
 const LIST: u16 = 13534;
@@ -322,11 +323,47 @@ fn 申請は保存も配信もせず_招待コードをログに残さない() {
         results,
         [
             "refused wrong_claim",
-            "accepted joined",
-            "accepted left",
+            "joined null",
+            "left null",
             "refused wrong_claim"
         ]
     );
+}
+
+#[test]
+fn 申請の結果を_理由ごとに_1_件ずつ計測値に数え_処理が終われば枠を返す() {
+    let (relay, mut admin) = start(serve_metrics);
+    admin.call(&relay, "createclaim", &json!([CODE]));
+    let mut alice = authenticated_as(&relay, ALICE);
+    for (request, is_accepted) in [
+        (join(ALICE, CODE), true),
+        (join(ALICE, CODE), true),
+        (leave(ALICE), true),
+        (leave(ALICE), true),
+        (join(ALICE, "another secret code"), false),
+        (join(BOB, CODE), false),
+        (signed(ALICE, now(), LEAVE, &[]), false),
+        (signed(ALICE, now(), LIST, &[]), false),
+    ] {
+        assert_eq!(alice.publish(&request).0, is_accepted);
+    }
+    let page = read_metrics(&relay);
+    let events = |result| page.labeled("sabotenic_events_total", result);
+    assert_eq!(events("joined"), 1.0);
+    assert_eq!(events("left"), 1.0);
+    assert_eq!(events("duplicate"), 2.0);
+    assert_eq!(events("refused"), 4.0);
+    assert_eq!(page.sum("sabotenic_events_total"), 8.0);
+    let refused = |reason| page.labeled("sabotenic_events_refused_total", reason);
+    assert_eq!(refused("wrong_claim"), 1.0);
+    assert_eq!(refused("membership_auth_required"), 1.0);
+    assert_eq!(refused("membership_not_protected"), 1.0);
+    assert_eq!(refused("only_from_the_relay"), 1.0);
+    assert_eq!(page.sum("sabotenic_events_refused_total"), 4.0);
+    assert_eq!(page.value("sabotenic_event_ok_seconds_count"), 5.0);
+    page_where(&relay, "申請が使った枠が戻る", |page| {
+        page.labeled("sabotenic_memory_bytes", "write_queue") == 0.0
+    });
 }
 
 #[test]

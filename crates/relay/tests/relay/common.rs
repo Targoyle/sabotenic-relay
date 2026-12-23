@@ -50,6 +50,17 @@ impl TestRelay {
         }
     }
 
+    pub fn metrics_listen_address(&self) -> Option<&ListenAddress> {
+        self.relay.as_ref().unwrap().metrics_addr()
+    }
+
+    pub fn metrics_address(&self) -> SocketAddr {
+        match self.metrics_listen_address() {
+            Some(ListenAddress::Tcp(address)) => *address,
+            other => panic!("計測値を TCP ポートで返しているはず: {other:?}"),
+        }
+    }
+
     pub fn stop(&mut self) {
         self.relay.take().unwrap().stop().unwrap();
     }
@@ -168,6 +179,17 @@ impl<S: Dialed> Client<S> {
 
     pub fn publish_accepted(&mut self, event: &Event) {
         assert_eq!(self.publish(event), (true, String::new()));
+    }
+
+    pub fn receive_all_published(&mut self, count: usize, publish: impl FnOnce()) {
+        assert!(self.query("published", json!({"limit": 0})).is_empty());
+        publish();
+        for _ in 0..count {
+            let message = self.recv();
+            assert_eq!(message[0], "EVENT", "{message}");
+            assert_eq!(message[1], "published", "{message}");
+        }
+        self.send(json!(["CLOSE", "published"]));
     }
 
     pub fn query(&mut self, id: &str, filter: Value) -> Vec<Value> {

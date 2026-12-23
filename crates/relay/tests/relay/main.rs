@@ -1,5 +1,6 @@
 mod access_log;
 mod auth;
+mod commands;
 mod common;
 mod completeness;
 mod countries;
@@ -10,10 +11,12 @@ mod limits;
 mod management;
 mod membership;
 mod messages;
+mod metrics;
 mod nips;
 mod policy;
 #[cfg(unix)]
 mod process;
+mod prometheus;
 mod rates;
 mod relay_key;
 mod restricted_reads;

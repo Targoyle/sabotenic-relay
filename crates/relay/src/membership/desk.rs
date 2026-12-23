@@ -3,7 +3,7 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use sabotenic_proto::Event;
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use super::quota::{Quota, QuotaLimit};
@@ -11,7 +11,8 @@ use super::{MembershipAnswer, MembershipRequest, claim_of, join, leave, standing
 use crate::access_log::AccessLog;
 use crate::admission::SourceKey;
 use crate::client_address::Source;
-use crate::flow::{Client, Inbox, LiveEvent, Receipt, WriteResult};
+use crate::flow::{Client, EventReservation, Inbox, LiveEvent, Receipt, WriteResult};
+use crate::metrics;
 use crate::moderation::{ChangeError, Key, Moderation};
 
 const WRONG_CLAIMS: QuotaLimit = QuotaLimit {
@@ -31,7 +32,7 @@ const CHANGES: QuotaLimit = QuotaLimit {
 pub struct Application {
     pub client: Client,
     pub live: LiveEvent,
-    pub budget: OwnedSemaphorePermit,
+    pub reservation: EventReservation,
 }
 
 #[derive(Debug)]
@@ -62,7 +63,7 @@ impl Desk {
         while let Ok(Application {
             client,
             live,
-            budget: _until_answered,
+            reservation: _until_answered,
         }) = self.parts.requests.recv()
         {
             let answer = self.answer(client.source, &live.event, Instant::now());
@@ -124,15 +125,15 @@ impl Desk {
     }
 
     fn reply(&self, client: Client, event: &Event, answer: MembershipAnswer) {
-        let result = WriteResult::Membership(answer);
+        metrics::count_event(answer.into());
         if let Some(log) = &self.parts.access_log {
-            log.event(client, event, result.into());
+            log.event(client, event, answer.into());
         }
         if let Some(inbox) = self.parts.inboxes.get(client.worker) {
             let receipt = Receipt {
                 conn: client.conn,
                 event_id: event.id,
-                result,
+                result: WriteResult::Membership(answer),
             };
             let _ = inbox.blocking_send(Inbox::Written {
                 receipts: vec![receipt],

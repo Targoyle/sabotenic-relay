@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -20,9 +20,11 @@ use crate::flow::{EventBudget, Inbox};
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
-use crate::listen::Listening;
+use crate::job_queue::job_queue;
+use crate::listen::{Listening, bind_alone};
 use crate::membership::{Desk, DeskParts};
 use crate::memory::MemoryTotal;
+use crate::metrics::{Exporter, Metrics, Readings};
 use crate::moderation::{Identity, Moderation, ModerationError};
 use crate::policy;
 use crate::publisher::{Draft, Publisher, PublisherParts};
@@ -77,11 +79,14 @@ pub struct NoSecretKey;
 #[derive(Debug)]
 pub struct Relay {
     local_addr: ListenAddress,
+    metrics_addr: Option<ListenAddress>,
+    metrics: Metrics,
     inboxes: Vec<mpsc::Sender<Inbox>>,
     threads: Vec<JoinHandle<()>>,
     stop_accepting: Option<oneshot::Sender<()>>,
     stop_updating_countries: Option<std::sync::mpsc::Sender<()>>,
     stop_indexing: Option<std::sync::mpsc::Sender<()>>,
+    stop_exporting: Option<oneshot::Sender<()>>,
     publisher: Option<Publisher>,
 }
 
@@ -111,16 +116,33 @@ impl Relay {
             address: config.server.listen.clone(),
             source,
         })?;
+        let (metrics_addr, metrics_listener) = config
+            .metrics
+            .listen
+            .as_ref()
+            .map(|address| {
+                bind_alone(address, config.metrics.unix_socket_mode).map_err(|source| {
+                    StartError::Listen {
+                        address: address.clone(),
+                        source,
+                    }
+                })
+            })
+            .transpose()?
+            .unzip();
 
         let (inboxes, receivers): (Vec<_>, Vec<_>) =
             (0..workers).map(|_| mpsc::channel(INBOX_MESSAGES)).unzip();
         let mut relay = Self {
             local_addr,
+            metrics_addr,
+            metrics: Metrics::default(),
             inboxes: inboxes.clone(),
             threads: Vec::new(),
             stop_accepting: None,
             stop_updating_countries: None,
             stop_indexing: Some(stop_indexing),
+            stop_exporting: None,
             publisher: None,
         };
         let event_budget = EventBudget::new(config.storage.write_queue_bytes);
@@ -147,7 +169,7 @@ impl Relay {
         let moderation = Arc::new(Moderation::open(&config, identity)?);
         let (membership_requests, requests) =
             config.nips.nip43.then(std::sync::mpsc::channel).unzip();
-        let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
+        let (queries, jobs) = job_queue(QUERY_QUEUE_JOBS);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
@@ -155,7 +177,7 @@ impl Relay {
             rules: HandshakeRules::new(&config, Arc::clone(&moderation), countries, icon),
             store: store.clone(),
             search,
-            admission: Admission::new(&config.limits),
+            admission: Admission::new(&config.limits, config.storage.write_queue_bytes),
             event_budget,
             free_space: FreeSpace::default(),
             send_memory,
@@ -199,7 +221,6 @@ impl Relay {
             relay.spawn("search-index".to_owned(), move || indexer.run())?;
         }
 
-        let jobs = Arc::new(Mutex::new(jobs));
         let slice_limits = SliceLimits {
             budget: config.storage.query_budget,
             bytes: config.storage.query_slice_bytes,
@@ -209,7 +230,7 @@ impl Relay {
             },
         };
         for index in 0..config.storage.query_threads {
-            let (store, jobs, inboxes) = (store.clone(), Arc::clone(&jobs), inboxes.clone());
+            let (store, jobs, inboxes) = (store.clone(), jobs.clone(), inboxes.clone());
             relay.spawn(format!("query-{index}"), move || {
                 run_query_thread(&store, slice_limits, &jobs, &inboxes);
             })?;
@@ -226,6 +247,34 @@ impl Relay {
             relay.spawn("countries".to_owned(), move || {
                 database.keep_up_to_date(CHECK_FOR_UPDATE_EVERY, &stopped);
             })?;
+        }
+
+        if config.metrics.are_reported() {
+            let exporter = Exporter {
+                readings: Readings {
+                    metrics: relay.metrics.clone(),
+                    store: store.clone(),
+                    queries: jobs.waiting_jobs(),
+                    event_budget: shared.event_budget.clone(),
+                    send_memory: shared.send_memory.clone(),
+                    max_send_memory: config.max_send_memory(),
+                    subscription_memory: shared.subscription_memory.clone(),
+                    max_subscription_memory: config.max_subscription_memory(),
+                    sync_memory: Arc::clone(&shared.syncs.memory),
+                    max_sync_memory: config.max_sync_memory(),
+                },
+                listener: metrics_listener,
+                log_interval: config.metrics.log_interval(),
+            };
+            let (stop, stopped) = oneshot::channel();
+            relay.stop_exporting = Some(stop);
+            let runtime = new_runtime()?;
+            relay.spawn("metrics".to_owned(), move || {
+                runtime.block_on(exporter.run(stopped));
+            })?;
+            if let Some(listen) = &relay.metrics_addr {
+                tracing::info!(%listen, "serving metrics");
+            }
         }
 
         warn_if_pinning_is_unavailable(config);
@@ -266,6 +315,10 @@ impl Relay {
         &self.local_addr
     }
 
+    pub fn metrics_addr(&self) -> Option<&ListenAddress> {
+        self.metrics_addr.as_ref()
+    }
+
     pub fn publish(&self, draft: Draft) -> Result<(), NoSecretKey> {
         self.publisher.as_ref().ok_or(NoSecretKey)?.publish(draft);
         Ok(())
@@ -281,8 +334,16 @@ impl Relay {
     }
 
     fn spawn(&mut self, name: String, run: impl FnOnce() + Send + 'static) -> io::Result<()> {
-        self.threads
-            .push(std::thread::Builder::new().name(name).spawn(run)?);
+        let recorder = self.metrics.recorder();
+        let run_and_count = move || {
+            recorder.count_on_this_thread();
+            run();
+        };
+        self.threads.push(
+            std::thread::Builder::new()
+                .name(name)
+                .spawn(run_and_count)?,
+        );
         Ok(())
     }
 
@@ -292,6 +353,7 @@ impl Relay {
         }
         self.stop_updating_countries = None;
         self.stop_indexing = None;
+        self.stop_exporting = None;
         self.publisher = None;
         for inbox in std::mem::take(&mut self.inboxes) {
             let _ = inbox.blocking_send(Inbox::Shutdown);
@@ -343,7 +405,7 @@ fn new_runtime() -> io::Result<Runtime> {
         .build()
 }
 
-fn store_options(config: &Config) -> StoreOptions {
+pub(crate) fn store_options(config: &Config) -> StoreOptions {
     let storage = &config.storage;
     StoreOptions {
         reserved_size: config.reserved_size(),

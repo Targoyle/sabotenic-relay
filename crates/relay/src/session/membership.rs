@@ -1,13 +1,15 @@
 use sabotenic_proto::Event;
+use tokio::time::Instant;
 
 use super::{Session, Submission};
 use crate::access_log::EventResult;
 use crate::clock::unix_now;
 use crate::flow::{EventBody, LiveEvent};
 use crate::membership::MembershipRequest;
+use crate::metrics::RefusalReason;
 use crate::worker::Worker;
 
-const NOT_AUTHENTICATED: EventResult = EventResult::Refused("membership_auth_required");
+const NOT_AUTHENTICATED: EventResult = EventResult::Refused(RefusalReason::MembershipAuthRequired);
 
 impl Session {
     pub(super) fn on_membership_request(
@@ -16,6 +18,7 @@ impl Session {
         event: Event,
         message_len: usize,
         request: MembershipRequest,
+        received_at: Instant,
     ) -> Option<Submission> {
         if !self.authenticated_pubkeys().contains(&event.pubkey) {
             self.note_event(worker, &event, NOT_AUTHENTICATED);
@@ -26,7 +29,7 @@ impl Session {
         }
         let max_secs = worker.auth().max_clock_skew_secs;
         if let Err(error) = request.check(&event, unix_now(), max_secs) {
-            self.note_event(worker, &event, EventResult::Refused(error.name_in_log()));
+            self.note_event(worker, &event, EventResult::Refused(error.into()));
             self.reply_ok(&event, false, &error.to_string());
             return None;
         }
@@ -38,6 +41,7 @@ impl Session {
         }
         let body = EventBody::from_json(json, worker.send_memory());
         self.receipts_expected += 1;
+        self.awaited_receipts.expect(received_at);
         Some(Submission::Membership(LiveEvent { event, body }))
     }
 }

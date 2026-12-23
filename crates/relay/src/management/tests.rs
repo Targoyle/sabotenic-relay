@@ -9,6 +9,8 @@ use sabotenic_ws::parse_request;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
+use crate::moderation::{Decision, Identity, State};
+use crate::publisher::Publisher;
 use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
 const NOW: u64 = 1_798_000_000;
@@ -168,7 +170,8 @@ fn 正しく認証した要求を受け付ける() {
     let call = stage.accept(&signed).unwrap();
     assert_eq!(call.body_len, LIST.len());
     let outcome = stage.management.answer(&call, LIST, caller(), NOW);
-    assert_eq!(outcome, Outcome::new(200, br#"{"result":[]}"#.to_vec()));
+    let json = br#"{"result":[]}"#.to_vec();
+    assert_eq!(outcome, Outcome::new(200, ManagementResult::Answered, json));
 }
 
 #[test]
@@ -408,6 +411,46 @@ fn 招待コードの一覧の取得に使った認証イベントは_再起動�
 }
 
 #[test]
+fn 拒否した変更に使った認証イベントも再起動しても使えない() {
+    let mut stage = Stage::new();
+    let own_address = json!([caller().address().unwrap().to_string()]);
+    let refused = stage.call_at(NOW, "blockip", &own_address);
+    assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+    stage.restart();
+    assert_eq!(stage.call_at(NOW, "blockip", &own_address).status, 401);
+    let listed = stage.call_at(NOW + 1, "listblockedips", &json!([]));
+    assert_eq!(result_of(&listed), json!([]));
+}
+
+#[test]
+fn 許可の一覧が上限に達して拒否した変更は_禁止の一覧も変えない() {
+    let mut stage = Stage::new();
+    let target = json!([hex::encode(&SigningKey::from_seed(STRANGER).pubkey())]);
+    let banned = json!([{"pubkey": target[0]}]);
+    assert_eq!(stage.call_at(NOW, "banpubkey", &target).status, 200);
+    let fill = |state: &mut State| {
+        let is_full = (0_u64..).any(|n| {
+            let mut key = [0; 32];
+            key[..8].copy_from_slice(&n.to_be_bytes());
+            let added = state
+                .pubkeys
+                .decide(Decision::Allow, key.into(), String::new());
+            added.is_err()
+        });
+        Ok::<_, Infallible>(is_full)
+    };
+    assert!(stage.management.moderation.change(fill).unwrap());
+    let refused = stage.call_at(NOW + 1, "allowpubkey", &target);
+    assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+    let listed = |created_at, stage: &Stage| {
+        result_of(&stage.call_at(created_at, "listbannedpubkeys", &json!([])))
+    };
+    assert_eq!(listed(NOW + 2, &stage), banned);
+    stage.restart();
+    assert_eq!(listed(NOW + 3, &stage), banned);
+}
+
+#[test]
 fn 使った認証イベントを忘れるときは_それより古いものをすべて拒否する() {
     let authorization = |created_at: u64, id: u8| {
         let mut signed = Signed::for_body(LIST);
@@ -642,6 +685,48 @@ fn ロールを作成し_メンバーに割り当て_消すと割り当ても消
     assert_eq!(api.result("deleterole", &json!(["b"])), json!(true));
     assert!(state().membership.assigned.is_empty());
     assert_eq!(state().membership.roles.len(), 1);
+}
+
+#[test]
+fn 拒否した変更と保存できない変更では_メンバーの一覧を発行しない() {
+    let mut stage = Stage::with_membership();
+    let (publisher, recorded) = Publisher::recording();
+    let identity = Identity {
+        pubkey: SigningKey::from_seed(9).pubkey(),
+        publisher,
+    };
+    let moderation = Moderation::open(&stage.config, Some(identity)).unwrap();
+    stage.management = Management::new(&stage.config, Arc::new(moderation)).unwrap();
+    let state_file = stage.config.management.state_file.clone();
+    let api = Sequence::new(stage);
+    let published = || {
+        let mut kinds: Vec<_> = recorded.try_iter().map(|draft| draft.kind).collect();
+        kinds.sort_unstable();
+        kinds
+    };
+    let member = "0a".repeat(32);
+    api.result("allowpubkey", &json!([member]));
+    assert_eq!(published(), [8000, 13534]);
+    api.result("createrole", &json!(["a"]));
+    assert_eq!(published(), [33534]);
+
+    let own_address = json!([caller().address().unwrap().to_string()]);
+    for (method, params) in [
+        ("createrole", json!(["a", "again"])),
+        ("editrole", json!(["missing"])),
+        ("assignrole", json!([member, "missing"])),
+        ("assignrole", json!(["0b".repeat(32), "a"])),
+        ("blockip", own_address),
+    ] {
+        let refused = api.call(method, &params);
+        assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+        assert_eq!(published(), [0_u16; 0], "{method}");
+    }
+
+    std::fs::remove_dir_all(state_file.parent().unwrap()).unwrap();
+    let not_saved = api.call("unallowpubkey", &json!([member]));
+    assert_eq!(not_saved.change.unwrap().result, ChangeResult::NotSaved);
+    assert_eq!(published(), [0_u16; 0]);
 }
 
 #[test]
