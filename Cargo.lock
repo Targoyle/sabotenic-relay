@@ -1100,6 +1100,16 @@ name = "sabotenic-devcheck"
 version = "0.1.0"
 
 [[package]]
+name = "sabotenic-geoip"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "proptest",
+ "sabotenic-geoip",
+ "thiserror",
+]
+
+[[package]]
 name = "sabotenic-proto"
 version = "0.1.0"
 dependencies = [
@@ -1119,6 +1129,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "rustix",
+ "sabotenic-geoip",
  "sabotenic-proto",
  "sabotenic-store",
  "sabotenic-subs",

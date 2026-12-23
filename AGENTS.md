@@ -68,6 +68,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 | `crates/ws/`    | WebSocket（`sabotenic-ws`）。HTTP のアップグレードとフレーム            |
 | `crates/store/` | 保存と問い合わせ（`sabotenic-store`）。LMDB                             |
 | `crates/subs/`  | 購読の索引（`sabotenic-subs`）。届いたイベントに一致する購読を引く      |
+| `crates/geoip/` | 国の判定（`sabotenic-geoip`）。MMDB 形式のデータベースから、アドレスの国を引く |
 | `crates/relay/` | リレー本体の実行ファイル（`sabotenic-relay`）                           |
 | `crates/devcheck/` | リポジトリの決まりを確認するテスト（`sabotenic-devcheck`）。コメントの検出 |
 | `tools/`        | 開発用の Python スクリプト（uv）                                        |

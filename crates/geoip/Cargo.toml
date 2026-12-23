@@ -1,0 +1,32 @@
+[package]
+name = "sabotenic-geoip"
+description = "MMDB 形式のデータベースから、アドレスの国を引く。入出力を持たない"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+# criterion の引数を、単体テストの実行ファイルに渡さないようにする。
+bench = false
+
+[features]
+# 小さなデータベースを組み立てる補助。テストと計測が使う。リレー本体では有効にしない。
+compose = []
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+# 自分自身を dev-dependencies に入れて、テストと計測でだけ `compose` を有効にする。
+sabotenic-geoip = { path = ".", features = ["compose"] }
+
+[[bench]]
+name = "lookup"
+harness = false

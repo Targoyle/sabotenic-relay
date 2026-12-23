@@ -28,6 +28,23 @@ pin_workers = false
 client_ip_header = ""
 trusted_proxies = []
 
+[access]
+# 受け入れる国の一覧。ISO 3166-1 の大文字 2 文字のコードで書く（例：["JP"]）。空なら、国による制限をしない。
+# ほかの国からの要求は、WebSocket も NIP-11 の文書も、403 で断る。
+# 使うときは、国を調べる方法（`country_header` か `geoip_database`）を 1 つ以上書く。どちらも空だとエラーになる。
+# 両方を書いたら、どちらも受け入れる国と答えたときだけ受ける。
+allowed_countries = []
+# 前段のプロキシやトンネルが、接続元の国のコードを付けるヘッダーの名前（小文字）。例："cf-ipcountry"。空なら使わない。
+# 読むのは、`server.client_ip_header` と同じく、信用する前段（`server.trusted_proxies`）と Unix ドメインソケットからの要求だけ。
+country_header = ""
+# 接続元のアドレスから国を引くデータベースのファイル（MMDB 形式。GeoLite2-Country など）。空なら使わない。
+# 起動時に読めなければ、起動しない。動いている間は 60 秒ごとに更新を確認し、変わっていれば読み込む。128 MiB まで。
+# 差し替えるときは、同じフォルダに書き終えてから、名前を変えて置き換える。
+geoip_database = ""
+# 国が分からないときの扱い。"deny"（断る）、"allow"（受け入れる）。
+# ヘッダーが無い、ヘッダーの値が国のコードでない（"XX" や "T1" を含む）、データベースに載っていない、のどれかのとき。
+unknown_country = "deny"
+
 [storage]
 # データベースのフォルダ。
 path = "data/db"

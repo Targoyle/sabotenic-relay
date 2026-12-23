@@ -11,6 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+sabotenic-geoip.workspace = true
 sabotenic-proto.workspace = true
 sabotenic-store.workspace = true
 sabotenic-subs.workspace = true
@@ -32,6 +33,7 @@ tracing-subscriber.workspace = true
 rustix = { version = "1", features = ["process", "thread"] }
 
 [dev-dependencies]
+sabotenic-geoip = { workspace = true, features = ["compose"] }
 sabotenic-proto = { workspace = true, features = ["signing"] }
 tempfile.workspace = true
 # 結合のテストで、クライアントとして使う。

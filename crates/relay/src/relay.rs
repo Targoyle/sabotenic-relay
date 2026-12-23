@@ -10,6 +10,8 @@ use tokio::task::LocalSet;
 
 use crate::admission::Admission;
 use crate::config::{Config, ConfigError, Durability, ListenAddress};
+use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
+use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
 use crate::handshake::HandshakeRules;
 use crate::listen::Listening;
@@ -26,6 +28,8 @@ const QUERY_QUEUE_JOBS: usize = 1024;
 pub enum StartError {
     #[error(transparent)]
     Config(#[from] ConfigError),
+    #[error(transparent)]
+    CountryDatabase(#[from] LoadError),
     #[error("データベースを開けない: {0}")]
     Store(#[from] StoreError),
     #[error("{address} で待ち受けられない: {source}")]
@@ -51,6 +55,7 @@ pub struct Relay {
     inboxes: Vec<mpsc::Sender<Inbox>>,
     threads: Vec<JoinHandle<()>>,
     stop_accepting: Option<oneshot::Sender<()>>,
+    stop_updating_countries: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Relay {
@@ -59,6 +64,7 @@ impl Relay {
         #[cfg(target_os = "linux")]
         crate::open_files::raise_limit(&config);
         let workers = config.worker_count();
+        let countries = CountryRules::load(&config.access)?;
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let Listening {
             address: local_addr,
@@ -76,13 +82,14 @@ impl Relay {
             inboxes: inboxes.clone(),
             threads: Vec::new(),
             stop_accepting: None,
+            stop_updating_countries: None,
         };
         let (writer_sender, incoming) = std::sync::mpsc::channel();
         let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config.limits),
-            rules: HandshakeRules::new(&config)?,
+            rules: HandshakeRules::new(&config, countries)?,
             store: store.clone(),
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
@@ -114,6 +121,19 @@ impl Relay {
             let (store, jobs, inboxes) = (store.clone(), Arc::clone(&jobs), inboxes.clone());
             relay.spawn(format!("query-{index}"), move || {
                 run_query_thread(&store, slice_limits, &jobs, &inboxes);
+            })?;
+        }
+
+        if let Some(countries) = &shared.rules.countries
+            && let Some(database) = countries.database()
+        {
+            let build_epoch = database.build_epoch();
+            tracing::info!(build_epoch, "国のデータベースを読み込んだ");
+            let database = Arc::clone(database);
+            let (stop, stopped) = std::sync::mpsc::channel();
+            relay.stop_updating_countries = Some(stop);
+            relay.spawn("countries".to_owned(), move || {
+                database.keep_up_to_date(CHECK_FOR_UPDATE_EVERY, &stopped);
             })?;
         }
 
@@ -173,6 +193,7 @@ impl Relay {
         if let Some(stop) = self.stop_accepting.take() {
             let _ = stop.send(());
         }
+        self.stop_updating_countries = None;
         for inbox in std::mem::take(&mut self.inboxes) {
             let _ = inbox.blocking_send(Inbox::Shutdown);
         }

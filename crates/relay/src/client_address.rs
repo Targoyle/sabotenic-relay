@@ -12,6 +12,16 @@ pub enum Source {
     UnixSocket,
 }
 
+impl Source {
+    pub fn address(self) -> Option<IpAddr> {
+        match self {
+            Self::Address(address) => Some(address),
+            #[cfg(unix)]
+            Self::UnixSocket => None,
+        }
+    }
+}
+
 impl From<IpAddr> for Source {
     fn from(address: IpAddr) -> Self {
         Self::Address(address.to_canonical())
@@ -52,13 +62,16 @@ impl ClientAddressPolicy {
         }
     }
 
-    pub fn trusted_header(&self, peer: Source) -> Option<&str> {
-        let is_trusted = match peer {
+    pub fn trusts(&self, peer: Source) -> bool {
+        match peer {
             Source::Address(address) => self.trusted_proxies.contains(&address),
             #[cfg(unix)]
             Source::UnixSocket => true,
-        };
-        self.header.as_deref().filter(|_| is_trusted)
+        }
+    }
+
+    pub fn trusted_header(&self, peer: Source) -> Option<&str> {
+        self.header.as_deref().filter(|_| self.trusts(peer))
     }
 
     pub fn resolve(
@@ -146,6 +159,8 @@ mod tests {
         let one = ("X-Real-IP", "192.0.2.7");
         assert_eq!(resolve("x-real-ip", &[one]).unwrap(), "192.0.2.7");
         assert_eq!(resolve("", &[one]).unwrap(), "unix");
+        assert!(ClientAddressPolicy::new("", &[]).trusts(Source::UnixSocket));
+        assert_eq!(Source::UnixSocket.address(), None);
         for (lines, error) in [
             (vec![], ClientAddressError::Missing),
             (vec![one, one], ClientAddressError::Ambiguous),

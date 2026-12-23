@@ -2,8 +2,9 @@ use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use sabotenic_geoip::CountryCode;
 use sabotenic_store::StoreOptions;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 use crate::backlog::HOPELESS_MULTIPLE;
 
@@ -20,11 +21,14 @@ const ID_BITS: u32 = 256;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
 const UNIX_SOCKET_PREFIX: &str = "unix:";
 const OWNER_CAN_CONNECT: u32 = 0o600;
+const MAX_HEADER_NAME_BYTES: usize = 64;
+pub const COUNTRY_NOT_KNOWN: &str = "XX";
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub server: Server,
+    pub access: Access,
     pub storage: Storage,
     pub limits: Limits,
     pub info: Info,
@@ -78,6 +82,53 @@ impl Display for ListenAddress {
             Self::Unix(path) => write!(f, "{UNIX_SOCKET_PREFIX}{}", path.display()),
         }
     }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Access {
+    #[serde(deserialize_with = "country_codes")]
+    pub allowed_countries: Vec<CountryCode>,
+    pub country_header: String,
+    pub geoip_database: PathBuf,
+    pub unknown_country: UnknownCountry,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UnknownCountry {
+    #[default]
+    Deny,
+    Allow,
+}
+
+impl Access {
+    pub fn restricts_countries(&self) -> bool {
+        !self.allowed_countries.is_empty()
+    }
+
+    fn uses_header(&self) -> bool {
+        !self.country_header.is_empty()
+    }
+
+    fn uses_database(&self) -> bool {
+        !self.geoip_database.as_os_str().is_empty()
+    }
+}
+
+fn country_codes<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<CountryCode>, D::Error> {
+    Vec::<String>::deserialize(deserializer)?
+        .into_iter()
+        .map(|text| {
+            CountryCode::from_letters(text.as_bytes())
+                .filter(|code| code.as_str() == text && text != COUNTRY_NOT_KNOWN)
+                .ok_or_else(|| {
+                    serde::de::Error::custom(format!(
+                        "国のコードは、ISO 3166-1 の大文字 2 文字にする（{COUNTRY_NOT_KNOWN} は、国が分からないことを表すので使えない）: {text:?}"
+                    ))
+                })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -330,11 +381,7 @@ impl Config {
         }
         self.validate_socket_path()?;
         let header = &self.server.client_ip_header;
-        if header.len() > 64
-            || !header
-                .bytes()
-                .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
-        {
+        if !is_lowercase_header_name(header) {
             return invalid(
                 "server.client_ip_header は空か、小文字のヘッダーの名前（英数字と - で 64 文字以下）にする",
             );
@@ -350,6 +397,7 @@ impl Config {
                 "server.trusted_proxies を使うときは server.client_ip_header を空にしない",
             );
         }
+        self.validate_access(is_on_port)?;
 
         if s.map_size_mib == 0 || s.map_size_mib > 16 * 1024 * 1024 {
             return invalid("storage.map_size_mib は 1 以上 16777216 以下にする");
@@ -511,6 +559,27 @@ impl Config {
         Ok(())
     }
 
+    fn validate_access(&self, is_on_port: bool) -> Result<(), ConfigError> {
+        let invalid = |message: &str| Err(ConfigError::Invalid(message.to_owned()));
+        let access = &self.access;
+        if !is_lowercase_header_name(&access.country_header) {
+            return invalid(
+                "access.country_header は空か、小文字のヘッダーの名前（英数字と - で 64 文字以下）にする",
+            );
+        }
+        if is_on_port && access.uses_header() && self.server.trusted_proxies.is_empty() {
+            return invalid(
+                "access.country_header を使うときは server.trusted_proxies を空にしない",
+            );
+        }
+        if access.restricts_countries() && !access.uses_header() && !access.uses_database() {
+            return invalid(
+                "access.allowed_countries を使うときは、access.country_header か access.geoip_database のどちらかを空にしない",
+            );
+        }
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn validate_socket_path(&self) -> Result<(), ConfigError> {
         if let ListenAddress::Unix(path) = &self.server.listen
@@ -539,16 +608,30 @@ impl Config {
             ListenAddress::Tcp(address) => address.ip().to_canonical().is_loopback(),
             ListenAddress::Unix(_) => true,
         };
-        let counts_the_proxy_as_everyone = is_only_for_this_machine
-            && server.client_ip_header.is_empty()
+        let cannot_tell_clients_apart =
+            is_only_for_this_machine && server.client_ip_header.is_empty();
+        let counts_the_proxy_as_everyone = cannot_tell_clients_apart
             && (self.limits.max_connections_per_ip != 0
                 || self.limits.max_filter_values_per_ip != 0);
-        counts_the_proxy_as_everyone
-            .then_some(
+        let access = &self.access;
+        let has_sources = access.uses_header() || access.uses_database();
+        [
+            (
+                counts_the_proxy_as_everyone,
                 "ループバックか Unix ドメインソケットで待ち受けていて、server.client_ip_header が空になっている。同じ機械のプロキシやトンネルを通すと、全員が 1 つの接続元として数えられ、limits の max_connections_per_ip と max_filter_values_per_ip が全体の上限になる",
-            )
-            .into_iter()
-            .collect()
+            ),
+            (
+                has_sources && !access.restricts_countries(),
+                "access.allowed_countries が空なので、国による制限はしない。access.country_header と access.geoip_database は使わない",
+            ),
+            (
+                access.restricts_countries() && access.uses_database() && cannot_tell_clients_apart,
+                "ループバックか Unix ドメインソケットで待ち受けていて、server.client_ip_header が空になっている。同じ機械のプロキシやトンネルを通すと、access.geoip_database で引くアドレスが前段のものになり、全員の国が分からない",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(applies, warning)| applies.then_some(warning))
+        .collect()
     }
 
     pub fn max_send_memory(&self) -> usize {
@@ -578,6 +661,13 @@ impl Config {
     }
 }
 
+fn is_lowercase_header_name(name: &str) -> bool {
+    name.len() <= MAX_HEADER_NAME_BYTES
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,6 +685,7 @@ mod tests {
         let table: toml::Table = EXAMPLE.parse().expect("見本のファイルを読める");
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 6);
+        assert_eq!(count("access"), 4);
         assert_eq!(count("storage"), 14);
         assert_eq!(count("limits"), 29);
         assert_eq!(count("info"), 6);
@@ -662,6 +753,11 @@ mod tests {
             "[server]\nclient_ip_header = \"X-Real-IP\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
             "[server]\nclient_ip_header = \"x real ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
             "[info]\npubkey = \"ABC\"\n",
+            "[access]\nallowed_countries = [\"JP\"]\n",
+            "[access]\nallowed_countries = [\"JP\"]\nunknown_country = \"allow\"\n",
+            "[access]\nallowed_countries = [\"JP\"]\ncountry_header = \"x-country\"\n",
+            "[access]\ncountry_header = \"x-country\"\n",
+            "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n[access]\ncountry_header = \"X-Country\"\n",
         ];
         for text in bad {
             assert!(
@@ -683,6 +779,9 @@ mod tests {
             "[storage]\ncommit_interval_ms = 1000\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n",
             "[log]\nlevel = \"debug\"\n",
+            "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n[access]\nallowed_countries = [\"JP\"]\ncountry_header = \"x-country\"\n",
+            "[access]\nallowed_countries = [\"JP\", \"US\"]\ngeoip_database = \"country.mmdb\"\nunknown_country = \"allow\"\n",
+            "[access]\ngeoip_database = \"country.mmdb\"\n",
         ];
         for text in good {
             Config::from_toml(text).unwrap_or_else(|e| panic!("読めるはず: {text:?}: {e}"));
@@ -707,6 +806,62 @@ mod tests {
         assert!(!warned(
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
         ));
+    }
+
+    #[test]
+    fn 国のコードは_大文字_2_文字だけを受ける() {
+        let read = |countries: &str| {
+            Config::from_toml(&format!(
+                "[access]\ngeoip_database = \"country.mmdb\"\nallowed_countries = {countries}\n"
+            ))
+        };
+        let config = read("[\"JP\", \"US\"]").unwrap();
+        let codes: Vec<_> = config
+            .access
+            .allowed_countries
+            .iter()
+            .map(CountryCode::to_string)
+            .collect();
+        assert_eq!(codes, ["JP", "US"]);
+        assert_eq!(config.access.unknown_country, UnknownCountry::Deny);
+        for bad in [
+            "[\"jp\"]",
+            "[\"JPN\"]",
+            "[\"\"]",
+            "[\"T1\"]",
+            "[\"XX\"]",
+            "[\"JP\", \"日本\"]",
+            "\"JP\"",
+        ] {
+            assert!(matches!(read(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
+        assert!(matches!(
+            Config::from_toml("[access]\nunknown_country = \"refuse\"\n"),
+            Err(ConfigError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn 国による制限が効かない設定に注意する() {
+        let warnings = |text: &str| {
+            let config = Config::from_toml(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            config.warnings()
+        };
+        let everywhere = "[server]\nlisten = \"0.0.0.0:7777\"\n";
+        let behind_proxy =
+            "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n";
+        let database = "[access]\ngeoip_database = \"country.mmdb\"\n";
+        let only_japan = "allowed_countries = [\"JP\"]\n";
+
+        for server in [everywhere, behind_proxy] {
+            let without_countries = warnings(&format!("{server}{database}"));
+            assert_eq!(without_countries.len(), 1);
+            assert!(without_countries[0].contains("access.allowed_countries"));
+            assert!(warnings(&format!("{server}{database}{only_japan}")).is_empty());
+        }
+        let on_loopback = warnings(&format!("{database}{only_japan}"));
+        assert_eq!(on_loopback.len(), 2);
+        assert!(on_loopback[1].contains("access.geoip_database"));
     }
 
     #[test]
@@ -770,6 +925,7 @@ mod tests {
         let proxies = "trusted_proxies = [\"127.0.0.1\"]\n";
         read(&format!("{header}{proxies}")).unwrap();
         assert!(matches!(read(proxies), Err(ConfigError::Invalid(_))));
+        read("[access]\nallowed_countries = [\"JP\"]\ncountry_header = \"x-country\"\n").unwrap();
 
         let too_long = format!("[server]\nlisten = \"unix:/{}\"\n", "x".repeat(200));
         for text in [

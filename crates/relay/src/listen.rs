@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 use std::io;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 #[cfg(unix)]
@@ -23,6 +21,7 @@ use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::{ListenAddress, Server, SocketMode};
 use crate::connection::{finish_writing, serve};
 use crate::handshake::{REFUSAL_FOR_SOURCE, REFUSAL_WHEN_FULL};
+use crate::repeated::RepeatedReports;
 use crate::stream::{DetachedStream, Stream};
 #[cfg(unix)]
 use crate::unix_socket::{self, SocketFile};
@@ -30,7 +29,6 @@ use crate::worker::Worker;
 
 const BACKLOG: i32 = 1024;
 const PAUSE_AFTER_ACCEPT_ERROR: Duration = Duration::from_millis(100);
-const REPORT_SAME_FAILURE_EVERY: Duration = Duration::from_secs(60);
 pub const REFUSALS_IN_PROGRESS_PER_LISTENER: usize = 16;
 const REFUSAL_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -120,7 +118,7 @@ struct Reception<'a> {
     admission: &'a Arc<Admission>,
     addresses: &'a ClientAddressPolicy,
     room_for_refusals: Arc<Semaphore>,
-    failures: FailureReports,
+    failures: RepeatedReports<Option<i32>>,
 }
 
 impl<'a> Reception<'a> {
@@ -134,7 +132,7 @@ impl<'a> Reception<'a> {
             admission,
             addresses,
             room_for_refusals: Arc::new(Semaphore::new(REFUSALS_IN_PROGRESS_PER_LISTENER)),
-            failures: FailureReports::default(),
+            failures: RepeatedReports::default(),
         })
     }
 
@@ -177,40 +175,6 @@ impl<'a> Reception<'a> {
             let _ = timeout(REFUSAL_TIMEOUT, refuse(stream, response)).await;
             drop(room);
         });
-    }
-}
-
-#[derive(Debug, Default)]
-struct FailureReports {
-    last_report: HashMap<Option<i32>, FailureReport>,
-}
-
-#[derive(Debug)]
-struct FailureReport {
-    at: Instant,
-    unreported: u64,
-}
-
-impl FailureReports {
-    fn due(&mut self, code: Option<i32>, now: Instant) -> Option<u64> {
-        match self.last_report.entry(code) {
-            Entry::Vacant(first) => {
-                first.insert(FailureReport {
-                    at: now,
-                    unreported: 0,
-                });
-                Some(0)
-            }
-            Entry::Occupied(mut known) => {
-                let report = known.get_mut();
-                if now.duration_since(report.at) < REPORT_SAME_FAILURE_EVERY {
-                    report.unreported = report.unreported.saturating_add(1);
-                    return None;
-                }
-                report.at = now;
-                Some(std::mem::take(&mut report.unreported))
-            }
-        }
     }
 }
 
@@ -528,23 +492,5 @@ mod tests {
             })
             .collect();
         assert_eq!(one_at_a_time, [2, 0, 1, 2]);
-    }
-
-    #[test]
-    fn 同じ失敗が続く間は_決めた間隔で_省いた数と一緒に報告する() {
-        const TOO_MANY_OPEN_FILES: Option<i32> = Some(24);
-        const OUT_OF_MEMORY: Option<i32> = Some(12);
-        let mut failures = FailureReports::default();
-        let start = Instant::now();
-        assert_eq!(failures.due(TOO_MANY_OPEN_FILES, start), Some(0));
-        for i in 1..600 {
-            let now = start + PAUSE_AFTER_ACCEPT_ERROR * i;
-            assert_eq!(failures.due(TOO_MANY_OPEN_FILES, now), None, "{i}");
-        }
-        assert_eq!(failures.due(OUT_OF_MEMORY, start), Some(0));
-        let later = start + REPORT_SAME_FAILURE_EVERY;
-        assert_eq!(failures.due(TOO_MANY_OPEN_FILES, later), Some(599));
-        assert_eq!(failures.due(TOO_MANY_OPEN_FILES, later), None);
-        assert_eq!(failures.due(OUT_OF_MEMORY, later), Some(0));
     }
 }
