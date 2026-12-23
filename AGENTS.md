@@ -53,6 +53,9 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
   リレーが返すページ（HTML、CSS、JavaScript）も同じ。
   説明は、名前、型、テストの名前で表す。足りない分は、クレートの `README.md` か `docs/` に書く。
   設定とマニフェスト（TOML、`.gitignore` など）のコメントは対象外。残ったコメントは、`cargo test` と `uv run pytest` が検出する。
+- [MUST] リレーとライブラリが実行時に出す文字（ログ、誤りの文言、コマンドの出力、クライアントに返す文言）は、英語で書く。
+  文書、テストの名前、設定の見本のコメント、利用者に見せるページは、日本語のまま。
+  テスト以外の Rust のコードに、ASCII でない文字を含む文字列が残ると、`cargo test` が検出する（`crates/devcheck/README.md`）。
 - [MUST] `unsafe` を書くときは、成り立たせている前提を、そのクレートの `README.md` の「unsafe の前提」に、場所と組にして書く。使わないクレートには `#![forbid(unsafe_code)]` を付ける。
 - [SHOULD] 高速化は計測と組にして入れる。変更の前と後の数値を `docs/benchmarks.md` に記録する。
 - [SHOULD] 解析や符号化には、仕様の例に加えて、性質にもとづくテスト（proptest）を書く。
@@ -72,7 +75,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 | `crates/geoip/` | 国の判定（`sabotenic-geoip`）。MMDB 形式のデータベースから、アドレスの国を引く |
 | `crates/search/` | 全文検索の索引（`sabotenic-search`）。文字の n-gram で候補を引く |
 | `crates/relay/` | リレー本体の実行ファイル（`sabotenic-relay`）                           |
-| `crates/devcheck/` | リポジトリの決まりを確認するテスト（`sabotenic-devcheck`）。コメントの検出 |
+| `crates/devcheck/` | リポジトリの決まりを確認するテスト（`sabotenic-devcheck`）。コメントと、英語でない文字列の検出 |
 | `tools/`        | 開発用の Python スクリプト（uv）                                        |
 | `config/`       | 設定の見本（`*.example.toml`）                                          |
 | `.githooks/`    | commit の前に、公開してはいけない文字列を止める検査                     |
