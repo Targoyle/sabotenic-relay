@@ -24,7 +24,8 @@ use crate::memory::MemoryTotal;
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::query::QueryJob;
-use crate::rate::{RateLimit, TokenBucket, WaitMillis};
+use crate::quota::{Quota, StorageCharge};
+use crate::rate::{ClientRate, RateLimit, WaitMillis};
 use crate::worker::Worker;
 
 const MAX_UNREAD_REPLY_BYTES: usize = 64 * 1024;
@@ -40,7 +41,7 @@ pub enum Phase {
 
 #[derive(Debug)]
 pub enum Submission {
-    Write(LiveEvent),
+    Write(LiveEvent, StorageCharge),
     Broadcast(LiveEvent),
 }
 
@@ -62,8 +63,9 @@ pub struct Session {
     receipts_expected: usize,
     received: Received,
     authentication: Authentication,
-    event_rate: TokenBucket,
-    req_rate: TokenBucket,
+    event_rate: ClientRate,
+    req_rate: ClientRate,
+    quota: Quota,
     phase: Phase,
 }
 
@@ -74,6 +76,7 @@ impl Session {
         query_slice_bytes: usize,
         send_memory: &MemoryTotal,
         source_load: SourceLoad,
+        quota: Quota,
     ) -> Self {
         let now = Instant::now();
         let event_rate = RateLimit {
@@ -101,8 +104,9 @@ impl Session {
             receipts_expected: 0,
             received: Received::default(),
             authentication: Authentication::default(),
-            event_rate: TokenBucket::new(event_rate, now),
-            req_rate: TokenBucket::new(req_rate, now),
+            event_rate: ClientRate::of_events(event_rate, quota.clone(), now),
+            req_rate: ClientRate::of_requests(req_rate, quota.clone(), now),
+            quota,
             phase: Phase::Open,
         }
     }

@@ -51,6 +51,10 @@ pub struct Limits {
     pub event_burst: u32,
     pub req_rate_per_sec: u32,
     pub req_burst: u32,
+    pub write_cost_per_sec_per_ip: u32,
+    pub write_cost_burst_per_ip: u32,
+    pub max_stored_mib_per_day_per_ip: u32,
+    pub ipv6_48_limit_multiple: u32,
 }
 
 fn distinct_kinds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u16>, D::Error> {
@@ -127,6 +131,10 @@ impl Default for Limits {
             event_burst: 50,
             req_rate_per_sec: 20,
             req_burst: 100,
+            write_cost_per_sec_per_ip: 500,
+            write_cost_burst_per_ip: 20_000,
+            max_stored_mib_per_day_per_ip: 64,
+            ipv6_48_limit_multiple: 8,
         }
     }
 }
@@ -245,6 +253,11 @@ impl Config {
                 "limits.req_rate_per_sec and limits.req_burst must both be 0 or both be at least 1",
             );
         }
+        if (l.write_cost_per_sec_per_ip == 0) != (l.write_cost_burst_per_ip == 0) {
+            return invalid(
+                "limits.write_cost_per_sec_per_ip and limits.write_cost_burst_per_ip must both be 0 or both be at least 1",
+            );
+        }
         Ok(())
     }
 
@@ -280,6 +293,8 @@ mod tests {
             "[limits]\nmax_limit = 10\ndefault_limit = 11\n",
             "[limits]\nping_interval_secs = 60\nidle_timeout_secs = 60\n",
             "[limits]\nevent_rate_per_sec = 0\n",
+            "[limits]\nwrite_cost_per_sec_per_ip = 0\n",
+            "[limits]\nwrite_cost_burst_per_ip = 0\n",
             "[limits]\nmin_pow_difficulty = 257\n",
             "[limits]\nsend_buffer_bytes = 1024\n",
             "[limits]\nsend_buffer_bytes = 524287\n",
@@ -296,6 +311,8 @@ mod tests {
         assert_valid(&[
             "[limits]\nevent_rate_per_sec = 0\nevent_burst = 0\n",
             "[limits]\nsend_buffer_bytes = 524288\n",
+            "[limits]\nwrite_cost_per_sec_per_ip = 0\nwrite_cost_burst_per_ip = 0\n",
+            "[limits]\nmax_stored_mib_per_day_per_ip = 0\nipv6_48_limit_multiple = 0\n",
             "[limits]\nmax_filter_values_per_ip = 0\n",
             "[limits]\nmax_filter_values_per_ip = 20000\n",
             "[limits]\nmax_send_memory_mib = 24\n",
