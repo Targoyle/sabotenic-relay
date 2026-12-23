@@ -7,7 +7,7 @@ mod segment_file;
 #[cfg(test)]
 mod tests;
 
-pub use folder::Folder;
+pub use folder::{Folder, has_segments};
 pub use index::SearchIndex;
 pub use indexer::{Indexer, IndexerError, IndexerOptions};
 pub use query::{SearchError, SearchQuery};

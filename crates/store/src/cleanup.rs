@@ -16,6 +16,7 @@ pub struct Cleaned {
 
 impl Store {
     pub fn clean_up(&self, now: u64, budget: usize) -> Result<Cleaned> {
+        self.env.clear_stale_readers()?;
         let mut budget = budget.max(1);
         loop {
             match self.try_clean_up(now, budget) {
