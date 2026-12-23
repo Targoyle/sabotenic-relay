@@ -19,6 +19,7 @@ const VALUES_PER_CHURNED_SUB: u64 = 200;
 enum Tidying {
     LeftToOtherCalls,
     InSlices,
+    LeftToCaller,
 }
 
 impl Tidying {
@@ -26,6 +27,14 @@ impl Tidying {
         match self {
             Self::LeftToOtherCalls => "",
             Self::InSlices => "tidy",
+            Self::LeftToCaller => "none",
+        }
+    }
+
+    fn new_index(self) -> SubIndex<usize> {
+        match self {
+            Self::LeftToOtherCalls | Self::InSlices => SubIndex::new(),
+            Self::LeftToCaller => SubIndex::tidied_by_caller(),
         }
     }
 }
@@ -140,7 +149,7 @@ fn measure_closing(name: &str, subs: &[Filter], note: &Event, tidying: Tidying) 
     let [mut closing, mut matching, mut tidied] = std::array::from_fn(|_| Longest::default());
     let mut out = Vec::new();
     for _ in 0..ROUNDS {
-        let mut index = SubIndex::new();
+        let mut index = tidying.new_index();
         [&mut closing, &mut matching, &mut tidied]
             .into_iter()
             .for_each(Longest::start_round);
@@ -326,7 +335,7 @@ fn main() {
         ("authors x1000", feeds(400, 1_000)),
     ] {
         if is_wanted(name) {
-            for tidying in both {
+            for tidying in both.into_iter().chain([Tidying::LeftToCaller]) {
                 measure_closing(name, &subs, &note, tidying);
             }
         }
