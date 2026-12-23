@@ -147,8 +147,9 @@ durability = "full"
 read_ahead = true
 # クエリスレッド数。
 query_threads = 2
-# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計より大きくする。
-# nips.nip50 が true の場合はさらに 1 大きくする。
+# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計に 1 を加えた値以上にする。
+# 次の設定を使う場合は、それぞれ 1 を加える：nips.nip50、[metrics] の出力（既定で有効）、server.secret_key_file。
+# 内訳は crates/relay/README.md の「読み取りトランザクションの数」を参照。
 max_readers = 126
 # 1 回のトランザクションに費やすコスト上限。書き込みとクリーンアップの両方に適用する。
 # インデックス項目の追加・削除 1 件を 1、レコードサイズ 4 KiB を 1 として数える（crates/store/README.md の「コスト上限（budget）」）。
@@ -171,6 +172,7 @@ query_slice_bytes = 65536
 # 目安は crates/relay/README.md の「処理量の上限」を参照。
 max_query_effort = 2000000
 # 書き込みおよび配信待ちイベントのメモリ使用量上限（バイト）。満杯になると送信元の接続を待機させる。
+# 接続元アドレス 1 つが占有できるのはこの 8 分の 1 まで、IPv6 の先頭 48 ビットが同じ接続元の合計は 4 分の 1 までとする。
 write_queue_bytes = 16777216
 
 [limits]
@@ -402,3 +404,17 @@ queries = false
 # 接続の開始と終了、保存したイベント、管理 API による変更の行は数えず、省略もしない。
 line_rate_per_sec_per_ip = 10
 line_burst_per_ip = 200
+
+[metrics]
+# 稼働状況の数値（計測値）の出力。指標の一覧、読み方、調整する設定は crates/relay/README.md の「計測値」を参照。
+# 数値はすべてリレー全体の合計で、公開鍵、イベント ID、接続元アドレスなど、利用者を特定できる値は含まない。
+
+# 主要な数値を 1 行にまとめてログ（INFO）へ出力する間隔（秒、最大 31622400）。0 の場合は出力しない。
+log_interval_secs = 600
+# Prometheus のテキスト形式で計測値を返す HTTP の待ち受けアドレス。空なら開かない。パスは /metrics。
+# "アドレス:ポート" または "unix:<パス>" の形式で指定する。server.listen とは別のアドレスにする。
+# 例："127.0.0.1:9464"、"unix:/run/sabotenic-relay/metrics.sock"。
+# 認証は無いため、ループバックか Unix ドメインソケットで待ち受ける。それ以外を指定すると起動時に警告する。
+listen = ""
+# 計測値用の Unix ドメインソケットファイルのアクセス権（3 桁の 8 進数）。既定は所有者とグループのみ。
+unix_socket_mode = "660"

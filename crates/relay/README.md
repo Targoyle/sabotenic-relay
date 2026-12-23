@@ -20,6 +20,8 @@ cargo run --release -p sabotenic-relay -- --config config/relay.local.toml
 | `--version`、`--help` | バージョンとヘルプを表示する |
 | `generate-key <ファイル>` | リレーの秘密鍵を新しく作ってファイルに書き、公開鍵だけを表示する（「リレーの鍵」の節）。他のオプションとは併用できない |
 
+先頭の引数が `export`、`import`、`check-database`、`database-stats` のときは、リレーを起動せずにデータベースを操作する（「データベースのコマンド」の節）。
+
 ビルド時に環境変数 `SABOTENIC_RELAY_BUILD_ID` へ識別子（commit ID など）を設定すると、バージョンが `0.1.0+<識別子>` になる。
 `--version` と NIP-11 の `version` の両方に出力される。
 使用可能な文字は英数字、`.`、`-` のみで最大 64 文字である。不正な値はエラーにせず無視する。
@@ -44,21 +46,160 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 利用者の接続元アドレス（`source`）が出力されるのは、国制限や接続元上限で拒否したときなどに限られる。
 例外は管理 API で、認証に失敗した要求の警告（`warn`）と変更の記録（`info`）に接続元アドレスを含める（「管理 API（NIP-86、NIP-98）」の節）。
 受け入れた接続と投稿の接続元を記録するにはアクセスログを使用する（「アクセスログ」の節）。
+接続数や処理量などの数値は、既定で 10 分ごとに 1 行にまとめて出力する（「計測値」の節）。
 
 ライブラリとしては `Relay::start(Config)`、`Relay::local_addr()`、`Relay::stop()` を使用する。
-`Relay::publish(Draft)` は、リレーの鍵でイベントに署名して保存と配信をする（「リレーが署名するイベント」の節）。
 ポートに 0 を指定すると空きポートが割り当てられるため、`local_addr` で確認する。
 `local_addr` が返す `ListenAddress` は文字列表現にすると設定の `server.listen` と同じ形式（`127.0.0.1:7777` または `unix:<パス>`）になる。
 起動ログの `address=` もこの形式で出力する。
-起動ログには、有効な NIP の番号も `supported NIPs nips=[1, 9, 11, 40, 45, 70]` の形式で 1 行出力する。
+起動ログには、有効な NIP の番号も `supported NIPs nips=[1, 9, 11, 40, 45, 67, 70]` の形式で 1 行出力する。
+`Relay::publish(Draft)` は、リレーの鍵でイベントに署名して保存と配信をする（「リレーが署名するイベント」の節）。
 `stop` を呼ばずにドロップした場合も同じ手順で停止する。
 どちらもスレッド終了まで待機するため、非同期タスク内からは呼ばないこと。
+
+## データベースのコマンド
+
+先頭の引数にコマンド名を付けると、リレーを起動せずにデータベースを操作して終了する。
+対象は、`--config` で渡した設定の `storage.path` である。
+
+| コマンド | 内容 | リレーの稼働中 |
+| --- | --- | --- |
+| `export` | 保存済みのイベントを JSONL（1 行に 1 イベントの JSON）で書き出す | 実行できる |
+| `import` | JSONL のイベントを検証して保存する | 実行できない |
+| `check-database` | レコードとインデックスが過不足なく対応しているか検査する | 実行できる |
+| `database-stats` | 件数、kind ごとの件数、ファイルサイズ、使用量と未使用の量、表ごとの大きさを表示する | 実行できる |
+
+`import` 以外は読み取り専用で開き、データベースの内容もマップサイズも変更しない。データベースが無ければ、作成せずに失敗する。
+Windows では、稼働中に実行できるコマンドは無い（`crates/store/README.md` の「`ReadOnlyStore`」）。
+
+終了コードは次のとおり。
+
+| 値 | 意味 |
+| --- | --- |
+| 0 | 正常に終了した |
+| 1 | 失敗した。入出力エラー、データベースが使用中、容量不足、シグナルによる中断 |
+| 2 | 引数エラーまたは設定エラー |
+| 3 | 最後まで処理したが、データに問題があった。`import` は不正な行と、上限のため適用できなかった消去依頼、`export` は破損したレコード、`check-database` は検査の不合格 |
+
+エラーと途中の報告は標準エラーに、結果は標準出力に英語で出力する。
+
+### `export`
+
+| オプション | 意味 |
+| --- | --- |
+| `--output <ファイル>` | 出力先。指定がなければ標準出力 |
+| `--overwrite` | 出力先のファイルが存在するときに置き換える。指定がなければ失敗する |
+| `--since <時刻>`、`--until <時刻>` | `created_at` の範囲（UNIX 時刻の秒。両端を含む） |
+| `--kinds <一覧>` | kind をコンマで区切る |
+| `--authors <一覧>` | 公開鍵（16 進数 64 桁）をコンマで区切る |
+
+- 保存した順に出力する。期限切れのイベントは出力しない。
+  削除依頼（kind 5）と消去依頼（kind 62）は出力する。復元したデータベースに、削除したイベントが再び保存されるのを防ぐためである。
+- 消去依頼の対象になったイベントは、データベースからまだ消えていなくても出力しない。
+- 絞り込みを指定した出力は、削除依頼や消去依頼が欠けることがあるため、バックアップには使わない。
+- 1,024 件か JSON 4 MiB を目安に読み取りトランザクションを閉じ、閉じてから書き込む。
+  出力先が遅くても、リレーが解放済みのページを再利用できない時間は延びない。
+- 開始前に保存が完了していて、終了まで削除も置き換えもされなかったイベントは必ず出力する。
+  実行中に保存されたイベントも、終わりに追いつくまで出力する（`crates/store/README.md` の「`Export`」）。
+- `--output` では、同じディレクトリの一時ファイル（`<ファイル>.<16 進数>.unfinished`）に書き、`fsync` の後にリネームする。
+  途中で失敗したとき、および SIGINT か SIGTERM を受けたときは、一時ファイルを削除する。
+  強制終了（SIGKILL）と停電では一時ファイルが残るため、手で削除する。
+- Unix では、出力したファイルを所有者だけが読める権限（0600）で作成する。
+
+### `import`
+
+| オプション | 意味 |
+| --- | --- |
+| `--input <ファイル>` | 入力。指定がなければ標準入力 |
+| `--apply-limits` | リレーの受け付けの制限（`[limits]`）も適用する |
+
+- 1 行ごとに JSON の形式、ID、署名を検証する。不正な行は、行番号と理由を標準エラーに出力して飛ばす。空行は無視する。
+  以前のバージョンが受け付けたイベントでも、要素の無いタグを含むなど、現在の検証を通らないものは不正な行として扱う。
+- 1 行の長さの上限は、1 MiB と `limits.max_message_bytes` の大きいほうである。
+- 保存のルール（重複、置き換え、削除依頼、期限）は、リレーが受信したときと同じである。`[nips]` の設定にも従う。
+  リレーが保存時と異なる設定で動いていた場合は、取り込み時の設定が優先される。
+- 終了時に件数の内訳を標準出力に表示する。
+  すでに保存済み、より新しいバージョンがある、削除依頼を受けている、消去依頼の対象である、期限切れ、一時的な kind は、不正な行に数えない。
+- 途中で止めてもデータベースは壊れない。同じ入力でもう一度実行すれば、保存済みのイベントは署名を検証せずに飛ばし、続きを保存する。
+- 容量が足りなくなると、終了コード 1 で終了する。`storage.map_size_mib` を増やして、もう一度実行する。
+- 署名の検証には `server.workers` と同じ数のスレッドを使う。
+- イベントは数百件から数千件ずつまとめて書き込む。
+  1 回にまとめる量は、クリーンアップ用に予約した領域（`storage.reserved_size_mib`。既定は `storage.map_size_mib` の 8 分の 1）に比例し、予約が 512 MiB のとき最大になる。
+  まとめる量が多いほど、ディスクへの書き込み量が減って速くなる（`docs/benchmarks.md` の「データベースの書き出しと取り込み」）。
+
+`nips.nip62` が有効なら、このリレーを対象にした消去依頼（kind 62）は、保存に加えて適用する。
+依頼した公開鍵が依頼の時刻以前に書いたイベントを消し、復元後の再送も拒否する。
+
+- 本人のイベントは、依頼より前の行にあっても後の行にあっても、同じ結果になる。
+- 依頼した公開鍵に宛てた gift wrap（kind 1059）は、依頼より前の行にあるものだけを消す。
+  リレーは依頼より後に届いた gift wrap を時刻によらず保存し、`export` は保存した順に出力するためである。
+  複数のファイルの行を並べ替えたり連結したりすると、結果が変わることがある。
+- 対象がこのリレーかどうかは、取り込み時の `server.public_url` で判定する。
+  公開 URL を変更した後に取り込むと、以前の URL を指す依頼は適用されない。
+- 保護された依頼（`["-"]`）も適用する。リレーが受け付けたときに、本人の認証を確認しているためである。
+- 時刻が、リレーが受け付ける範囲（最大で現在から 900 秒後）より未来の依頼と、ほかのリレーを対象にした依頼は、イベントとして保存するだけで適用しない。
+- イベントとして保存済みの依頼も適用する。`nips.nip62` を無効にしたまま取り込んだ場合は、有効にしてから同じ入力でもう一度実行する。
+- 消去マーカーが上限（`storage.max_vanish_marks`）に達していて適用できない依頼は、行番号と理由を標準エラーに出力し、保存しない。
+  上限を増やして、もう一度実行する。
+
+`--apply-limits` を付けない限り、kind、本文の長さ、タグの数、`created_at` の範囲、Proof of Work などの受け付けの制限は適用しない。
+主な用途は復元であり、一度受け付けたイベントを、後から厳しくした制限で失わないためである。
+ほかのリレーから集めたイベントを取り込むときは `--apply-limits` を付ける。
+付けた場合も `limits.created_at_past_secs` だけは適用しない。過去のイベントを取り込む用途と両立しないためである。
+付けた場合は、認証していない接続からの投稿と同じ基準で判定する。消去依頼も同様で、保護された依頼とほかのリレーを対象にした依頼は取り込まない。
+管理 API で禁止した内容（`management.state_file`）も適用し、保護されたイベントと、`nips.nip78` が有効なときのアプリのデータは取り込まない。
+`nips.nip43` が有効なときは、リレーだけが発行できる kind（メンバーの一覧、ロールの定義、増減の記録）も取り込まない。一覧とロールの定義は、起動時にリレーが発行し直す。
+
+リレーの稼働中に実行すると、`storage.path` の `writer.lock` を確保できず、何も変更せずに終了コード 1 で終了する。
+取り込みの実行中は、逆にリレーが起動に失敗する。
+リレーは全文検索のインデックスなどの状態を保存内容と対応付けてメモリに持つため、別のプロセスからの書き込みを許さない。
+
+### 定期的な書き出し
+
+リレーと同じユーザーで、cron などから定期的に実行する。
+`lock.mdb` への書き込み権限が必要なためと、別のユーザーが作成したファイルでリレーが起動できなくなるのを避けるためである。
+
+```sh
+nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+```
+
+- 終了コードが 0 であることを確認してから、古いファイルを削除する。
+  3 の場合もファイルは作成される。読み取れるイベントをすべて含むが、`check-database` で状態を確認する。
+- 毎回すべてのイベントを出力する。圧縮するときは、出力したファイルを別のコマンドで圧縮する。
+- 同じディスクに置いたファイルは、ディスクの故障やサーバーの喪失には役立たない。外部のストレージへ転送する機能はまだ無い。
+
+### 復元の手順
+
+1. リレーを停止する。
+2. 設定の `storage.path` のディレクトリを別の名前に変更する。
+   `search.path` を別の場所に設定している場合は、そのディレクトリを削除する。通し番号が変わるため、以前のインデックスは使えない。
+   データベースが空でインデックスだけが残っていると、`import` は失敗する。
+3. 取り込む。
+   ```sh
+   sabotenic-relay import --config relay.toml --input backup/events-20260101T000000Z.jsonl
+   ```
+4. `check-database` と `database-stats` で、検査の結果と件数を確認する。
+5. リレーを起動する。全文検索のインデックスは、起動後に自動で作り直される。
+
+復元できることは、本番とは別の `storage.path` を書いた設定ファイルを使い、定期的に確認する。
+所要時間は `docs/benchmarks.md` の「データベースの書き出しと取り込み」に記載している。
+
+管理 API で変更した内容（`management.state_file`）は `export` の出力に含まれない。別にコピーして保存する。
+
+復元で元に戻らないものは次のとおり。
+
+- まだ届いていないイベントへの削除マーカーのうち、削除依頼が残っていないもの。
+- 消去依頼で消した gift wrap の記録。復元後に同じ gift wrap が再送されると保存する。消すには新しい消去依頼が必要になる。
+- 消去依頼で消した削除依頼が残した削除マーカー。対象のうち、時刻が消去依頼より新しいイベントは、再送されると保存する。
+- 期限切れで消えた消去依頼の効果。出力に依頼が無いため、消したイベントの再送を拒否しない。
+- 削除マーカーが実際にイベントを削除したという記録。復元後のマーカーは、未到達イベントに対するマーカーとして上限（`storage.max_deletion_marks`）の対象になる。
 
 ## モジュール
 
 | モジュール | 役割 |
 | --- | --- |
 | `relay` | 起動と停止。スレッドとチャンネルの組み立て |
+| `commands` | データベースのコマンド。引数の解析、`export`、`import`、`check-database`、`database-stats`。入力の行分割は `commands/lines.rs`、出力ファイルの作成は `commands/output_file.rs`、取り込みの検証と保存は `commands/import/` の下に分ける |
 | `config` | 設定の読み込みと検証。節（`[server]` など）ごとの項目、既定値、検証、テストを `config/` の下の同名のファイルにまとめる。`config/nips.rs` は NIP の番号、キー、既定値の対応表、`config/public_url.rs` はリレーの公開 URL の解析と照合 |
 | `listen` | 待ち受け。Linux の TCP ポートはワーカーごと、それ以外は受け付け専用スレッド 1 本 |
 | `unix_socket` | Unix ドメインソケットの作成とクリーンアップ（Unix 系のみ） |
@@ -83,12 +224,12 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `read_rules` | 有効な NIP から、読める人を制限する kind の表を作る |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` と `vanish_request` がイベントを拒否する理由、応答文言、間引きログ |
-| `vanish_request` | 消去依頼（NIP-62）かどうかの判定と、受け付ける条件の確認 |
+| `vanish_request` | 消去依頼（NIP-62）かどうかの判定と、受け付ける条件の確認。`import` が適用する依頼の判定も含む |
 | `relay_key` | リレーの秘密鍵のファイルの作成、読み込み、権限の確認 |
 | `publisher` | リレーの鍵で署名するイベントの発行。`created_at` の決定と署名を専用のスレッドで行い、ライターへ渡す |
 | `proof_of_work` | イベントの Proof of Work 検証（NIP-13） |
 | `rate` | 接続ごとと接続元ごとのレート制限（トークンバケット） |
-| `quota` | 接続元ごとの使用量（`EVENT` と `REQ` の件数、書き込みコスト、1 日の保存量）と、残量が少ないときの受け付け判定 |
+| `quota` | 接続元ごとの使用量（`EVENT` と `REQ` の件数、書き込みコスト、1 日の保存量）、待機イベントのメモリ制限枠の割り当て、残量が少ないときの受け付け判定 |
 | `free_space` | データベースの残量のワーカーへの共有と、残量の警告 |
 | `outbox` | 送信キュー。共有本文をコピーせず保持し、応答・配信・問い合わせ結果を分離集計 |
 | `backlog` | 読み取りの遅い接続を切断するタイミングの判定 |
@@ -98,12 +239,13 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `search` | 全文検索。インデックス更新スレッド、セグメントファイル、候補検証 |
 | `sync` | 同期 1 件の問い合わせスレッド側の処理。集合の構築と `NEG-MSG` への応答 |
 | `sync_memory` | 同期が使うメモリの計上（全体と接続元ごと） |
-| `flow` | スレッド間受け渡しデータと待機イベントのメモリ制限枠 |
+| `flow` | スレッド間受け渡しデータと待機イベントのメモリ制限枠。接続元ごとの割り当ては `quota` |
 | `memory` | 全ワーカー合計のメモリ使用量管理 |
 | `affinity` | ワーカーの CPU コア固定（Linux のみ） |
 | `open_files` | ファイル記述子上限の引き上げと不足警告（Linux のみ） |
 | `repeated` | 同一事象連続時のログ間引きと省略回数カウント |
 | `access_log` | アクセスログ。行生成、接続元ごとの行数の上限、日次ローテーション、書き込みスレッド |
+| `metrics` | 計測値。スレッドごとのカウンターとヒストグラム、合計、ログの 1 行、Prometheus 形式の HTTP 応答（「計測値」の節） |
 | `clock` | 時刻取得。アクセスログ時刻はテストで差し替え可能 |
 | `signal` | 終了シグナル待機 |
 
@@ -481,7 +623,9 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
 - 制限のある kind に当たり得る `COUNT` は、レコードを 1 件ずつ読んで数えるため、当たらない場合より遅い。
   `kinds` を指定しない `COUNT` も当たり得る。
 - 検索（`search.kinds`）の対象に制限のある kind を含めても、読めないイベントは返さない。
-  ただし、`search.max_candidates` には読めない候補も数える。
+  `search.max_candidates` にも数えない。
+- `EVENT` で届いたイベントを送信者が読めない場合は、署名を検証してから、保存済みかを調べる。
+  署名が正しくなければ、保存済みかによらず `invalid:` で拒否する。
 - 存在や件数を応答で示すことはないが、処理時間と、処理コストの上限（`storage.max_query_effort`）に達したかどうかは、読めないイベントの量に影響される。
 
 制限のある kind を追加するときは、`src/read_rules.rs` の表に、フラグ、kind、読める人（`Readers`）を 1 行追加する。
@@ -698,9 +842,10 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
 
 - 使った認証イベントの ID を、時刻の許容範囲の間だけ記憶する。記憶する数は 1,024 件までで、超えたら最も古いものを忘れる。
   忘れるときは、その `created_at` 以前の認証イベントをすべて拒否するようにする。
-- 変更に使った認証イベントの最も新しい `created_at` は状態のファイルに保存し、再起動後はその時刻以前のものを拒否する。
-  一覧の取得だけに使ったものは保存しない。そのため、通信を盗み見た相手は、再起動の直後に限り（`created_at` が許容範囲にある間）、同じ一覧の取得を繰り返せる。変更はできない。
-  招待コードを返す `listclaims` だけは例外で、変更と同じように保存する。保存できなければ、一覧を返さずに 500 を返す。
+- 変更の要求に使った認証イベントの最も新しい `created_at` は状態のファイルに保存し、再起動後はその時刻以前のものを拒否する。
+  `error` を返して拒否した変更でも保存する。ファイルに書き込めず 500 を返した場合は保存されない。
+  一覧の取得だけに使ったものは保存しない。そのため、通信を盗み見た相手は、再起動の直後に限り（`created_at` が許容範囲にある間）、同じ一覧の取得を繰り返せる。
+  招待コードを返す `listclaims` は一覧の取得だが、例外として保存する。保存できなければ、一覧を返さずに 500 を返す。
 - 同じ秒に同じ内容の要求を 2 回送ると、認証イベントの ID が同じになり、2 回目は 401 になる。
   続けて送るクライアントは、認証イベントに毎回違う値の `nonce` などのタグを付ける。
 
@@ -752,7 +897,7 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 #### 保存済みのイベント
 
 `banpubkey` と `banevent` は、それ以後の投稿だけを拒否する。
-保存済みのイベントは消さず、問い合わせにも返し続ける。
+保存済みのイベントは消さず、問い合わせにも返し続ける。`export` も出力し、`import` は `--apply-limits` を付けない限り保存する。
 消すには、その作者による削除依頼（NIP-09）が必要である。
 公開鍵を禁止している間や kind 5 を禁止している間は、削除依頼も拒否する。作者に削除してもらう場合は、先に禁止を解除する。
 
@@ -1227,9 +1372,9 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | --- | --- |
 | `stored` | 保存した |
 | `replaced` | 既存イベントと置き換えて保存した |
-| `duplicate` | 保存済みだった |
+| `duplicate` | 保存済みだった。参加の申請では既にメンバーだった、離脱の申請ではメンバーでなかった |
 | `broadcast` | 保存しない kind のため配信のみ行った |
-| `accepted` | 参加または離脱の申請（NIP-43）を受け付けた。`reason` に `joined`、`already_member`、`left`、`not_a_member` のいずれかが付く |
+| `joined`、`left` | 申請（NIP-43）を受け付け、メンバーに加えた、またはメンバーから外した |
 | `refused` | 拒否した。`reason` が付く |
 | `failed` | データベースエラーで保存に失敗した。参加または離脱の申請では、`management.state_file` に保存できなかった |
 
@@ -1273,8 +1418,8 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | 対象 | 行 |
 | --- | --- |
-| 制限する | `http`、`query`、`auth`、`result` が `stored` と `replaced` 以外の `event` |
-| 制限しない（行数にも数えない） | `open`、`close`、`change`、`result` が `stored` と `replaced` の `event` |
+| 制限する | `http`、`query`、`auth`、`result` が下の行に無い `event` |
+| 制限しない（行数にも数えない） | `open`、`close`、`change`、`result` が `stored`、`replaced`、`joined`、`left` の `event` |
 
 - 上限は、1 秒あたりの行数（`line_rate_per_sec_per_ip`、既定 10）と、短時間にまとめて書ける行数（`line_burst_per_ip`、既定 200）で決める。
   両方を 0 にすると制限しない。
@@ -1364,6 +1509,223 @@ jq -cR 'fromjson? | select(.e == "omitted" and .src == "2001:db8:1:2::/64")' acc
   `dropped` 行に記録できていない件数が残っていれば、`stopping with dropped lines that the access log does not mention` の警告として出力する。
   この件数は再起動後には引き継がない。
 
+## 計測値
+
+接続数、処理量、レイテンシ、上限までの残りを数値で確認し、設定値を調整するための機能である。
+数値はすべてリレー全体の合計とする。公開鍵、イベント ID、接続元アドレス、購読 ID など、利用者を特定できる値は出力しない。
+ラベルの値はコード内の列挙だけで、外部から届いた文字列を使わない。未知のメッセージを送り続けられても、出力の行数は増えない。
+
+### 出力先
+
+| 出力先 | 設定 | 既定 |
+| --- | --- | --- |
+| ログ（INFO、1 行） | `metrics.log_interval_secs`。0 なら出力しない | 600 秒ごと |
+| HTTP（Prometheus のテキスト形式 0.0.4） | `metrics.listen`。空なら待ち受けない | 待ち受けない |
+
+ログは次の形式になる。
+
+```text
+INFO relay status secs=600 connections=812 opened=95 closed=90 refused=3 events=4210 stored=1830 replaced=95 duplicate=2204 broadcast=61 refused_events=20 failed=0 deliveries=51234 sent_mib=38 subscriptions=2950 reqs=1804 closed_requests=12 ok_ms_p50=5 ok_ms_p99=25 eose_ms_p50=0.5 eose_ms_p99=10 commit_ms_p99=10 write_queue=0 query_queue=0 send_mib=1 subscription_mib=6 database_events=1203344 database_used_percent=41
+```
+
+- `connections`、`subscriptions`、`write_queue`、`query_queue`、`send_mib`、`subscription_mib`、`database_*` は出力時点の値、ほかは前回の行からの増加分である。
+- `events` と `reqs` は受信した `EVENT` と `REQ` の数、`stored` から `failed` までは `EVENT` の結果の内訳である。
+  参加と離脱の申請（NIP-43）を受け付けた数は、0 でないときだけ `failed` の後に `joined` と `left` として出力する。
+- `*_ms_p50` と `*_ms_p99` は、その割合の観測値が収まる区間の上限（ミリ秒）で、実測値そのものではない。10 秒を超えると `inf` になる。観測が無い項目は出力しない。
+- `database_used_percent` は、新しいイベントの保存を拒否し始める量（`map_size_mib` から `reserved_size_mib` を除いた量）に対する割合である。
+
+HTTP では、`metrics.listen` に指定したアドレスの `GET /metrics` で取得する。
+
+```toml
+[metrics]
+listen = "127.0.0.1:9464"
+```
+
+```sh
+curl http://127.0.0.1:9464/metrics
+curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
+```
+
+- 公開用の待ち受け（`server.listen`）では計測値を返さない。`/metrics` はほかの未知のパスと同じく 404 になる。
+- 認証は無い。ループバックと Unix ドメインソケット以外を指定すると、起動時に警告する。
+  Unix ドメインソケットのアクセス権（`metrics.unix_socket_mode`）と、既存ファイルの扱いは `server.listen` と同じである。
+- 1 接続につき 1 リクエストだけ処理する。リクエストは 4 KiB まで、1 接続は 5 秒まで、同時に 4 接続までとし、超過した接続は空きを待つ。
+- `/metrics` 以外のパスは 404、`GET` と `HEAD` 以外のメソッドは 405 を返す。
+- `metrics.listen` で待ち受けできなければ起動を中止する。
+- 起動ログに `serving metrics listen=<アドレス>` を出力する。ライブラリとして使用する場合は `Relay::metrics_addr()` で取得する。
+
+### 指標の一覧
+
+名前の先頭にはすべて `sabotenic_` が付く。`_total` で終わる指標は起動からの累計で、再起動すると 0 に戻る。
+
+接続
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `connections_open` | | 現在の WebSocket 接続数 |
+| `connections_accepted_total` | | 待ち受けで受け付けた接続の数。HTTP リクエストを読む前に数える |
+| `connections_opened_total` | | WebSocket を開始した接続の数 |
+| `connections_refused_total` | `reason` | WebSocket を開始せずに終えた接続の数。検索ページや NIP-11 への応答は含まない |
+| `connections_closed_total` | `reason` | 開始後に終了した接続の数 |
+| `http_responses_total` | `status` | 接続の最初のリクエストに返した HTTP 応答の数。`101` は WebSocket の開始 |
+
+- `connections_refused_total` の `reason`：
+  `relay_full`（`limits.max_connections`）、`source_full`（`limits.max_connections_per_ip`）、`source_unknown`（リバースプロキシのヘッダーから接続元が決まらない）、
+  `source_blocked`（管理 API で禁止した IP アドレス）、`country`（国による制限）、`handshake_timed_out`（`limits.handshake_timeout_secs`）、`handshake_broken`（リクエストの途中で切断）。
+- `connections_closed_total` の `reason` はアクセスログの `close` 行の `reason` と同じ名前である。
+
+メッセージと購読
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `messages_received_total` | `type` | 受信したメッセージの数。種別を読み取れないものは `unknown`、バイナリフレームは `binary` |
+| `events_total` | `result` | クライアントから届いた `EVENT` の結果。リレーが署名したイベントは含まない。`stored`、`replaced`、`duplicate`、`broadcast`（保存しない kind）、`refused`、`failed`、`joined` と `left`（受け付けた参加と離脱の申請） |
+| `events_refused_total` | `reason` | `refused` の内訳。名前はアクセスログの `reason` と同じである。アクセスログと異なり、`malformed` は ID を読み取れなかったものも含む |
+| `authentications_total` | | 受け付けた `AUTH`（NIP-42）の数。認証済みの公開鍵での再認証も含む |
+| `authentications_failed_total` | `reason` | 拒否した `AUTH` の数。名前はアクセスログの `auth` 行の `reason` と同じである |
+| `event_deliveries_total` | | 新しいイベントを、一致した購読に配信した回数。閲覧の制限により送らない分は含まない |
+| `sent_bytes_total` | | WebSocket 接続へ書き込んだバイト数。HTTP の応答は含まない |
+| `subscriptions_open` | | 現在の購読の数 |
+| `subscriptions_opened_total` | | `REQ` で開始した購読の数。同じ ID での置き換えも 1 件に数える |
+| `subscriptions_registering` | | 値が多いため、購読インデックスに分割して登録している途中の `REQ` の数。登録が終わるまでその接続からは読み取らない |
+| `requests_closed_total` | `reason` | `REQ` と `COUNT` に `CLOSED` を返した数 |
+
+- `requests_closed_total` の `reason` と、対応する設定：
+
+  | `reason` | 意味 |
+  | --- | --- |
+  | `auth_required` | `auth.required_to_read`。認証していない接続からの要求 |
+  | `rate_limited` | `limits.req_rate_per_sec`、`limits.req_burst`。形式の正しくない要求も含む |
+  | `malformed` | 形式が正しくない |
+  | `unsupported` | 無効にした NIP など、対応していない要求 |
+  | `subscription_id_too_long` | 購読 ID の長さ |
+  | `request_too_heavy` | 1 件の要求のフィルターの値、または著者と kind の組み合わせが多すぎる |
+  | `restricted_reading` | 閲覧の制限により、要求した側に返せるイベントが無い（「閲覧の制限」の節） |
+  | `too_many_subscriptions` | `limits.max_subscriptions` |
+  | `connection_too_heavy` | `limits.max_filter_values_per_connection` |
+  | `source_too_heavy` | `limits.max_filter_values_per_ip` |
+  | `source_memory_full` | `limits.max_subscription_memory_percent_per_ip` |
+  | `subscription_memory_full` | `limits.max_subscription_memory_mib` |
+  | `too_much_work` | `storage.max_query_effort` |
+  | `too_many_held_events` | 保存済みイベントの送信中に、新しいイベントが届きすぎた |
+  | `read_failed` | データベースの読み取りに失敗した |
+
+- `malformed` は、形式の正しくない `REQ` と `COUNT` のうち購読 ID を読み取れたものを数える。
+
+差分の同期（NIP-77）、管理 API（NIP-86）、アクセスログ。どれもログの 1 行には含めず、HTTP でだけ出力する。
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `syncs_open` | | 現在の同期の数 |
+| `syncs_opened_total` | | `NEG-OPEN` で開始した同期の数。同じ ID での開き直しも 1 件に数える |
+| `syncs_finished_total` | | 開いている同期を、クライアントが `NEG-CLOSE` で終えた数。切断、開き直し、`NEG-ERR` で終わったものは含まない |
+| `syncs_refused_total` | `reason` | `NEG-ERR` を返した数。開始の拒否と、開始後の打ち切りの両方を含む |
+| `management_calls_total` | `result` | 管理 API の呼び出しの数 |
+| `access_log_omitted_lines_total` | | 接続元ごとの行数の上限を超えたため、アクセスログから省略した行の数。queue の満杯や書き込みの失敗で破棄した行（`dropped`）は含まない |
+
+- `syncs_refused_total` の `reason` のうち、次の表に無いものは `requests_closed_total` の同じ名前のものと意味も同じである。
+
+  | `reason` | 意味 |
+  | --- | --- |
+  | `too_many_syncs` | `sync.max_syncs_per_connection` |
+  | `memory_full` | `sync.max_memory_mib` |
+  | `source_memory_full` | `sync.max_memory_per_ip_mib` |
+  | `too_many_records` | `sync.max_records` |
+  | `timed_out` | `sync.idle_timeout_secs` |
+  | `not_open` | 開いていない ID への `NEG-MSG` |
+  | `out_of_turn` | 前の `NEG-MSG` に応答する前に届いた `NEG-MSG` |
+
+- `management_calls_total` の `result` は、`answered`（一覧などの読み取り）、`changed`（変更を保存した）、`change_refused`（変更の内容を拒否した）、
+  `change_not_saved`（ファイルに保存できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）である。
+  メソッド名と管理者は出力しない。変更の内容はログとアクセスログに、認証に失敗した理由はログに記録する。
+
+レイテンシ（ヒストグラム。境界は 0.1 ミリ秒から 10 秒までの 16 個で固定）
+
+| 指標 | 意味 |
+| --- | --- |
+| `event_ok_seconds` | `EVENT` を受信してから `OK` を送信 queue に積むまで。書き込みを経由したイベントだけを数える |
+| `req_eose_seconds` | `REQ` を受信してから `EOSE` を送信 queue に積むまで。購読インデックスへの登録の時間も含む。途中で終了した購読は含まない |
+| `commit_seconds` | ライターが 1 回のバッチ（書き込みと commit）に要した時間。期限切れの削除だけの処理は含まない |
+
+- 書き込みの前に結果が決まるイベント（重複、拒否、保存しない kind）を `event_ok_seconds` に含めないのは、
+  1 ミリ秒未満で終わるものが大半を占め、書き込みの遅れが分位数に現れなくなるためである。
+- どちらも、クライアントに届くまでの時間は含まない。
+
+queue、メモリ、データベース
+
+| 指標 | ラベル | 意味 |
+| --- | --- | --- |
+| `write_queue_events` | | ライターの処理を待つイベントの数。書き込み中のバッチも含む |
+| `write_queue_waits_total` | `share` | 書き込みを待つイベントの枠に空きが無く、受け付けを待った `EVENT` の数。拒否ではなく、空きしだい受け付ける |
+| `commit_events_total` | | ライターが結果を決めたイベントの数。リレーが署名したイベントも含む。`commit_seconds_count` で割ると 1 回あたりの件数になる |
+| `query_queue_jobs` | | クエリスレッドの空きを待つスライスの数 |
+| `query_busy_seconds_total` | | クエリスレッドの稼働時間の合計。1 秒あたりの増加が `storage.query_threads` に近ければ飽和している |
+| `memory_bytes` | `use` | 上限のあるメモリの現在の計上量 |
+| `memory_limit_bytes` | `use` | その上限 |
+| `subscription_index_bytes` | | `subscriptions_and_queries` のうち購読インデックスの分 |
+| `database_events` | | 保存しているイベントの数 |
+| `database_used_bytes` | | 使用中のページの合計サイズ |
+| `database_save_limit_bytes` | | 新しいイベントの保存を拒否し始めるサイズ |
+| `database_map_bytes` | | `storage.map_size_mib` |
+
+- `use` は `send`（`limits.max_send_memory_mib`）、`subscriptions_and_queries`（`limits.max_subscription_memory_mib`）、`write_queue`（`storage.write_queue_bytes`）、`syncs`（`sync.max_memory_mib`）である。
+  `write_queue` は配信が終わるまで確保するため、`write_queue_events` が 0 でも 0 にならないことがある。
+- `share` は満杯だった枠で、`source`（接続元 1 つの分）、`network`（IPv6 の /48 の合計の分）、`relay`（`storage.write_queue_bytes` 全体）である。
+  小さい枠から順に調べるため、複数の枠が満杯でも、最初に見つかった 1 つだけを数える（「書き込みを待つイベントの枠」の節）。
+- `database_*` は読み取るたびにデータベースの統計を取得する。件数に関係なく短時間で終わる。取得に失敗した場合は省略し、ログに警告を出す。
+
+### 設定の調整
+
+| 見る数値 | 状態 | 調整する設定 |
+| --- | --- | --- |
+| `database_used_bytes` ÷ `database_save_limit_bytes` | 0.8 を超えて増え続ける | `storage.map_size_mib` を大きくする。1 に達すると `events_refused_total{reason="storage_full"}` が増える |
+| `connections_refused_total{reason="relay_full"}` | 増える | メモリに余裕があれば `limits.max_connections` を大きくする（「メモリ見積もり」） |
+| `connections_refused_total{reason="source_full"}` | 正規の利用者でも増える | `limits.max_connections_per_ip`。全員が同じ接続元に見えていないか、`server.client_ip_header` も確認する |
+| `connections_refused_total{reason="source_unknown"}` | 0 でない | `server.client_ip_header` とリバースプロキシの設定 |
+| `connections_closed_total{reason="too_slow"}` | 多い | `limits.send_buffer_bytes`、`limits.send_buffer_grace_secs` |
+| `events_refused_total{reason="rate_limited"}`、`requests_closed_total{reason="rate_limited"}` | 多い | `limits.event_rate_per_sec`、`limits.req_rate_per_sec` とそれぞれの `burst` |
+| `requests_closed_total` と `syncs_refused_total` のほかの `reason` | 多い | 上の表の対応する設定 |
+| `events_refused_total{reason="write_rate_limited"}` | 正規の利用者でも増える | `limits.write_cost_per_sec_per_ip`、`limits.write_cost_burst_per_ip` |
+| `events_refused_total{reason="daily_storage_limited"}` | 正規の利用者でも増える | `limits.max_stored_mib_per_day_per_ip` |
+| `events_refused_total{reason="storage_scarce"}` | 0 でない | 保存に使える領域の残りが 2 割を下回っている。`storage.map_size_mib` を大きくする |
+| `events_refused_total{reason="vanish_limit"}` | 0 でない | `storage.max_vanish_marks` を大きくする |
+| `events_refused_total{reason="wrong_claim"}` | 増え続ける | 招待コードを推測されている可能性がある。短いコードや単語を使ったコードがあれば `deleteclaim` で消す |
+| `events_refused_total{reason="not_for_this_relay"}` | 正規の利用者でも増える | `server.public_url` が、利用者が消去依頼の `relay` タグに書く URL と一致しているか |
+| `access_log_omitted_lines_total` | 正規の利用者の行も省略している | `access_log.line_rate_per_sec_per_ip`、`access_log.line_burst_per_ip` |
+| `management_calls_total{result="unauthorized"}` | 自分で呼び出していないのに増える | 管理 API を使わない間は `nips.nip86` を無効にする |
+| `memory_bytes` ÷ `memory_limit_bytes` | 1 に近い | `use` に対応する上限。`send` は、読み取りの遅い接続の切断が始まる目安でもある |
+| `event_ok_seconds` と `commit_seconds` の両方 | 遅い | ディスクの書き込みが遅い。`storage.durability` |
+| `event_ok_seconds` だけ | 遅い | `storage.commit_interval_ms` を小さくする。ただし書き込み回数は増える |
+| `commit_events_total` ÷ `commit_seconds_count` | 1 に近く、書き込み回数が多すぎる | `storage.commit_interval_ms` を大きくする |
+| `write_queue_events` | 増え続ける | 書き込みが受信に追いつかない。`limits.event_rate_per_sec` を小さくする |
+| `write_queue_waits_total{share="source"}`、`{share="network"}` | 正規の利用者でも増える | `storage.write_queue_bytes` を大きくする（接続元の分は 8 分の 1、/48 の分は 4 分の 1） |
+| `write_queue_waits_total{share="relay"}` | 増え続ける | 書き込みが受信に追いつかないか、配信が滞っている。`write_queue_events` と `commit_seconds` も確認する |
+| `authentications_failed_total{reason="wrong_relay"}` | 正規の利用者でも増える | `server.public_url` が、利用者が接続に使う URL と一致しているか |
+| `authentications_failed_total{reason="wrong_time"}` | 正規の利用者でも増える | サーバーの時刻。正しければ `auth.max_clock_skew_secs` |
+| `subscriptions_registering` | 0 に戻らない | 値の多い `REQ` が続いている。`limits.max_filter_values_per_request` を小さくする |
+| `req_eose_seconds` と `query_queue_jobs` | 遅い、0 に戻らない | `storage.query_threads` を増やす。CPU に余裕が無ければ `storage.max_query_effort` を小さくする |
+
+分位数は、Prometheus では次のように求める。
+
+```text
+histogram_quantile(0.99, rate(sabotenic_event_ok_seconds_bucket[5m]))
+```
+
+### 数え方
+
+- 数える場所はスレッドごとに分ける（`ThreadCounts`）。`Relay::spawn` がスレッドの開始時に割り当て、スレッドローカル変数から参照する。
+  各変数に書き込むスレッドは 1 つだけなので、読み込みと書き込みの 2 命令で足り、アトミックな加算命令もロックも使わない。
+- `ThreadCounts` は 128 バイト境界に揃える。隣のスレッドの変数とキャッシュラインを共有すると、値を共有していなくても互いに遅くなるためである。
+  64 でなく 128 にするのは、隣接する 2 ラインをまとめて読み込む CPU があるためである。
+- 合計は出力のときに計測スレッド（`metrics`）が求める。スレッド間の順序は保証しないため、同時に変化している指標どうしは一瞬だけ食い違うことがある。
+- 現在の接続数と購読数は、開始数から終了数を引いて求める。
+- 割り当ての無いスレッド（単体テストなど）で数えた分は捨てる。
+- 拒否などの理由は列挙型（`metrics/labels.rs`）で、変換は `_` を使わない `match` で書く。
+  `EventRefusal`、`StorageRefusal`、`AuthRefusal`、`VerifyError`、`WriteOutcome`、`ClientMessage`、`CallRefusal`、`ChangeResult` に種類を追加すると、対応するラベルを決めるまでコンパイルできない。
+  `CLOSED` を返す `reply_closed` と `close_slot`、`NEG-ERR` の内容を作る `sync::Refusal::new`、接続を拒否する `Reception::refuse` は、理由を引数で必ず受け取る。
+- 管理 API の処理はブロックしてよいスレッドで実行するため、結果はワーカーに戻ってから数える。
+- 1 メッセージあたりの処理コストは `docs/benchmarks.md` の「計測値の記録コスト」に記録している。
+
 ## デッドロック・ブロッキング防止の規約
 
 スレッド間の相互待機による停止を防ぐため、次の規約を厳守する。
@@ -1382,6 +1744,7 @@ jq -cR 'fromjson? | select(.e == "omitted" and .src == "2001:db8:1:2::/64")' acc
 
 例外として、重複判定（`store.contains`）のみワーカースレッド上で直接実行する。
 ID インデックスを 1 回ルックアップするだけで、再送イベントの署名検証を省略できるためである。
+送信者が読めないイベントでは省略せず、署名を検証してから調べる（「閲覧の制限」）。
 問い合わせスレッドへオフロードすると、全受信イベントでスレッド間往復が発生する。
 インデックスページがメモリ上にない場合は読み込み中にそのワーカーの全接続がブロックされる。
 段階 3 でベンチマークし見直す予定である。
@@ -1418,7 +1781,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
   間隔上限（1 秒）は終了猶予（5 秒）より十分短く設定してある。
 - **`write_queue_bytes` 満杯時**：バッファ枠の空きを待つ接続は、間隔経過と書き込み完了まで待機する。
   ライターはタイムアウト付きで待つため、新規依頼がなくても動き出しデッドロックは起きない。
-  受け入れ可能量は間隔あたり `write_queue_bytes` までになる。間隔を延ばすまたは枠を小さくする場合はこのスループット上限に注意する。
+  受け入れ可能量は間隔あたり `write_queue_bytes` まで、接続元 1 つではその 8 分の 1 までになる。間隔を延ばすまたは枠を小さくする場合はこのスループット上限に注意する。
 - 単一接続が `OK` を待ってから次イベントを送信する運用では、間隔あたり 1 件が上限になる。
 
 ### 書き込みの順序
@@ -1479,6 +1842,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 | 接続元 1 つの購読と問い合わせのメモリ | `limits.max_subscription_memory_percent_per_ip` | `CLOSED` |
 | 購読と問い合わせのメモリ（全体） | `limits.max_subscription_memory_mib` | 新規 `REQ` と `COUNT` を `CLOSED` で拒否 |
 | 書き込みと配信待ちのイベント | `storage.write_queue_bytes` | 送信元接続を待機させる |
+| 接続元 1 つの書き込みと配信待ちのイベント | `storage.write_queue_bytes` の 8 分の 1（/48 の合計は 4 分の 1） | 送信元接続を待機させる |
 | 接続元 1 つの `EVENT` と `REQ` の頻度 | 接続ごとの上限 × `limits.max_connections_per_ip` | `OK` の false、`CLOSED`、`NOTICE` |
 | 接続元 1 つの書き込みコスト | `limits.write_cost_per_sec_per_ip`、`write_cost_burst_per_ip` | `OK` の false |
 | 接続元 1 つの 1 日の保存量 | `limits.max_stored_mib_per_day_per_ip` | `OK` の false |
@@ -1628,6 +1992,23 @@ IPv6 では、1 契約に /56 や /48 が割り当てられることがある。
 残す数には上限（65,536 件）があり、達したら回復までの時間が短いものから半分を破棄する。
 多く使った接続元の状態を優先して残すので、接続元を増やしても、上限に達した接続元の状態は消えにくい。
 
+### 書き込みを待つイベントの枠
+
+書き込みと配信を待つイベントのメモリ（`storage.write_queue_bytes`）は、接続元 1 つにつき全体の 8 分の 1 まで、IPv6 の /48 の合計で 4 分の 1 までとする。
+既定では 2 MiB と 4 MiB になる。割合は固定で、設定項目は無い。
+
+- 上限に達した接続元の接続は、読み取りだけを止めて空きを待つ。拒否はしない。配信、ping、応答の書き出しは続ける。
+  ほかの接続元は、全体の枠が空いていれば待たずに進む。
+- 枠は接続元、/48、全体の順に確保する。順序が決まっているため、互いの解放を待ち合って止まることはない。
+- 上限より大きいイベントは、その接続元に待機中のイベントが無いときに、枠をすべて使って受け付ける。
+- 待機は届いた順に解ける。大きいイベントが先に待っていれば、後から来た小さいイベントは追い越さない。
+  1 つの接続は待機中に次のメッセージを読まないため、同じ接続からのイベントの順序は変わらない。
+- 枠は書き込みと全ワーカーへの配信が終わった時点で返す。待機中の接続を破棄した場合は、途中まで確保した分も返す。
+  接続し直しても、書き込みを待つ分は同じ接続元の枠を占有し続ける。
+- リレー自身が発行するイベントは、接続元の枠に数えない。
+- 普通の投稿は 1 件で約 2 KiB、2,000 人のフォローリストは約 0.5 MiB と見積もる。
+  枠は書き込みのたびに空くため、2 MiB でも、書き込みコストの上限より先に効くのは大きいイベントをまとめて送った場合だけである。
+
 ### 1 件のイベントのインデックス項目数
 
 書き込みコストとは別の、1 件ごとの項目数の上限は設けていない。
@@ -1702,6 +2083,9 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 アクセスログの 32 MiB は、キューの 8,192 行がエスケープで膨らんだ行（約 3 KB）で満杯になり、書き込み失敗分も滞留した場合の値である。
 接続元ごとの行数の表（最大 16,384 件、4 MB 程度）もこの中に含む。
 通常の行なら満杯でも 4 MB 程度であり、書き込みが追いついていればキューはほぼ空である。
+
+計測値のメモリは式に含めない。カウンターは 1 スレッドあたり 2 KiB 未満、HTTP 応答は 1 接続あたり約 24 KiB で同時に 4 接続までである。
+書き込みの結果を待つイベントの受信時刻は、接続 1 本あたり最大 4 KiB である。
 
 既定設定では「待たせるイベント」を除き 4096 × 192 KiB + 256 MiB + 768 MiB + 16 MiB + 24 MiB で約 1.8 GiB になる。
 これは全接続が同時に巨大メッセージを途中送信して停止し、購読も上限まで埋まった後に大半が切断された最悪ケースの値である。
@@ -1837,12 +2221,15 @@ Linux 以外では何もしない。
 | 待ち受け 1 つあたり | 1 |
 | 待ち受け 1 つあたり、未読拒否処理中の接続 | 16 |
 | イベントループ 1 つあたり | 4 |
+| 計測値の出力（`[metrics]` の出力をどれか 1 つでも有効にしたとき）のイベントループ | 4 |
+| 計測値の待ち受け（`metrics.listen` を設定したとき）と、処理中の接続 | 5 |
 | 全体固定分（LMDB、アクセスログ、標準入出力、終了シグナル）と余裕 | 32 |
 
 - TCP ポート待ち受けでは待ち受けもイベントループもワーカー数分ある。
   合計は `limits.max_connections` ＋ ワーカー数 × 21 ＋ 32 になる。
 - Unix ドメインソケットでは待ち受け 1、イベントループはワーカー数 ＋ 1（受け付け専用スレッド）になる。
   合計は `limits.max_connections` ＋ ワーカー数 × 4 ＋ 53 になる。
+- どちらの場合も、計測値の分（既定で 4、`metrics.listen` を設定すると 9）がこれに加わる。
 
 - 引き上げ後も不足する場合は必要数（`needed`）と現在の上限（`limit`）を警告出力し、起動自体は継続する。
   上限の引き上げ手順は `docs/setup.md` の「開発環境の構築」を参照。
@@ -1850,6 +2237,27 @@ Linux 以外では何もしない。
   失敗時は 100 ミリ秒間隔で再試行する。
 - `accept` 失敗ログは待ち受けごと・エラー種別ごとに 60 秒に 1 回のみ出力する。
   前回報告以降に省略した回数を `unreported` に記録する。
+
+## 読み取りトランザクションの数
+
+同時に開ける LMDB の読み取りトランザクションは `storage.max_readers`（既定 126）までである。
+次のスレッドが、それぞれ同時に 1 つまで開く。設定の検証では、この合計を `max_readers` の下限とする。
+
+| スレッド | 数 | 読み取る内容 |
+| --- | --- | --- |
+| ワーカー | `server.workers`（0 なら論理 CPU の数） | 投稿されたイベントが保存済みかどうか、`EOSE` のヒント |
+| クエリスレッド | `storage.query_threads` | `REQ`、`COUNT`、差分の同期 |
+| ライター | 1 | 保存に使える領域の残り |
+| 検索インデックス（`nips.nip50`） | 1 | インデックスに登録するイベント |
+| 計測値（`[metrics]` の出力をどれか 1 つでも有効にしたとき） | 1 | データベースの統計 |
+| リレーのイベントの発行（`server.secret_key_file`） | 1 | 前回発行したイベント |
+
+- 起動時の読み取りは、スレッドを開始する前に 1 つずつ開いて閉じるため、合計に含めない。
+- 書き込みトランザクションは数えない。
+- 同じデータベースをほかのプロセス（`mdb_copy` など）が読む場合は、その分も必要になる。下限の検証には含まれない。
+- 上限に達している間の読み取りは失敗する。リレーは停止せず、`REQ` と `COUNT` には `CLOSED`、`NEG-OPEN` には `NEG-ERR`、`EVENT` には `OK` の false を、
+  どれも `error:` で始まる理由を付けて返す。空きができれば元に戻る。
+- 読み取りをするスレッドを追加するときは、`config/storage.rs` の検証とこの表に加える。
 
 ## テスト
 

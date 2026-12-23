@@ -281,7 +281,7 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
-| `test_regular_events_are_all_stored` | 01 | 定義 | 通常の kind は、すべて保存されると期待される。 |
+| `test_regular_events_are_all_stored` | 01 | 定義 | 通常の kind は、すべて保存されると期待される。kind 4 は当事者だけに返すリレーがある（NIP-04、NIP-42）ため、可能なら投稿者の鍵で認証してから読む。 |
 | `test_newer_version_is_stored` | 01 | MUST | 置き換えできる kind とアドレスで指す kind は、最新の 1 件を保存する。クエリの結果に最新が含まれることを調べる。 |
 | `test_older_version_does_not_displace_newer` | 01 | MUST | あとから古いバージョンが届いても、最新を保存し続ける。 |
 | `test_only_newest_version_is_returned` | 01 | SHOULD | クエリには最新の 1 件だけを返す。届く順序の両方を調べる。 |
@@ -498,7 +498,7 @@ NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップ
 | --- | --- | --- | --- |
 | `test_finish_is_sent_only_with_every_match` | 67 | 定義 | `finish` は一致する保存済みイベントをすべて送ったこと、`more` は送っていないものがあることを表す。省略は許す。 |
 | `test_finish_is_sent_when_matches_are_fewer_than_limit` | 67 | 決まらない | 一致が `limit` より少なければ `finish` を付ける。本文はヒントを付けることを MAY としている。 |
-| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。 |
+| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。閲覧を制限するリレーは、読めないイベントを含み得る範囲で `more` を付けないことがあるため、`kinds` で kind 1 だけに絞る。 |
 | `test_capped_limit_is_not_finished` | 67 | 定義 | 要求した `limit` をリレーの上限で切り詰めたときに `finish` を付けない。`until` でさかのぼり、`finish` までに全件が届くことも調べる。NIP-11 の `max_limit` が無いか 1,000 を超えるリレーではスキップする。 |
 | `test_limit_zero_is_not_finished_while_events_are_stored` | 67 | 定義 | `limit: 0` では一致する保存済みイベントを送らないので、`finish` を付けない。 |
 | `test_hint_does_not_stop_delivery` | 01、67 | 定義 | ヒントは保存済みイベントだけを対象とし、新しいイベントの配信に影響しない。 |
@@ -705,7 +705,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 フィルターの種類は次のとおり。割合は `mix` の値である。
 割合を省いて種類だけを書くと、どれも同じ割合になる。
-`home` は `mix` に含まれず、`--queries home` や `--queries home=1,author=1` のように指定したときだけ使う。
+`home` と `latest` は `mix` に含まれず、`--queries home` や `--queries home=1,author=1` のように指定したときだけ使う。
 `mix` の内訳を変えないのは、これまでの計測値と比較できるようにするためである。
 
 | 種類       | 割合 | フィルター                                                                     |
@@ -717,6 +717,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 | `range`    | 10   | `kinds` 1 個、`since`、`until`（幅は散らした範囲の 100 分の 1）、`limit` 100   |
 | `miss`     | 5    | 何にも当たらない。存在しない `authors` 1 個か、存在しない `ids` 10 個          |
 | `home`     | なし | `authors` 100 から 500 個（公開鍵の数が上限）、`kinds` はデータセットの全部、`since`、`limit` 20 |
+| `latest`   | なし | `authors` 1 個、`limit` 1。応答の小さいクエリの固定コストを計測するために使う |
 
 `home` は、クライアントのフォロー中タイムラインと同じ形のクエリである。
 `since` はデータセットの最新時刻の `--home-window` 秒前（0 未満にはしない）で、現在時刻を基準にしない。

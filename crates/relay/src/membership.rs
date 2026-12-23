@@ -75,16 +75,6 @@ impl MembershipRequest {
     }
 }
 
-impl MalformedRequest {
-    pub fn name_in_log(self) -> &'static str {
-        match self {
-            Self::WrongTime { .. } => "membership_wrong_time",
-            Self::NoClaim => "membership_no_claim",
-            Self::NotProtected => "membership_not_protected",
-        }
-    }
-}
-
 impl MembershipAnswer {
     pub fn is_accepted(self) -> bool {
         matches!(
@@ -112,20 +102,6 @@ impl MembershipAnswer {
             Self::TooManyWrongClaims(_) => "rate-limited: too many invalid invite codes",
             Self::TooManyChanges(_) => "rate-limited: too many requests to join or leave",
             Self::NotSaved => "error: could not save the change of the member list",
-        }
-    }
-
-    pub fn name_in_log(self) -> &'static str {
-        match self {
-            Self::Joined => "joined",
-            Self::AlreadyMember => "already_member",
-            Self::WrongClaim => "wrong_claim",
-            Self::Banned => "pubkey_banned",
-            Self::Full => "member_list_full",
-            Self::Left => "left",
-            Self::NotAMember => "not_a_member",
-            Self::TooManyWrongClaims(_) | Self::TooManyChanges(_) => "rate_limited",
-            Self::NotSaved => "not_saved",
         }
     }
 }

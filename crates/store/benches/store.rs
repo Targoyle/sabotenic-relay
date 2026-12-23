@@ -22,12 +22,14 @@ const HEAVY_TAGS: u64 = 1_999;
 const HEAVY_JSON_LEN: usize = 25_000;
 const WRITE_BUDGET: usize = 4_096;
 const QUERY_BUDGET: usize = 512;
+const SLICE_BYTES: usize = 64 * 1024;
 const WIDE_AUTHORS: u64 = 64;
 const WIDE_KINDS: u16 = 64;
 const WIDE_FILTERS: usize = 10;
 const FOLLOWED_AUTHORS: u64 = 500;
 const FOLLOWED_AUTHORS_WITH_EVENTS: u64 = 5;
 const SPARSE_AUTHORS_WITH_EVENTS: u64 = 60;
+const FIRST_DISCUSSED_NOTE: u64 = 100;
 
 fn split_mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -292,6 +294,7 @@ fn reads(c: &mut Criterion) {
 
     all_events(c, &store);
     wide_filters(c, &store);
+    sliced_queries(c, &store);
 }
 
 fn all_events(c: &mut Criterion, store: &Store) {
@@ -324,6 +327,92 @@ fn all_events(c: &mut Criterion, store: &Store) {
     group.bench_function("count", |b| {
         b.iter(|| store.count_all(vec![Filter::default()], NOW).unwrap());
     });
+    group.finish();
+}
+
+#[inline(never)]
+fn run_in_slices(store: &Store, filter: &Filter, budget: usize, slice_bytes: usize) -> [usize; 2] {
+    let mut query = Query::new(vec![filter.clone()], NOW);
+    let (mut events, mut slices) = (0, 0);
+    let mut progress = Progress::More;
+    while progress == Progress::More {
+        let mut bytes = 0;
+        let step = store.query_step(&mut query, budget, |rec| {
+            events += 1;
+            bytes += black_box(rec.json()).len();
+            if bytes < slice_bytes {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
+        progress = step.unwrap();
+        slices += 1;
+    }
+    [events, slices]
+}
+
+fn sliced_queries(c: &mut Criterion, store: &Store) {
+    let sparse = AUTHORS - SPARSE_AUTHORS_WITH_EVENTS;
+    let of_authors = |first: u64, authors: u64, kinds: &[u16], limit| Filter {
+        authors: Some((first..first + authors).map(pubkey).collect()),
+        kinds: Some(kinds.to_vec()),
+        limit,
+        ..Default::default()
+    };
+    let reactions_to = |notes: u64| Filter {
+        kinds: Some(vec![1, 6, 7]),
+        ..tag_filter(
+            b'e',
+            (FIRST_DISCUSSED_NOTE..FIRST_DISCUSSED_NOTE + notes)
+                .map(|n| hex(&event_id(n)).into_bytes()),
+        )
+    };
+    let mentions_of = |people: u64| Filter {
+        limit: Some(500),
+        ..tag_filter(b'p', (0..people).map(|n| hex(&pubkey(n)).into_bytes()))
+    };
+    let queries = [
+        (
+            "authors_100_kind_1_latest_500",
+            of_authors(0, 100, &[1], Some(500)),
+        ),
+        (
+            "authors_500_kind_1_latest_500",
+            of_authors(0, 500, &[1], Some(500)),
+        ),
+        (
+            "sparse_authors_500_kind_1_latest_100",
+            of_authors(sparse, 500, &[1], Some(100)),
+        ),
+        (
+            "sparse_authors_500_kinds_2_latest_20",
+            of_authors(sparse, 500, &[1, 6], Some(20)),
+        ),
+        ("e_tags_100_kinds_3", reactions_to(100)),
+        ("p_tags_100_latest_500", mentions_of(100)),
+        (
+            "kind_7_latest_500",
+            Filter {
+                kinds: Some(vec![7]),
+                limit: Some(500),
+                ..Default::default()
+            },
+        ),
+    ];
+    let mut group = c.benchmark_group("sliced");
+    for (name, filter) in &queries {
+        for (limits, budget, slice_bytes) in [
+            ("whole", usize::MAX, usize::MAX),
+            ("slices", QUERY_BUDGET, SLICE_BYTES),
+        ] {
+            let [events, slices] = run_in_slices(store, filter, budget, slice_bytes);
+            println!("{name}/{limits}: {events} 件、{slices} スライス");
+            group.bench_function(BenchmarkId::new(*name, limits), |b| {
+                b.iter(|| run_in_slices(store, black_box(filter), budget, slice_bytes));
+            });
+        }
+    }
     group.finish();
 }
 

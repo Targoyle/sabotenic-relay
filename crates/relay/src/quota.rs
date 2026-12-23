@@ -5,7 +5,9 @@ use sabotenic_store::{stored_bytes, writing_cost};
 use tokio::time::Instant;
 
 use crate::config::Limits;
+use crate::flow::{EventBudget, EventReservation, LiveEvent};
 use crate::free_space::ScarceSpace;
+use crate::metrics::WriteQueueShare;
 use crate::rate::WaitMillis;
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -15,6 +17,8 @@ const KIND_DELETION_REQUEST: u16 = 5;
 const SHORT_EVENT_BYTES: usize = 8 * 1024;
 const UNITS_TO_FIND_EVENTS_TO_ERASE: usize = 1000;
 const KINDS_ACCEPTED_LIKE_SHORT_EVENTS: [u16; 5] = [0, 3, KIND_DELETION_REQUEST, 62, 10002];
+const SOURCES_SHARING_WRITE_QUEUE: usize = 8;
+const NETWORKS_SHARING_WRITE_QUEUE: usize = 4;
 const SHARE_OF_SCARCE_SPACE: SpaceShare = SpaceShare {
     essential: 1.0 / 8.0,
     bulky: 1.0 / 64.0,
@@ -66,10 +70,11 @@ pub struct UsageLimits {
     writes: Option<Allowance>,
     stored: Option<Allowance>,
     share_of_scarce_space: SpaceShare,
+    queued_event_bytes: usize,
 }
 
 impl UsageLimits {
-    pub fn per_source(limits: &Limits) -> Self {
+    pub fn per_source(limits: &Limits, write_queue_bytes: usize) -> Self {
         let connections = u32::try_from(limits.max_connections_per_ip).unwrap_or(u32::MAX);
         let of_all_connections = |per_sec, burst| {
             Allowance::new(per_sec, burst)
@@ -86,12 +91,13 @@ impl UsageLimits {
             ),
             stored: (stored_mib != 0).then(|| Allowance::per_day(f64::from(stored_mib) * MIB)),
             share_of_scarce_space: SHARE_OF_SCARCE_SPACE,
+            queued_event_bytes: write_queue_bytes / SOURCES_SHARING_WRITE_QUEUE,
         }
     }
 
-    pub fn per_network(limits: &Limits) -> Self {
+    pub fn per_network(limits: &Limits, write_queue_bytes: usize) -> Self {
         let multiple = f64::from(limits.ipv6_48_limit_multiple);
-        let source = Self::per_source(limits);
+        let source = Self::per_source(limits, write_queue_bytes);
         let times = |one: Option<Allowance>| one.map(|one| one.times(multiple));
         Self {
             events: times(source.events),
@@ -99,6 +105,7 @@ impl UsageLimits {
             writes: times(source.writes),
             stored: times(source.stored),
             share_of_scarce_space: SHARE_OF_SCARCE_SPACE_PER_NETWORK,
+            queued_event_bytes: write_queue_bytes / NETWORKS_SHARING_WRITE_QUEUE,
         }
     }
 
@@ -178,12 +185,15 @@ struct Meters {
 pub struct Usage {
     limits: Arc<UsageLimits>,
     meters: Mutex<Meters>,
+    queued_events: EventBudget,
 }
 
 impl Usage {
     pub fn new(limits: Arc<UsageLimits>, now: Instant) -> Self {
         let last_stored_allowance = limits.stored;
+        let queued_events = EventBudget::new(limits.queued_event_bytes.max(1));
         Self {
+            queued_events,
             limits,
             meters: Mutex::new(Meters {
                 events: Meter::new(now),
@@ -195,6 +205,10 @@ impl Usage {
                 last_deletion_allowance: None,
             }),
         }
+    }
+
+    pub fn has_queued_events(&self) -> bool {
+        !self.queued_events.is_unused()
     }
 
     pub fn secs_until_forgettable(&self, now: Instant) -> f64 {
@@ -263,14 +277,6 @@ pub enum StorageRefusal {
 }
 
 impl StorageRefusal {
-    pub fn name_in_log(self) -> &'static str {
-        match self {
-            Self::WriteCost(_) => "write_rate_limited",
-            Self::DailyAmount(_) => "daily_storage_limited",
-            Self::LargeWhileScarce | Self::ShareWhileScarce => "storage_scarce",
-        }
-    }
-
     pub fn wait(self) -> Option<WaitMillis> {
         match self {
             Self::WriteCost(wait) | Self::DailyAmount(wait) => Some(wait),
@@ -364,6 +370,37 @@ impl Quota {
                 meters: usage.lock(),
             })
         })
+    }
+
+    pub fn try_reserve(
+        &self,
+        total: &EventBudget,
+        event: &LiveEvent,
+    ) -> Result<EventReservation, WriteQueueShare> {
+        let bytes = event.memory_estimate();
+        let reserve = |budget: &EventBudget, share| budget.try_reserve(bytes).ok_or(share);
+        let of_source = reserve(&self.source.queued_events, WriteQueueShare::Source)?;
+        let of_network = match &self.network {
+            Some(network) => Some(reserve(&network.queued_events, WriteQueueShare::Network)?),
+            None => None,
+        };
+        let in_total = reserve(total, WriteQueueShare::Relay)?;
+        Ok(EventReservation::of_client(in_total, of_source, of_network))
+    }
+
+    pub async fn reserve(
+        &self,
+        total: &EventBudget,
+        event: &LiveEvent,
+    ) -> Option<EventReservation> {
+        let bytes = event.memory_estimate();
+        let of_source = self.source.queued_events.reserve(bytes).await?;
+        let of_network = match &self.network {
+            Some(network) => Some(network.queued_events.reserve(bytes).await?),
+            None => None,
+        };
+        let in_total = total.reserve(bytes).await?;
+        Some(EventReservation::of_client(in_total, of_source, of_network))
     }
 
     pub fn take_event(&self, now: Instant) -> Result<(), WaitMillis> {
@@ -461,20 +498,25 @@ impl Quota {
             max_stored_mib_per_day_per_ip: 0,
             ..Limits::default()
         };
-        let limits = Arc::new(UsageLimits::per_source(&limits));
+        let limits = Arc::new(UsageLimits::per_source(&limits, usize::MAX));
         Self::new(Arc::new(Usage::new(limits, Instant::now())), None)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::pin::{Pin, pin};
+    use std::task::{Context, Poll, Waker};
     use std::time::Duration;
 
     use sabotenic_proto::signing::SigningKey;
 
     use super::*;
+    use crate::flow::EventBody;
+    use crate::memory::MemoryTotal;
 
     const KIB: usize = 1024;
+    const WRITE_QUEUE: usize = 16 * 1024 * KIB;
     const MANY_BYTES: usize = 1024 * KIB;
     const HOUR: Duration = Duration::from_secs(60 * 60);
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
@@ -499,7 +541,10 @@ mod tests {
     }
 
     fn quota(limits: &Limits, now: Instant) -> Quota {
-        Quota::new(usage(UsageLimits::per_source(limits), now), None)
+        Quota::new(
+            usage(UsageLimits::per_source(limits, WRITE_QUEUE), now),
+            None,
+        )
     }
 
     fn cost(units: usize, bytes: usize) -> StorageCost {
@@ -710,7 +755,7 @@ mod tests {
             ..limits()
         };
         for limits in [limits(), unlimited] {
-            let limits = Arc::new(UsageLimits::per_source(&limits));
+            let limits = Arc::new(UsageLimits::per_source(&limits, WRITE_QUEUE));
             let mut usage = Arc::new(Usage::new(Arc::clone(&limits), start));
             let mut left = 200 * MANY_BYTES;
             for quarter_of_hour in 0..DAYS * 24 * 4 {
@@ -733,10 +778,10 @@ mod tests {
     fn ネットワーク全体の上限は_接続元_1_つの上限の倍数になる() {
         let start = Instant::now();
         let limits = limits();
-        let network = usage(UsageLimits::per_network(&limits), start);
+        let network = usage(UsageLimits::per_network(&limits, WRITE_QUEUE), start);
         let quotas: Vec<Quota> = (0..10)
             .map(|_| {
-                let source = usage(UsageLimits::per_source(&limits), start);
+                let source = usage(UsageLimits::per_source(&limits, WRITE_QUEUE), start);
                 Quota::new(source, Some(Arc::clone(&network)))
             })
             .collect();
@@ -753,7 +798,7 @@ mod tests {
     #[test]
     fn 使用量が_0_に戻るまでの時間だけ_状態を残す必要がある() {
         let start = Instant::now();
-        let usage = usage(UsageLimits::per_source(&limits()), start);
+        let usage = usage(UsageLimits::per_source(&limits(), WRITE_QUEUE), start);
         let quota = Quota::new(Arc::clone(&usage), None);
         assert_eq!(usage.secs_until_forgettable(start), 0.0);
         quota.take_request(start).unwrap();
@@ -846,5 +891,160 @@ mod tests {
             refusals.iter().map(ToString::to_string).collect();
         assert_eq!(texts.len(), refusals.len());
         assert!(texts.iter().all(|text| text.starts_with("rate-limited: ")));
+    }
+
+    fn live_event(content_len: usize) -> LiveEvent {
+        let event = SigningKey::from_seed(1).sign_event(1, 1, vec![], "x".repeat(content_len));
+        let mut json = Vec::new();
+        event.write_json(&mut json);
+        LiveEvent {
+            event,
+            body: EventBody::from_json(json, &MemoryTotal::default()),
+        }
+    }
+
+    struct Queue {
+        total: EventBudget,
+        network: Arc<Usage>,
+        per_source: Arc<UsageLimits>,
+    }
+
+    impl Queue {
+        fn new(bytes: usize) -> Self {
+            let limits = limits();
+            Self {
+                total: EventBudget::new(bytes),
+                network: usage(UsageLimits::per_network(&limits, bytes), Instant::now()),
+                per_source: Arc::new(UsageLimits::per_source(&limits, bytes)),
+            }
+        }
+
+        fn source(&self) -> Arc<Usage> {
+            Arc::new(Usage::new(Arc::clone(&self.per_source), Instant::now()))
+        }
+
+        fn source_in_network(&self) -> Quota {
+            Quota::new(self.source(), Some(Arc::clone(&self.network)))
+        }
+
+        fn source_elsewhere(&self) -> Quota {
+            Quota::new(self.source(), None)
+        }
+
+        fn fill(&self, quota: &Quota, event: &LiveEvent) -> Vec<EventReservation> {
+            std::iter::from_fn(|| quota.try_reserve(&self.total, event).ok()).collect()
+        }
+
+        fn full_share_for(&self, quota: &Quota, event: &LiveEvent) -> Option<WriteQueueShare> {
+            quota.try_reserve(&self.total, event).err()
+        }
+    }
+
+    fn poll<F: Future>(waiting: Pin<&mut F>) -> Poll<F::Output> {
+        waiting.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn 書き込みを待つイベントが占有できる枠は_接続元とネットワークごとに限られる() {
+        let event = live_event(1000);
+        let queue = Queue::new(event.memory_estimate() * 32);
+        let sources: Vec<Quota> = (0..4).map(|_| queue.source_in_network()).collect();
+        let held: Vec<_> = sources
+            .iter()
+            .map(|source| queue.fill(source, &event))
+            .collect();
+        let counts: Vec<usize> = held.iter().map(Vec::len).collect();
+        assert_eq!(counts, [4, 4, 0, 0]);
+        let full = [&sources[0], &sources[2]].map(|source| queue.full_share_for(source, &event));
+        let expected = [WriteQueueShare::Source, WriteQueueShare::Network];
+        assert_eq!(full, expected.map(Some));
+        let elsewhere: Vec<_> = (0..10)
+            .map(|_| queue.fill(&queue.source_elsewhere(), &event))
+            .collect();
+        let counts: Vec<usize> = elsewhere.iter().map(Vec::len).collect();
+        assert_eq!(counts, [4, 4, 4, 4, 4, 4, 0, 0, 0, 0]);
+        let full = queue.full_share_for(&queue.source_elsewhere(), &event);
+        assert_eq!(full, Some(WriteQueueShare::Relay));
+        drop((held, elsewhere));
+        assert!(queue.total.is_unused() && !queue.network.has_queued_events());
+        assert_eq!(queue.fill(&sources[3], &event).len(), 4);
+    }
+
+    #[test]
+    fn 接続元の枠より大きいイベントも_待機中のイベントが無ければ受け付ける() {
+        let large = live_event(100_000);
+        let small = live_event(0);
+        for queue_bytes in [
+            1,
+            1000,
+            large.memory_estimate(),
+            large.memory_estimate() * 2,
+        ] {
+            let queue = Queue::new(queue_bytes);
+            let quota = queue.source_in_network();
+            for _ in 0..3 {
+                let held = queue.fill(&quota, &large);
+                assert_eq!(held.len(), 1, "{queue_bytes}");
+                assert!(quota.try_reserve(&queue.total, &small).is_err());
+                drop(held);
+                let held = quota.try_reserve(&queue.total, &small).unwrap();
+                let mut waiting = pin!(quota.reserve(&queue.total, &large));
+                assert!(poll(waiting.as_mut()).is_pending());
+                drop(held);
+                assert!(poll(waiting.as_mut()).is_ready());
+            }
+            assert!(queue.total.is_unused() && !quota.source.has_queued_events());
+        }
+    }
+
+    #[test]
+    fn 同じ接続元の待機は届いた順に解け_ほかの接続元を待たせない() {
+        let event = live_event(1000);
+        let small = live_event(0);
+        let queue = Queue::new(event.memory_estimate() * 32);
+        let quota = queue.source_in_network();
+        let mut held = queue.fill(&quota, &event);
+        let large = live_event(2000);
+        let mut first = pin!(quota.reserve(&queue.total, &large));
+        let mut second = pin!(quota.reserve(&queue.total, &small));
+        let mut third = pin!(quota.reserve(&queue.total, &small));
+        assert!(poll(first.as_mut()).is_pending());
+        assert!(poll(second.as_mut()).is_pending());
+        assert!(poll(third.as_mut()).is_pending());
+        for other in [queue.source_in_network(), queue.source_elsewhere()] {
+            assert!(other.try_reserve(&queue.total, &event).is_ok());
+        }
+        held.pop();
+        assert!(poll(second.as_mut()).is_pending());
+        assert!(poll(first.as_mut()).is_pending());
+        assert!(quota.try_reserve(&queue.total, &small).is_err());
+        held.pop();
+        assert!(poll(third.as_mut()).is_pending());
+        let Poll::Ready(Some(first)) = poll(first.as_mut()) else {
+            panic!("先に待ち始めたほうが先に進むはず");
+        };
+        drop(first);
+        assert!(poll(second.as_mut()).is_ready());
+        assert!(poll(third.as_mut()).is_ready());
+    }
+
+    #[test]
+    fn 待機をやめると_途中まで確保した枠を返し_後ろの待機が進む() {
+        let event = live_event(1000);
+        let queue = Queue::new(event.memory_estimate() * 32);
+        let quota = queue.source_in_network();
+        let held_by_others = queue.total.try_reserve(usize::MAX).unwrap();
+        {
+            let mut abandoned = Box::pin(quota.reserve(&queue.total, &event));
+            let mut kept = pin!(quota.reserve(&queue.total, &event));
+            assert!(poll(abandoned.as_mut()).is_pending());
+            assert!(poll(kept.as_mut()).is_pending());
+            assert!(quota.source.has_queued_events());
+            drop(abandoned);
+            drop(held_by_others);
+            assert!(poll(kept.as_mut()).is_ready());
+        }
+        assert!(queue.total.is_unused());
+        assert!(!quota.source.has_queued_events() && !queue.network.has_queued_events());
     }
 }
