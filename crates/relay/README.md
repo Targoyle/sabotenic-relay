@@ -980,7 +980,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `max_records` | 500,000 | 集合 1 個で約 18 MB（1 件あたり約 37 バイト）になる。走査のコストは 1 件につき 2 で、既定の `storage.max_query_effort`（200 万）の半分に収まる。集合の整列は分割せずに 1 回で行うため、所要時間もこの件数で抑える |
 | `max_syncs_per_connection` | 8 | 種別や期間を分けて並行に同期する使い方を想定する。集合の合計量は次の 2 項目で抑える |
 | `max_memory_mib` | 128 | 上限件数の集合が 6 個入る |
-| `max_memory_per_ip_mib` | 48 | 上限件数の集合が 2 個入る。1 つの接続元が全体の上限を使い切れない値にする |
+| `max_memory_per_ip_mib` | 48 | 上限件数の集合が 2 個入る。1 つの接続元が全体の上限を使い切れない値にする。IPv6 は先頭 48 ビットの合計も同じ値までとする |
 | `max_request_bytes` | 65,536 | 応答の計算時間は要求の長さに比例する。JSON では 16 進数で約 2 倍になるため、`limits.max_message_bytes` の既定値（128 KiB）が先に上限になる |
 | `max_response_bytes` | 60,000 | 16 進数で 120,000 文字になる。受信メッセージ長の上限を 128 KiB とする相手でも受信できる大きさにする |
 | `idle_timeout_secs` | 120 | 応答を受信したクライアントが差分のイベントを取得してから次のメッセージを送る場合を見込む |
@@ -996,6 +996,10 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
   ワーカーの処理は 1 回 0.2 ms 前後に分割しているため（「メモリ見積もり」）、ワーカーでは計算しない。
   小さい要求の往復は `REQ`（`limit` 1）と同程度で、スレッド間の受け渡しによる遅延は問題にならない。
 - 接続 1 本が同時に実行できるスライスは `REQ` と合わせて 1 つである。同期を多数開いても、占有する問い合わせスレッドは 1 本分にとどまる。
+- `max_memory_per_ip_mib` は、IPv6 では先頭 48 ビットの合計に適用する（`limits.ipv6_48_limit_multiple` が 0 なら先頭 64 ビットごと）。
+  既定値では合計約 130 万件の集合が入り、2 万件の同期なら 60 件前後を同時に開ける。
+  IPv4 はアドレス 1 つごとに数えるため、3 つのアドレスで全体の上限（`max_memory_mib`）に届く。
+  その間はほかの接続元の `NEG-OPEN` も拒否するが、`REQ`、`COUNT`、`EVENT` には影響しない。枠を分けているためである。
 - 値数と範囲数は、集合の構築が終わるまで `REQ` と同じ枠で計上し、構築後に返却する。
   メモリは `REQ` の枠（`limits.max_subscription_memory_mib` と `limits.max_subscription_memory_percent_per_ip`）には計上しない。
   問い合わせの見積もり、受信したメッセージ、集合のすべてを `sync.max_memory_mib` と `sync.max_memory_per_ip_mib` に計上しており、
@@ -1315,6 +1319,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
   | `connection_too_heavy` | `limits.max_filter_values_per_connection` |
   | `source_too_heavy` | `limits.max_filter_values_per_ip` |
   | `source_memory_full` | `limits.max_subscription_memory_percent_per_ip` |
+  | `network_memory_full` | IPv6 の /48 の合計。`limits.max_subscription_memory_percent_per_ip` の 2 倍 |
   | `subscription_memory_full` | `limits.max_subscription_memory_mib` |
   | `too_much_work` | `storage.max_query_effort` |
   | `too_many_held_events` | 保存済みイベントの送信中に、新しいイベントが届きすぎた |
@@ -1547,14 +1552,14 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 | 1 リクエストの値数または範囲数 | `limits.max_filter_values_per_request` | `CLOSED` |
 | 接続 1 本の値数または範囲数 | `limits.max_filter_values_per_connection` | `CLOSED` |
 | 接続元 1 つの値数または範囲数 | `limits.max_filter_values_per_ip` | `CLOSED` |
-| 接続元 1 つの購読と問い合わせのメモリ | `limits.max_subscription_memory_percent_per_ip` | `CLOSED` |
+| 接続元 1 つの購読と問い合わせのメモリ | `limits.max_subscription_memory_percent_per_ip`（/48 の合計は 2 倍） | `CLOSED` |
 | 購読と問い合わせのメモリ（全体） | `limits.max_subscription_memory_mib` | 新規 `REQ` と `COUNT` を `CLOSED` で拒否 |
 | 書き込みと配信待ちのイベント | `storage.write_queue_bytes` | 送信元接続を待機させる |
 | 接続元 1 つの書き込みと配信待ちのイベント | `storage.write_queue_bytes` の 8 分の 1（/48 の合計は 4 分の 1） | 送信元接続を待機させる |
 | 接続元 1 つの `EVENT` と `REQ` の頻度 | 接続ごとの上限 × `limits.max_connections_per_ip` | `OK` の false、`CLOSED`、`NOTICE` |
 | 接続元 1 つの書き込みコスト | `limits.write_cost_per_sec_per_ip`、`write_cost_burst_per_ip` | `OK` の false |
 | 接続元 1 つの 1 日の保存量 | `limits.max_stored_mib_per_day_per_ip` | `OK` の false |
-| IPv6 の /48 の合計 | 接続元 1 つの上限 × `limits.ipv6_48_limit_multiple` | 接続元 1 つの上限と同じ |
+| IPv6 の /48 の合計（接続数、`EVENT` と `REQ` の頻度、書き込みコスト、1 日の保存量） | 接続元 1 つの上限 × `limits.ipv6_48_limit_multiple` | 接続元 1 つの上限と同じ |
 | 書き込みとクリーンアップの 1 回 | `storage.write_budget` | 残りを次トランザクションへ繰り越す |
 | データベースの残量が 2 割未満 | 固定（「残量が少ないときの受け付け」） | 大きいイベントと使用量の多い接続元から `OK` の false |
 | データベース空き容量 | `storage.reserved_size_mib` | 新規イベントの保存を拒否 |
@@ -1565,7 +1570,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 | 検索で検証する候補数（フィルター 1 つ） | `search.max_candidates` | そこまでの結果に `EOSE` を付けて終了 |
 | 同期 1 件の集合の件数 | `sync.max_records` | `NEG-ERR` |
 | 接続 1 本の同期の数 | `sync.max_syncs_per_connection` | `NEG-ERR` |
-| 同期のメモリ（全体、接続元 1 つ） | `sync.max_memory_mib`、`sync.max_memory_per_ip_mib` | 上限に達した同期を `NEG-ERR` で終了 |
+| 同期のメモリ（全体、接続元 1 つ） | `sync.max_memory_mib`、`sync.max_memory_per_ip_mib`（/48 の合計も同じ値） | 上限に達した同期を `NEG-ERR` で終了 |
 | Negentropy メッセージのサイズ（受信、応答） | `sync.max_request_bytes`、`sync.max_response_bytes` | 受信は `NEG-ERR`。応答は残りの範囲を次の往復へ繰り越す |
 | 同期の応答待ち | `sync.idle_timeout_secs` | `NEG-ERR` で終了 |
 | `EOSE` 前のバッファイベント | `limits.send_buffer_bytes` の半分 | 該当購読を `CLOSED` で終了 |
@@ -1603,12 +1608,27 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
   - メモリの上限に先に達するのは、長い値を多数並べた場合である。
     100 文字の値（`#a` のアドレスや `#r` の URL）は購読中に約 280 バイトと計上し、値数の上限まで開いても約 28 MB に収まる。
     平均で約 150 文字を超える値を 10 万個開くと、メモリの上限に先に達する。
+  - IPv6 の先頭 48 ビットの合計にも、接続元 1 つの上限の 2 倍（既定では全体の 24%、約 64.4 MB）のメモリの上限を設ける。
+    1 契約に /48 が割り当てられる回線でも、1 契約が全体上限の大半を使えないようにするためである。
+    専用の設定項目は無く、`max_subscription_memory_percent_per_ip` から計算する。0 なら /48 の合計も無制限になる。
+    `ipv6_48_limit_multiple` が 0 のときは、ほかの項目と同じく /48 の合計を計上しない。
+  - 値の数（`max_filter_values_per_ip`）には /48 の合計の上限を設けない。メモリの上限が先に効くためである。
+    購読の値は 1 つ 160 バイト以上と計上するので、/48 の合計で開ける値は約 40 万個（接続元 1 つの上限の約 4 倍）までである。
+    ほかの項目と同じ 8 倍（80 万個、約 128 MB）の上限を設けても、そこに達する前にメモリの上限で拒否する。
+    実行中の `COUNT` と同期は購読インデックスに値を残さない。使うメモリは、`COUNT` をこの上限、同期を `sync.max_memory_per_ip_mib` で抑える。
+  - 1 つの /48 を多数の家庭で共有する回線でも、通常の購読はこの上限に届かない。
+    - フォロー 1,000 人のタイムラインは購読中が約 160 KB で、約 400 本を同時に開ける。
+      既定の設定で /48 の合計が開ける接続は 256 本（32 × 8）なので、全接続が 1 本ずつ開いても約 41 MB に収まり、接続数の上限に先に達する。
+    - 上の「フォロー 3,000 人のタイムラインを 32 接続で開く」利用者（約 15 MB）が、同じ /48 に 4 人いても収まる。
+    - 保存済みのイベントを返し終えるまでは、値 1 つの計上量が最大 320 バイトになる。
+      フォロー 1,000 人のタイムラインを 200 本同時に実行しても収まる。超えた `REQ` だけが `CLOSED` になり、実行中の問い合わせが終われば受け付ける。
   - 値 1 つの長さには個別の上限を設けない。
     `#a` の `d` タグ部分や `#r` の URL には仕様上の長さの上限がなく、値の長さはメッセージサイズ（`max_message_bytes`）で、合計はメモリの計上量で制限できるためである。
   - 接続 1 本のメモリには個別の設定を設けない。
     接続 1 本の量は `max_subscriptions`、`max_message_bytes`、`max_filter_values_per_connection` で決まり、接続元の上限にも含まれるためである。
   - 同一接続元の接続が複数ワーカーに分散するため、合計値はスレッド間共有のカウンタ（`load::SourceLoad`）で保持する。
     2 つの上限の判定と加算を 1 回のロックで行うため、複数ワーカーの同時受付でも上限を超えない。
+    接続元、/48 の順に別々のロックで加算し、/48 の上限を超えたら接続元に加算した分を戻す。
   - 各接続は自身が加算した分を記憶する（`load::ConnectionLoad`）。
     購読削除時と `COUNT` 完了時にはその分を、接続終了時には残全量を返却する。
     返却上限が自身の加算分までに制限されるため、二重返却しても他接続分は減らない。
@@ -1694,6 +1714,18 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 IPv6 では、1 契約に /56 や /48 が割り当てられることがある。
 先頭 64 ビットだけでは多数の接続元として数えられるため、先頭 48 ビットの合計にも上限を設ける。
 同じ /48 に無関係の利用者が並ぶ回線もあるので、既定では接続元 1 つの上限の 8 倍（接続数なら 256 本）と緩くしている。
+
+この倍率を使うのは、接続数、`EVENT` と `REQ` の頻度、書き込みコスト、1 日の保存量の 4 つである。
+全体の量が決まっているものは、次の固定の割合にする。どれも `ipv6_48_limit_multiple` が 0 なら /48 の合計を制限しない。
+
+| 対象 | /48 の合計の上限 |
+| --- | --- |
+| 購読と問い合わせのメモリ | 接続元 1 つの上限の 2 倍（「処理量の上限」の「接続元ごとの合計」） |
+| 同期のメモリ | 接続元 1 つの上限と同じ（「差分の同期（NIP-77）」） |
+| 書き込みと配信を待つイベント | 接続元 1 つの上限の 2 倍（「書き込みを待つイベントの枠」） |
+| 残量が少ないときの保存量 | 接続元 1 つの上限の 2 倍（「残量が少ないときの受け付け」） |
+
+フィルターの値の数（`max_filter_values_per_ip`）とアクセスログの行数（`access_log.line_rate_per_sec_per_ip`）には、/48 の合計の上限が無い。接続元 1 つの上限だけを適用する。
 
 使用量の状態は、その接続元の全接続が閉じても、すべて回復するまで残す。接続し直しても上限は初期化されない。
 普通の投稿 1 件の分は数秒で回復するため、残る状態は最近多く使った接続元にほぼ限られる。

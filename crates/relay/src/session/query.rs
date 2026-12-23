@@ -385,6 +385,10 @@ impl Session {
                 "error: open subscriptions and queries from your address need too much memory (at most {} bytes)",
                 max.bytes
             ),
+            OverLimit::BytesOfNetwork => format!(
+                "error: open subscriptions and queries from your IPv6 /48 network need too much memory (at most {} bytes)",
+                self.limits.max_load_per_network().bytes
+            ),
         };
         Some((over, message))
     }

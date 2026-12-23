@@ -11,7 +11,7 @@ use sabotenic_ws::{OpCode, encode_header};
 
 use crate::config::Config;
 use crate::metrics::SyncRefusalReason;
-use crate::sync_memory::{MemoryFull, SyncMemory, SyncShare};
+use crate::sync_memory::{MemoryFull, SyncMemory, SyncMemoryLimits, SyncShare};
 
 #[derive(Debug)]
 pub struct SyncRules {
@@ -30,7 +30,11 @@ impl SyncRules {
             max_per_connection: sync.max_syncs_per_connection,
             frame_limit: FrameLimit::new(sync.max_response_bytes)?,
             idle_timeout: Duration::from_secs(sync.idle_timeout_secs),
-            memory: SyncMemory::new(config.max_sync_memory(), config.max_sync_memory_per_ip()),
+            memory: SyncMemory::new(SyncMemoryLimits {
+                total: config.max_sync_memory(),
+                per_source: config.max_sync_memory_per_ip(),
+                sums_up_ipv6_networks: config.limits.sums_up_ipv6_networks(),
+            }),
         })
     }
 }
@@ -51,7 +55,7 @@ impl From<MemoryFull> for Refusal {
             ),
             MemoryFull::OfSource => Self::new(
                 SyncRefusalReason::SourceMemoryFull,
-                "error: open syncs from your address use too much memory",
+                "error: open syncs from your address or IPv6 /48 network use too much memory",
             ),
         }
     }
@@ -443,7 +447,11 @@ mod tests {
     fn メモリの上限に達した同期だけを拒否する() {
         let (store, _dir, _) = store_with(1..=200);
         let rules = SyncRules {
-            memory: SyncMemory::new(40_000, 15_000),
+            memory: SyncMemory::new(SyncMemoryLimits {
+                total: 40_000,
+                per_source: 15_000,
+                sums_up_ipv6_networks: true,
+            }),
             ..rules(|_| {})
         };
         let mut first = job(&rules, first_message(&nothing()));
@@ -452,7 +460,7 @@ mod tests {
         let refused = json!([
             "NEG-ERR",
             "s",
-            "error: open syncs from your address use too much memory"
+            "error: open syncs from your address or IPv6 /48 network use too much memory"
         ]);
         assert_eq!(run(&store, &mut second, 100).0, refused);
         first.receive(first_message(&nothing())).unwrap();
