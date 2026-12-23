@@ -246,7 +246,7 @@ fn 保存できなければ_状態も変わらず_何も発行しない() {
     assert!(additions.is_empty());
     assert_eq!(bench.live.settled().count(), 0);
     assert_eq!(restored(&bench.store).count(), 0);
-    drop(bench.keeper);
+    drop((bench.keeper, bench.publisher));
     bench.thread.run();
     assert_eq!(bench.written.try_iter().count(), 0);
 }
