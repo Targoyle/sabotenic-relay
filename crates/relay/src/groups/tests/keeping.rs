@@ -461,6 +461,37 @@ fn 片付けの途中で停止しても_時刻が先の以前の投稿は_作り
 }
 
 #[test]
+fn グループを削除すると_以前の鍵で署名した状態イベントも消す() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    let former_key = key(8);
+    let others = [(KIND_GROUP_METADATA, "other"), (30_000, GROUP)];
+    let states = STATE_KINDS.map(|kind| (kind, GROUP));
+    for (kind, identifier) in states.chain(others) {
+        let event = former_key.sign_event(NOW, kind, vec![tag(&["d", identifier])], "");
+        let mut json = Vec::new();
+        event.write_json(&mut json);
+        let item = WriteItem::event(&event, &json);
+        let written = bench.store.write_batch([item], NOW, BUDGET).unwrap();
+        assert!(written.outcomes[0].is_stored());
+    }
+    let by_former_key = Filter {
+        authors: Some(vec![former_key.pubkey()]),
+        ..Filter::default()
+    };
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    while bench.keeper.is_removing() {
+        assert!(bench.count(by_former_key.clone()) >= 2);
+        for _ in 0..4 {
+            bench.keeper.remove_some(&bench.store, 2).unwrap();
+        }
+        bench.store.clean_up(NOW, BUDGET).unwrap();
+        bench.restart();
+    }
+    assert_eq!(bench.count(by_former_key), 2);
+}
+
+#[test]
 fn 古くなった削除の記録は_台帳からも消す() {
     let mut bench = Bench::new(MAP_SIZE / 4);
     bench.send(2, KIND_CREATE_GROUP, &[]);

@@ -16,6 +16,8 @@ use crate::flow::{EventBody, LiveEvent};
 use crate::memory::MemoryTotal;
 use crate::publisher::{StateDraft, StatePublisher, Subject, sign};
 
+const IDENTIFIER_TAG: u8 = b'd';
+
 pub struct GroupKeeper {
     live: Arc<LiveGroups>,
     key: SigningKey,
@@ -33,6 +35,7 @@ pub struct GroupKeeper {
 struct GroupRemoval {
     id: GroupId,
     events: Option<TagSweep>,
+    states: Option<TagSweep>,
 }
 
 pub struct Seen<'a, 's, 't> {
@@ -135,6 +138,14 @@ impl GroupKeeper {
             if store.discard_tagged(events, most, fate_of)? == Progress::Done {
                 removal.events = None;
             }
+        } else if let Some(states) = &mut removal.states {
+            let fate_of = |record: &Record<'_>| match STATE_KINDS.contains(&record.kind()) {
+                true => Fate::Removed,
+                false => Fate::Kept,
+            };
+            if store.discard_tagged(states, most, fate_of)? == Progress::Done {
+                removal.states = None;
+            }
         } else if store.forget_ledger(tag, most)? == Progress::Done {
             Arc::make_mut(&mut self.working).finish_removal(removal.id.as_str());
             self.removal = None;
@@ -162,8 +173,9 @@ impl GroupKeeper {
 
     fn next_removal(&self) -> Option<GroupRemoval> {
         let id = self.working.groups_being_removed().next()?.clone();
-        let events = Some(TagSweep::new(GROUP_TAG, id.as_str().as_bytes()));
-        Some(GroupRemoval { id, events })
+        let sweep = |name| Some(TagSweep::new(name, id.as_str().as_bytes()));
+        let (events, states) = (sweep(GROUP_TAG), sweep(IDENTIFIER_TAG));
+        Some(GroupRemoval { id, events, states })
     }
 
     fn judge_state_of_relay(&self, event: &Event) -> Result<Consequences, GroupRefusal> {

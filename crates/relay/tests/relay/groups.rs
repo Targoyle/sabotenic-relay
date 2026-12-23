@@ -599,6 +599,29 @@ fn 隠したグループの削除の記録は_同じ_id_で作り直した人に
 }
 
 #[test]
+fn 以前の鍵で署名した_隠したグループの状態は_同じ_id_で作り直しても見えない() {
+    let mut relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["private", "hidden"]);
+    operator.add(TECH, MEMBER);
+    operator.wait_for_members(TECH, &[OPERATOR, MEMBER]);
+    let former_key = relay.information()["self"].clone();
+    drop(operator);
+    relay.stop();
+    std::fs::write(relay.folder().join("relay.key"), "0c".repeat(32)).unwrap();
+    relay.restart();
+    assert_ne!(relay.information()["self"], former_key);
+    let mut operator = Person::join(&relay, OPERATOR);
+    let former_states = json!({"kinds": STATES, "authors": [former_key]});
+    assert!(!operator.sees(former_states.clone()).is_empty());
+    delete_and_found_again(&mut operator, TECH, OPERATOR);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    for person in [&mut outsider, &mut operator] {
+        assert!(person.sees(former_states.clone()).is_empty());
+    }
+}
+
+#[test]
 fn 作り直したグループに_時刻が先の以前の投稿を再送しても_受け付けない() {
     let relay = start(support_groups);
     let mut operator = Person::join(&relay, OPERATOR);
