@@ -11,11 +11,15 @@ const KEPT_ONE_IN: usize = 20;
 const VALUES_PER_CONNECTION: usize = 20_000;
 const MATCHES_BETWEEN_CLOSINGS: usize = 20;
 const STEPS_PER_SLICE: usize = 500;
+const MOST_SLICES_UNDER_CHURN: usize = 2_000;
+const CHURNED_SUBS: usize = 16;
+const VALUES_PER_CHURNED_SUB: u64 = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tidying {
     LeftToOtherCalls,
     InSlices,
+    LeftToCaller,
 }
 
 impl Tidying {
@@ -23,6 +27,14 @@ impl Tidying {
         match self {
             Self::LeftToOtherCalls => "",
             Self::InSlices => "tidy",
+            Self::LeftToCaller => "none",
+        }
+    }
+
+    fn new_index(self) -> SubIndex<usize> {
+        match self {
+            Self::LeftToOtherCalls | Self::InSlices => SubIndex::new(),
+            Self::LeftToCaller => SubIndex::tidied_by_caller(),
         }
     }
 }
@@ -137,7 +149,7 @@ fn measure_closing(name: &str, subs: &[Filter], note: &Event, tidying: Tidying) 
     let [mut closing, mut matching, mut tidied] = std::array::from_fn(|_| Longest::default());
     let mut out = Vec::new();
     for _ in 0..ROUNDS {
-        let mut index = SubIndex::new();
+        let mut index = tidying.new_index();
         [&mut closing, &mut matching, &mut tidied]
             .into_iter()
             .for_each(Longest::start_round);
@@ -170,7 +182,13 @@ fn measure_closing(name: &str, subs: &[Filter], note: &Event, tidying: Tidying) 
     );
 }
 
-fn measure_slices(name: &str, before: &[Filter], added: &[Filter]) {
+fn measure_slices(
+    name: &str,
+    before: &[Filter],
+    removed: usize,
+    first_added_key: usize,
+    added: &[Filter],
+) {
     let (mut inserting, mut slices) = (Longest::default(), 0);
     let values: usize = added.iter().map(values_in).sum();
     for _ in 0..ROUNDS {
@@ -179,7 +197,10 @@ fn measure_slices(name: &str, before: &[Filter], added: &[Filter]) {
         for (key, filter) in before.iter().enumerate() {
             index.insert(key, std::slice::from_ref(filter));
         }
-        for (key, filter) in (before.len()..).zip(added) {
+        for key in 0..removed {
+            index.remove(&key);
+        }
+        for (key, filter) in (first_added_key..).zip(added) {
             let mut inserted = None;
             while inserted.is_none() {
                 inserting.record(|| {
@@ -197,6 +218,43 @@ fn measure_slices(name: &str, before: &[Filter], added: &[Filter]) {
         slices,
         inserting.micros(),
         inserting.nanos_per(values),
+    );
+}
+
+fn measure_slices_under_churn(name: &str, added: &Filter) {
+    let (mut inserting, mut slices, mut is_finished) = (Longest::default(), 0, true);
+    let churned: Vec<Filter> = (0..CHURNED_SUBS as u64)
+        .map(|n| 1_000_000 + n * VALUES_PER_CHURNED_SUB)
+        .map(|first| Filter {
+            tags: vec![numbered_tag(first..first + VALUES_PER_CHURNED_SUB)],
+            ..Default::default()
+        })
+        .collect();
+    for _ in 0..ROUNDS {
+        let mut index = SubIndex::new();
+        inserting.start_round();
+        let mut inserted = None;
+        while inserted.is_none() && inserting.next < MOST_SLICES_UNDER_CHURN {
+            inserting.record(|| {
+                inserted = index.insert_some(0, std::slice::from_ref(added), STEPS_PER_SLICE);
+            });
+            for (key, filter) in (1..).zip(&churned) {
+                index.insert(key, std::slice::from_ref(filter));
+            }
+            for key in 1..=churned.len() {
+                index.remove(&key);
+            }
+        }
+        slices = inserting.next;
+        is_finished &= inserted.is_some();
+    }
+    println!(
+        "{name:<18} {:>9} {:>9} {:>9} {:>11.1} {:>9}",
+        1,
+        values_in(added),
+        slices,
+        inserting.micros(),
+        if is_finished { "finished" } else { "gave up" },
     );
 }
 
@@ -277,7 +335,7 @@ fn main() {
         ("authors x1000", feeds(400, 1_000)),
     ] {
         if is_wanted(name) {
-            for tidying in both {
+            for tidying in both.into_iter().chain([Tidying::LeftToCaller]) {
                 measure_closing(name, &subs, &note, tidying);
             }
         }
@@ -294,6 +352,24 @@ fn main() {
         }
         let mut subs = distinct(1_600_000 / values + 20, values);
         let added = subs.split_off(subs.len() - 20);
-        measure_slices(&format!("distinct x{values}"), &subs, &added);
+        for (note, removed) in [("", 0), (" B", subs.len() - subs.len() / KEPT_ONE_IN)] {
+            let name = format!("distinct x{values}{note}");
+            measure_slices(&name, &subs, removed, subs.len(), &added);
+        }
+        let name = format!("distinct x{values} R");
+        let single_valued = distinct(subs.len() as u64, 1);
+        measure_slices(&name, &subs, 0, 0, &single_valued);
+    }
+
+    println!();
+    println!(
+        "{:<18} {:>9} {:>9} {:>9} {:>11} {:>9}",
+        "slices under churn", "subs", "values", "slices", "slice max", ""
+    );
+    for values in [1_000, 5_000, 20_000] {
+        let name = format!("distinct x{values}");
+        if is_wanted(&name) {
+            measure_slices_under_churn(&name, &distinct(1, values)[0]);
+        }
     }
 }

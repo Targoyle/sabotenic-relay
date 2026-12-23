@@ -2,7 +2,7 @@ use std::ops::ControlFlow;
 use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
-use sabotenic_proto::{EoseHint, Filter, RelayMessage, SubscriptionId};
+use sabotenic_proto::{EoseHint, Filter, HyperLogLog, RelayMessage, SubscriptionId};
 use sabotenic_store::{Completeness, Count, Progress, Query, Record, Store, StoreError};
 use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
@@ -144,9 +144,13 @@ impl CountQuery {
     pub fn total(&self) -> u64 {
         self.count.total()
     }
+
+    pub fn hll(&self) -> Option<&HyperLogLog> {
+        self.count.hll()
+    }
 }
 
-fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
+pub fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
     let values: usize = filters.iter().map(value_bytes).sum();
     QUERY_BYTES + filters.len() * FILTER_BYTES + values + weight.sources * SOURCE_BYTES
 }
@@ -228,7 +232,7 @@ fn next_job(jobs: &Mutex<mpsc::Receiver<QueryJob>>) -> Option<QueryJob> {
         .blocking_recv()
 }
 
-fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
+pub fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
     let mut frames = Vec::new();
     let progress = match &mut job.work {
         Work::Stored(stored) => stored.advance(store, limits, &mut frames),
@@ -299,7 +303,8 @@ mod tests {
         let key = SigningKey::from_seed(1);
         let events: Vec<_> = (0..EVENTS)
             .map(|i| {
-                let event = key.sign_event(1000 + i, 1, vec![], format!("note {i}"));
+                let tags = vec![vec!["t".to_owned(), "x".to_owned()]];
+                let event = key.sign_event(1000 + i, 1, tags, format!("note {i}"));
                 let mut json = Vec::new();
                 event.write_json(&mut json);
                 (event, json)
@@ -326,8 +331,24 @@ mod tests {
     }
 
     fn count_job() -> QueryJob {
+        count_job_of(Filter::default())
+    }
+
+    fn count_job_with_hll() -> QueryJob {
+        let job = count_job_of(Filter {
+            tags: vec![TagFilter {
+                name: b't',
+                values: vec![b"x".to_vec()],
+            }],
+            ..Filter::default()
+        });
+        assert!(matches!(&job.work, Work::Count(count) if count.hll().is_some()));
+        job
+    }
+
+    fn count_job_of(filter: Filter) -> QueryJob {
         let id = SubscriptionId::new("c").unwrap();
-        let filters = vec![Filter::default()];
+        let filters = vec![filter];
         let weight = Weight::of_count(&filters);
         QueryJob {
             worker: 0,
@@ -451,19 +472,21 @@ mod tests {
             bytes: 1,
             max_effort: u64::MAX,
         };
-        let mut job = count_job();
-        let mut slices = 0;
-        loop {
-            let slice = run_slice(&store, limits, job);
-            slices += 1;
-            assert!(slice.frames.is_empty());
-            job = slice.job;
-            if slice.end == SliceEnd::Done {
-                break;
+        for new_job in [count_job, count_job_with_hll] {
+            let mut job = new_job();
+            let mut slices = 0;
+            loop {
+                let slice = run_slice(&store, limits, job);
+                slices += 1;
+                assert!(slice.frames.is_empty());
+                job = slice.job;
+                if slice.end == SliceEnd::Done {
+                    break;
+                }
             }
+            assert!(slices > 3);
+            assert!(matches!(&job.work, Work::Count(count) if count.total() == EVENTS));
         }
-        assert!(slices > 3);
-        assert!(matches!(&job.work, Work::Count(count) if count.total() == EVENTS));
     }
 
     #[test]
@@ -474,7 +497,7 @@ mod tests {
             bytes: usize::MAX,
             max_effort,
         };
-        for new_job in [stored_job, count_job] {
+        for new_job in [stored_job, count_job, count_job_with_hll] {
             let ends = |max_effort| {
                 let mut job = new_job();
                 let mut ends = Vec::new();
