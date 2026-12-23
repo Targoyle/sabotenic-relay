@@ -257,7 +257,8 @@ fn 条件を満たさない申請は_理由を付けて断る() {
         assert!(!is_accepted, "{message}");
         assert!(message.starts_with(expected), "{message}");
     }
-    assert_eq!(members(&relay), json!([]));
+    let allowed = admin.call(&relay, "listallowedpubkeys", &json!([]));
+    assert_eq!(allowed, json!([]));
     let without_protection = signed(ALICE, now(), JOIN, &[claim]);
     assert_eq!(alice.publish(&without_protection), accepted(WELCOME));
 }
@@ -278,7 +279,8 @@ fn 誤った招待コードを続けると_正しいコードでも断る() {
     assert_eq!((&ok[2], &ok[3]), (&json!(false), &json!(expected)));
     let wait: u64 = ok[4].as_str().unwrap().parse().unwrap();
     assert!((1..=600_000).contains(&wait), "{wait}");
-    assert_eq!(members(&relay), json!([]));
+    let allowed = admin.call(&relay, "listallowedpubkeys", &json!([]));
+    assert_eq!(allowed, json!([]));
 }
 
 #[test]
