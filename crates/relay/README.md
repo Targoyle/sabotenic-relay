@@ -703,7 +703,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind、`author_is_the_relay` はリレー自身の公開鍵のイベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
-  `group_` で始まる理由は、グループ（NIP-29）の規則による拒否である。`group_missing_tag`、`group_repeated_tag`、`group_malformed_tag`、`group_long_tag`、`group_invalid_id`、`group_unknown`、`group_event_too_old`、`group_event_older_than_group`、`group_event_older_than_deletion`、`group_expiring_moderation`、`group_unknown_previous`、`group_state_event`、`group_unsupported_moderation`、`group_livekit`、`group_limit`、`group_members_only`、`group_unsupported_kind`、`group_not_allowed`、`group_creation_not_allowed`、`group_exists`、`group_being_removed`、`group_not_a_member`、`group_already_member`、`group_too_fast`、`group_closed`、`group_last_admin`、`group_unknown_target`、`group_moderation_target`、`group_invite_exists`、`group_repeated_pin`、`group_unknown_parent`、`group_not_admin_of_parent`、`group_cycle`、`group_wrong_children`、`group_auth_required`、`group_not_the_author` がある。
+  `group_` で始まる理由は、グループ（NIP-29）の規則による拒否である。`group_missing_tag`、`group_repeated_tag`、`group_malformed_tag`、`group_long_tag`、`group_invalid_id`、`group_unknown`、`group_event_too_old`、`group_event_before_group`、`group_event_before_delete`、`group_expiring_moderation`、`group_unknown_previous`、`group_state_event`、`group_unsupported_moderation`、`group_livekit`、`group_limit`、`group_members_only`、`group_unsupported_kind`、`group_not_allowed`、`group_creation_not_allowed`、`group_exists`、`group_being_removed`、`group_not_a_member`、`group_already_member`、`group_too_fast`、`group_closed`、`group_last_admin`、`group_unknown_target`、`group_moderation_target`、`group_invite_exists`、`group_repeated_pin`、`group_unknown_parent`、`group_not_admin_of_parent`、`group_cycle`、`group_wrong_children`、`group_auth_required`、`group_not_the_author` がある。
   このうちログに出力するのは、保存する前に接続側で判定できた分だけである。書き込み時の判定による拒否は、アクセスログと計測値に記録する。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
@@ -2292,7 +2292,7 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 接続元ごとの行数の表（最大 16,384 件、4 MB 程度）もこの中に含む。
 通常の行なら満杯でも 4 MB 程度であり、書き込みが追いついていればキューはほぼ空である。
 
-計測値のメモリは式に含めない。カウンターは 1 スレッドあたり 2 KiB 未満、HTTP 応答は 1 接続あたり約 24 KiB で同時に 4 接続までである。
+計測値のメモリは式に含めない。カウンターは 1 スレッドあたり 2 KiB 以下、HTTP 応答は 1 接続あたり約 24 KiB で同時に 4 接続までである。
 書き込みの結果を待つイベントの受信時刻は、接続 1 本あたり最大 4 KiB である。
 
 既定設定では「待たせるイベント」を除き 4096 × 192 KiB + 256 MiB + 768 MiB + 16 MiB + 24 MiB で約 1.8 GiB になる。

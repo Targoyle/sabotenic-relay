@@ -194,8 +194,17 @@ fn 再起動しても_権限と設定が同じで_変わっていない状態イ
     member.send(9007 + 3, TECH, &[&["e", &"ab".repeat(32)]]);
     operator.wait_for_members(TECH, &[OPERATOR, MEMBER]);
     let states = json!({"kinds": [39000, 39001, 39002, 39003, 39005], "#d": [TECH]});
-    wait_until("ピン留めの一覧が発行される", || {
-        operator.sees(states.clone()).len() == 5
+    wait_until("最後の変更までの状態が発行される", || {
+        let all = operator.sees(states.clone());
+        let tags_of = |kind: u16| {
+            let state = all.iter().find(|state| state["kind"] == kind);
+            state.map_or(Vec::new(), |state| {
+                state["tags"].as_array().unwrap().clone()
+            })
+        };
+        all.len() == 5
+            && tags_of(39000).contains(&json!(["closed"]))
+            && tags_of(39001).contains(&json!(["p", pubkey(MEMBER), "admin"]))
     });
     let before = operator.sees_ids(states.clone());
 
@@ -490,10 +499,16 @@ fn 削除したグループの古い管理イベントを_ほかの人が再送�
     let deleted = "invalid: a group with this id was deleted; ";
     wait_until("グループのイベントを消し終える", || {
         let (accepted, reason) = outsider.client.publish(&founding);
-        assert!(!accepted, "受理された");
+        let is_still_stored = reason == "duplicate: already have this event";
+        assert_eq!(accepted, is_still_stored, "{reason:?}");
         reason.starts_with(deleted)
     });
-    assert!(!outsider.client.publish(&promotion).0);
+    let states = json!({"kinds": STATES, "#d": [TECH]});
+    assert!(operator.sees(states).is_empty());
+    for client in [&mut outsider.client, &mut operator.client] {
+        let (accepted, reason) = client.publish(&promotion);
+        assert!(!accepted, "{reason:?}");
+    }
     drop((operator, outsider));
     relay.restart();
     let mut outsider = Person::join(&relay, OUTSIDER);

@@ -100,9 +100,11 @@ fn 作成時刻が古いイベントを拒否し_0_なら拒否しない() {
             max_event_age_secs,
             ..Groups::default()
         });
+        simulation.now = NOW - age;
         simulation
             .send(ALICE, KIND_CREATE_GROUP, TECH, &[])
             .unwrap();
+        simulation.now = NOW;
         for kind in [9, KIND_EDIT_METADATA] {
             let mut event = simulation.event(ALICE, kind, vec![tag(&["h", TECH])]);
             event.created_at -= age;
