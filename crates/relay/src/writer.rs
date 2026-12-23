@@ -2,13 +2,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use sabotenic_store::{Cleaned, Store, WriteOutcome};
-use tokio::sync::{OwnedSemaphorePermit, mpsc};
+use tokio::sync::mpsc;
 
 use crate::access_log::AccessLog;
 use crate::admission::SourceKey;
 use crate::clock::unix_now;
 use crate::fair_queue::FairQueue;
-use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult};
+use crate::flow::{
+    Delivery, EventReservation, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult,
+};
 use crate::free_space::{FreeSpace, SpaceWarnings};
 use crate::repeated::RepeatedReports;
 
@@ -202,7 +204,7 @@ impl Writer {
     fn announce(&mut self, results: Vec<WriteResult>) {
         let mut receipts: Vec<Vec<Receipt>> = self.inboxes.iter().map(|_| Vec::new()).collect();
         let mut events: Vec<LiveEvent> = Vec::new();
-        let mut budget: Option<OwnedSemaphorePermit> = None;
+        let mut reservations: Vec<EventReservation> = Vec::new();
         for result in results {
             let Some(incoming) = self.waiting.pop() else {
                 break;
@@ -222,13 +224,10 @@ impl Writer {
             }
             if matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast()) {
                 events.push(incoming.live);
-                match &mut budget {
-                    Some(budget) => budget.merge(incoming.budget),
-                    None => budget = Some(incoming.budget),
-                }
+                reservations.push(incoming.reservation);
             }
         }
-        let delivery = budget.map(|budget| Delivery::new(events, budget));
+        let delivery = (!events.is_empty()).then(|| Delivery::new(events, reservations));
         for (inbox, receipts) in self.inboxes.iter().zip(receipts) {
             if receipts.is_empty() && delivery.is_none() {
                 continue;
@@ -403,7 +402,7 @@ mod tests {
                 conn,
                 source: IpAddr::from(address).into(),
             },
-            budget: budget.try_reserve(&live).unwrap(),
+            reservation: Quota::unlimited().try_reserve(budget, &live).unwrap(),
             charge: Quota::unlimited()
                 .charge(
                     StorageCost::of(&live.event, live.body.json()),
@@ -848,7 +847,7 @@ mod tests {
             ..Limits::default()
         };
         let now = tokio::time::Instant::now();
-        let limits = Arc::new(UsageLimits::per_source(&limits));
+        let limits = Arc::new(UsageLimits::per_source(&limits, usize::MAX));
         let quota = Quota::new(Arc::new(Usage::new(limits, now)), None);
         let bench = bench(8 * 1024 * 1024, 4096);
         let event = note(1, "a".to_owned());

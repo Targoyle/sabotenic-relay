@@ -114,7 +114,7 @@ impl Relay {
             rules: HandshakeRules::new(&config, countries, icon)?,
             store: store.clone(),
             search,
-            admission: Admission::new(&config.limits),
+            admission: Admission::new(&config.limits, config.storage.write_queue_bytes),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),

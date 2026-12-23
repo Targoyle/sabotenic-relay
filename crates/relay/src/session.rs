@@ -115,6 +115,10 @@ impl Session {
         self.received
     }
 
+    pub fn quota(&self) -> &Quota {
+        &self.quota
+    }
+
     pub fn outbox(&self) -> &Outbox {
         &self.outbox
     }

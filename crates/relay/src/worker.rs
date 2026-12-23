@@ -8,7 +8,7 @@ use std::time::Duration;
 use sabotenic_proto::{Filter, MessageLimits};
 use sabotenic_store::Store;
 use sabotenic_subs::{SubIndex, count_values};
-use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::{spawn_local, yield_now};
 use tokio::time::{Instant, sleep};
 
@@ -17,7 +17,8 @@ use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
 use crate::flow::{
-    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
+    Client, ConnId, Delivery, EventBudget, EventReservation, Inbox, IncomingEvent, LiveEvent,
+    WorkerIndex,
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
@@ -124,7 +125,7 @@ pub struct UndeliveredBroadcast {
 }
 
 pub enum Blocked {
-    OnBudget(Box<Submission>),
+    OnBudget(Box<Submission>, Quota),
     OnInboxes(UndeliveredBroadcast),
 }
 
@@ -472,25 +473,30 @@ impl Worker {
         }
     }
 
-    pub fn try_submit(&self, client: Client, submission: Submission) -> Result<(), Blocked> {
+    pub fn try_submit(
+        &self,
+        client: Client,
+        quota: &Quota,
+        submission: Submission,
+    ) -> Result<(), Blocked> {
         let (Submission::Write(live, _) | Submission::Broadcast(live)) = &submission;
-        match self.shared.event_budget.try_reserve(live) {
-            Some(budget) => self.launch(client, submission, budget),
-            None => Err(Blocked::OnBudget(Box::new(submission))),
+        match quota.try_reserve(&self.shared.event_budget, live) {
+            Some(reservation) => self.launch(client, submission, reservation),
+            None => Err(Blocked::OnBudget(Box::new(submission), quota.clone())),
         }
     }
 
     pub async fn submit_blocked(&self, client: Client, blocked: Blocked) {
         let undelivered = match blocked {
             Blocked::OnInboxes(undelivered) => undelivered,
-            Blocked::OnBudget(submission) => {
+            Blocked::OnBudget(submission, quota) => {
                 let (Submission::Write(live, _) | Submission::Broadcast(live)) = &*submission;
-                let Some(budget) = self.shared.event_budget.reserve(live).await else {
+                let Some(reservation) = quota.reserve(&self.shared.event_budget, live).await else {
                     return;
                 };
-                match self.launch(client, *submission, budget) {
+                match self.launch(client, *submission, reservation) {
                     Err(Blocked::OnInboxes(undelivered)) => undelivered,
-                    Ok(()) | Err(Blocked::OnBudget(_)) => return,
+                    Ok(()) | Err(Blocked::OnBudget(..)) => return,
                 }
             }
         };
@@ -507,14 +513,14 @@ impl Worker {
         &self,
         client: Client,
         submission: Submission,
-        budget: OwnedSemaphorePermit,
+        reservation: EventReservation,
     ) -> Result<(), Blocked> {
         match submission {
             Submission::Write(live, charge) => {
                 let incoming = IncomingEvent {
                     client,
                     live,
-                    budget,
+                    reservation,
                     charge,
                 };
                 if self.writer.send(incoming).is_err() {
@@ -522,12 +528,12 @@ impl Worker {
                 }
                 Ok(())
             }
-            Submission::Broadcast(live) => self.broadcast(live, budget),
+            Submission::Broadcast(live) => self.broadcast(live, reservation),
         }
     }
 
-    fn broadcast(&self, live: LiveEvent, budget: OwnedSemaphorePermit) -> Result<(), Blocked> {
-        let delivery = Delivery::new(vec![live], budget);
+    fn broadcast(&self, live: LiveEvent, reservation: EventReservation) -> Result<(), Blocked> {
+        let delivery = Delivery::new(vec![live], vec![reservation]);
         let full_inboxes: Vec<WorkerIndex> = self
             .shared
             .inboxes
@@ -671,7 +677,7 @@ mod tests {
                 .unwrap(),
             store,
             search: None,
-            admission: Admission::new(&config.limits),
+            admission: Admission::new(&config.limits, config.storage.write_queue_bytes),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
@@ -720,8 +726,10 @@ mod tests {
             event.write_json(&mut json);
             let body = EventBody::from_json(json, self.worker.send_memory());
             let live = LiveEvent { event, body };
-            let budget = self.budget_of_others.try_reserve(&live).unwrap();
-            let delivery = Delivery::new(vec![live], budget);
+            let reservation = Quota::unlimited()
+                .try_reserve(&self.budget_of_others, &live)
+                .unwrap();
+            let delivery = Delivery::new(vec![live], vec![reservation]);
             self.worker.shared.inboxes[0]
                 .try_send(Inbox::Deliver(delivery))
                 .unwrap();
@@ -738,6 +746,16 @@ mod tests {
             self.worker.shared.inboxes[0]
                 .try_send(Inbox::Slice(Box::new(slice)))
                 .unwrap();
+        }
+
+        async fn next_for_writer(&self) -> IncomingEvent {
+            let mut arrived = None;
+            self.until("ライターへ届く", |stage| {
+                arrived = stage.writer.try_recv().ok();
+                arrived.is_some()
+            })
+            .await;
+            arrived.unwrap()
         }
 
         fn conn(&self, id: ConnId) -> Option<Rc<Conn>> {
@@ -802,8 +820,15 @@ mod tests {
             Self::join_worker(&stage.worker).await
         }
 
+        async fn join_from(stage: &Stage, address: &str) -> Self {
+            Self::enter(Self::knock_from(&stage.worker, address).await)
+        }
+
         async fn join_worker(worker: &Rc<Worker>) -> Self {
-            let (id, stream, head) = Self::knock(worker).await;
+            Self::enter(Self::knock(worker).await)
+        }
+
+        fn enter((id, stream, head): (ConnId, TcpStream, Vec<u8>)) -> Self {
             assert!(head.starts_with(b"HTTP/1.1 101 "));
             Self {
                 id,
@@ -817,17 +842,22 @@ mod tests {
         }
 
         async fn knock(worker: &Rc<Worker>) -> (ConnId, TcpStream, Vec<u8>) {
+            Self::knock_from(worker, "127.0.0.1").await
+        }
+
+        async fn knock_from(worker: &Rc<Worker>, address: &str) -> (ConnId, TcpStream, Vec<u8>) {
+            let from: IpAddr = address.parse().unwrap();
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
             let (stream, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
-            let (mut stream, (accepted, from)) = (stream.unwrap(), accepted.unwrap());
+            let (mut stream, (accepted, _)) = (stream.unwrap(), accepted.unwrap());
             for socket in [SockRef::from(&stream), SockRef::from(&accepted)] {
                 socket.set_recv_buffer_size(SOCKET_BUFFER_BYTES).unwrap();
                 socket.set_send_buffer_size(SOCKET_BUFFER_BYTES).unwrap();
             }
             let id = worker.next_conn.get();
             let permit = worker.shared.admission.enter().unwrap();
-            let (accepted, from) = (Stream::Tcp(accepted), from.ip().into());
+            let (accepted, from) = (Stream::Tcp(accepted), from.into());
             spawn_local(serve(Rc::clone(worker), accepted, from, permit));
             let request = b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
             stream.write_all(request).await.unwrap();
@@ -850,6 +880,13 @@ mod tests {
             let mut frame = Vec::new();
             client::encode_text(&mut frame, &message.to_string(), MASK);
             self.stream.write_all(&frame).await.unwrap();
+        }
+
+        async fn publish(&mut self, event: &Event) {
+            let mut json = Vec::new();
+            event.write_json(&mut json);
+            let json: Value = serde_json::from_slice(&json).unwrap();
+            self.send(&json!(["EVENT", json])).await;
         }
 
         async fn next(&mut self) -> Seen {
@@ -1072,7 +1109,12 @@ mod tests {
                     event: big.clone(),
                     body,
                 };
-                stage.worker.shared.event_budget.try_reserve(&live).unwrap()
+                stage
+                    .worker
+                    .shared
+                    .event_budget
+                    .try_reserve(live.memory_estimate())
+                    .unwrap()
             };
             let mine = event(5000, 2, 10);
             let mut json = Vec::new();
@@ -1096,6 +1138,91 @@ mod tests {
                 })
                 .await;
             assert_eq!(arrived.unwrap().live.event.id, mine.id);
+        });
+    }
+
+    fn queue_shared_by_events_like(event: &Event) -> usize {
+        let mut json = Vec::new();
+        event.write_json(&mut json);
+        let live = LiveEvent {
+            event: event.clone(),
+            body: EventBody::from_json(json, &MemoryTotal::default()),
+        };
+        live.memory_estimate() * 8
+    }
+
+    #[test]
+    fn 接続元の枠を使い切っても_ほかの接続元のイベントは待たずに進み_待機は届いた順に解ける() {
+        run(async {
+            let mine: Vec<Event> = (0..4).map(|n| event(5000, 10 + n, 1000)).collect();
+            let mut stage = stage(|config| {
+                config.storage.write_queue_bytes = queue_shared_by_events_like(&mine[0]);
+                config.limits.ping_interval_secs = 1;
+            });
+            stage.serve_inbox_in_background();
+            let mut busy = [
+                Peer::join_from(&stage, "192.0.2.1").await,
+                Peer::join_from(&stage, "192.0.2.1").await,
+            ];
+            let mut queued = Vec::new();
+            for (n, event) in mine.iter().enumerate() {
+                busy[n % 2].publish(event).await;
+                sleep(Duration::from_millis(50)).await;
+                queued.extend(stage.writer.try_recv());
+            }
+            assert_eq!(queued.len(), 1);
+
+            let mut other = Peer::join_from(&stage, "192.0.2.2").await;
+            let theirs = event(5000, 20, 1000);
+            other.publish(&theirs).await;
+            queued.push(stage.next_for_writer().await);
+            assert_eq!(queued[1].live.event.id, theirs.id);
+            busy[1].expect_pings(1).await;
+            assert!(stage.writer.try_recv().is_err());
+
+            let mut arrived = queued.remove(0);
+            for expected in &mine[1..] {
+                assert!(stage.writer.try_recv().is_err());
+                drop(arrived);
+                arrived = stage.next_for_writer().await;
+                assert_eq!(arrived.live.event.id, expected.id);
+            }
+        });
+    }
+
+    #[test]
+    fn 接続元の枠を待つ間に切断されても_受信済みイベントを渡した後に枠をすべて返す() {
+        run(async {
+            let mine: Vec<Event> = (0..2).map(|n| event(5000, 10 + n, 1000)).collect();
+            let mut stage = stage(|config| {
+                config.storage.write_queue_bytes = queue_shared_by_events_like(&mine[0]);
+                config.limits.ping_interval_secs = 1;
+            });
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::join_from(&stage, "2001:db8:1:2::1").await;
+            for event in &mine {
+                peer.publish(event).await;
+            }
+            let first = stage.next_for_writer().await;
+            sleep(Duration::from_millis(100)).await;
+            assert!(stage.writer.try_recv().is_err());
+            let id = peer.id;
+            drop(peer);
+            sleep(Duration::from_millis(100)).await;
+            drop(first);
+            let second = stage.next_for_writer().await;
+            assert_eq!(second.live.event.id, mine[1].id);
+            stage
+                .until("切断された接続が片付く", |stage| {
+                    stage.conn(id).is_none()
+                })
+                .await;
+            assert!(!stage.worker.shared.event_budget.is_unused());
+            drop(second);
+            assert!(stage.worker.shared.event_budget.is_unused());
+            let mut again = Peer::join_from(&stage, "2001:db8:1:2::2").await;
+            again.publish(&event(5000, 30, 1000)).await;
+            stage.next_for_writer().await;
         });
     }
 
@@ -1145,7 +1272,12 @@ mod tests {
                 event: ephemeral.clone(),
                 body: EventBody::from_json(json.clone(), &MemoryTotal::default()),
             };
-            let taken = stage.worker.shared.event_budget.try_reserve(&live).unwrap();
+            let taken = stage
+                .worker
+                .shared
+                .event_budget
+                .try_reserve(live.memory_estimate())
+                .unwrap();
             let json: Value = serde_json::from_slice(&json).unwrap();
             sender.send(&json!(["EVENT", json])).await;
             assert_eq!(sender.next_text().await[2], true);
