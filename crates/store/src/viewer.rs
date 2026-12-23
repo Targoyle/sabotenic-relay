@@ -5,6 +5,8 @@ use sabotenic_proto::{EventView, Filter, Pubkey, TagFilter, hex};
 use crate::record::Record;
 
 const PUBKEY_TAG: u8 = b'p';
+const GROUP_TAG: u8 = b'h';
+const IDENTIFIER_TAG: u8 = b'd';
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Readers {
@@ -12,29 +14,55 @@ pub enum Readers {
     AuthorAndTagged,
 }
 
+pub trait GroupRules: std::fmt::Debug + Send + Sync {
+    fn can_read(&self, readers: &[Pubkey], kind: u16, author: &Pubkey, tag: (u8, &[u8])) -> bool;
+
+    fn visibility(&self, readers: &[Pubkey], kinds: Option<&[u16]>, tag: (u8, &[u8]))
+    -> Visibility;
+}
+
 #[derive(Debug, Clone, Default)]
-pub struct ReadRules(Arc<[(u16, Readers)]>);
+pub struct ReadRules {
+    by_kind: Arc<[(u16, Readers)]>,
+    groups: Option<Arc<dyn GroupRules>>,
+}
 
 impl ReadRules {
     pub fn new(rules: impl IntoIterator<Item = (u16, Readers)>) -> Self {
         let mut rules: Vec<_> = rules.into_iter().collect();
         rules.sort_unstable();
         rules.dedup_by_key(|(kind, _)| *kind);
-        Self(rules.into())
+        Self {
+            by_kind: rules.into(),
+            groups: None,
+        }
+    }
+
+    pub fn with_groups(self, groups: Arc<dyn GroupRules>) -> Self {
+        Self {
+            groups: Some(groups),
+            ..self
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.by_kind.is_empty() && self.groups.is_none()
     }
 
     pub fn readers_of(&self, kind: u16) -> Option<Readers> {
-        let found = self.0.binary_search_by_key(&kind, |(kind, _)| *kind);
-        found.ok().and_then(|at| self.0.get(at)).map(|rule| rule.1)
+        let rules = &self.by_kind;
+        let found = rules.binary_search_by_key(&kind, |(kind, _)| *kind);
+        found.ok().and_then(|at| rules.get(at)).map(|rule| rule.1)
+    }
+
+    pub fn may_restrict(&self, event: &impl EventView) -> bool {
+        self.readers_of(event.kind()).is_some()
+            || self.groups.is_some() && event.indexed_tags().any(|(name, _)| names_a_group(name))
     }
 
     fn apply_to(&self, range: Range<'_>, readers: Readers) -> bool {
         let includes = |kind| range.kinds.is_none_or(|kinds| kinds.contains(kind));
-        self.0
+        self.by_kind
             .iter()
             .any(|(kind, of_kind)| *of_kind == readers && includes(kind))
     }
@@ -95,10 +123,25 @@ impl Viewer {
     }
 
     pub fn restricts(&self, kind: u16) -> bool {
-        self.rules.readers_of(kind).is_some()
+        self.rules.readers_of(kind).is_some() || self.rules.groups.is_some()
     }
 
     pub fn can_read(&self, event: &impl EventView) -> bool {
+        self.can_read_kind(event) && self.can_read_groups_of(event)
+    }
+
+    fn can_read_groups_of(&self, event: &impl EventView) -> bool {
+        let Some(groups) = &self.rules.groups else {
+            return true;
+        };
+        let (kind, author) = (event.kind(), event.pubkey());
+        event
+            .indexed_tags()
+            .filter(|(name, _)| names_a_group(*name))
+            .all(|tag| groups.can_read(&self.sorted_pubkeys, kind, author, tag))
+    }
+
+    fn can_read_kind(&self, event: &impl EventView) -> bool {
         let Some(readers) = self.rules.readers_of(event.kind()) else {
             return true;
         };
@@ -117,7 +160,38 @@ impl Viewer {
         self.visibility_in(range) != Visibility::Full
     }
 
+    pub(crate) fn must_be_asked_in(&self, range: Range<'_>) -> bool {
+        self.rules.groups.is_some() || self.may_be_denied_in(range)
+    }
+
     fn visibility_in(&self, range: Range<'_>) -> Visibility {
+        let by_kind = self.visibility_by_kind(range);
+        let Some(groups) = &self.rules.groups else {
+            return by_kind;
+        };
+        match (by_kind, self.visibility_by_group(groups.as_ref(), range)) {
+            (Visibility::Hidden, _) | (_, Visibility::Hidden) => Visibility::Hidden,
+            (Visibility::Full, Visibility::Full) => Visibility::Full,
+            _ => Visibility::Partial,
+        }
+    }
+
+    fn visibility_by_group(&self, groups: &dyn GroupRules, range: Range<'_>) -> Visibility {
+        let named = |name| range.tags.iter().find(|tag| tag.name == name);
+        let Some(tag) = named(GROUP_TAG).or_else(|| named(IDENTIFIER_TAG)) else {
+            return Visibility::Partial;
+        };
+        let of_value = |value: &Vec<u8>| {
+            groups.visibility(&self.sorted_pubkeys, range.kinds, (tag.name, value))
+        };
+        tag.values
+            .iter()
+            .map(of_value)
+            .reduce(combined)
+            .unwrap_or(Visibility::Partial)
+    }
+
+    fn visibility_by_kind(&self, range: Range<'_>) -> Visibility {
         let under = |readers| {
             let applies = self.rules.apply_to(range, readers);
             applies.then(|| self.visibility_under(readers, range))
@@ -127,9 +201,8 @@ impl Viewer {
             under(Readers::Author),
             under(Readers::AuthorAndTagged),
         ];
-        let combine = |a, b| if a == b { a } else { Visibility::Partial };
-        let combined = parts.into_iter().flatten().reduce(combine);
-        combined.unwrap_or(Visibility::Full)
+        let whole = parts.into_iter().flatten().reduce(combined);
+        whole.unwrap_or(Visibility::Full)
     }
 
     fn visibility_under(&self, readers: Readers, range: Range<'_>) -> Visibility {
@@ -162,6 +235,14 @@ impl Viewer {
     }
 
     pub(crate) fn comparisons(&self, rec: &Record<'_>) -> usize {
+        let of_groups = match self.rules.groups {
+            Some(_) => rec.tag_count(),
+            None => 0,
+        };
+        of_groups.saturating_add(self.comparisons_by_kind(rec))
+    }
+
+    fn comparisons_by_kind(&self, rec: &Record<'_>) -> usize {
         match self.rules.readers_of(rec.kind()) {
             None => 0,
             Some(Readers::Author) => 1,
@@ -172,6 +253,14 @@ impl Viewer {
             }
         }
     }
+}
+
+fn names_a_group(tag: u8) -> bool {
+    matches!(tag, GROUP_TAG | IDENTIFIER_TAG)
+}
+
+fn combined(a: Visibility, b: Visibility) -> Visibility {
+    if a == b { a } else { Visibility::Partial }
 }
 
 #[cfg(test)]

@@ -16,12 +16,16 @@ nip04 = false
 nip09 = true
 # Proof of Work の要求。true の場合は limits.min_pow_difficulty を 1 以上にする。片方だけを設定するとエラーになる。
 nip13 = false
+# リレーが管理するグループ（NIP-29）。作成、参加、投稿の可否、非公開と隠しグループの閲覧の制限をリレーが判定し、グループの状態（kind 39000 から 39003 と 39005）をリレーの鍵で発行する。
+# 上限と作成できる人は [groups] で設定する。false の場合は、`h` タグの付いたイベントもほかのイベントと同じに扱い、非公開のグループの投稿も制限なしで返す。
+# 有効にする場合は nip09 と nip42 を true にし、server.public_url と server.secret_key_file も設定する。1 つでも欠けるとエラーになる。
+nip29 = false
 # 下書き（kind 31234）とその履歴（kind 1234）の閲覧の制限。true の場合は、署名者だけに返す。nip42 も true にする。
 nip37 = false
 # イベントの期限（`expiration` タグ）。false の場合はタグを無視して保存し、期限で消さない。
 nip40 = true
 # クライアントの認証（`AUTH`）。true の場合は server.public_url が必須になる。接続直後に challenge を送り、公開鍵の持ち主かどうかを署名で確認する。
-# false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip04、nip37、nip59、nip70、nip78 と [auth] で決まる。
+# false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip04、nip29、nip37、nip59、nip70、nip78 と [auth] で決まる。
 nip42 = false
 # メンバー管理。true の場合は、招待コードによる参加と離脱の申請を受け付け、メンバー一覧とロールをリレーの鍵で署名して公開する。
 # メンバーは管理 API の許可の一覧（allowpubkey）にある公開鍵で、true にするとこの一覧が誰でも見られるようになる。
@@ -372,6 +376,43 @@ max_body_bytes = 65536
 # 管理 API の banpubkey と banevent で、保存済みのイベントも消すかどうか。消したイベントは、禁止を取り消しても戻らない。
 # banpubkey はその公開鍵が署名したイベントを、banevent はその ID のイベントを消す。false の場合は消さずに、問い合わせにも返し続ける。
 erase_banned_events = true
+
+[groups]
+# リレーが管理するグループ（nips.nip29）の設定。nips.nip29 が false の場合は、expose_when_disabled だけを使う。
+# nips.nip29 を false に戻すと、非公開のグループと隠したグループのイベントも、誰でも読める。
+# そのため、これらのグループがデータベースに残っていれば起動を中止する。誰でも読めてよい場合だけ true にする。
+expose_when_disabled = false
+# management.admins にある公開鍵の持ち主は、すべてのグループを管理できる。
+# グループを作成できる人。"admin"（management.admins にある公開鍵だけ）、"anyone"（すべての人）。
+# "members" は、メンバー管理（nips.nip43）の一覧との連携に対応していないため、nips.nip29 が true の場合はエラーになる。
+creators = "admin"
+# グループに送るイベントの `created_at` が、この秒数より過去なら拒否する。0 なら制限しない。
+# 削除したグループの記録も、この秒数だけ残す。0 なら消さない。後から長くすると、記録を消したグループの、以前の管理イベントの再送を受け付けることがある。
+max_event_age_secs = 3600
+# グループの数の上限（1 から 100000）。削除したグループの記録も数える。max_groups と max_members の積は 10000000 以下にする。
+max_groups = 1000
+# 1 グループのメンバー数の上限（1 から 10000）。参加と退会のたびに全員の一覧（kind 39002）を書き直すため、大きくすると書き込み量が増える。
+max_members = 1000
+# 1 グループで、ロール（admin と moderator）を持つ人の数の上限（1 から 1000）。
+max_admins = 32
+# 1 グループの、直接の子の数の上限（0 から 1000）。
+max_children = 100
+# 1 グループの、招待コードの数の上限（0 から 1000）。
+max_invites = 32
+# 1 グループの、ピン留めの数の上限（0 から 1000）。
+max_pins = 50
+# `supported_kinds` に書ける kind の数の上限（0 から 1000）。
+max_supported_kinds = 100
+# グループの ID の最大バイト数（1 から 256）。
+max_id_bytes = 64
+# グループの名前の最大バイト数（1 から 4096）。
+max_name_bytes = 200
+# グループの説明の最大バイト数（1 から 65536）。
+max_about_bytes = 4000
+# 画像の URL の最大バイト数（1 から 4096）。
+max_url_bytes = 1000
+# ピン留めするアドレス（`a` タグの値）の最大バイト数（1 から 4096）。
+max_address_bytes = 500
 
 [web]
 # リレーの URL をブラウザーで開いたとき（`Accept` に `text/html` を含む `GET /`）に検索ページを返す。

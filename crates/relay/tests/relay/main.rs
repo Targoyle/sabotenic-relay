@@ -5,6 +5,7 @@ mod common;
 mod completeness;
 mod countries;
 mod flow_control;
+mod groups;
 mod hostile_input;
 mod icon;
 mod lifecycle;

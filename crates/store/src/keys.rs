@@ -36,6 +36,10 @@ pub(crate) fn address_key(kind: u16, pubkey: &Pubkey, d: &str) -> Option<Short> 
     Some(hash(&[b"a", &kind.to_be_bytes(), pubkey, d.as_bytes()]))
 }
 
+pub(crate) fn ledger_key(topic: &Short, name: &[u8]) -> Vec<u8> {
+    [topic, name].concat()
+}
+
 pub(crate) const MARK_KEY_LEN: usize = 1 + SHORT_LEN;
 pub(crate) type MarkKey = [u8; MARK_KEY_LEN];
 
@@ -236,6 +240,10 @@ impl Prefix {
 
     pub(crate) fn len(&self) -> usize {
         usize::from(self.len)
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len()]
     }
 
     pub(crate) fn key(&self, tail: Tail) -> IndexKey {

@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -14,7 +14,7 @@ use super::failures::FAILURES_PER_SOURCE;
 use super::*;
 use crate::flow::WriterTask;
 use crate::moderation::{Decision, Identity, State};
-use crate::publisher::{Draft, Publisher};
+use crate::publisher::{Publisher, Recorded};
 use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir, temporary_store};
 
 const NOW: u64 = 1_798_000_000;
@@ -51,7 +51,7 @@ impl Stage {
         })
     }
 
-    fn with_membership_and_publisher() -> (Self, Receiver<Draft>) {
+    fn with_membership_and_publisher() -> (Self, Recorded) {
         let mut stage = Self::with_membership();
         let (publisher, recorded) = Publisher::recording();
         let identity = Identity {
@@ -226,7 +226,7 @@ fn fill_until_refused(mut add: impl FnMut(Key) -> bool) {
     assert!(added.count() > 0);
 }
 
-fn kinds_published(recorded: &Receiver<Draft>) -> Vec<u16> {
+fn kinds_published(recorded: &Recorded) -> Vec<u16> {
     let mut kinds: Vec<_> = recorded.try_iter().map(|draft| draft.kind).collect();
     kinds.sort_unstable();
     kinds

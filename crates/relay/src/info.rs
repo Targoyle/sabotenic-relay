@@ -21,12 +21,19 @@ struct RelayInformation<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     contact: &'a str,
     supported_nips: Vec<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nip29: Option<GroupFeatures>,
     #[serde(skip_serializing_if = "str::is_empty")]
     software: &'a str,
     version: String,
     #[serde(skip_serializing_if = "str::is_empty")]
     terms_of_service: &'a str,
     limitation: Limitation,
+}
+
+#[derive(Serialize)]
+struct GroupFeatures {
+    subgroups: bool,
 }
 
 #[derive(Serialize)]
@@ -78,6 +85,10 @@ pub fn relay_information(
         relay_pubkey: relay_pubkey.map(|pubkey| hex::encode(pubkey)),
         contact: &info.contact,
         supported_nips: config.nips.supported(),
+        nip29: config
+            .nips
+            .nip29
+            .then_some(GroupFeatures { subgroups: true }),
         software: &info.software,
         version: version(),
         terms_of_service: &info.terms_of_service,

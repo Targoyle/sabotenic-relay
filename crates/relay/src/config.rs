@@ -1,6 +1,7 @@
 mod access;
 mod access_log;
 mod auth;
+mod groups;
 mod info;
 mod limits;
 mod link;
@@ -23,6 +24,7 @@ use serde::Deserialize;
 pub use self::access::{Access, COUNTRY_NOT_KNOWN, UnknownCountry};
 pub use self::access_log::AccessLog;
 pub use self::auth::Auth;
+pub use self::groups::{Creators, Groups};
 pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
@@ -69,6 +71,7 @@ pub struct Config {
     pub sync: Sync,
     pub info: Info,
     pub management: Management,
+    pub groups: Groups,
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
@@ -139,6 +142,7 @@ impl Config {
         self.validate_sync()?;
         self.validate_info()?;
         self.validate_management()?;
+        self.validate_groups()?;
         self.validate_access_log()?;
         self.validate_metrics()
     }

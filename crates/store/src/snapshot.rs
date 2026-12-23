@@ -2,19 +2,28 @@ use std::ops::{Bound, Range};
 use std::sync::Arc;
 
 use heed::{RoTxn, WithoutTls};
+use sabotenic_proto::Pubkey;
 
 use crate::Result;
 use crate::StoreError;
-use crate::keys::Slot;
+use crate::judge::Stored;
+use crate::keys::{SHORT_LEN, Slot};
 use crate::record::Record;
 use crate::store::{Dbs, FIRST_SERIAL, Store, read_next_serial};
-use crate::vanish::ErasingKeys;
+use crate::vanish::{ErasingKeys, vanished_until};
 
 pub struct Snapshot<'s> {
     dbs: &'s Dbs,
     txn: RoTxn<'s, WithoutTls>,
     has_removing: bool,
     erasing: Option<Arc<ErasingKeys>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerRow<'a> {
+    pub topic: &'a [u8],
+    pub name: &'a [u8],
+    pub value: &'a [u8],
 }
 
 impl std::fmt::Debug for Snapshot<'_> {
@@ -55,9 +64,7 @@ impl Snapshot<'_> {
             .transpose()?;
         Ok(entries.into_iter().flatten().map(|entry| {
             let (key, _) = entry?;
-            key.try_into()
-                .map(u64::from_be_bytes)
-                .map_err(|_| StoreError::Corrupt("wrong length of a record key"))
+            parse_serial(key)
         }))
     }
 
@@ -90,7 +97,34 @@ impl Snapshot<'_> {
         Ok((!is_gone).then_some(record))
     }
 
+    pub fn ledger(&self) -> Result<impl Iterator<Item = Result<LedgerRow<'_>>>> {
+        Ok(self.dbs.ledger.iter(&self.txn)?.map(|entry| {
+            let (key, value) = entry?;
+            let (topic, name) = key
+                .split_at_checked(SHORT_LEN)
+                .ok_or(StoreError::Corrupt("wrong length of a ledger key"))?;
+            Ok(LedgerRow { topic, name, value })
+        }))
+    }
+
+    pub fn vanished_until(&self, pubkey: &Pubkey) -> Result<Option<u64>> {
+        vanished_until(self.dbs, &self.txn, pubkey)
+    }
+
+    pub fn stored(&self) -> Stored<'_, '_> {
+        Stored {
+            dbs: self.dbs,
+            txn: &self.txn,
+        }
+    }
+
     fn is_removed(&self, serial: u64, expires: bool) -> Result<bool> {
         Ok(self.has_removing && self.dbs.is_removed(&self.txn, Slot::new(serial, expires))?)
     }
+}
+
+fn parse_serial(key: &[u8]) -> Result<u64> {
+    key.try_into()
+        .map(u64::from_be_bytes)
+        .map_err(|_| StoreError::Corrupt("wrong length of a record key"))
 }

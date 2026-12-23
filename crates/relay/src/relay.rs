@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use sabotenic_negentropy::FrameLimitError;
 use sabotenic_proto::hex;
+use sabotenic_proto::signing::SigningKey;
 use sabotenic_store::{Durability as StoreDurability, Store, StoreError, StoreOptions};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -18,6 +19,10 @@ use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
 use crate::free_space::FreeSpace;
+use crate::groups::{
+    GroupKeeper, KINDS_KEPT_BY_AUTHORS_REQUESTS, LiveGroups, Registry, RestoreError,
+    refuse_to_expose_groups,
+};
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::job_queue::job_queue;
@@ -62,6 +67,8 @@ pub enum StartError {
     },
     #[error(transparent)]
     Moderation(#[from] ModerationError),
+    #[error(transparent)]
+    Groups(#[from] RestoreError),
     #[error("cannot start a thread: {0}")]
     Thread(#[from] io::Error),
 }
@@ -149,6 +156,7 @@ impl Relay {
         let send_memory = MemoryTotal::default();
         let (writer_sender, incoming) = std::sync::mpsc::channel();
         let (identity, publishing) = key
+            .clone()
             .map(|key| {
                 let pubkey = key.pubkey();
                 tracing::info!(pubkey = %hex::encode(&pubkey), "loaded the key of the relay");
@@ -166,6 +174,24 @@ impl Relay {
         relay.publisher = identity
             .as_ref()
             .map(|identity: &Identity| identity.publisher.clone());
+        let (groups, group_keeper) = match (key, &relay.publisher) {
+            (Some(key), Some(publisher)) if config.nips.nip29 => {
+                let groups = open_groups(&config, &store, &key)?;
+                let keeper = GroupKeeper::new(
+                    Arc::clone(&groups),
+                    key,
+                    publisher.for_states(),
+                    send_memory.clone(),
+                );
+                (Some(groups), Some(keeper))
+            }
+            _ => {
+                if !config.groups.expose_when_disabled {
+                    refuse_to_expose_groups(&store, unix_now())?;
+                }
+                (None, None)
+            }
+        };
         let moderation = Arc::new(Moderation::open(&config, identity)?);
         let (membership_requests, requests) =
             config.nips.nip43.then(std::sync::mpsc::channel).unzip();
@@ -173,7 +199,11 @@ impl Relay {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            read_rules: read_rules(&config.nips),
+            read_rules: match &groups {
+                Some(groups) => read_rules(&config.nips).with_groups(Arc::clone(groups) as _),
+                None => read_rules(&config.nips),
+            },
+            groups,
             rules: HandshakeRules::new(&config, Arc::clone(&moderation), countries, icon),
             store: store.clone(),
             search,
@@ -199,7 +229,8 @@ impl Relay {
             shared.free_space.clone(),
             shared.access_log.clone(),
             shared.rules.moderation.rules(),
-        );
+        )
+        .with_groups(group_keeper.map(|keeper| keeper.having_published_all_states(unix_now())));
         if let Some(recorder) = recorder {
             relay.spawn("access-log".to_owned(), move || recorder.run())?;
         }
@@ -403,6 +434,18 @@ fn open_search(
     Ok(Some((index, indexer)))
 }
 
+fn open_groups(
+    config: &Config,
+    store: &Store,
+    key: &SigningKey,
+) -> Result<Arc<LiveGroups>, RestoreError> {
+    let operators = config.management.admins.iter().copied();
+    let settings = config.groups.clone();
+    let registry = Registry::restored_from(store, settings, key.pubkey(), operators, unix_now())?;
+    tracing::info!(groups = registry.count(), "restored the groups");
+    Ok(Arc::new(LiveGroups::new(registry)))
+}
+
 fn new_runtime() -> io::Result<Runtime> {
     Builder::new_current_thread()
         .enable_io()
@@ -426,6 +469,10 @@ pub(crate) fn store_options(config: &Config) -> StoreOptions {
         read_ahead: storage.read_ahead,
         apply_deletion_requests: config.nips.nip09,
         apply_expirations: config.nips.nip40,
+        kinds_kept_by_authors_requests: match config.nips.nip29 {
+            true => &KINDS_KEPT_BY_AUTHORS_REQUESTS,
+            false => &[],
+        },
         ..StoreOptions::new(config.map_size())
     }
 }

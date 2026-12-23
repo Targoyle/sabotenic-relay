@@ -29,7 +29,7 @@ fn shown(output: &Output) -> String {
     )
 }
 
-fn use_key(config: &mut Config) {
+pub fn use_key(config: &mut Config) {
     let path = config.storage.path.with_file_name("relay.key");
     std::fs::write(&path, "0b".repeat(32)).unwrap();
     config.server.secret_key_file = path;

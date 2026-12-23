@@ -67,6 +67,11 @@ impl TestRelay {
         self.relay.take().unwrap().stop().unwrap();
     }
 
+    pub fn reason_not_to_start(&self) -> String {
+        assert!(self.relay.is_none(), "停止してから呼び出す");
+        Relay::start(self.config.clone()).unwrap_err().to_string()
+    }
+
     pub fn restart(&mut self) {
         if self.relay.is_some() {
             self.stop();

@@ -15,6 +15,7 @@ use crate::flow::{
     WriterTask,
 };
 use crate::free_space::{FreeSpace, SpaceWarnings};
+use crate::groups::{GroupKeeper, GroupRefusal};
 use crate::metrics;
 use crate::moderation::Rules;
 use crate::refused_events::EventRefusal;
@@ -22,6 +23,8 @@ use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
 const COST_OF_RELAY_EVENTS: usize = 1;
+const UNKNOWN_GROUP: WriteResult =
+    WriteResult::Refused(EventRefusal::Group(GroupRefusal::UnknownGroup));
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriterOptions {
@@ -45,6 +48,7 @@ pub struct Writer {
     vanish_limit_reports: RepeatedReports<()>,
     refusal_reports: RepeatedReports<bool>,
     space_warnings: SpaceWarnings,
+    groups: Option<GroupKeeper>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -142,7 +146,12 @@ impl Writer {
             vanish_limit_reports: RepeatedReports::default(),
             refusal_reports: RepeatedReports::default(),
             space_warnings: SpaceWarnings::default(),
+            groups: None,
         }
+    }
+
+    pub fn with_groups(self, groups: Option<GroupKeeper>) -> Self {
+        Self { groups, ..self }
     }
 
     pub fn run(mut self) {
@@ -229,15 +238,24 @@ impl Writer {
             .zip(&refusals)
             .filter(|(_, refusal)| refusal.is_none())
             .map(|(incoming, _)| incoming.to_write());
-        let (written, backlog) = match self.store.write_batch(items, now, self.options.budget) {
-            Ok(written) => {
-                self.note_outcomes(&written.outcomes);
-                let results: Vec<_> = written
-                    .outcomes
-                    .into_iter()
-                    .map(WriteResult::Decided)
-                    .collect();
-                (results, self.backlog_after(written.cleaned))
+        let budget = self.options.budget;
+        let written: Result<(Vec<WriteResult>, Cleaned), StoreError> = match &mut self.groups {
+            None => self.store.write_batch(items, now, budget).map(|written| {
+                let results = written.outcomes.into_iter().map(WriteResult::Decided);
+                (results.collect(), written.cleaned)
+            }),
+            Some(groups) => self
+                .store
+                .write_judged_batch(items, now, budget, groups.at(now))
+                .map(|judged| {
+                    let results = judged.outcomes.into_iter().map(WriteResult::from);
+                    (results.collect(), judged.cleaned)
+                }),
+        };
+        let (written, backlog) = match written {
+            Ok((results, cleaned)) => {
+                self.note_results(&results);
+                (results, self.backlog_after(cleaned))
             }
             Err(error) => {
                 tracing::error!(%error, "cannot store events");
@@ -246,9 +264,13 @@ impl Writer {
         };
         let results = in_order_of_arrival(refusals, written);
         metrics::observe_commit(started_at.elapsed(), results.len());
-        self.announce(results);
+        let additions = self.groups.as_mut().map(GroupKeeper::settle);
+        self.announce(results, additions.unwrap_or_default());
         self.pace.note_write(started_at, self.waiting.len());
-        backlog
+        match self.groups.as_ref().is_some_and(GroupKeeper::is_removing) {
+            true => Backlog::Remains,
+            false => backlog,
+        }
     }
 
     fn refuse(&self, incoming: &IncomingEvent) -> Option<EventRefusal> {
@@ -274,7 +296,7 @@ impl Writer {
         order.report(erased.is_ok());
     }
 
-    fn announce(&mut self, results: Vec<WriteResult>) {
+    fn announce(&mut self, results: Vec<WriteResult>, additions: Vec<LiveEvent>) {
         let mut receipts: Vec<Vec<Receipt>> = self.inboxes.iter().map(|_| Vec::new()).collect();
         let mut events: Vec<LiveEvent> = Vec::new();
         let mut reservations: Vec<EventReservation> = Vec::new();
@@ -305,6 +327,9 @@ impl Writer {
                 Submitter::Relay if is_accepted => {
                     tracing::debug!(kind = event.kind, "stored an event of the relay");
                 }
+                Submitter::Relay if result == UNKNOWN_GROUP => {
+                    tracing::debug!(kind = event.kind, "left out the state of a deleted group");
+                }
                 Submitter::Relay => {
                     tracing::error!(
                         kind = event.kind,
@@ -318,6 +343,7 @@ impl Writer {
                 reservations.push(incoming.reservation);
             }
         }
+        events.extend(additions);
         let delivery = (!events.is_empty()).then(|| Delivery::new(events, reservations));
         for (inbox, receipts) in self.inboxes.iter().zip(receipts) {
             if receipts.is_empty() && delivery.is_none() {
@@ -330,11 +356,34 @@ impl Writer {
         }
     }
 
-    fn clean_up(&self, now: u64) -> Backlog {
+    fn clean_up(&mut self, now: u64) -> Backlog {
         match self.store.clean_up(now, self.options.budget) {
-            Ok(cleaned) => self.backlog_after(cleaned),
+            Ok(cleaned) if cleaned.has_backlog => self.backlog_after(cleaned),
+            Ok(cleaned) => {
+                self.backlog_after(cleaned);
+                self.remove_events_of_deleted_groups(now)
+            }
             Err(error) => {
                 tracing::error!(%error, "cannot clean up events scheduled for removal");
+                Backlog::Cleared
+            }
+        }
+    }
+
+    fn remove_events_of_deleted_groups(&mut self, now: u64) -> Backlog {
+        let Some(groups) = &mut self.groups else {
+            return Backlog::Cleared;
+        };
+        if let Err(error) = groups.forget_old_deletions(&self.store, now) {
+            tracing::error!(%error, "cannot forget old deletions of groups");
+        }
+        if !groups.is_removing() {
+            return Backlog::Cleared;
+        }
+        match groups.remove_some(&self.store, self.options.budget) {
+            Ok(_) => Backlog::Remains,
+            Err(error) => {
+                tracing::error!(%error, "cannot remove the events of a deleted group");
                 Backlog::Cleared
             }
         }
@@ -370,8 +419,8 @@ impl Writer {
         }
     }
 
-    fn note_outcomes(&mut self, outcomes: &[WriteOutcome]) {
-        if outcomes.contains(&WriteOutcome::VanishLimitReached)
+    fn note_results(&mut self, results: &[WriteResult]) {
+        if results.contains(&WriteResult::Decided(WriteOutcome::VanishLimitReached))
             && let Some(unreported) = self
                 .vanish_limit_reports
                 .due((), tokio::time::Instant::now())
@@ -381,9 +430,11 @@ impl Writer {
                 "refusing requests to vanish; storage.max_vanish_marks is reached"
             );
         }
-        let is_refusing = if outcomes.contains(&WriteOutcome::Full) {
+        let is_stored =
+            |result: &WriteResult| matches!(result, WriteResult::Decided(o) if o.is_stored());
+        let is_refusing = if results.contains(&WriteResult::Decided(WriteOutcome::Full)) {
             true
-        } else if outcomes.iter().any(|outcome| outcome.is_stored()) {
+        } else if results.iter().any(is_stored) {
             false
         } else {
             return;
@@ -418,12 +469,15 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
-    use crate::config::{Config, Limits};
+    use crate::clock::Clock;
+    use crate::config::{Config, Creators, Groups, Limits};
     use crate::erasure::{Banned, Eraser};
     use crate::flow::{Client, EventBody, EventBudget};
+    use crate::groups::{KIND_CREATE_GROUP, KIND_JOIN_REQUEST, LiveGroups, Registry};
     use crate::memory::MemoryTotal;
     use crate::metrics::{Metrics, RefusalReason};
     use crate::moderation::{Decision, Moderation};
+    use crate::publisher::{Publisher, PublisherParts};
     use crate::quota::{Quota, StorageCost, Usage, UsageLimits};
     use crate::test_support::{TemporaryDir, temporary_store};
 
@@ -1113,6 +1167,57 @@ mod tests {
         assert!(!running.store.contains(&other.id).unwrap());
         drop(eraser);
         running.close();
+    }
+
+    #[test]
+    fn 受け付けた後に禁止された人のグループの操作は_判定する前に拒否し_状態を変えない() {
+        let mut bench = bench(8 * 1024 * 1024, 4096);
+        let settings = Groups {
+            creators: Creators::Anyone,
+            ..Groups::default()
+        };
+        let live = Arc::new(LiveGroups::new(Registry::new(settings, [])));
+        let (publisher, thread) = Publisher::new(PublisherParts {
+            key: SigningKey::from_seed(9),
+            store: bench.store.clone(),
+            clock: Clock::of_system(),
+            event_budget: bench.budget.clone(),
+            send_memory: MemoryTotal::default(),
+            writer: bench.tasks.clone(),
+        });
+        bench.writer = bench.writer.with_groups(Some(GroupKeeper::new(
+            Arc::clone(&live),
+            SigningKey::from_seed(9),
+            publisher.for_states(),
+            MemoryTotal::default(),
+        )));
+        let in_group = |seed: u64, kind: u16, group: &str| {
+            let tags = vec![vec!["h".to_owned(), group.to_owned()]];
+            SigningKey::from_seed(seed).sign_event(unix_now(), kind, tags, "")
+        };
+        let events = [
+            in_group(1, KIND_CREATE_GROUP, "a"),
+            in_group(2, KIND_CREATE_GROUP, "b"),
+            in_group(2, KIND_JOIN_REQUEST, "a"),
+            in_group(3, KIND_JOIN_REQUEST, "a"),
+        ];
+        for event in &events {
+            bench.send(0, 1, event.clone());
+        }
+        let banned = events[1].pubkey;
+        ban(
+            &bench.moderation,
+            Decision::Ban,
+            Banned::Author(banned.into()),
+        );
+        drop((publisher, thread));
+        let (results, _dir) = bench.run_to_end();
+        let refused = WriteResult::Refused(EventRefusal::PubkeyBanned);
+        assert_eq!(results, [STORED, refused, refused, STORED]);
+        let registry = live.settled();
+        let group = registry.group("a").unwrap();
+        assert!(group.is_member(&events[3].pubkey) && !group.is_member(&banned));
+        assert!(registry.group("b").is_none());
     }
 
     #[test]

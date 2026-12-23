@@ -23,6 +23,8 @@ pub enum StoreError {
     MissingTable(&'static str),
     #[error("event is not a request to vanish")]
     NotVanishRequest,
+    #[error("an event that must be stored together with another one was not stored")]
+    Incomplete,
 }
 
 impl From<heed::Error> for StoreError {

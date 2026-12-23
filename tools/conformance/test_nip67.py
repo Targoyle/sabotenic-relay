@@ -96,7 +96,9 @@ async def test_finish_is_sent_when_matches_are_fewer_than_limit(relay_url, key):
 
 @pytest.mark.nip("67")
 @pytest.mark.unspecified
-async def test_exactly_limit_matches_are_finished(relay_url, key):
+async def test_exactly_limit_matches_are_finished(relay_url, key, information):
+    if 29 in information.get("supported_nips", []):
+        pytest.skip("グループの閲覧を制限するリレーは、残りの有無を伝えないことがある")
     async with await open_relay(relay_url) as client:
         await publish_accepted(client, *_notes(key, 3))
         notes = {"authors": [key.pubkey], "kinds": [1]}

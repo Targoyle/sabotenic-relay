@@ -191,6 +191,10 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 
 管理 API で変更した内容（`management.state_file`）は `export` の出力に含まれない。別にコピーして保存する。
 
+`nips.nip29` でグループを使うリレーは、この手順では復元できない。`export` の出力に、グループのメンバーと閲覧の制限を記録した台帳が含まれないためである。
+取り込んだデータベースでは、`nips.nip29` が true なら起動を中止する。false で起動すると、非公開のグループの投稿も誰にでも返す。
+代わりに、リレーを停止した状態で `storage.path` のディレクトリを複製して保存し、復元のときはそのディレクトリを元の場所に戻す。
+
 復元で元に戻らないものは次のとおり。
 
 - まだ届いていないイベントへの削除マーカーのうち、削除依頼が残っていないもの。
@@ -227,6 +231,7 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
 | `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`auth` は `AUTH` と認証済みの公開鍵、`event` は `EVENT`、`membership` は参加と離脱の申請、`query` は `REQ`・`COUNT`・`CLOSE` と購読、`sync` は `NEG-OPEN`・`NEG-MSG`・`NEG-CLOSE` と同期） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
+| `groups` | グループ（NIP-29）。権限と親子関係の規則、閲覧の規則、リレーが発行するイベントの内容、台帳からの復元、書き込み量の見積もり |
 | `read_rules` | 有効な NIP から、読める人を制限する kind の表を作る |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` と `vanish_request` がイベントを拒否する理由、応答文言、間引きログ |
@@ -266,6 +271,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip04` | false | 暗号化ダイレクトメッセージ（kind 4）を誰にでも返す |
 | `nip09` | true | 削除依頼（kind 5）を通常のイベントとして保存し、削除を適用しない |
 | `nip13` | false | Proof of Work を確認しない |
+| `nip29` | false | `h` タグの付いたイベントとグループの管理イベントを、ほかのイベントと同じに扱う。非公開のグループの投稿も誰にでも返すため、非公開か、隠したグループが残っていれば、`groups.expose_when_disabled` が true でない限り起動しない |
 | `nip37` | false | 下書き（kind 31234）とその履歴（kind 1234）を誰にでも返す |
 | `nip40` | true | `expiration` タグを無視して保存し、期限で消さない。クエリでも隠さない |
 | `nip42` | false | challenge を送らず、`AUTH` を `OK` の false（`error:`）で拒否する |
@@ -285,6 +291,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 - `nip09`：有効な間に記録した削除マーカーは、無効にしても残る。無効な間は適用しないため、削除済みのイベントが再送されると保存する。
   有効に戻すと、残っていたマーカーを新しく届くイベントに再び適用する。
   無効な間に保存した削除依頼は、有効に戻しても適用しない。同じ依頼の再送も重複として扱う。無効な間に保存し直したイベントも消えない。
+- `nip29`：グループの状態は、有効な間に受け付けた操作だけで決まる。無効な間に届いた管理イベントは、有効に戻しても適用しない。
 - `nip40`：期限の有無は保存した時点の設定で決まる。
   有効な間に保存した期限付きイベントは、無効にしても期限で隠れて消える。
   無効な間に保存したイベントは、有効に戻しても期限切れにならない。
@@ -384,6 +391,9 @@ sabotenic-relay generate-key relay.key
 - 前回の値は、保存済みのイベントから調べる。アドレスの場合は、そのアドレスへの削除依頼も調べる。削除依頼より古い時刻では、発行しても保存されないためである。
 - 起動後の最初の発行で、保存済みの最新のイベントと内容が同じ場合は、発行しない。
 - 停止するときは、待機中の分をすべて発行してから止まる。
+- グループの状態（39000 番台）は、`Publisher` の代わりに `StatePublisher` で依頼する。これはスレッドへの送信側を弱参照で持つ。
+  依頼するのはライターのスレッドで、送信側を所有すると、`publisher` のスレッドとライターが互いの終了を待ち続けるためである。
+  停止の途中で依頼できなかった状態は、次の起動時に発行する。
 
 ## メッセージへの応答仕様
 
@@ -693,6 +703,8 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind、`author_is_the_relay` はリレー自身の公開鍵のイベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
+  `group_` で始まる理由は、グループ（NIP-29）の規則による拒否である。`group_missing_tag`、`group_repeated_tag`、`group_malformed_tag`、`group_long_tag`、`group_invalid_id`、`group_unknown`、`group_event_too_old`、`group_event_older_than_group`、`group_event_older_than_deletion`、`group_expiring_moderation`、`group_unknown_previous`、`group_state_event`、`group_unsupported_moderation`、`group_livekit`、`group_limit`、`group_members_only`、`group_unsupported_kind`、`group_not_allowed`、`group_creation_not_allowed`、`group_exists`、`group_being_removed`、`group_not_a_member`、`group_already_member`、`group_too_fast`、`group_closed`、`group_last_admin`、`group_unknown_target`、`group_moderation_target`、`group_invite_exists`、`group_repeated_pin`、`group_unknown_parent`、`group_not_admin_of_parent`、`group_cycle`、`group_wrong_children`、`group_auth_required`、`group_not_the_author` がある。
+  このうちログに出力するのは、保存する前に接続側で判定できた分だけである。書き込み時の判定による拒否は、アクセスログと計測値に記録する。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
 ### Proof of Work の下限（NIP-13）
@@ -732,6 +744,66 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
 - 保護イベントの拒否は NIP-70 の既定動作であるため条件には含めない。
   `auth.required_to_write` も含めない。どの公開鍵でも認証でき、利用者が方針を事前に知っておく必要が無いためである。
   本文長上限と data URL 拒否も含めない。通常の投稿はいずれにも該当しないためである。
+
+### グループ（NIP-29）
+
+`nips.nip29` を有効にすると、`h` タグの付いたイベントをグループの規則で判定する。
+設計は `docs/architecture.md` の「グループ（NIP-29）」、仕様の解釈は `docs/interop.md` の「グループ（NIP-29）」に記載している。
+
+有効にするには、次の設定が必要である。欠けていれば起動しない。
+
+- `nips.nip42` と `server.public_url`：メンバーを認証で確認するため。
+- `server.secret_key_file`：グループの状態をリレーの鍵で署名するため。
+- `nips.nip09`：9005 で削除したイベントの再送を、削除マーカーで拒否するため。
+- `groups.creators` が `"admin"` なら、`management.admins` に 1 つ以上の公開鍵。`nips.nip86` は無効でもよい。
+- `groups.creators` に `"members"` は指定できない。メンバー管理（NIP-43）の一覧との連携には対応していない。
+
+有効な間は、NIP-11 の文書に `"nip29": {"subgroups": true}` を載せる。
+
+無効に戻すと、非公開のグループの投稿と、隠したグループの状態イベントも、制限なしで返す。
+そのため、非公開か、隠したグループが残っているデータベースでは、無効にすると起動しない。制限なしで返してよい場合だけ、`groups.expose_when_disabled` を true にする。
+
+台帳に読めない行がある場合と、リレーの鍵で署名した 39000 があるのに台帳に記録の無いグループがある場合も起動しない。正常だった時点のデータベースのファイルの複製に戻す。
+無効の間に受け付けた消去依頼（NIP-62）は、再び有効にして起動したときに、メンバーの一覧と招待コードへ反映する。
+
+`src/groups.rs` と `src/groups/` の役割は次のとおり。
+
+| モジュール | 内容 |
+| --- | --- |
+| `registry`、`group`、`change` ほか | 状態機械。`decide` が判定して `Change` を返し、`apply` が反映する。入出力は行わない |
+| `reading` | 閲覧の規則 |
+| `vanishing` | 消去依頼による変更 |
+| `ledger`、`restoring` | 台帳の行の形式と、起動時の復元 |
+| `cost` | 1 件の申請が引き起こす書き込み量の見積もり |
+| `live` | ワーカーとクエリスレッドに渡す、確定した状態と commit 中の状態 |
+| `keeper` | ライターのスレッドで、保存層の `Judge` として判定、署名、発行の依頼、削除の続きを行う |
+
+状態機械の約束は次のとおり。
+
+- `decide` は、イベントの ID と署名、保存済みのイベントの再送かどうかを確認しない。ワーカーとライターが確認する。
+- `Change` の内容は 1 回の書き込みトランザクションで保存し、保存に成功したときだけ `apply` を呼ぶ。
+- `apply` は、`decide` の後に状態が変わっていれば `StaleChange` を返す。
+- `StoredEvents` の問い合わせに失敗した場合は、見つからなかったものとして `None` と `false` を返す。どちらもイベントを拒否する結果になる。
+
+`[groups]` の設定項目（`config::Groups`）と既定値は次のとおり。
+
+| 項目 | 既定 | 範囲 | 内容 |
+| --- | --- | --- | --- |
+| `creators` | `"admin"` | `"admin"`、`"members"`、`"anyone"` | グループを作成できる人。リレーの管理者、リレーのメンバー、全員。リレーの管理者は常に作成できる |
+| `expose_when_disabled` | false | | `nips.nip29` が false のときに、非公開か、隠したグループが残っていても起動し、そのイベントを誰にでも返す |
+| `max_event_age_secs` | 3600 | 0 から 366 日 | 受け付けるイベントの古さの上限。0 なら確認しない。削除したグループの記録もこの秒数だけ残す（0 なら消さない） |
+| `max_groups` | 1000 | 1 から 100000 | グループの総数。削除中のものと、削除の記録を含む |
+| `max_members` | 1000 | 1 から 10000 | 1 グループのメンバー数。`max_groups` との積は 1000 万まで |
+| `max_admins` | 32 | 1 から 1000 | 1 グループでロールを持つ利用者の数。`max_members` 以下 |
+| `max_children` | 100 | 0 から 1000 | 1 グループの子の数 |
+| `max_invites` | 32 | 0 から 1000 | 1 グループの招待コードの数 |
+| `max_pins` | 50 | 0 から 1000 | 1 グループのピン留めの数 |
+| `max_supported_kinds` | 100 | 0 から 1000 | `supported_kinds` に書ける kind の数 |
+| `max_id_bytes` | 64 | 1 から 256 | グループの ID の長さ |
+| `max_name_bytes` | 200 | 1 から 4096 | 名前の長さ |
+| `max_about_bytes` | 4000 | 1 から 65536 | 説明の長さ |
+| `max_url_bytes` | 1000 | 1 から 4096 | `picture` と `banner` の長さ |
+| `max_address_bytes` | 500 | 1 から 4096 | ピン留めの `a` タグの値の長さ |
 
 ### HTTP リクエストへの応答仕様
 
@@ -1480,6 +1552,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `reason` | 拒否理由 |
 | --- | --- |
 | `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`author_is_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `group_` で始まる理由 | グループ（NIP-29）の規則による拒否。一覧は「拒否したイベントのログ」に示す |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
@@ -1845,6 +1918,7 @@ histogram_quantile(0.99, rate(sabotenic_event_ok_seconds_bucket[5m]))
   そのため、ある段階のスレッドに、同じ段階か、より前の段階への送信側を（ほかの値を通じた間接的なものも含めて）持たせない。互いの終了を待ち、リレーが停止しなくなる。
   ワーカーの受信箱への送信側は、ワーカーが通知で終わるため対象外とする。
   `Moderation` は `publisher` への送信側を含むので、ライターには、判定に使う `Rules` だけを渡す。
+  グループの状態を管理する `GroupKeeper` もライターの中で動くため、`publisher` への送信側は弱参照（`StatePublisher`）で持つ。
 
 例外として、重複判定（`store.contains`）のみワーカースレッド上で直接実行する。
 ID インデックスを 1 回ルックアップするだけで、再送イベントの署名検証を省略できるためである。
@@ -2442,6 +2516,7 @@ max_stored_mib_per_day_per_ip = 0
 検索の適合性テストも実行するには `[nips]` に `nip50 = true` を追加する。未設定なら該当テストはスキップされる。
 消去依頼の適合性テストも実行するには、`[nips]` に `nip62 = true` を、`[server]` に `public_url = "ws://relay.example/"` を追加し、`uv run pytest` に `--service-url ws://relay.example/` を付ける。
 認証と閲覧の制限の適合性テスト（`test_nip42.py`）では、`[nips]` に `nip42 = true` と `nip59 = true`、`[server]` に `public_url = "wss://relay.example/"` を追加し、pytest に `--service-url wss://relay.example/` を渡す。
+グループの適合性テスト（`test_nip29.py`）では、さらに `[nips]` に `nip29 = true`、`[server]` に `secret_key_file`、`[groups]` に `creators = "anyone"` を追加する。
 
 検索レイテンシとインデックス構築速度は次のコマンドでベンチマークする。文書数は環境変数 `SEARCH_DOCS` で変更できる（既定は 100000）。
 
