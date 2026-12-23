@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import json
 import os
 import subprocess
@@ -9,6 +10,7 @@ import pytest
 from websockets.asyncio.server import serve
 
 from ..loadgen import fill as fill_module
+from ..loadgen.__main__ import build_parser
 from ..loadgen.dataset import Dataset
 from ..loadgen.events import CREATED_AT_ORDERS, Spec, build_events, event_id
 from ..loadgen.fill import numbers_of_shard
@@ -29,6 +31,23 @@ from ..refrelay.spawn import ROOT, spawn_refrelay
 
 CREATED_AT = 1_700_000_000
 SPREAD = 86_400
+HOME_ONLY = (("home", 1.0),)
+
+MIX_QUERIES_OF_SEED_7 = (
+    (0, "range", 100, "d990192805424a87ee0258fbe766f903238ff6177daa15a436e8d11b24f20765"),
+    (1, "author", 20, "790bb63447830f1cd40dd69e67583cd2bd8eb458cd8deaac41b5ce55ab0bde68"),
+    (2, "miss", 20, "ca351614ff01694aa3baa14d69907262598f0520c5fe752c9a2a6b21d2da7b3b"),
+    (3, "author", 20, "37ed63cc6cf1435bff1d703d82e8718009a2e16c59450ac57f7b947dd6afd041"),
+    (5, "timeline", 100, "58c6d1a53e60e892016da83156a6791dab407b82ad3f6e9d94e02a56e69cb695"),
+    (6, "tag", 100, "395ce06d277a7d284482a751decd31b4a7f31d7242a00dd0d62880c29bef58d8"),
+    (7, "timeline", 100, "964c4be834fb2b3a3cfbc01f093628d7466019b5c842451ed3c3729569ed81bd"),
+    (9, "ids", 70, "133ef16d3b71e117587911d422123d81d9bc1040964043707d2d2d5db0caa6da"),
+    (10, "range", 100, "d7441573178700dd5b77e54974097f97d5726e4285664377a181568bcc875c89"),
+    (11, "ids", 56, "7ea1827f367c17ee37bd936f19871baa346c9085e92370b6e75a6875863aa482"),
+    (22, "tag", 100, "133c5f973cec85697780c90037bfe309b6666f4b3e7b3a030fa3d50304071dec"),
+    (27, "miss", 10, "36f724dc33e1762dd52c7b060bbd2ce92c383dc6d8e869be709c559d6c5fb5ea"),
+    (1_000_000, "range", 100, "e7538e0076604086041f34bce6fe6cbc6356b02f3997caa71d2e8cb94704bd17"),
+)
 
 RANDOM_ORDER_NUMBERS = (0, 1, 2, 17, 299, 1_000_000)
 RANDOM_ORDER_IDS = {
@@ -78,7 +97,22 @@ def test_weights_of_mix_and_of_chosen_types():
     assert parse_weights("mix") == DEFAULT_WEIGHTS
     assert parse_weights("tag") == (("tag", 1.0),)
     assert parse_weights("author=3,ids") == (("author", 3.0), ("ids", 1.0))
-    assert [name for name, _ in DEFAULT_WEIGHTS] == list(QUERY_TYPES)
+    assert [name for name, _ in DEFAULT_WEIGHTS] == [n for n in QUERY_TYPES if n != "home"]
+
+
+def test_home_は_mix_に含まれず_種別を指定したときだけ使う(factory):
+    assert "home" not in dict(parse_weights("mix"))
+    assert all(factory.build(number).type != "home" for number in range(2000))
+    assert parse_weights("home") == HOME_ONLY
+    assert parse_weights("home=2,author=1") == (("home", 2.0), ("author", 1.0))
+
+
+def test_mix_では固定した_seed_から固定したフィルターを生成する(factory):
+    for number, name, limit, digest in MIX_QUERIES_OF_SEED_7:
+        query = factory.build(number)
+        text = json.dumps(query.filter, separators=(",", ":"))
+        built = (query.type, query.limit, hashlib.sha256(text.encode()).hexdigest())
+        assert built == (name, limit, digest), number
 
 
 @pytest.mark.parametrize(
@@ -140,6 +174,54 @@ def test_a_small_dataset_limits_the_number_of_authors_and_ids():
     small = QueryFactory.from_dataset(_dataset(authors=3, events=4), DEFAULT_WEIGHTS, seed=0)
     assert all(len(q.filter["authors"]) == 3 for q in _of_type(small, "timeline", 200))
     assert all(len(q.filter["ids"]) == 4 for q in _of_type(small, "ids", 200))
+
+
+def test_home_のフィルターはフォロー中タイムラインの形になる():
+    home = QueryFactory.from_dataset(_dataset(kinds=(6, 1, 1)), HOME_ONLY, seed=7)
+    spec = _dataset().spec()
+    pubkeys = {spec.key(index).pubkey for index in range(700)}
+    sizes = set()
+    for query in map(home.build, range(500)):
+        parse_filter(query.filter)
+        assert query.type == "home"
+        assert set(query.filter) == {"authors", "kinds", "limit", "since"}
+        authors = query.filter["authors"]
+        assert 100 <= len(set(authors)) == len(authors) <= 500 and set(authors) <= pubkeys
+        assert query.filter["kinds"] == [1, 6]
+        assert query.filter["limit"] == query.limit == 20
+        assert query.filter["since"] == CREATED_AT - 14_400
+        sizes.add(len(authors))
+    assert len(sizes) > 50
+
+
+def test_home_は公開鍵が少ないデータセットでは全員を指定する():
+    small = QueryFactory.from_dataset(_dataset(authors=3), HOME_ONLY, seed=0)
+    assert all(len(set(q.filter["authors"])) == 3 for q in _of_type(small, "home", 200))
+
+
+@pytest.mark.parametrize(
+    ("created_at", "home_window", "since"),
+    [
+        (CREATED_AT, 0, CREATED_AT),
+        (CREATED_AT, SPREAD * 2, CREATED_AT - SPREAD * 2),
+        (CREATED_AT, CREATED_AT + 1, 0),
+        (1000, 14_400, 0),
+    ],
+)
+def test_home_の_since_は最新時刻から指定秒数を引いた値で_0_未満にならない(
+    created_at, home_window, since
+):
+    dataset = _dataset(created_at=created_at)
+    home = QueryFactory.from_dataset(dataset, HOME_ONLY, seed=0, home_window=home_window)
+    query = home.build(0)
+    assert query.filter["since"] == since
+    parse_filter(query.filter)
+
+
+def test_home_window_の引数を解析する():
+    assert build_parser().parse_args([]).home_window == 14_400
+    assert build_parser().parse_args(["--home-window", "0"]).home_window == 0
+    assert build_parser().parse_args(["--home-window", "3600"]).home_window == 3600
 
 
 def test_ids_of_the_dataset_are_those_of_the_signed_events(factory):
@@ -404,7 +486,7 @@ def _assert_queries_found_what_they_should(report, config):
     assert queries["closed"] == queries["unanswered"] == queries["over_limit"] == 0
     assert queries["checked"] == queries["events"] > 0
     assert queries["mismatched"] == 0
-    assert set(queries["types"]) == set(QUERY_TYPES)
+    assert set(queries["types"]) == {name for name, _ in config.queries}
     for name, each in queries["types"].items():
         assert each["latency_ms"]["eose"]["count"] == each["eose"] > 0, name
         assert each["latency_ms"]["first_event"]["count"] == each["eose"] - each["empty"], name
@@ -441,6 +523,48 @@ async def test_fill_then_query(tmp_path, processes, order):
     types = report["queries"]["types"]
     assert {name: each["sent"] for name, each in types.items()} == Counter(q.type for q in built)
     assert types["ids"]["events"] == sum(len(q.filter["ids"]) for q in built if q.type == "ids")
+
+
+@pytest.mark.parametrize("order", CREATED_AT_ORDERS)
+@pytest.mark.parametrize("processes", [1, 3])
+async def test_投入してから_home_を含むクエリを実行する(tmp_path, processes, order):
+    path = tmp_path / "dataset.json"
+    with spawn_refrelay() as url:
+        filled = await run(_fill(url, path, kinds=(1, 6), created_at_order=order))
+        assert filled["errors"]["total"] == 0, filled["errors"]
+        config = _query(url, path, queries=(*DEFAULT_WEIGHTS, ("home", 25.0)), processes=processes)
+        report = await run(config)
+    assert report["processes"] == processes
+    _assert_queries_found_what_they_should(report, config)
+    home = report["queries"]["types"]["home"]
+    assert home["events"] == 20 * home["sent"]
+
+
+@pytest.mark.parametrize("processes", [1, 3])
+async def test_home_window_の値が_req_の_since_に反映される(tmp_path, processes):
+    filters = []
+
+    def answer(message):
+        if message[0] != "REQ":
+            return []
+        filters.append(message[2])
+        return [["EOSE", message[1]]]
+
+    async with _scripted_relay(answer) as url:
+        config = _query(
+            url,
+            _saved(tmp_path),
+            queries=HOME_ONLY,
+            query_count=12,
+            home_window=600,
+            processes=processes,
+        )
+        report = await run(config)
+    assert report["errors"]["total"] == 0, report["errors"]
+    assert report["processes"] == processes
+    assert report["config"]["home_window"] == 600
+    assert len(filters) == 12
+    assert {filter_["since"] for filter_ in filters} == {CREATED_AT - 600}
 
 
 async def test_processes_get_the_same_answers_as_one(tmp_path):
@@ -701,6 +825,7 @@ def test_command_line_fills_and_then_queries(tmp_path):
         (["--dataset", "d.json"], "--fill または --queries と併用する必要がある"),
         (["--queries", "search", "--dataset", "d.json"], "未知のクエリ種別"),
         (["--created-at-spread", "-1"], "0 以上の整数を指定する"),
+        (["--home-window", "-1"], "--home-window: 0 以上の整数を指定する"),
         (["--created-at-order", "descending"], "invalid choice"),
         (
             ["--created-at-order", "ascending", "--created-at-spread", "10"],

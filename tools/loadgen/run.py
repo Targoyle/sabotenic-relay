@@ -151,7 +151,9 @@ async def run(config: Config) -> dict[str, Any]:
     factory = (
         None
         if dataset is None
-        else QueryFactory.from_dataset(dataset, config.queries, config.query_seed)
+        else QueryFactory.from_dataset(
+            dataset, config.queries, config.query_seed, config.home_window
+        )
     )
     prepare_seconds = time.perf_counter() - prepare_started
 
