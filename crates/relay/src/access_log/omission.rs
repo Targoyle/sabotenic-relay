@@ -118,11 +118,14 @@ impl LineLimiter {
 }
 
 pub(super) fn text_of(key: SourceKey) -> String {
+    let v6_prefix = |bits: u64, len: u32| {
+        let first = Ipv6Addr::from_bits(u128::from(bits) << (128 - len));
+        format!("{first}/{len}")
+    };
     match key {
         SourceKey::V4(bits) => Ipv4Addr::from_bits(bits).to_string(),
-        SourceKey::V6First64Bits(bits) => {
-            format!("{}/64", Ipv6Addr::from_bits(u128::from(bits) << 64))
-        }
+        SourceKey::V6First64Bits(bits) => v6_prefix(bits, 64),
+        SourceKey::V6First48Bits(bits) => v6_prefix(bits, 48),
         #[cfg(unix)]
         SourceKey::UnixSocket => Source::UnixSocket.to_string(),
     }
@@ -174,6 +177,8 @@ mod tests {
             panic!("省略の記録は 1 件のはず");
         };
         assert_eq!(text_of(key), "2001:db8:1:2::/64");
+        let network = SourceKey::V6First48Bits(0x2001_0db8_0001);
+        assert_eq!(text_of(network), "2001:db8:1::/48");
         assert_eq!(omission.count, 180);
     }
 

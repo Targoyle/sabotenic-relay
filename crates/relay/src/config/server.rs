@@ -171,15 +171,11 @@ impl Config {
     pub(super) fn server_warnings(&self) -> Vec<&'static str> {
         let limits = &self.limits;
         let counts_the_proxy_as_everyone = self.cannot_tell_clients_apart()
-            && [
-                limits.max_connections_per_ip,
-                limits.max_filter_values_per_ip,
-                limits.max_subscription_memory_percent_per_ip,
-            ]
-            .iter()
-            .any(|limit| *limit != 0)
-            || limits.write_cost_per_sec_per_ip != 0
-            || limits.max_stored_mib_per_day_per_ip != 0;
+            && (limits.max_connections_per_ip != 0
+                || limits.max_filter_values_per_ip != 0
+                || limits.max_subscription_memory_percent_per_ip != 0
+                || limits.write_cost_per_sec_per_ip != 0
+                || limits.max_stored_mib_per_day_per_ip != 0);
         counts_the_proxy_as_everyone
             .then_some(
                 "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and the limits per source in [limits] (the keys with per_ip in their names) become limits for the whole relay",

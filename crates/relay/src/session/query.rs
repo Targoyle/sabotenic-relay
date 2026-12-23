@@ -82,7 +82,7 @@ impl Session {
         }
         let weight = Weight::of_req(&filters);
         let index = worker.search().map(Arc::as_ref);
-        let load = RequestLoad::of_req(&filters, weight, index);
+        let load = RequestLoad::of_req(&filters, weight, &self.viewer, index);
         let is_admitted = if filters.iter().any(policy::searches_only_new_events) {
             self.refuse_unsupported(&id, SEARCH_FOR_NEW_EVENTS);
             false
@@ -210,7 +210,7 @@ impl Session {
             return self.refuse_unsupported(&request.id, reason);
         }
         let weight = Weight::of_count(&request.filters);
-        let load = RequestLoad::of_count(&request.filters, weight);
+        let load = RequestLoad::of_count(&request.filters, weight, &self.viewer);
         if !self.admits(worker, &request.id, &request.filters, weight, load) {
             return;
         }
@@ -302,14 +302,14 @@ impl Session {
                 (!worker.has_room_for_subscriptions())
                     .then(|| "error: the relay has too many subscriptions and queries".to_owned())
             })
-            .or_else(|| self.count_unless_source_is_over_limit(load));
+            .or_else(|| self.count_unless_source_is_over_limit(load.while_running));
         if let Some(reason) = &refusal {
             self.reply_closed(id, reason);
         }
         refusal.is_none()
     }
 
-    fn refuse_reading_only_hidden_events(
+    pub(super) fn refuse_reading_only_hidden_events(
         &mut self,
         worker: &Worker,
         filters: &[Filter],
@@ -327,6 +327,10 @@ impl Session {
                 "error: too many open subscriptions (at most {max_open})"
             ));
         }
+        self.refuse_for_filter_values(weight)
+    }
+
+    pub(super) fn refuse_for_filter_values(&self, weight: Weight) -> Option<String> {
         let max_load = self.limits.max_filter_values_per_connection;
         (self.load.used().values + weight.while_running() > max_load).then(|| {
             format!(
@@ -335,8 +339,8 @@ impl Session {
         })
     }
 
-    fn count_unless_source_is_over_limit(&mut self, load: RequestLoad) -> Option<String> {
-        let over = self.load.try_add(load.while_running).err()?;
+    pub(super) fn count_unless_source_is_over_limit(&mut self, load: Load) -> Option<String> {
+        let over = self.load.try_add(load).err()?;
         let max = self.limits.max_load_per_source();
         Some(match over {
             OverLimit::Values => format!(
@@ -483,6 +487,7 @@ impl Session {
                 self.pending_counts -= 1;
                 self.load.give_back(count.load.while_running);
             }
+            Work::Sync(_) => self.on_sync_slice(job, frames, end),
         }
     }
 

@@ -1,23 +1,8 @@
-use std::net::IpAddr;
-
-use sabotenic_relay::config::Config;
 use serde_json::{Value, json};
 
-use crate::common::{Client, TestRelay, wait_until};
-
-fn behind_proxy(config: &mut Config) {
-    config.server.client_ip_header = "x-real-ip".to_owned();
-    config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
-}
-
-fn connect_from(relay: &TestRelay, address: &str) -> Client {
-    let mut connected = None;
-    wait_until("前の接続のスロットが空く", || {
-        connected = relay.try_connect_with(&[("X-Real-IP", address)]).ok();
-        connected.is_some()
-    });
-    connected.unwrap()
-}
+use crate::common::TestRelay;
+use crate::source_limits::{behind_proxy, connect_from};
+use crate::sync::open_empty;
 
 #[test]
 fn 接続元_1_つでは_購読のメモリの全体の上限に届かない() {
@@ -96,4 +81,21 @@ fn 既定の上限で_フォロー_3000_人のタイムラインを_32_本の接
         }
         open.push(client);
     }
+}
+
+#[test]
+fn 同期のメモリは_購読のメモリの上限に数えない() {
+    const SYNCS: usize = 5;
+    let relay = TestRelay::start(|config| {
+        config.nips.nip77 = true;
+        config.limits.max_subscription_memory_mib = 1;
+        config.limits.max_subscription_memory_percent_per_ip = 1;
+    });
+    let mut client = relay.connect();
+    for sync in 0..SYNCS {
+        let id = sync.to_string();
+        open_empty(&mut client, &id, &json!({"#r": ["x".repeat(5_000)]}));
+        assert_eq!(client.recv()[0], "NEG-MSG");
+    }
+    assert!(client.query("s", json!({"kinds": [1]})).is_empty());
 }

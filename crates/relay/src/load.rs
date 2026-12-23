@@ -7,6 +7,10 @@ pub struct Load {
 }
 
 impl Load {
+    pub const fn of_bytes(bytes: usize) -> Self {
+        Self { values: 0, bytes }
+    }
+
     #[cfg(test)]
     pub const UNLIMITED: Self = Self {
         values: usize::MAX,

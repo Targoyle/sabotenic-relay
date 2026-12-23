@@ -40,6 +40,8 @@ mod search_page;
 mod session;
 pub mod signal;
 mod stream;
+mod sync;
+mod sync_memory;
 #[cfg(test)]
 mod test_support;
 #[cfg(unix)]

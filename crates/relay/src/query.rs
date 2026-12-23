@@ -13,6 +13,7 @@ use crate::load::Load;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::policy::Weight;
 use crate::search::{SearchError, SearchIndex, SearchQuery};
+use crate::sync::SyncJob;
 
 const QUERY_BYTES: usize = 2048;
 const FILTER_BYTES: usize = 1024;
@@ -26,13 +27,18 @@ pub struct RequestLoad {
 }
 
 impl RequestLoad {
-    pub fn of_req(filters: &[Filter], weight: Weight, index: Option<&SearchIndex>) -> Self {
+    pub fn of_req(
+        filters: &[Filter],
+        weight: Weight,
+        viewer: &Viewer,
+        index: Option<&SearchIndex>,
+    ) -> Self {
         let open = Load {
             values: weight.after_running(),
             bytes: estimate_memory(filters),
         };
         let searches = index.map_or(0, |index| SearchQuery::most_memory(index, filters));
-        let running = memory_estimate(filters, weight).saturating_add(searches);
+        let running = memory_estimate(filters, weight, viewer).saturating_add(searches);
         Self {
             while_running: Load {
                 values: weight.while_running(),
@@ -42,11 +48,21 @@ impl RequestLoad {
         }
     }
 
-    pub fn of_count(filters: &[Filter], weight: Weight) -> Self {
+    pub fn of_count(filters: &[Filter], weight: Weight, viewer: &Viewer) -> Self {
         Self {
             while_running: Load {
                 values: weight.while_running(),
-                bytes: memory_estimate(filters, weight),
+                bytes: memory_estimate(filters, weight, viewer) + size_of::<HyperLogLog>(),
+            },
+            after_running: Load::default(),
+        }
+    }
+
+    pub fn of_sync(weight: Weight) -> Self {
+        Self {
+            while_running: Load {
+                values: weight.while_running(),
+                bytes: 0,
             },
             after_running: Load::default(),
         }
@@ -64,6 +80,7 @@ pub struct QueryJob {
 pub enum Work {
     Stored(StoredQuery),
     Count(CountQuery),
+    Sync(Box<SyncJob>),
 }
 
 #[derive(Debug)]
@@ -76,7 +93,7 @@ pub struct Reading {
 
 impl Reading {
     fn memory_estimate(&self) -> usize {
-        memory_estimate(&self.filters, self.weight)
+        memory_estimate(&self.filters, self.weight, &self.viewer)
     }
 }
 
@@ -180,7 +197,7 @@ pub struct CountQuery {
 
 impl CountQuery {
     pub fn new(id: SubscriptionId, reading: Reading, memory: &MemoryTotal) -> Self {
-        let load = RequestLoad::of_count(&reading.filters, reading.weight);
+        let load = RequestLoad::of_count(&reading.filters, reading.weight, &reading.viewer);
         Self {
             id,
             load,
@@ -198,9 +215,10 @@ impl CountQuery {
     }
 }
 
-fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
+pub fn memory_estimate(filters: &[Filter], weight: Weight, viewer: &Viewer) -> usize {
     let values: usize = filters.iter().map(value_bytes).sum();
-    QUERY_BYTES + filters.len() * FILTER_BYTES + values + weight.sources * SOURCE_BYTES
+    let sources = weight.sources * SOURCE_BYTES;
+    QUERY_BYTES + filters.len() * FILTER_BYTES + values + sources + viewer.memory_usage()
 }
 
 fn search_memory_estimate(search: &SearchQuery) -> usize {
@@ -290,10 +308,14 @@ pub fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice
         Work::Count(count) => store
             .count_step(&mut count.count, limits.budget)
             .map_err(SearchError::from),
+        Work::Sync(sync) => sync
+            .advance(store, limits.budget, &mut frames)
+            .map_err(SearchError::from),
     };
     let effort = match &job.work {
         Work::Stored(stored) => stored.effort(),
         Work::Count(count) => count.count.effort(),
+        Work::Sync(sync) => sync.effort(),
     };
     let unfinished = if effort > limits.max_effort {
         SliceEnd::TooMuchWork
@@ -341,6 +363,7 @@ mod tests {
 
     use sabotenic_proto::TagFilter;
     use sabotenic_proto::signing::SigningKey;
+    use sabotenic_store::ReadRules;
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role};
 
     use super::*;
@@ -589,6 +612,7 @@ mod tests {
             &|n| vec![pairs(n)],
             &|n| vec![long_values(n), pairs(n)],
         ];
+        let viewer = Viewer::new(ReadRules::default(), &[[1; 32], [2; 32]]);
         for request in requests {
             let mut index = sabotenic_subs::SubIndex::new();
             let memory = MemoryTotal::default();
@@ -596,10 +620,13 @@ mod tests {
             for n in 0..SUBSCRIPTIONS {
                 let filters = request(n);
                 let weight = Weight::of_req(&filters);
-                let load = RequestLoad::of_req(&filters, weight, None);
+                let load = RequestLoad::of_req(&filters, weight, &viewer, None);
                 index.insert(n, &filters);
                 open += load.after_running.bytes;
-                let reading = reading(filters);
+                let reading = Reading {
+                    viewer: viewer.clone(),
+                    ..reading(filters)
+                };
                 queries.push(StoredQuery::new(1, Box::default(), reading, None, &memory));
                 let running = load.while_running.bytes - load.after_running.bytes;
                 assert!(memory.used() <= running * queries.len());
@@ -607,6 +634,48 @@ mod tests {
             let of_index = index.memory_in_use();
             assert!(of_index <= open, "{of_index} {open}");
         }
+    }
+
+    #[test]
+    fn 認証済みの公開鍵と_count_のレジスタは接続元と全体の両方に計上し_同期は値の数だけを計上する()
+    {
+        let filters = vec![Filter {
+            authors: Some(vec![[7; 32]; 10]),
+            ..Filter::default()
+        }];
+        let weight = Weight::of_count(&filters);
+        let viewer_with = |pubkeys: u8| {
+            let pubkeys: Vec<_> = (0..pubkeys).map(|n| [n; 32]).collect();
+            Viewer::new(ReadRules::default(), &pubkeys)
+        };
+        let bytes_of = |viewer: &Viewer| {
+            let of_req = RequestLoad::of_req(&filters, weight, viewer, None);
+            let of_count = RequestLoad::of_count(&filters, weight, viewer);
+            assert_eq!(of_count.after_running, Load::default());
+            let memory = MemoryTotal::default();
+            let reading = Reading {
+                viewer: viewer.clone(),
+                ..reading(filters.clone())
+            };
+            let count = CountQuery::new(SubscriptionId::new("c").unwrap(), reading, &memory);
+            assert_eq!(count.load, of_count);
+            assert_eq!(memory.used(), of_count.while_running.bytes);
+            let running = of_req.while_running.saturating_sub(of_req.after_running);
+            (running.bytes, of_count.while_running.bytes)
+        };
+        let (req, count) = bytes_of(&viewer_with(0));
+        assert_eq!(count - req, size_of::<HyperLogLog>());
+        assert_eq!(bytes_of(&viewer_with(16)), (req + 16 * 32, count + 16 * 32));
+
+        let of_sync = RequestLoad::of_sync(weight);
+        let values = Load {
+            values: 10,
+            bytes: 0,
+        };
+        assert_eq!(
+            (of_sync.while_running, of_sync.after_running),
+            (values, Load::default())
+        );
     }
 
     #[test]

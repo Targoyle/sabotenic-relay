@@ -31,6 +31,7 @@ use crate::quota::Quota;
 use crate::refused_events::RefusedEvents;
 use crate::search::SearchIndex;
 use crate::session::{Session, Submission};
+use crate::sync::SyncRules;
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 const INBOX_MESSAGES_PER_TURN: usize = 64;
@@ -59,6 +60,7 @@ pub struct Shared {
     pub free_space: FreeSpace,
     pub send_memory: MemoryTotal,
     pub subscription_memory: MemoryTotal,
+    pub syncs: SyncRules,
     pub refused_events: RefusedEvents,
     pub access_log: Option<AccessLog>,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
@@ -721,6 +723,7 @@ mod tests {
             free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
+            syncs: SyncRules::new(&config).unwrap(),
             refused_events: RefusedEvents::default(),
             access_log: None,
             inboxes: vec![inbox_sender],
@@ -2027,6 +2030,113 @@ mod tests {
                 }
                 peer.send(&json!(["CLOSE", "s"])).await;
             }
+        });
+    }
+
+    fn one_slice_of(stage: &Stage, job: QueryJob) -> Slice {
+        let limits = SliceLimits {
+            budget: usize::MAX,
+            bytes: usize::MAX,
+            max_effort: u64::MAX,
+        };
+        run_slice(stage.worker.store(), limits, job)
+    }
+
+    fn return_slice(stage: &Stage, slice: Slice) {
+        stage.worker.shared.inboxes[0]
+            .try_send(Inbox::Slice(Box::new(slice)))
+            .unwrap();
+    }
+
+    async fn next_job(stage: &mut Stage) -> QueryJob {
+        let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
+        job.unwrap()
+    }
+
+    const OPEN_A_SYNC: [&str; 2] = ["NEG-OPEN", "s"];
+    const EMPTY_SET: &str = "6100000200";
+
+    #[test]
+    fn 接続を閉じ始めた時点で_閉じ終わる前でも同期のメモリを戻す() {
+        run(async {
+            let stage = stage(|config| config.nips.nip77 = true);
+            let used = || stage.worker.shared.syncs.memory.used();
+            let endings: [fn(&mut Session, &Worker); 2] = [
+                |session, worker| session.begin_close(worker, None, ""),
+                Session::abandon,
+            ];
+            for end in endings {
+                let caller = Caller::join(&stage);
+                for id in ["open", "waiting"] {
+                    caller.finish_queries(&stage);
+                    caller.send(&stage, &json!(["NEG-OPEN", id, {}, EMPTY_SET]));
+                }
+                assert!(used() > 2048, "{}", used());
+                end(&mut caller.session(), &stage.worker);
+                assert_eq!(used(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn 同期のメモリは_切断すると戻り_処理中の分はスライスが戻った時点で戻る() {
+        run(async {
+            let mut stage = stage(|config| config.nips.nip77 = true);
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::join(&stage).await;
+            let [label, id] = OPEN_A_SYNC;
+            for id in [id, "second"] {
+                peer.send(&json!([label, id, {}, EMPTY_SET])).await;
+            }
+            let used = |stage: &Stage| stage.worker.shared.syncs.memory.used();
+            let job = next_job(&mut stage).await;
+            stage
+                .until("2 件目も計上する", |stage| used(stage) >= 2 * 2048)
+                .await;
+            let of_both = used(&stage);
+            let gone = peer.id;
+            drop(peer);
+            stage
+                .until("切断を検出する", |stage| stage.conn(gone).is_none())
+                .await;
+            assert_eq!(used(&stage), of_both / 2);
+            return_slice(&stage, one_slice_of(&stage, job));
+            stage.until("すべて戻る", |stage| used(stage) == 0).await;
+        });
+    }
+
+    #[test]
+    fn 応答を待たない_neg_msg_は同期を閉じ_処理中だった応答は開き直した同期に混ざらない() {
+        run(async {
+            let mut stage = stage(|config| config.nips.nip77 = true);
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::join(&stage).await;
+            let [label, id] = OPEN_A_SYNC;
+            let open = json!([label, id, {}, EMPTY_SET]);
+            peer.send(&open).await;
+            let first = next_job(&mut stage).await;
+            peer.send(&json!(["NEG-MSG", id, EMPTY_SET])).await;
+            let refused = peer.next_text().await;
+            assert_eq!((&refused[0], &refused[1]), (&json!("NEG-ERR"), &json!(id)));
+            assert!(refused[2].as_str().unwrap().starts_with("invalid: "));
+
+            peer.send(&open).await;
+            peer.send(&json!(["REQ", "r", {"limit": 0}])).await;
+            assert_eq!(peer.next_text().await, json!(["EOSE", "r"]));
+            let mut stale = one_slice_of(&stage, first);
+            while stale.end == SliceEnd::More {
+                stale = one_slice_of(&stage, stale.job);
+            }
+            assert!(!stale.frames.is_empty());
+            return_slice(&stage, stale);
+
+            let second = next_job(&mut stage).await;
+            peer.send(&json!(["REQ", "r", {"limit": 0}])).await;
+            assert_eq!(peer.next_text().await, json!(["EOSE", "r"]));
+            return_slice(&stage, one_slice_of(&stage, second));
+            let second = next_job(&mut stage).await;
+            return_slice(&stage, one_slice_of(&stage, second));
+            assert_eq!(peer.next_text().await, json!(["NEG-MSG", id, "61"]));
         });
     }
 }
