@@ -381,7 +381,9 @@ impl<K: Copy + Eq> Part<K> {
     }
 
     pub(crate) fn free_bytes(&self) -> usize {
-        self.vacant_bytes() + (self.tags.capacity() + self.dying.capacity()) * size_of::<u32>()
+        self.vacant_bytes()
+            + (self.tags.capacity() + self.dying.capacity()) * size_of::<u32>()
+            + self.terms.free_mark_bytes()
     }
 
     pub(crate) fn is_worth_vacating(&self, tolerated_free_bytes: usize) -> bool {

@@ -10,7 +10,9 @@ use heed::{
 use sabotenic_proto::Id;
 
 use crate::keys::{Index, Slot, short};
+use crate::optional_db::OptionalDb;
 use crate::vanish::{ErasingKeys, SharedErasingKeys};
+use crate::writer_lock::{WriterLock, lock_for_writing};
 use crate::{Result, StoreError};
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
@@ -29,7 +31,13 @@ const DEFAULT_MAX_DELETION_MARKS: u64 = 1_000_000;
 const DEFAULT_MAX_VANISH_MARKS: u64 = 100_000;
 const DEFAULT_MAX_VANISHED_WRAPS: u64 = 1_000_000;
 
-const MAX_DATABASES: u32 = 16;
+const MAX_DATABASES: u32 = 32;
+const NAMED_DATABASES: usize = 16;
+
+const _: () = assert!(
+    NAMED_DATABASES <= MAX_DATABASES as usize,
+    "MAX_DATABASES is too small to open every database"
+);
 
 pub(crate) type Db = heed::Database<'static, Bytes, Bytes>;
 
@@ -79,6 +87,14 @@ pub struct Store {
     pub(crate) limits: Limits,
     pub(crate) erasing: Arc<SharedErasingKeys>,
     pub(crate) rules: Rules,
+    access: Access,
+    _writer_lock: Option<Arc<WriterLock>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Write,
+    ReadOnly,
 }
 
 pub(crate) type Reading<'s> = (Option<Arc<ErasingKeys>>, RoTxn<'s, WithoutTls>);
@@ -118,9 +134,10 @@ pub(crate) struct Dbs {
     pub(crate) events: Db,
     pub(crate) deleted: Db,
     pub(crate) removing: Db,
-    pub(crate) vanished: Db,
-    pub(crate) vanishing: Db,
-    pub(crate) vanished_wraps: Db,
+    pub(crate) vanished: OptionalDb,
+    pub(crate) vanishing: OptionalDb,
+    pub(crate) vanished_wraps: OptionalDb,
+    pub(crate) erasing_banned: OptionalDb,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -132,6 +149,29 @@ pub(crate) struct Dbs {
 }
 
 impl Dbs {
+    pub(crate) fn from_names(find: impl Fn(&'static str) -> Result<Option<Db>>) -> Result<Self> {
+        let open = |name| find(name)?.ok_or(StoreError::MissingTable(name));
+        let open_if_any = |name| find(name).map(|db| OptionalDb::new(name, db));
+        Ok(Self {
+            meta: open("meta")?,
+            events: open("events")?,
+            deleted: open("deleted")?,
+            removing: open("removing")?,
+            vanished: open_if_any("vanished")?,
+            vanishing: open_if_any("vanishing")?,
+            vanished_wraps: open_if_any("vanished_wraps")?,
+            erasing_banned: open_if_any("erasing_banned")?,
+            by_id: open("by_id")?,
+            by_time: open("by_time")?,
+            by_author: open("by_author")?,
+            by_author_kind: open("by_author_kind")?,
+            by_kind: open("by_kind")?,
+            by_tag: open("by_tag")?,
+            by_replaceable: open("by_replaceable")?,
+            by_expiration: open("by_expiration")?,
+        })
+    }
+
     pub(crate) fn index(&self, index: Index) -> Db {
         match index {
             Index::Id => self.by_id,
@@ -150,28 +190,28 @@ impl Dbs {
     }
 
     pub(crate) fn used_pages(&self, txn: &RoTxn<'_>) -> Result<u64> {
-        self.named()
-            .iter()
-            .try_fold(0, |total, (_, db)| Ok(total + pages(&db.stat(txn)?)))
+        let mut existing = self.named().into_iter().filter_map(|(_, db)| db);
+        existing.try_fold(0, |total, db| Ok(total + pages(&db.stat(txn)?)))
     }
 
-    fn named(&self) -> [(&'static str, Db); 15] {
+    fn named(&self) -> [(&'static str, Option<Db>); NAMED_DATABASES] {
         [
-            ("meta", self.meta),
-            ("events", self.events),
-            ("deleted", self.deleted),
-            ("removing", self.removing),
-            ("vanished", self.vanished),
-            ("vanishing", self.vanishing),
-            ("vanished_wraps", self.vanished_wraps),
-            ("by_id", self.by_id),
-            ("by_time", self.by_time),
-            ("by_author", self.by_author),
-            ("by_author_kind", self.by_author_kind),
-            ("by_kind", self.by_kind),
-            ("by_tag", self.by_tag),
-            ("by_replaceable", self.by_replaceable),
-            ("by_expiration", self.by_expiration),
+            ("meta", Some(self.meta)),
+            ("events", Some(self.events)),
+            ("deleted", Some(self.deleted)),
+            ("removing", Some(self.removing)),
+            ("vanished", self.vanished.db()),
+            ("vanishing", self.vanishing.db()),
+            ("vanished_wraps", self.vanished_wraps.db()),
+            ("erasing_banned", self.erasing_banned.db()),
+            ("by_id", Some(self.by_id)),
+            ("by_time", Some(self.by_time)),
+            ("by_author", Some(self.by_author)),
+            ("by_author_kind", Some(self.by_author_kind)),
+            ("by_kind", Some(self.by_kind)),
+            ("by_tag", Some(self.by_tag)),
+            ("by_replaceable", Some(self.by_replaceable)),
+            ("by_expiration", Some(self.by_expiration)),
         ]
     }
 }
@@ -188,6 +228,7 @@ pub struct Stats {
     pub vanish_marks: u64,
     pub vanishing: u64,
     pub vanished_wraps: u64,
+    pub erasing_banned: u64,
     pub map_size: u64,
     pub save_limit_bytes: u64,
     pub file_bytes: u64,
@@ -225,7 +266,8 @@ impl Space {
 impl Store {
     pub fn open(path: impl AsRef<Path>, options: &StoreOptions) -> Result<Self> {
         std::fs::create_dir_all(&path)?;
-        let env = open_env(path.as_ref(), options)?;
+        let writer_lock = lock_for_writing(path.as_ref())?;
+        let env = open_env(path.as_ref(), options, Access::Write)?;
         env.clear_stale_readers()?;
 
         let opened = env.create_databases_and_commit(
@@ -242,6 +284,7 @@ impl Store {
                     open_db(opener, txn, "vanished")?,
                     open_db(opener, txn, "vanishing")?,
                     open_db(opener, txn, "vanished_wraps")?,
+                    open_db(opener, txn, "erasing_banned")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -262,6 +305,7 @@ impl Store {
                 vanished,
                 vanishing,
                 vanished_wraps,
+                erasing_banned,
                 by_id,
                 by_time,
                 by_author,
@@ -277,9 +321,10 @@ impl Store {
             events,
             deleted,
             removing,
-            vanished,
-            vanishing,
-            vanished_wraps,
+            vanished: OptionalDb::new("vanished", Some(vanished)),
+            vanishing: OptionalDb::new("vanishing", Some(vanishing)),
+            vanished_wraps: OptionalDb::new("vanished_wraps", Some(vanished_wraps)),
+            erasing_banned: OptionalDb::new("erasing_banned", Some(erasing_banned)),
             by_id,
             by_time,
             by_author,
@@ -289,6 +334,16 @@ impl Store {
             by_replaceable,
             by_expiration,
         };
+        Self::assemble(env, dbs, options, Access::Write, Some(writer_lock))
+    }
+
+    pub(crate) fn assemble(
+        env: Env<WithoutTls>,
+        dbs: Dbs,
+        options: &StoreOptions,
+        access: Access,
+        writer_lock: Option<WriterLock>,
+    ) -> Result<Self> {
         let (page_size, erasing) = {
             let txn = env.read_txn()?;
             (
@@ -307,10 +362,16 @@ impl Store {
             limits,
             erasing: Arc::new(erasing),
             rules,
+            access,
+            _writer_lock: writer_lock.map(Arc::new),
         })
     }
 
     pub(crate) fn begin_reading(&self) -> Result<Reading<'_>> {
+        if self.access == Access::ReadOnly {
+            let txn = self.env.read_txn()?;
+            return Ok((ErasingKeys::load_if_any(&self.dbs, &txn)?, txn));
+        }
         let erasing = self.erasing.current();
         Ok((erasing, self.env.read_txn()?))
     }
@@ -330,16 +391,16 @@ impl Store {
     pub fn stats(&self) -> Result<Stats> {
         let txn = self.env.read_txn()?;
         let info = self.env.info();
+        let page_size = u64::from(self.dbs.events.stat(&txn)?.page_size);
         let mut databases = Vec::new();
         for (name, db) in self.dbs.named() {
-            let stat = db.stat(&txn)?;
+            let stat = db.map(|db| db.stat(&txn)).transpose()?;
             databases.push(DatabaseStats {
                 name,
-                entries: stat.entries as u64,
-                bytes: pages(&stat) * u64::from(stat.page_size),
+                entries: stat.as_ref().map_or(0, |stat| stat.entries as u64),
+                bytes: stat.as_ref().map_or(0, pages) * page_size,
             });
         }
-        let page_size = u64::from(self.dbs.events.stat(&txn)?.page_size);
         let removing = self.dbs.removing.len(&txn)?;
         Ok(Stats {
             events: self.dbs.events.len(&txn)?.saturating_sub(removing),
@@ -348,6 +409,7 @@ impl Store {
             vanish_marks: self.dbs.vanished.len(&txn)?,
             vanishing: self.dbs.vanishing.len(&txn)?,
             vanished_wraps: self.dbs.vanished_wraps.len(&txn)?,
+            erasing_banned: self.dbs.erasing_banned.len(&txn)?,
             map_size: info.map_size as u64,
             save_limit_bytes: self.limits.save_pages * page_size,
             file_bytes: (info.last_page_number as u64 + 1) * page_size,
@@ -374,7 +436,11 @@ impl Store {
 }
 
 #[allow(unsafe_code)]
-fn open_env(path: &Path, options: &StoreOptions) -> Result<Env<WithoutTls>> {
+pub(crate) fn open_env(
+    path: &Path,
+    options: &StoreOptions,
+    access: Access,
+) -> Result<Env<WithoutTls>> {
     let mut flags = EnvFlags::empty();
     match options.durability {
         Durability::Full => {}
@@ -394,9 +460,14 @@ fn open_env(path: &Path, options: &StoreOptions) -> Result<Env<WithoutTls>> {
 
     let mut builder = EnvOpenOptions::new().read_txn_without_tls();
     builder
-        .map_size(map_size)
         .max_readers(options.max_readers)
         .max_dbs(MAX_DATABASES);
+    match access {
+        Access::Write => {
+            builder.map_size(map_size);
+        }
+        Access::ReadOnly => flags |= EnvFlags::READ_ONLY,
+    }
     unsafe { builder.flags(flags) };
     let env = unsafe { builder.open(path)? };
     Ok(env)
@@ -416,22 +487,25 @@ fn check_schema(
     events: heed::Database<'_, Bytes, Bytes>,
 ) -> Result<()> {
     match meta.get(txn, META_SCHEMA)? {
-        Some(bytes) => {
-            let found = bytes
-                .try_into()
-                .map(u32::from_be_bytes)
-                .map_err(|_| StoreError::Corrupt("unreadable schema version"))?;
-            if found != SCHEMA_VERSION {
-                return Err(StoreError::SchemaVersion {
-                    found,
-                    expected: SCHEMA_VERSION,
-                });
-            }
-        }
+        Some(bytes) => check_schema_version(bytes)?,
         None if events.is_empty(txn)? => {
             meta.put(txn, META_SCHEMA, &SCHEMA_VERSION.to_be_bytes())?;
         }
         None => return Err(StoreError::Corrupt("missing schema version")),
+    }
+    Ok(())
+}
+
+pub(crate) fn check_schema_version(bytes: &[u8]) -> Result<()> {
+    let found = bytes
+        .try_into()
+        .map(u32::from_be_bytes)
+        .map_err(|_| StoreError::Corrupt("unreadable schema version"))?;
+    if found != SCHEMA_VERSION {
+        return Err(StoreError::SchemaVersion {
+            found,
+            expected: SCHEMA_VERSION,
+        });
     }
     Ok(())
 }
@@ -460,4 +534,35 @@ pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {
         }
     }
     Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 作成するデータベースはすべて名前の一覧にある() {
+        let test_binary = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(test_binary.parent().unwrap()).unwrap();
+        let store = Store::open(dir.path(), &StoreOptions::new(16 * 1024 * 1024)).unwrap();
+        let txn = store.env.read_txn().unwrap();
+        let unnamed = store
+            .env
+            .open_databases_and_commit(store.env.read_txn().unwrap(), |opener, txn| -> Result<_> {
+                Ok(match opener.open_database::<Bytes, Bytes>(txn, None)? {
+                    Some(db) => CommitOrAbort::Commit(db),
+                    None => CommitOrAbort::Abort(()),
+                })
+            })
+            .unwrap()
+            .unwrap_commit();
+        let existing: Vec<&[u8]> = unnamed
+            .iter(&txn)
+            .unwrap()
+            .map(|entry| entry.unwrap().0)
+            .collect();
+        let mut named = store.dbs.named().map(|(name, _)| name.as_bytes());
+        named.sort_unstable();
+        assert_eq!(existing, named);
+    }
 }

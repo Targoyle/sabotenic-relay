@@ -144,7 +144,7 @@ fn 消去の完了から_1_日のうちに_ファイルのバイト列から語�
 #[test]
 fn 保存層から消えた原因によらず_同じ仕組みで取り除く() {
     type Removal = fn(&Stage, &Event);
-    let causes: [(&str, Removal); 4] = [
+    let causes: [(&str, Removal); 6] = [
         ("削除依頼", |stage, secret| {
             let outcome = stage.write(&deletion_of(LEAVING, secret));
             assert_eq!(outcome, WriteOutcome::Stored);
@@ -157,6 +157,14 @@ fn 保存層から消えた原因によらず_同じ仕組みで取り除く() {
         }),
         ("期限切れ", |stage, _| clean_all(stage, NOW + 10)),
         ("消去依頼", |stage, _| vanish(stage, LEAVING)),
+        ("イベントの禁止", |stage, secret| {
+            assert!(stage.store().erase_event(&secret.id).unwrap());
+            clean_all(stage, NOW);
+        }),
+        ("公開鍵の禁止", |stage, secret| {
+            assert!(stage.store().erase_author(&secret.pubkey, &[]).unwrap());
+            clean_all(stage, NOW);
+        }),
     ];
     let expiration = (NOW + 10).to_string();
     for (cause, remove) in causes {

@@ -23,6 +23,11 @@ nip40 = true
 # クライアントの認証（`AUTH`）。true の場合は server.public_url が必須になる。接続直後に challenge を送り、公開鍵の持ち主かどうかを署名で確認する。
 # false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip04、nip37、nip59、nip70、nip78 と [auth] で決まる。
 nip42 = false
+# メンバー管理。true の場合は、招待コードによる参加と離脱の申請を受け付け、メンバー一覧とロールをリレーの鍵で署名して公開する。
+# メンバーは管理 API の許可の一覧（allowpubkey）にある公開鍵で、true にするとこの一覧が誰でも見られるようになる。
+# メンバーだけが投稿できるようにするには、management.only_allowed_pubkeys_can_write も true にする。
+# 有効にする場合は nip42、nip70、server.secret_key_file、management.state_file も設定する。1 つでも欠けるとエラーになる。
+nip43 = false
 # 件数の問い合わせ（`COUNT`）。false の場合は CLOSED で拒否する。
 nip45 = true
 # 全文検索（フィルターの `search`）。false の場合は `search` を含むリクエストを CLOSED で拒否する。
@@ -142,8 +147,9 @@ durability = "full"
 read_ahead = true
 # クエリスレッド数。
 query_threads = 2
-# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計より大きくする。
-# nips.nip50 が true の場合は 1、[metrics] の出力を 1 つでも有効にする場合（既定）も 1、それぞれさらに大きくする。
+# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計に 1 を加えた値以上にする。
+# 次の設定を使う場合は、それぞれ 1 を加える：nips.nip50、[metrics] の出力（既定で有効）、server.secret_key_file。
+# 内訳は crates/relay/README.md の「読み取りトランザクションの数」を参照。
 max_readers = 126
 # 1 回のトランザクションに費やすコスト上限。書き込みとクリーンアップの両方に適用する。
 # インデックス項目の追加・削除 1 件を 1、レコードサイズ 4 KiB を 1 として数える（crates/store/README.md の「コスト上限（budget）」）。
@@ -219,6 +225,7 @@ max_subscription_memory_mib = 256
 # 接続元アドレス 1 つが使えるメモリの上限。max_subscription_memory_mib に対する割合（%、1 から 100）。0 は無制限。
 # 開いている購読と未完了クエリが使うメモリの見積もりを、全接続の合計で計上する。長いタグ値は長さの分も数える。
 # 接続元のまとめ方は max_filter_values_per_ip と同じ。
+# IPv6 の先頭 48 ビットが同じ接続元の合計は、この 2 倍までとする（ipv6_48_limit_multiple が 0 なら合計を制限しない）。
 max_subscription_memory_percent_per_ip = 12
 # フィルターの limit の上限値と、省略時の既定値。
 max_limit = 500
@@ -275,6 +282,7 @@ write_cost_burst_per_ip = 20000
 max_stored_mib_per_day_per_ip = 64
 # IPv6 の先頭 48 ビットが同じ接続元の合計に、接続元 1 つの上限の何倍まで許すか。0 なら合計を制限しない。
 # 接続数、EVENT と REQ のレート制限、書き込みのコスト、1 日に保存できる量に適用する。
+# 購読、同期、書き込み待ちのイベントのメモリの合計は、この倍数ではなく固定の割合で制限する。0 ならこれらの合計も制限しない。
 ipv6_48_limit_multiple = 8
 
 # kind ごとの本文長上限。指定した kind では max_content_length の代わりにこの値を適用する。0 は該当 kind のみ無制限。
@@ -292,7 +300,7 @@ path = ""
 # 検索対象とする kind。変更すると次回起動時にインデックスを再構築する。
 kinds = [1, 30023]
 # メモリ上インデックスのサイズ上限（MiB、最大 1024）。これに達するとセグメントファイルへ書き出す。
-# 書き出し中および再構築中は最大約 3 倍のメモリを消費する。
+# 書き出し中および再構築中は最大約 4 倍のメモリを消費する。
 memory_mib = 16
 # 検索クエリ文字列の最大長（UTF-8 バイト数、最大 4096）。
 max_query_bytes = 256
@@ -310,6 +318,7 @@ max_records = 500000
 # 接続 1 本が同時に開ける同期の数。
 max_syncs_per_connection = 8
 # 同期が使うメモリの上限（MiB）。リレー全体と、接続元アドレス 1 つあたり（0 は無制限）。
+# IPv6 は先頭 48 ビットが同じ接続元の合計を、アドレス 1 つの上限までとする（limits.ipv6_48_limit_multiple が 0 なら先頭 64 ビットごと）。
 # どちらも max_records 件の集合 1 個（1 件 41 バイトで計算）が収まる値にする。超過した同期は NEG-ERR で終了する。
 max_memory_mib = 128
 max_memory_per_ip_mib = 48
@@ -359,6 +368,9 @@ state_file = ""
 only_allowed_pubkeys_can_write = false
 # 管理 API が受け取る本文の最大バイト数（1024 から 1048576）。超えた場合は本文を読まずに 413 で拒否する。
 max_body_bytes = 65536
+# 管理 API の banpubkey と banevent で、保存済みのイベントも消すかどうか。消したイベントは、禁止を取り消しても戻らない。
+# banpubkey はその公開鍵が署名したイベントを、banevent はその ID のイベントを消す。false の場合は消さずに、問い合わせにも返し続ける。
+erase_banned_events = true
 
 [web]
 # リレーの URL をブラウザーで開いたとき（`Accept` に `text/html` を含む `GET /`）に検索ページを返す。

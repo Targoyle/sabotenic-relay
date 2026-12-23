@@ -1,5 +1,6 @@
 use sabotenic_proto::{EventView, Pubkey};
 
+use crate::ban::BanErasure;
 use crate::keys::{Index, IndexEntry, Slot, index_entries, parse_expiration_key};
 use crate::record::Record;
 use crate::store::Store;
@@ -16,6 +17,7 @@ pub struct Cleaned {
 
 impl Store {
     pub fn clean_up(&self, now: u64, budget: usize) -> Result<Cleaned> {
+        self.env.clear_stale_readers()?;
         let mut budget = budget.max(1);
         loop {
             match self.try_clean_up(now, budget) {
@@ -33,12 +35,20 @@ impl Store {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EraseStep {
+    pub(crate) spent: usize,
+    pub(crate) damaged: u64,
+}
+
 enum Task {
     Remove { slot: Slot, entries_done: usize },
     Erase { pubkey: Pubkey, erasure: Erasure },
+    EraseBanned { pubkey: Pubkey, erasure: BanErasure },
     Discard { expiration_key: Vec<u8>, slot: Slot },
     DropBrokenRemoval(Vec<u8>),
     DropBrokenErasure(Vec<u8>),
+    DropBrokenBanErasure(Vec<u8>),
     DropBrokenExpiration(Vec<u8>),
 }
 
@@ -86,6 +96,12 @@ impl Writer<'_> {
                 None => Task::DropBrokenErasure(key.to_vec()),
             }));
         }
+        if let Some((key, value)) = self.dbs.erasing_banned.first(&self.txn)? {
+            return Ok(Some(match BanErasure::read(key, value) {
+                Some((pubkey, erasure)) => Task::EraseBanned { pubkey, erasure },
+                None => Task::DropBrokenBanErasure(key.to_vec()),
+            }));
+        }
         let Some((key, _)) = self.dbs.index(Index::Expiration).first(&self.txn)? else {
             return Ok(None);
         };
@@ -111,6 +127,11 @@ impl Writer<'_> {
                 cleaned.damaged += step.damaged;
                 return Ok(step.spent);
             }
+            Task::EraseBanned { pubkey, erasure } => {
+                let step = self.erase_banned_step(&pubkey, erasure, budget)?;
+                cleaned.damaged += step.damaged;
+                return Ok(step.spent);
+            }
             Task::Discard {
                 expiration_key,
                 slot,
@@ -125,6 +146,11 @@ impl Writer<'_> {
             }
             Task::DropBrokenErasure(key) => {
                 self.dbs.vanishing.delete(&mut self.txn, &key)?;
+                self.erasing_changed = true;
+                cleaned.damaged += 1;
+            }
+            Task::DropBrokenBanErasure(key) => {
+                self.dbs.erasing_banned.delete(&mut self.txn, &key)?;
                 self.erasing_changed = true;
                 cleaned.damaged += 1;
             }

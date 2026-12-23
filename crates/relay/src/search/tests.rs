@@ -16,6 +16,7 @@ use super::content_of;
 use super::folder::Folder;
 use super::index::SearchIndex;
 use super::indexer::{Growing, Indexer, IndexerOptions, Reading};
+use super::merge_choice::SEGMENTS_PER_MERGE;
 use super::query::SearchQuery;
 use crate::test_support::{TemporaryDir, temporary_dir};
 
@@ -563,6 +564,55 @@ fn 書き出し不能時もメモリインデックスで応答し_サイズ上�
     stage.settle_without_loading();
     assert_eq!(stage.find("猫").len(), 5);
     assert_eq!(stage.segment_paths().len(), 2);
+}
+
+fn merge_while_writing(stage: &mut Stage, random: &mut Random, segments_during_merge: usize) {
+    let write_segment = |stage: &Stage, random: &mut Random| {
+        for _ in 0..stage.options.serials_per_segment {
+            let content: String = (0..100)
+                .filter_map(|_| char::from_u32(0x4E00 + random.below(20_000) as u32))
+                .collect();
+            assert_eq!(stage.write(&note(1, &content)), WriteOutcome::Stored);
+        }
+    };
+    for written in 1..=SEGMENTS_PER_MERGE {
+        write_segment(stage, random);
+        stage.indexer().keep_up();
+        assert!(stage.indexer().do_upkeep(NOW));
+        assert_eq!(stage.segment_paths().len(), written);
+    }
+    for _ in 0..segments_during_merge {
+        write_segment(stage, random);
+    }
+    assert!(stage.indexer().do_upkeep(NOW));
+    assert_eq!(
+        stage.index.view().segments.len(),
+        1 + segments_during_merge,
+        "マージの途中で書き出していない"
+    );
+}
+
+#[test]
+fn マージの途中で何度書き出しても_書き出し済みのメモリインデックスは残らない() {
+    for segments_during_merge in [1, 6] {
+        let mut stage = Stage::new(small_segments());
+        stage.settle();
+        merge_while_writing(&mut stage, &mut Random(1), segments_during_merge);
+        assert_eq!(stage.indexer().retired_memories(), 0);
+    }
+}
+
+#[test]
+fn 検索が参照しているメモリインデックスだけが残り_手放した後の次の段で解放する() {
+    let mut stage = Stage::new(small_segments());
+    stage.settle();
+    let of_a_running_search = stage.index.view();
+    merge_while_writing(&mut stage, &mut Random(1), 6);
+    assert_eq!(of_a_running_search.memories.len(), 1);
+    assert_eq!(stage.indexer().retired_memories(), 1);
+    drop(of_a_running_search);
+    stage.indexer().do_upkeep(NOW);
+    assert_eq!(stage.indexer().retired_memories(), 0);
 }
 
 #[test]

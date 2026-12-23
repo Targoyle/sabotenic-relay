@@ -96,10 +96,6 @@ impl Folder {
         &self.path
     }
 
-    pub fn holds_segments(path: &Path) -> bool {
-        file_names(path).is_ok_and(|names| !segments_among(&names).is_empty())
-    }
-
     fn remove_unfinished(&self) -> io::Result<()> {
         for name in file_names(&self.path)? {
             if name
@@ -192,6 +188,14 @@ fn segments_among(names: &[String]) -> Vec<SegmentName> {
     (names.iter())
         .filter_map(|name| SegmentName::parse(name))
         .collect()
+}
+
+pub fn has_segments(folder: &Path) -> io::Result<bool> {
+    match file_names(folder) {
+        Ok(names) => Ok(!segments_among(&names).is_empty()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Debug)]
@@ -374,11 +378,11 @@ mod tests {
     fn セグメントが残っているかを_使い始めずに調べられる() {
         let dir = temporary_dir();
         let path = dir.path().join("search");
-        assert!(!Folder::holds_segments(&path));
+        assert!(!has_segments(&path).unwrap());
         let folder = Folder::open(&path, &[1]).unwrap();
-        assert!(!Folder::holds_segments(&path));
+        assert!(!has_segments(&path).unwrap());
         write(&folder, 1..5, b"x");
-        assert!(Folder::holds_segments(&path));
+        assert!(has_segments(&path).unwrap());
     }
 
     #[test]

@@ -401,6 +401,11 @@ impl Indexer {
         self.retry_removal_at = (self.retry_removal_at).map(|_| Instant::now());
     }
 
+    #[cfg(test)]
+    pub(super) fn retired_memories(&self) -> usize {
+        self.retired_memories.len()
+    }
+
     fn next_upkeep(&mut self, now: u64) -> Result<bool, UpkeepError> {
         if let Some(full) = self.full.clone() {
             self.write_full(&full, now)?;
@@ -756,13 +761,12 @@ impl Indexer {
                 && let Some(full) = self.full.clone()
             {
                 self.write_full(&full, now)?;
-                drop(full);
-                self.release_retired_memories();
             }
             if copying == Copying::Purge && resumed_at.elapsed() >= PURGE_BEFORE_REST {
                 self.pause(REST_WHILE_PURGING);
                 resumed_at = Instant::now();
             }
+            self.release_retired_memories();
             if self.is_stopping {
                 return Ok(false);
             }

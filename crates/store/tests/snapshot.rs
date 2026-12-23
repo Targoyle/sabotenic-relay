@@ -3,7 +3,7 @@ mod common;
 use std::ops::Range;
 
 use common::*;
-use sabotenic_proto::{EventView, Filter};
+use sabotenic_proto::{Event, EventView, Filter, Id};
 use sabotenic_store::{Query, Snapshot, StoreError};
 
 fn serials(snapshot: &Snapshot<'_>, range: Range<u64>) -> Vec<u64> {
@@ -75,6 +75,60 @@ fn 削除対象イベントはクリーンアップ完了前から見えない()
     assert_eq!(snapshot.next_serial().unwrap(), 5);
 }
 
+fn export(snapshot: &Snapshot<'_>) -> Vec<Id> {
+    serials(snapshot, 0..u64::MAX)
+        .into_iter()
+        .filter_map(|serial| snapshot.record(serial).unwrap())
+        .map(|record| *record.id())
+        .collect()
+}
+
+#[test]
+fn 消去の途中でも_全件を読み出した結果に対象は含まれない() {
+    const BANNED: [u8; 32] = [1; 32];
+    const VANISHED: [u8; 32] = [2; 32];
+    let written_by = |author: u8| -> Vec<Event> {
+        (0..60)
+            .map(|n| numbered(u32::from(author) * 100 + n, author, 1, n.into(), &[]))
+            .collect()
+    };
+    let t = TestStore::new();
+    let others = written_by(3);
+    let events = [written_by(1), written_by(2), others.clone()].concat();
+    t.write_many(&events);
+    t.write(&gift_wrap(250, &VANISHED, 10));
+    t.write(&gift_wrap(251, &BANNED, 10));
+    let opened_before = t.store.snapshot().unwrap();
+
+    let kept = events[20].id;
+    let request = event(252, 2, 62, 1_000, &[]);
+    t.store.erase_author(&BANNED, &[kept]).unwrap();
+    t.store.erase_event(&others[0].id).unwrap();
+    t.vanish(&request, 0);
+    assert_eq!(export(&opened_before).len(), events.len() + 2);
+    drop(opened_before);
+
+    let mut expected = vec![kept];
+    expected.extend(others[1..].iter().map(|ev| ev.id));
+    expected.extend([id(251), request.id]);
+    let t = t.reopen();
+    let mut unfinished = 0;
+    loop {
+        assert_eq!(export(&t.store.snapshot().unwrap()), expected);
+        let stats = t.store.stats().unwrap();
+        if stats.vanishing + stats.erasing_banned > 0 {
+            assert!(t.entries("events") > expected.len() as u64);
+            unfinished += 1;
+        }
+        if !t.store.clean_up(NOW, 7).unwrap().has_backlog {
+            break;
+        }
+    }
+    assert!(unfinished > 20, "{unfinished} 回");
+    assert_eq!(export(&t.store.snapshot().unwrap()), expected);
+    assert_eq!(t.entries("events"), expected.len() as u64);
+}
+
 #[test]
 fn 実削除の累計は_どの原因でも削除を終えたときに増え_減らない() {
     let t = TestStore::new();
@@ -100,6 +154,16 @@ fn 実削除の累計は_どの原因でも削除を終えたときに増え_減
     t.clean_all(5_000);
     assert_eq!(snapshot.removed_so_far().unwrap(), 3);
     assert_eq!(removed(), 4);
+    drop(snapshot);
+
+    let banned = [event(6, 6, 1, 1, &[]), event(7, 7, 1, 1, &[])];
+    t.write_many(&banned);
+    assert!(t.store.erase_event(&banned[0].id).unwrap());
+    t.clean_all(5_000);
+    assert_eq!(removed(), 5);
+    assert!(t.store.erase_author(&banned[1].pubkey, &[]).unwrap());
+    t.clean_all(5_000);
+    assert_eq!(removed(), 6);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 mod access_log;
 mod auth;
+mod commands;
 mod common;
 mod completeness;
 mod countries;
@@ -8,6 +9,7 @@ mod icon;
 mod lifecycle;
 mod limits;
 mod management;
+mod membership;
 mod messages;
 mod metrics;
 mod nips;
