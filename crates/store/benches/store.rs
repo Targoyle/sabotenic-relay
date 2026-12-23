@@ -26,6 +26,7 @@ const WIDE_KINDS: u16 = 64;
 const WIDE_FILTERS: usize = 10;
 const FOLLOWED_AUTHORS: u64 = 500;
 const FOLLOWED_AUTHORS_WITH_EVENTS: u64 = 5;
+const SPARSE_AUTHORS_WITH_EVENTS: u64 = 60;
 
 fn split_mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -192,6 +193,7 @@ fn reads(c: &mut Criterion) {
 
     let replies = tag_filter(b'e', [hex(&event_id(0)).into_bytes()]);
     let mostly_silent = AUTHORS - FOLLOWED_AUTHORS_WITH_EVENTS;
+    let sparse = AUTHORS - SPARSE_AUTHORS_WITH_EVENTS;
     let queries = [
         (
             "author_1_latest_20",
@@ -205,6 +207,15 @@ fn reads(c: &mut Criterion) {
             "authors_500_kind_1_latest_100",
             Filter {
                 authors: Some((0..500).map(pubkey).collect()),
+                kinds: Some(vec![1]),
+                limit: Some(100),
+                ..Default::default()
+            },
+        ),
+        (
+            "sparse_authors_500_kind_1_latest_100",
+            Filter {
+                authors: Some((sparse..sparse + FOLLOWED_AUTHORS).map(pubkey).collect()),
                 kinds: Some(vec![1]),
                 limit: Some(100),
                 ..Default::default()
