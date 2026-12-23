@@ -4,6 +4,7 @@ use super::histogram::{HistogramTotal, seconds};
 use super::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
     HttpStatus, Label, ManagementResult, MessageType, RefusalReason, SyncRefusalReason,
+    WriteQueueShare,
 };
 use super::readings::Snapshot;
 
@@ -252,6 +253,12 @@ impl Page {
             "write_queue_events",
             "Events waiting for the writer, including the batch being written.",
             snapshot.totals.writes_in_queue(),
+        );
+        self.counters::<WriteQueueShare>(
+            "write_queue_waits_total",
+            "EVENT messages that waited for room in the write queue, by the share that was full.",
+            "share",
+            &snapshot.totals.write_queue_waits,
         );
         self.gauge(
             "query_queue_jobs",

@@ -88,7 +88,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `publisher` | リレーの鍵で署名するイベントの発行。`created_at` の決定と署名を専用のスレッドで行い、ライターへ渡す |
 | `proof_of_work` | イベントの Proof of Work 検証（NIP-13） |
 | `rate` | 接続ごとと接続元ごとのレート制限（トークンバケット） |
-| `quota` | 接続元ごとの使用量（`EVENT` と `REQ` の件数、書き込みコスト、1 日の保存量）と、残量が少ないときの受け付け判定 |
+| `quota` | 接続元ごとの使用量（`EVENT` と `REQ` の件数、書き込みコスト、1 日の保存量）、待機イベントのメモリ制限枠の割り当て、残量が少ないときの受け付け判定 |
 | `free_space` | データベースの残量のワーカーへの共有と、残量の警告 |
 | `outbox` | 送信キュー。共有本文をコピーせず保持し、応答・配信・問い合わせ結果を分離集計 |
 | `backlog` | 読み取りの遅い接続を切断するタイミングの判定 |
@@ -98,7 +98,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `search` | 全文検索。インデックス更新スレッド、セグメントファイル、候補検証 |
 | `sync` | 同期 1 件の問い合わせスレッド側の処理。集合の構築と `NEG-MSG` への応答 |
 | `sync_memory` | 同期が使うメモリの計上（全体と接続元ごと） |
-| `flow` | スレッド間受け渡しデータと待機イベントのメモリ制限枠 |
+| `flow` | スレッド間受け渡しデータと待機イベントのメモリ制限枠。接続元ごとの割り当ては `quota` |
 | `memory` | 全ワーカー合計のメモリ使用量管理 |
 | `affinity` | ワーカーの CPU コア固定（Linux のみ） |
 | `open_files` | ファイル記述子上限の引き上げと不足警告（Linux のみ） |
@@ -1369,6 +1369,7 @@ queue、メモリ、データベース
 | 指標 | ラベル | 意味 |
 | --- | --- | --- |
 | `write_queue_events` | | ライターの処理を待つイベントの数。書き込み中のバッチも含む |
+| `write_queue_waits_total` | `share` | 書き込みを待つイベントの枠に空きが無く、受け付けを待った `EVENT` の数。拒否ではなく、空きしだい受け付ける |
 | `commit_events_total` | | ライターが結果を決めたイベントの数。リレーが署名したイベントも含む。`commit_seconds_count` で割ると 1 回あたりの件数になる |
 | `query_queue_jobs` | | クエリスレッドの空きを待つスライスの数 |
 | `query_busy_seconds_total` | | クエリスレッドの稼働時間の合計。1 秒あたりの増加が `storage.query_threads` に近ければ飽和している |
@@ -1382,6 +1383,8 @@ queue、メモリ、データベース
 
 - `use` は `send`（`limits.max_send_memory_mib`）、`subscriptions_and_queries`（`limits.max_subscription_memory_mib`）、`write_queue`（`storage.write_queue_bytes`）、`syncs`（`sync.max_memory_mib`）である。
   `write_queue` は配信が終わるまで確保するため、`write_queue_events` が 0 でも 0 にならないことがある。
+- `share` は満杯だった枠で、`source`（接続元 1 つの分）、`network`（IPv6 の /48 の合計の分）、`relay`（`storage.write_queue_bytes` 全体）である。
+  小さい枠から順に調べるため、複数の枠が満杯でも、最初に見つかった 1 つだけを数える（「書き込みを待つイベントの枠」の節）。
 - `database_*` は読み取るたびにデータベースの統計を取得する。件数に関係なく短時間で終わる。取得に失敗した場合は省略し、ログに警告を出す。
 
 ### 設定の調整
@@ -1407,6 +1410,8 @@ queue、メモリ、データベース
 | `event_ok_seconds` だけ | 遅い | `storage.commit_interval_ms` を小さくする。ただし書き込み回数は増える |
 | `commit_events_total` ÷ `commit_seconds_count` | 1 に近く、書き込み回数が多すぎる | `storage.commit_interval_ms` を大きくする |
 | `write_queue_events` | 増え続ける | 書き込みが受信に追いつかない。`limits.event_rate_per_sec` を小さくする |
+| `write_queue_waits_total{share="source"}`、`{share="network"}` | 正規の利用者でも増える | `storage.write_queue_bytes` を大きくする（接続元の分は 8 分の 1、/48 の分は 4 分の 1） |
+| `write_queue_waits_total{share="relay"}` | 増え続ける | 書き込みが受信に追いつかないか、配信が滞っている。`write_queue_events` と `commit_seconds` も確認する |
 | `authentications_failed_total{reason="wrong_relay"}` | 正規の利用者でも増える | `server.public_url` が、利用者が接続に使う URL と一致しているか |
 | `authentications_failed_total{reason="wrong_time"}` | 正規の利用者でも増える | サーバーの時刻。正しければ `auth.max_clock_skew_secs` |
 | `subscriptions_registering` | 0 に戻らない | 値の多い `REQ` が続いている。`limits.max_filter_values_per_request` を小さくする |
@@ -1488,7 +1493,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
   間隔上限（1 秒）は終了猶予（5 秒）より十分短く設定してある。
 - **`write_queue_bytes` 満杯時**：バッファ枠の空きを待つ接続は、間隔経過と書き込み完了まで待機する。
   ライターはタイムアウト付きで待つため、新規依頼がなくても動き出しデッドロックは起きない。
-  受け入れ可能量は間隔あたり `write_queue_bytes` までになる。間隔を延ばすまたは枠を小さくする場合はこのスループット上限に注意する。
+  受け入れ可能量は間隔あたり `write_queue_bytes` まで、接続元 1 つではその 8 分の 1 までになる。間隔を延ばすまたは枠を小さくする場合はこのスループット上限に注意する。
 - 単一接続が `OK` を待ってから次イベントを送信する運用では、間隔あたり 1 件が上限になる。
 
 ### 書き込みの順序
@@ -1549,6 +1554,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 | 接続元 1 つの購読と問い合わせのメモリ | `limits.max_subscription_memory_percent_per_ip` | `CLOSED` |
 | 購読と問い合わせのメモリ（全体） | `limits.max_subscription_memory_mib` | 新規 `REQ` と `COUNT` を `CLOSED` で拒否 |
 | 書き込みと配信待ちのイベント | `storage.write_queue_bytes` | 送信元接続を待機させる |
+| 接続元 1 つの書き込みと配信待ちのイベント | `storage.write_queue_bytes` の 8 分の 1（/48 の合計は 4 分の 1） | 送信元接続を待機させる |
 | 接続元 1 つの `EVENT` と `REQ` の頻度 | 接続ごとの上限 × `limits.max_connections_per_ip` | `OK` の false、`CLOSED`、`NOTICE` |
 | 接続元 1 つの書き込みコスト | `limits.write_cost_per_sec_per_ip`、`write_cost_burst_per_ip` | `OK` の false |
 | 接続元 1 つの 1 日の保存量 | `limits.max_stored_mib_per_day_per_ip` | `OK` の false |
@@ -1697,6 +1703,23 @@ IPv6 では、1 契約に /56 や /48 が割り当てられることがある。
 普通の投稿 1 件の分は数秒で回復するため、残る状態は最近多く使った接続元にほぼ限られる。
 残す数には上限（65,536 件）があり、達したら回復までの時間が短いものから半分を破棄する。
 多く使った接続元の状態を優先して残すので、接続元を増やしても、上限に達した接続元の状態は消えにくい。
+
+### 書き込みを待つイベントの枠
+
+書き込みと配信を待つイベントのメモリ（`storage.write_queue_bytes`）は、接続元 1 つにつき全体の 8 分の 1 まで、IPv6 の /48 の合計で 4 分の 1 までとする。
+既定では 2 MiB と 4 MiB になる。割合は固定で、設定項目は無い。
+
+- 上限に達した接続元の接続は、読み取りだけを止めて空きを待つ。拒否はしない。配信、ping、応答の書き出しは続ける。
+  ほかの接続元は、全体の枠が空いていれば待たずに進む。
+- 枠は接続元、/48、全体の順に確保する。順序が決まっているため、互いの解放を待ち合って止まることはない。
+- 上限より大きいイベントは、その接続元に待機中のイベントが無いときに、枠をすべて使って受け付ける。
+- 待機は届いた順に解ける。大きいイベントが先に待っていれば、後から来た小さいイベントは追い越さない。
+  1 つの接続は待機中に次のメッセージを読まないため、同じ接続からのイベントの順序は変わらない。
+- 枠は書き込みと全ワーカーへの配信が終わった時点で返す。待機中の接続を破棄した場合は、途中まで確保した分も返す。
+  接続し直しても、書き込みを待つ分は同じ接続元の枠を占有し続ける。
+- リレー自身が発行するイベントは、接続元の枠に数えない。
+- 普通の投稿は 1 件で約 2 KiB、2,000 人のフォローリストは約 0.5 MiB と見積もる。
+  枠は書き込みのたびに空くため、2 MiB でも、書き込みコストの上限より先に効くのは大きいイベントをまとめて送った場合だけである。
 
 ### 1 件のイベントのインデックス項目数
 
