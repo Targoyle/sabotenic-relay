@@ -4,7 +4,7 @@ use std::fmt::Write;
 use sabotenic_store::Stats;
 
 use super::arguments::Arguments;
-use super::{CommandError, Finding, open_read_only, parse_config_only};
+use super::{CommandError, Finding, open_read_only, parse_config_only, print};
 
 pub const USAGE: &str = "\
 usage: sabotenic-relay database-stats [options]
@@ -21,7 +21,7 @@ exit status: 0 on success, 1 on failure, 2 for wrong arguments or configuration
 pub fn run(args: &mut Arguments) -> Result<Finding, CommandError> {
     let config = parse_config_only(args)?;
     let store = open_read_only(&config)?;
-    print!("{}", report(&store.stats()?, &store.kind_counts()?));
+    print(&report(&store.stats()?, &store.kind_counts()?))?;
     Ok(Finding::NoProblem)
 }
 
