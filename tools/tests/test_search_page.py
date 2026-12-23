@@ -378,6 +378,15 @@ def test_content_warning_is_read_with_and_without_a_reason():
     ) == [None, "", "ネタバレ", "a" * 300]
 
 
+def test_only_a_clear_completeness_hint_is_used():
+    hints = [["finish"], ["more"], ["auth", "finish", "later"]]
+    assert call_each("completenessIn", *((hint,) for hint in hints)) == ["finish", "more", "finish"]
+    unclear = [None, [], ["auth"], ["FINISH"], ["finish", "more"], [["finish"]], "finish"]
+    objects = [{"finish": True}, {"0": "finish", "length": 1}, True, 1]
+    answers = call_each("completenessIn", *((hint,) for hint in [*unclear, *objects]))
+    assert answers == ["unknown"] * len(answers)
+
+
 def test_all_wanted_hashtags_are_required():
     tagged = event(tags=[["t", "Cat"], ["t", "猫"]])
     assert call_each(
