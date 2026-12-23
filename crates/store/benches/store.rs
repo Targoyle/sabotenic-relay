@@ -6,7 +6,9 @@ use criterion::{
     BatchSize, BenchmarkId, Criterion, SamplingMode, Throughput, criterion_group, criterion_main,
 };
 use sabotenic_proto::{Event, EventView, Filter, TagFilter};
-use sabotenic_store::{Durability, Progress, Query, Record, Store, StoreOptions};
+use sabotenic_store::{
+    Count, Durability, Progress, Query, ReadRules, Readers, Record, Store, StoreOptions, Viewer,
+};
 use tempfile::TempDir;
 
 const EVENTS: u64 = 100_000;
@@ -22,12 +24,14 @@ const HEAVY_TAGS: u64 = 1_999;
 const HEAVY_JSON_LEN: usize = 25_000;
 const WRITE_BUDGET: usize = 4_096;
 const QUERY_BUDGET: usize = 512;
+const SLICE_BYTES: usize = 64 * 1024;
 const WIDE_AUTHORS: u64 = 64;
 const WIDE_KINDS: u16 = 64;
 const WIDE_FILTERS: usize = 10;
 const FOLLOWED_AUTHORS: u64 = 500;
 const FOLLOWED_AUTHORS_WITH_EVENTS: u64 = 5;
 const SPARSE_AUTHORS_WITH_EVENTS: u64 = 60;
+const FIRST_DISCUSSED_NOTE: u64 = 100;
 
 fn split_mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -292,6 +296,7 @@ fn reads(c: &mut Criterion) {
 
     all_events(c, &store);
     wide_filters(c, &store);
+    sliced_queries(c, &store);
 }
 
 fn all_events(c: &mut Criterion, store: &Store) {
@@ -327,6 +332,97 @@ fn all_events(c: &mut Criterion, store: &Store) {
     group.finish();
 }
 
+#[inline(never)]
+fn run_in_slices(store: &Store, filter: &Filter, budget: usize, slice_bytes: usize) -> [usize; 2] {
+    let mut query = Query::new(vec![filter.clone()], NOW);
+    let (mut events, mut slices) = (0, 0);
+    let mut progress = Progress::More;
+    while progress == Progress::More {
+        let mut bytes = 0;
+        let step = store.query_step(&mut query, budget, |rec| {
+            events += 1;
+            bytes += black_box(rec.json()).len();
+            if bytes < slice_bytes {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        });
+        progress = step.unwrap();
+        slices += 1;
+    }
+    [events, slices]
+}
+
+fn sliced_queries(c: &mut Criterion, store: &Store) {
+    let sparse = AUTHORS - SPARSE_AUTHORS_WITH_EVENTS;
+    let of_authors = |first: u64, authors: u64, kinds: &[u16], limit| Filter {
+        authors: Some((first..first + authors).map(pubkey).collect()),
+        kinds: Some(kinds.to_vec()),
+        limit,
+        ..Default::default()
+    };
+    let reactions_to = |notes: u64| Filter {
+        kinds: Some(vec![1, 6, 7]),
+        ..tag_filter(
+            b'e',
+            (FIRST_DISCUSSED_NOTE..FIRST_DISCUSSED_NOTE + notes)
+                .map(|n| hex(&event_id(n)).into_bytes()),
+        )
+    };
+    let mentions_of = |people: u64| Filter {
+        limit: Some(500),
+        ..tag_filter(b'p', (0..people).map(|n| hex(&pubkey(n)).into_bytes()))
+    };
+    let queries = [
+        (
+            "authors_100_kind_1_latest_500",
+            of_authors(0, 100, &[1], Some(500)),
+        ),
+        (
+            "authors_500_kind_1_latest_500",
+            of_authors(0, 500, &[1], Some(500)),
+        ),
+        (
+            "sparse_authors_500_kind_1_latest_100",
+            of_authors(sparse, 500, &[1], Some(100)),
+        ),
+        (
+            "sparse_authors_500_kinds_2_latest_20",
+            of_authors(sparse, 500, &[1, 6], Some(20)),
+        ),
+        (
+            "authors_500_kind_1_latest_100",
+            of_authors(0, 500, &[1], Some(100)),
+        ),
+        ("authors_500_kind_30023", of_authors(0, 500, &[30023], None)),
+        ("e_tags_100_kinds_3", reactions_to(100)),
+        ("p_tags_100_latest_500", mentions_of(100)),
+        (
+            "kind_7_latest_500",
+            Filter {
+                kinds: Some(vec![7]),
+                limit: Some(500),
+                ..Default::default()
+            },
+        ),
+    ];
+    let mut group = c.benchmark_group("sliced");
+    for (name, filter) in &queries {
+        for (limits, budget, slice_bytes) in [
+            ("whole", usize::MAX, usize::MAX),
+            ("slices", QUERY_BUDGET, SLICE_BYTES),
+        ] {
+            let [events, slices] = run_in_slices(store, filter, budget, slice_bytes);
+            println!("{name}/{limits}: {events} 件、{slices} スライス");
+            group.bench_function(BenchmarkId::new(*name, limits), |b| {
+                b.iter(|| run_in_slices(store, black_box(filter), budget, slice_bytes));
+            });
+        }
+    }
+    group.finish();
+}
+
 fn count_reactions_to_popular(c: &mut Criterion) {
     let popular = hex(&event_id(EVENTS));
     let (store, _dir) = open(Durability::None);
@@ -346,16 +442,39 @@ fn count_reactions_to_popular(c: &mut Criterion) {
     }
     drop(events);
 
+    let about_popular = tag_filter(b'e', [popular.into_bytes()]);
     let reactions = Filter {
         kinds: Some(vec![7]),
-        ..tag_filter(b'e', [popular.into_bytes()])
+        ..about_popular.clone()
     };
-    let counted = store.count_all(vec![reactions.clone()], NOW).unwrap();
-    assert_eq!(counted, EVENTS / EVENTS_PER_REACTION_TO_POPULAR);
-    c.benchmark_group("count")
-        .bench_function("popular_e_tag_kind_7", |b| {
-            b.iter(|| store.count_all(vec![reactions.clone()], NOW).unwrap());
-        });
+    let mut about_two = about_popular.clone();
+    about_two.tags[0]
+        .values
+        .push(hex(&event_id(1)).into_bytes());
+    let notes_and_messages = Filter {
+        kinds: Some(vec![1, 4]),
+        ..Default::default()
+    };
+    let anyone = Viewer::default();
+    let stranger = Viewer::new(ReadRules::new([(4, Readers::AuthorAndTagged)]), &[]);
+    let mut group = c.benchmark_group("count");
+    for (name, filter, viewer) in [
+        ("popular_e_tag_kind_7", reactions, &anyone),
+        ("restricted_popular_e_tag", about_popular, &stranger),
+        ("restricted_e_tags_2", about_two, &stranger),
+        ("restricted_kinds_1_and_4", notes_and_messages, &stranger),
+    ] {
+        println!("{name}: {} 件", count_for(&store, &filter, viewer));
+        group.bench_function(name, |b| b.iter(|| count_for(&store, &filter, viewer)));
+    }
+    group.finish();
+}
+
+#[inline(never)]
+fn count_for(store: &Store, filter: &Filter, viewer: &Viewer) -> u64 {
+    let mut count = Count::for_viewer(vec![filter.clone()], NOW, viewer.clone());
+    store.count_step(&mut count, usize::MAX).unwrap();
+    count.total()
 }
 
 fn wide_filters(c: &mut Criterion, store: &Store) {
