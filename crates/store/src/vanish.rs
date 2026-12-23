@@ -126,7 +126,10 @@ impl Writer<'_> {
         cost: usize,
         now: u64,
     ) -> Result<VanishOutcome> {
-        if request.expiration().is_some_and(|at| at <= now) {
+        let expiration = request
+            .expiration()
+            .filter(|_| self.rules.apply_expirations);
+        if expiration.is_some_and(|at| at <= now) {
             return Ok(VanishOutcome::Expired);
         }
         let is_stored = self.find(Index::Id, &short(&request.id))?.is_some();
@@ -142,7 +145,7 @@ impl Writer<'_> {
             return Ok(VanishOutcome::Full);
         }
         if !is_stored {
-            self.insert(request, None, json)?;
+            self.insert(request, None, expiration, json)?;
         }
         if covers_more {
             self.start_erasure(&request.pubkey, known_until, request.created_at)?;

@@ -153,9 +153,9 @@ pub(crate) fn encode(
     out: &mut Vec<u8>,
     ev: &Event,
     address: Option<&Short>,
+    expiration: Option<u64>,
     json: &[u8],
 ) -> Result<()> {
-    let expiration = ev.expiration();
     let mut flags = 0;
     if expiration.is_some() {
         flags |= FLAG_EXPIRATION;
@@ -227,7 +227,7 @@ mod tests {
     fn encoded(ev: &Event, json: &[u8]) -> Vec<u8> {
         let mut out = vec![0xff; 3];
         let address = address_key(ev.kind, &ev.pubkey, ev.d_tag());
-        encode(&mut out, ev, address.as_ref(), json).unwrap();
+        encode(&mut out, ev, address.as_ref(), ev.expiration(), json).unwrap();
         out
     }
 

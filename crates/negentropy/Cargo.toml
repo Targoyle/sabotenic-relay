@@ -1,0 +1,27 @@
+[package]
+name = "sabotenic-negentropy"
+description = "Negentropy プロトコル v1（NIP-77）のメッセージ処理。2 つの集合の差分を求める。入出力を持たない"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[lib]
+# criterion の引数を、単体テストの実行ファイルに渡さないようにする。
+bench = false
+
+[[bench]]
+name = "sync"
+harness = false

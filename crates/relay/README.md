@@ -2,6 +2,7 @@
 
 リレー本体。
 接続を受け付け、`proto`・`ws`・`store`・`subs`・`search` などのクレートを連携させて NIP-01、09、11、13、40、45、50、70 に対応する。
+01 と 11 以外は設定で有効・無効を切り替えられる（「NIP ごとの有効・無効」の節）。
 
 設計全体は `docs/architecture.md` にある。
 ここでは使い方と、このクレート内部の仕様・規約をまとめる。
@@ -15,7 +16,7 @@ cargo run --release -p sabotenic-relay -- --config config/relay.local.toml
 | オプション | 意味 |
 | --- | --- |
 | `--config <ファイル>` | 設定ファイル（TOML）。指定がなければ既定値で起動する |
-| `--check-config` | 設定を読み込んで検証し、起動せずに終了する。注意点があれば警告を表示する。`web.icon` のファイルも確認する |
+| `--check-config` | 設定を読み込んで検証し、起動せずに終了する。有効な NIP の番号と、注意点があれば警告を表示する。`web.icon` のファイルも確認する |
 | `--version`、`--help` | バージョンとヘルプを表示する |
 
 ビルド時に環境変数 `SABOTENIC_RELAY_BUILD_ID` へ識別子（commit ID など）を設定すると、バージョンが `0.1.0+<識別子>` になる。
@@ -46,6 +47,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 ポートに 0 を指定すると空きポートが割り当てられるため、`local_addr` で確認する。
 `local_addr` が返す `ListenAddress` は文字列表現にすると設定の `server.listen` と同じ形式（`127.0.0.1:7777` または `unix:<パス>`）になる。
 起動ログの `address=` もこの形式で出力する。
+起動ログには、有効な NIP の番号も `supported NIPs nips=[1, 9, 11, 40, 45, 70]` の形式で 1 行出力する。
 `stop` を呼ばずにドロップした場合も同じ手順で停止する。
 どちらもスレッド終了まで待機するため、非同期タスク内からは呼ばないこと。
 
@@ -54,12 +56,13 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | モジュール | 役割 |
 | --- | --- |
 | `relay` | 起動と停止。スレッドとチャンネルの組み立て |
+| `config` | 設定の読み込みと検証。節（`[server]` など）ごとの項目、既定値、検証、テストを `config/` の下の同名のファイルにまとめる。`config/nips.rs` は NIP の番号、キー、既定値の対応表、`config/public_url.rs` はリレーの公開 URL の解析と照合 |
 | `listen` | 待ち受け。Linux の TCP ポートはワーカーごと、それ以外は受け付け専用スレッド 1 本 |
 | `unix_socket` | Unix ドメインソケットの作成とクリーンアップ（Unix 系のみ） |
 | `stream` | TCP と Unix ドメインソケットの接続を同一インターフェースで読み書きする |
 | `admission` | 接続数上限（全体・接続元ごと）と接続元ごとの購読クォータ割り当て |
 | `load` | 購読と問い合わせが消費する値数を接続ごと・接続元ごとに集計 |
-| `handshake` | HTTP リクエスト応答。アップグレード、NIP-11、拒否応答 |
+| `handshake` | HTTP リクエスト応答。接続元、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
 | `search_page` | ブラウザー向けの検索ページとそのヘッダー |
 | `icon` | リレーアイコンのファイル読み込みと検証 |
 | `client_address` | リバースプロキシが付与したヘッダーから接続元アドレスを決定 |
@@ -69,7 +72,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `version` | バージョン文字列とビルド識別子の付与 |
 | `worker` | ワーカー。接続テーブル、購読インデックス、受信箱処理、配信 |
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
-| `session` | 接続 1 本のプロトコル状態。購読、送信キュー、メッセージ応答。入出力は行わない |
+| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` がイベントを拒否する理由、応答文言、間引きログ |
@@ -89,6 +92,55 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `clock` | 時刻取得。アクセスログ時刻はテストで差し替え可能 |
 | `signal` | 終了シグナル待機 |
 
+## NIP ごとの有効・無効
+
+設定の `[nips]` で切り替える。NIP-11 の `supported_nips` は、有効にした番号に 1 と 11 を加えて生成する。
+NIP-01 と NIP-11 はリレーとして動作するために必要なので常に有効とし、キーを設けない。
+
+| キー | 既定 | 無効にしたときの動作 |
+| --- | --- | --- |
+| `nip09` | true | 削除依頼（kind 5）を通常のイベントとして保存し、削除を適用しない |
+| `nip13` | false | Proof of Work を確認しない |
+| `nip40` | true | `expiration` タグを無視して保存し、期限で消さない。クエリでも隠さない |
+| `nip45` | true | `COUNT` を `CLOSED`（`unsupported:`）で拒否する |
+| `nip50` | false | `search` を含むリクエストを `CLOSED`（`unsupported:`）で拒否する。インデックスの更新もしない |
+| `nip70` | true | `["-"]` の付いたイベントの拒否は続ける。`supported_nips` に 70 を載せないだけである |
+
+設定を切り替えたときの保存済みデータの扱いは次のとおり。
+
+- `nip09`：有効な間に記録した削除マーカーは、無効にしても残る。無効な間は適用しないため、削除済みのイベントが再送されると保存する。
+  有効に戻すと、残っていたマーカーを新しく届くイベントに再び適用する。
+  無効な間に保存した削除依頼は、有効に戻しても適用しない。同じ依頼の再送も重複として扱う。無効な間に保存し直したイベントも消えない。
+- `nip40`：期限の有無は保存した時点の設定で決まる。
+  有効な間に保存した期限付きイベントは、無効にしても期限で隠れて消える。
+  無効な間に保存したイベントは、有効に戻しても期限切れにならない。
+  期限はレコードとインデックスに保存時に書き込むため、切り替えのたびに保存済みのイベントを書き換えずに済む。
+- `nip50`：無効な間はインデックスを更新しない。有効に戻すと、続きから追いつく。
+
+その他の規則：
+
+- `nips.nip13` と `limits.min_pow_difficulty` は組で設定する。
+  `nip13` が true で難易度が 0 の場合と、false で難易度が 1 以上の場合は設定エラーになる。片方だけを設定して効いていない状態を防ぐためである。
+- `nip70` が無効でも拒否を続けるのは、NIP-70 が `["-"]` の付いたイベントの拒否をリレーの既定動作と定めている（MUST）ためである。
+  `COUNT` を `CLOSED` で拒否するのも、NIP-45 が拒否時の応答を定めている（MUST）ためである。
+- 以前の `search.enabled` は廃止した。設定に残っていると、`nips.nip50` を使うよう案内して起動を中止する。
+
+NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip42: 42 = false;` の形で 1 行追加し、`config/relay.example.toml` の `[nips]` に説明と既定値を書く。
+`supported_nips`、起動ログ、`--check-config` の出力、キーと番号の対応の検査、設定サンプルの網羅の検査には、この 1 行だけで反映される。
+機能の側では、接続の処理は `Worker::nips()`、起動時の組み立ては `Config::nips` からフラグを読む。
+空にできない設定（`Option` の項目）がある NIP は、`nip42: 42 = false, needs server.public_url;` のように書く。有効なのに項目が空なら設定エラーになる。
+
+### リレーの公開 URL
+
+`server.public_url` に、利用者が接続に使う URL を設定する。既定は空（未設定）で、現時点ではどの NIP も必須にしない。
+認証などのイベントには接続先の URL が書かれるため、それがこのリレーを指すかを `PublicUrl::matches` で判定する。
+設定できるのは `wss://` と `ws://`（開発用）で、形式が違えば起動を中止する。
+
+- 次の違いは同じ URL とみなす：スキームとホストの大文字と小文字、既定ポート（443 と 80）の省略、パス末尾のスラッシュ 1 つ、`https` と `wss`、`http` と `ws`。
+- 暗号化の有無（`wss` と `ws`）、ホスト、ポート、パスの違いは別の URL とみなす。パスは大文字と小文字を区別し、パーセントエンコーディングは変換せずに比較する。
+- クエリ、フラグメント、ユーザー情報（`user@`）の付いた URL、ASCII 以外の文字や空白を含む URL、1024 バイトを超える URL は一致させない。
+  国際化ドメイン名は Punycode（`xn--`）で書く。
+
 ## メッセージへの応答仕様
 
 | 場面 | 応答 |
@@ -107,7 +159,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | 保存失敗、空き容量不足 | `OK` の false、`error:` |
 | 購読数、値数・範囲数、購読・問い合わせメモリ上限 | `CLOSED`、`error:` |
 | 問い合わせの累計コスト上限 | `CLOSED`、`error:`。それまでに送信したイベントはそのまま |
-| 検索無効時の `search`、`COUNT` と `search` | `CLOSED`、`unsupported:` |
+| 検索無効時（`nips.nip50`）の `search`、集計無効時（`nips.nip45`）の `COUNT`、`COUNT` と `search` | `CLOSED`、`unsupported:` |
 | 長すぎる `search` | `CLOSED`、`invalid:` |
 | `AUTH` | `OK` の false、`error:` |
 | バイナリメッセージ | `NOTICE`。接続は切断しない |
@@ -140,7 +192,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 - 指定できる上限は重複除去後で 256 個までである。
 - 絞り込んでも NIP-11 の `restricted_writes` は変わらない。示す場合は `info.restricted_writes` を true にする（「Proof of Work の下限（NIP-13）」の節）。
 
-`["-"]` が付与されたイベント（NIP-70）は設定によらず拒否する。
+`["-"]` が付与されたイベント（NIP-70）は、`nips.nip70` の値によらず拒否する。
 保護タグ（`["-"]`）の判定範囲と未対応点は `docs/interop.md` の「他実装との差異・相互運用性」を参照。
 
 いずれも時刻範囲の次に kind、保護タグの順で確認する。
@@ -190,7 +242,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
 
 ### Proof of Work の下限（NIP-13）
 
-`limits.min_pow_difficulty` を 1 以上にすると、難易度（difficulty：ID 先頭に並ぶ 0 ビット数）が下限未満のイベントを拒否する。
+`nips.nip13` を true にし、`limits.min_pow_difficulty` を 1 以上にすると、難易度（difficulty：ID 先頭に並ぶ 0 ビット数）が下限未満のイベントを拒否する。
 
 - 検証タイミングは ID 照合の後、保存済み判定の前である。
   ビットカウントはインデックスルックアップや署名検証より低コストである。ID 照合前に数えると宣言された ID だけを数えてしまう。
@@ -206,7 +258,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
 
 NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が false の場合）。
 
-| 項目 | 下限が 0 | 下限が 1 以上 |
+| 項目 | `nip13` が false（下限は 0） | `nip13` が true（下限は 1 以上） |
 | --- | --- | --- |
 | `supported_nips` | 13 を載せない | 13 を載せる |
 | `limitation.min_pow_difficulty` | 0 | 設定値 |
@@ -299,7 +351,7 @@ NIP-11 文書には国制限を記載しない。
 
 ### 全文検索（NIP-50）
 
-`search.enabled` を有効にするとフィルターの `search` に対応する。
+`nips.nip50` を有効にするとフィルターの `search` に対応する。
 検索仕様、並び順、インデックス構成は `docs/architecture.md` の「全文検索」にある。
 ここでは運用上の注意点をまとめる。
 
@@ -899,7 +951,7 @@ req_rate_per_sec = 0
 req_burst = 0
 ```
 
-検索の適合性テストも実行するには `[search]` に `enabled = true` を追加する。未設定なら該当テストはスキップされる。
+検索の適合性テストも実行するには `[nips]` に `nip50 = true` を追加する。未設定なら該当テストはスキップされる。
 
 検索レイテンシとインデックス構築速度は次のコマンドでベンチマークする。文書数は環境変数 `SEARCH_DOCS` で変更できる（既定は 100000）。
 

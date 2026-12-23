@@ -5,7 +5,7 @@ use sabotenic_proto::{
 use sabotenic_store::{Count, Query};
 use sabotenic_subs::count_values;
 
-use crate::config::{Config, Limits};
+use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
 use crate::refused_events::EventRefusal;
 
@@ -57,12 +57,12 @@ pub fn message_limits(config: &Config) -> MessageLimits {
         },
         filter: FilterLimits {
             max_values: limits.max_filter_values,
-            max_search_bytes: (config.search.enabled).then_some(config.search.max_query_bytes),
+            max_search_bytes: config.nips.nip50.then_some(config.search.max_query_bytes),
         },
     }
 }
 
-pub fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
+pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Option<EventRefusal> {
     let past = limits.created_at_past_secs;
     let future = limits.created_at_future_secs;
     if past != 0 && event.created_at < now.saturating_sub(past) {
@@ -83,7 +83,7 @@ pub fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRef
     if limits.refuse_data_urls && has_base64_data_url(event) {
         return Some(EventRefusal::DataUrl);
     }
-    if event.expiration().is_some_and(|at| at <= now) {
+    if nips.nip40 && event.expiration().is_some_and(|at| at <= now) {
         return Some(EventRefusal::Expired);
     }
     None
@@ -148,6 +148,10 @@ mod tests {
 
     const NOW: u64 = 1_700_000_000;
 
+    fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
+        super::refuse_event(limits, &Nips::default(), event, now)
+    }
+
     fn event_at(created_at: u64, tags: Vec<Vec<String>>) -> Event {
         SigningKey::from_seed(1).sign_event(created_at, 1, tags, "")
     }
@@ -184,6 +188,18 @@ mod tests {
         assert!(refused(NOW - 1));
         assert!(refused(NOW));
         assert!(!refused(NOW + 1));
+    }
+
+    #[test]
+    fn 期限の対応を無効にすれば_期限切れのイベントも拒否しない() {
+        let nips = Nips {
+            nip40: false,
+            ..Nips::default()
+        };
+        let expired = event_at(NOW, vec![vec!["expiration".to_owned(), "1".to_owned()]]);
+        let refusal = |nips: &Nips| super::refuse_event(&Limits::default(), nips, &expired, NOW);
+        assert_eq!(refusal(&Nips::default()), Some(EventRefusal::Expired));
+        assert_eq!(refusal(&nips), None);
     }
 
     #[test]

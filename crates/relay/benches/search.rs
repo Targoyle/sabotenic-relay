@@ -81,7 +81,7 @@ fn config(dir: &Path) -> Config {
     config.server.listen = std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into();
     config.server.workers = 2;
     config.storage.path = dir.to_owned();
-    config.search.enabled = true;
+    config.nips.nip50 = true;
     config.limits.event_rate_per_sec = 0;
     config.limits.event_burst = 0;
     config.limits.req_rate_per_sec = 0;

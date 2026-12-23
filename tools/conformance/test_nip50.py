@@ -5,7 +5,6 @@ import pytest
 
 from ..nostr.client import Closed, is_for
 from ..nostr.event import make_event
-from ..nostr.nip11 import fetch_relay_info
 from .helpers import (
     assert_connection_usable,
     ids,
@@ -13,6 +12,7 @@ from .helpers import (
     publish_accepted,
     query_once,
     recent_past_timestamp,
+    skip_unless_supported,
     unique_text,
 )
 
@@ -22,8 +22,7 @@ POLL_INTERVAL = 0.05
 
 @pytest.fixture(autouse=True)
 def _relay_supports_search(relay_url):
-    if 50 not in fetch_relay_info(relay_url).get("supported_nips", []):
-        pytest.skip("対象リレーは NIP-50 に対応していない")
+    skip_unless_supported(relay_url, 50)
 
 
 def _note(key, content, offset=0, kind=1, tags=()):

@@ -384,6 +384,24 @@ fn 空き容量が少なくなると新規保存を拒否し削除とクリー�
 }
 
 #[test]
+fn 削除依頼の適用を無効にすれば_依頼も他のイベントと同じ容量の上限に従う() {
+    let outcome_when_full = |apply_deletion_requests| {
+        let t = TestStore::with(&StoreOptions {
+            map_size: 4 * 1024 * 1024,
+            reserved_size: 1024 * 1024,
+            apply_deletion_requests,
+            ..options()
+        });
+        let stored = fill(&t, 0, 100);
+        let mut request = request_for(0, 1, &stored[..20]);
+        request.id = [0xee; 32];
+        t.write(&request)
+    };
+    assert_eq!(outcome_when_full(true), Stored);
+    assert_eq!(outcome_when_full(false), Full);
+}
+
+#[test]
 fn 予約領域を_0_に設定しても満杯後にクリーンアップが進む() {
     for (tags, json_len) in [(0, 100), (0, 50_000), (30, 500), (400, 10)] {
         let t = small_store(0);

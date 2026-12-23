@@ -459,6 +459,32 @@ fn 消去マーカーの上限に達したら消すものが無い公開鍵の�
 }
 
 #[test]
+fn 削除依頼と期限の適用を無効にしても消去は有効なままになる() {
+    let t = TestStore::with(&StoreOptions {
+        apply_deletion_requests: false,
+        apply_expirations: false,
+        ..options()
+    });
+    let (mine, wrap) = (event(1, 1, 1, 50, &[]), gift_wrap(2, &[1; 32], 50));
+    let ask = event(3, 1, 62, 100, &[&["expiration", "1"]]);
+    let deletion = event(
+        4,
+        1,
+        5,
+        200,
+        &[&["e", &hex(&ask.id)], &["e", &hex(&mine.id)]],
+    );
+    t.write_many(&[mine.clone(), wrap.clone()]);
+    accept(&t, &ask, BUDGET);
+    assert_eq!(t.write(&deletion), Stored);
+    assert_eq!(t.write_many(&[mine, wrap]), [Vanished; 2]);
+    t.clean_all(NOW);
+    assert_eq!(t.store.stats().unwrap().events, 2);
+    assert!(t.store.contains(&ask.id).unwrap());
+    t.verify();
+}
+
+#[test]
 fn 保存できる空きが無くなっても依頼を受け付けて領域を空ける() {
     let t = TestStore::with(&StoreOptions {
         map_size: 4 * 1024 * 1024,

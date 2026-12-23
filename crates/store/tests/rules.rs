@@ -2,8 +2,8 @@ mod common;
 
 use common::*;
 use sabotenic_proto::{Event, Filter};
-use sabotenic_store::Cleaned;
 use sabotenic_store::WriteOutcome::*;
+use sabotenic_store::{Cleaned, StoreOptions};
 
 #[test]
 fn 保存したイベントは_id_で見つかる() {
@@ -425,5 +425,69 @@ fn 重複タグがあっても削除できる() {
     assert_eq!(t.query(tag_filter(b't', &["x"])), [id(1)]);
     t.write(&event(2, 1, 5, 100, &[&["e", &hex(&id(1))]]));
     assert!(t.query(tag_filter(b't', &["x"])).is_empty());
+    t.verify();
+}
+
+#[test]
+fn 削除依頼の適用を無効にすれば_依頼は保存するだけで_記録済みのマーカーも適用しない() {
+    let without_deletions = StoreOptions {
+        apply_deletion_requests: false,
+        ..options()
+    };
+    let deleted_before = event(1, 1, 1, 100, &[]);
+    let still_deleted = event(2, 1, 1, 100, &[]);
+    let kept = event(3, 1, 1, 100, &[]);
+    let t = TestStore::new();
+    t.write(&deleted_before);
+    let targets = [deleted_before.clone(), still_deleted.clone()];
+    assert_eq!(t.write(&request_for(8, 1, &targets)), Stored);
+    assert_eq!(t.write(&deleted_before), Deleted);
+
+    let t = t.reopen_with(&without_deletions);
+    assert_eq!(t.write(&deleted_before), Stored);
+    assert_eq!(t.write(&kept), Stored);
+    let ignored = request_for(9, 1, std::slice::from_ref(&kept));
+    assert_eq!(t.write(&ignored), Stored);
+    assert_eq!(t.write(&ignored), Duplicate);
+    assert_eq!(t.query(Filter::default()).len(), 4);
+    assert_eq!(t.entries("deleted"), 2);
+    t.verify();
+
+    let t = t.reopen();
+    assert_eq!(t.write(&still_deleted), Deleted);
+    assert_eq!(t.write(&kept), Duplicate);
+    assert_eq!(t.write(&deleted_before), Duplicate);
+    t.verify();
+}
+
+#[test]
+fn 期限は保存した時点の設定で決まり_切り替えても変わらない() {
+    let without_expirations = StoreOptions {
+        apply_expirations: false,
+        ..options()
+    };
+    let expiring = |n| event(n, 1, 1, u64::from(n), &[&["expiration", "500"]]);
+    let visible = |t: &TestStore, now| {
+        let ids = query_ids(&t.store, vec![Filter::default()], now, usize::MAX);
+        let count = t.store.count_all(vec![Filter::default()], now).unwrap();
+        assert_eq!(count, ids.len() as u64);
+        ids
+    };
+    let t = TestStore::new();
+    assert_eq!(t.write_at(&expiring(1), 500), Expired);
+    assert_eq!(t.write_at(&expiring(1), 400), Stored);
+
+    let t = t.reopen_with(&without_expirations);
+    assert_eq!(t.write_at(&expiring(2), 400), Stored);
+    assert_eq!(visible(&t, 400), [id(2), id(1)]);
+    assert_eq!(visible(&t, 500), [id(2)]);
+    assert_eq!(t.clean_all(500).removed, 1);
+    assert_eq!(t.write_at(&expiring(3), 500), Stored);
+    assert_eq!(visible(&t, 500), [id(3), id(2)]);
+    t.verify();
+
+    let t = t.reopen();
+    assert_eq!(t.clean_all(500), Cleaned::default());
+    assert_eq!(visible(&t, 500), [id(3), id(2)]);
     t.verify();
 }

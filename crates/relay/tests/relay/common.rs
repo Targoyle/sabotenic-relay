@@ -84,6 +84,14 @@ impl TestRelay {
     pub fn http(&self, request: &str) -> String {
         exchange(self.dial(), request)
     }
+
+    pub fn information(&self) -> Value {
+        let response = self.http(
+            "GET / HTTP/1.1\r\nHost: relay.example\r\nAccept: application/nostr+json\r\n\r\n",
+        );
+        let (_, body) = response.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(body).unwrap()
+    }
 }
 
 pub fn exchange(mut stream: impl Read + Write, request: &str) -> String {

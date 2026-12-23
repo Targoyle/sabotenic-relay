@@ -14,6 +14,11 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "それも未設定なら参照実装リレーを起動する",
     )
     group.addoption(
+        "--service-url",
+        help="対象リレーが自身の URL として設定している値（NIP-42 と NIP-62 の relay タグに使う）。"
+        "省略時は RELAY_SERVICE_URL、それも未設定なら接続先の URL",
+    )
+    group.addoption(
         "--allow-remote",
         action="store_true",
         help="ループバック以外の接続先リレーへの接続を許可する（イベントが書き込まれる）",

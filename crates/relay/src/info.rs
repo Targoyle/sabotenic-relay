@@ -3,10 +3,6 @@ use serde::Serialize;
 use crate::config::{Config, Limits};
 use crate::version::version;
 
-const PROOF_OF_WORK: u16 = 13;
-const SEARCH: u16 = 50;
-const NIPS_ALWAYS_IN_EFFECT: [u16; 6] = [1, 9, 11, 40, 45, 70];
-
 #[derive(Serialize)]
 struct RelayInformation<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -60,14 +56,6 @@ fn restricts_writes(config: &Config) -> bool {
     config.info.restricted_writes || requires_work(&config.limits)
 }
 
-fn supported_nips(config: &Config) -> Vec<u16> {
-    let mut nips = NIPS_ALWAYS_IN_EFFECT.to_vec();
-    nips.extend(requires_work(&config.limits).then_some(PROOF_OF_WORK));
-    nips.extend(config.search.enabled.then_some(SEARCH));
-    nips.sort_unstable();
-    nips
-}
-
 pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> {
     let info = &config.info;
     let limits = &config.limits;
@@ -78,7 +66,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
         icon: &info.icon,
         pubkey: &info.pubkey,
         contact: &info.contact,
-        supported_nips: supported_nips(config),
+        supported_nips: config.nips.supported(),
         software: &info.software,
         version: version(),
         limitation: Limitation {
@@ -101,7 +89,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
 
 #[cfg(test)]
 mod tests {
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::*;
 
@@ -142,34 +130,27 @@ mod tests {
         assert_eq!(document["software"], "https://relay.example/software");
         assert_eq!(document["version"], version());
         assert_eq!(document["limitation"]["max_limit"], 77);
-        assert_eq!(
-            document["supported_nips"],
-            serde_json::json!([1, 9, 11, 40, 45, 70])
-        );
         assert_eq!(document["limitation"]["min_pow_difficulty"], 0);
         assert_eq!(document["limitation"]["restricted_writes"], false);
     }
 
     #[test]
-    fn 検索有効時のみ_nip_50_対応と示す() {
+    fn 対応する_nip_は_フラグで有効にしたものだけを示す() {
         let mut config = Config::default();
-        config.search.enabled = true;
-        assert_eq!(
-            document(&config)["supported_nips"],
-            serde_json::json!([1, 9, 11, 40, 45, 50, 70])
-        );
+        let supported = |config: &Config| document(config)["supported_nips"].clone();
+        assert_eq!(supported(&config), json!(config.nips.supported()));
+        config.nips.nip09 = false;
+        config.nips.nip50 = true;
+        assert_eq!(supported(&config), json!(config.nips.supported()));
     }
 
     #[test]
-    fn 下限を決めたときだけ_proof_of_work_に対応していると示す() {
+    fn proof_of_work_を求めるときは_最小難易度と書き込みの条件を示す() {
         let mut config = Config::default();
+        config.nips.nip13 = true;
         config.limits.min_pow_difficulty = 20;
         assert!(!config.info.restricted_writes);
         let document = document(&config);
-        assert_eq!(
-            document["supported_nips"],
-            serde_json::json!([1, 9, 11, 13, 40, 45, 70])
-        );
         assert_eq!(document["limitation"]["min_pow_difficulty"], 20);
         assert_eq!(document["limitation"]["restricted_writes"], true);
     }

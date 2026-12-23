@@ -51,10 +51,14 @@ impl TestStore {
     }
 
     pub fn reopen(self) -> Self {
+        self.reopen_with(&options())
+    }
+
+    pub fn reopen_with(self, options: &StoreOptions) -> Self {
         let Self { store, dir } = self;
         drop(store);
         Self {
-            store: open(dir.path()),
+            store: Store::open(dir.path(), options).unwrap(),
             dir,
         }
     }
