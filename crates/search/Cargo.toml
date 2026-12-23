@@ -1,0 +1,37 @@
+[package]
+name = "sabotenic-search"
+description = "全文検索（NIP-50）の索引。文字の n-gram で候補を引く。入出力を持たない"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+proptest.workspace = true
+
+[lib]
+# criterion の引数を、単体テストの実行ファイルに渡さないようにする。
+bench = false
+
+# 設計を決めるための比較（n の選び方、番号の列の圧縮、1 文字の語の引き方）。
+[[bench]]
+name = "design"
+harness = false
+
+# 索引の大きさ、足す速さ、区分を作る時間、併合の時間、確認で一致しなかった割合。
+[[bench]]
+name = "size"
+harness = false
+
+# 問い合わせの時間。
+[[bench]]
+name = "query"
+harness = false

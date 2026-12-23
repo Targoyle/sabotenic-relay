@@ -47,7 +47,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 - [MUST] 既定値はコードと `config/*.example.toml` に置く。本番の値は `*.local.*` に置く。
 - [MUST] 外から来るバイト列を信用しない。大きさの上限を決めてから読み、解析の失敗は `Result` で返す。
   外からの入力で panic する経路を作らない（添字、`unwrap`、整数のあふれ、際限のない確保）。
-- [MUST] `sabotenic-proto`、`sabotenic-ws`、`sabotenic-subs` には、入出力もランタイムも入れない（`docs/architecture.md` の「クレートの分担」）。
+- [MUST] `sabotenic-proto`、`sabotenic-ws`、`sabotenic-subs`、`sabotenic-geoip`、`sabotenic-search` には、入出力もランタイムも入れない（`docs/architecture.md` の「クレートの分担」）。
 - [MUST] 設計を変えるときは `docs/architecture.md` を同じ commit で更新する。
 - [MUST] コードとスクリプトにコメントを書かない。行コメント、ブロックコメント、文書コメント（`///`、`//!`）、Python の docstring、lint を黙らせるための指示のコメントを含む。
   説明は、名前、型、テストの名前で表す。足りない分は、クレートの `README.md` か `docs/` に書く。
@@ -69,6 +69,7 @@ sabotenic-relay は、Nostr のリレーを Rust で一から書くプロジェ�
 | `crates/store/` | 保存と問い合わせ（`sabotenic-store`）。LMDB                             |
 | `crates/subs/`  | 購読の索引（`sabotenic-subs`）。届いたイベントに一致する購読を引く      |
 | `crates/geoip/` | 国の判定（`sabotenic-geoip`）。MMDB 形式のデータベースから、アドレスの国を引く |
+| `crates/search/` | 全文検索の索引（`sabotenic-search`）。文字の n-gram で候補を引く。リレー本体にはまだ組み込んでいない |
 | `crates/relay/` | リレー本体の実行ファイル（`sabotenic-relay`）                           |
 | `crates/devcheck/` | リポジトリの決まりを確認するテスト（`sabotenic-devcheck`）。コメントの検出 |
 | `tools/`        | 開発用の Python スクリプト（uv）                                        |

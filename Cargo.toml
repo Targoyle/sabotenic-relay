@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 sabotenic-geoip = { path = "crates/geoip" }
 sabotenic-proto = { path = "crates/proto" }
+sabotenic-search = { path = "crates/search" }
 sabotenic-store = { path = "crates/store" }
 sabotenic-subs = { path = "crates/subs" }
 sabotenic-ws = { path = "crates/ws" }
