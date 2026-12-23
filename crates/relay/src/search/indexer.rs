@@ -322,6 +322,11 @@ impl Indexer {
         self.retry_at = None;
     }
 
+    #[cfg(test)]
+    pub(super) fn retired_memories(&self) -> usize {
+        self.retired_memories.len()
+    }
+
     fn next_upkeep(&mut self) -> Result<bool, UpkeepError> {
         if let Some(full) = self.full.clone() {
             self.write_full(&full)?;
@@ -335,9 +340,13 @@ impl Indexer {
         Ok(true)
     }
 
-    fn remove_retired(&mut self) {
+    fn release_retired_memories(&mut self) {
         self.retired_memories
             .retain(|memory| Arc::strong_count(memory) > 1);
+    }
+
+    fn remove_retired(&mut self) {
+        self.release_retired_memories();
         for file in std::mem::take(&mut self.retired_files) {
             let serials = file.serials().clone();
             match Arc::try_unwrap(file) {
@@ -535,6 +544,7 @@ impl Indexer {
             if let Some(full) = self.full.clone() {
                 self.write_full(&full)?;
             }
+            self.release_retired_memories();
             if self.is_stopping {
                 return Ok(false);
             }
