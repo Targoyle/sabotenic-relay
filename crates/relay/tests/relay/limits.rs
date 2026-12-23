@@ -160,7 +160,7 @@ fn 著者が多く_kind_が少ないフィルターを_10_個並べた購読は_
     for id in ["a", "b", "c", "d"] {
         request[1] = json!(id);
         client.send(Value::from(request.clone()));
-        assert_eq!(client.recv(), json!(["EOSE", id]));
+        assert_eq!(client.recv(), json!(["EOSE", id, ["finish"]]));
     }
 }
 

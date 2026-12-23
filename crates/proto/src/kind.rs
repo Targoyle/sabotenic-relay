@@ -1,4 +1,6 @@
 pub const KIND_DELETION: u16 = 5;
+pub const KIND_REPOST: u16 = 6;
+pub const KIND_GENERIC_REPOST: u16 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KindClass {

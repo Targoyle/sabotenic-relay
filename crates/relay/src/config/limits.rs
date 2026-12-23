@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use sabotenic_proto::KIND_DELETION;
 use serde::{Deserialize, Deserializer};
 
 use super::{Config, ConfigError, MIB, check_interval, invalid};
@@ -247,6 +248,17 @@ impl Config {
         Ok(())
     }
 
+    pub(super) fn limits_warnings(&self) -> Vec<&'static str> {
+        let kinds = &self.limits.allowed_kinds;
+        let refuses_deletions = !kinds.is_empty() && !kinds.contains(&KIND_DELETION);
+        (self.nips.nip09 && refuses_deletions)
+            .then_some(
+                "limits.allowed_kinds does not include kind 5; authors cannot request deletion of their events, although nips.nip09 is enabled",
+            )
+            .into_iter()
+            .collect()
+    }
+
     pub fn max_send_memory(&self) -> usize {
         self.limits.max_send_memory_mib.saturating_mul(MIB)
     }
@@ -304,6 +316,21 @@ mod tests {
         assert!(matches!(
             read(&first(MAX_ALLOWED_KINDS + 1)),
             Err(ConfigError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn 削除依頼に対応したまま_許可する_kind_から外すと警告する() {
+        let warns = |text: &str| {
+            let config = Config::from_toml(text).unwrap();
+            let mut warnings = config.warnings().into_iter();
+            warnings.any(|warning| warning.contains("does not include kind 5"))
+        };
+        assert!(warns("[limits]\nallowed_kinds = [0, 1]\n"));
+        assert!(!warns("[limits]\nallowed_kinds = [0, 1, 5]\n"));
+        assert!(!warns("[limits]\nallowed_kinds = []\n"));
+        assert!(!warns(
+            "[nips]\nnip09 = false\n[limits]\nallowed_kinds = [0, 1]\n"
         ));
     }
 

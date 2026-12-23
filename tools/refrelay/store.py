@@ -1,3 +1,4 @@
+import json
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ class Address(NamedTuple):
 
 
 KIND_DELETION = 5
+REPOST_KINDS = (6, 16)
 KINDS_UNAFFECTED_BY_DELETION = (KIND_DELETION, KIND_REQUEST_TO_VANISH)
 DIGITS = re.compile(r"[0-9]+")
 
@@ -86,7 +88,23 @@ def is_expired(event: Event, now: float) -> bool:
 
 
 def is_protected(event: Event) -> bool:
-    return any(tag and tag[0] == "-" for tag in event["tags"])
+    return _has_protected_tag(event["tags"])
+
+
+def embeds_protected_event(event: Event) -> bool:
+    if event["kind"] not in REPOST_KINDS:
+        return False
+    try:
+        embedded = json.loads(event["content"])
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(embedded, dict) and _has_protected_tag(embedded.get("tags"))
+
+
+def _has_protected_tag(tags: object) -> bool:
+    return isinstance(tags, list) and any(
+        isinstance(tag, list) and tag[:1] == ["-"] for tag in tags
+    )
 
 
 def is_gift_wrap_for(event: Event, pubkey: Pubkey) -> bool:
@@ -124,6 +142,10 @@ class Store:
         event_id, pubkey, kind = event["id"], event["pubkey"], event["kind"]
         if is_protected(event):
             return AddResult(False, "blocked: this relay does not accept protected events")
+        if embeds_protected_event(event):
+            return AddResult(
+                False, "blocked: reposts of protected events must not embed the reposted event"
+            )
         if is_expired(event, now):
             return AddResult(False, "invalid: event has expired")
         if event_id in self.vanished_ids:
