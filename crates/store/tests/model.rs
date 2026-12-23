@@ -8,7 +8,7 @@ use common::*;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
-use sabotenic_proto::{Event, EventView, Filter, Id, KindClass, Pubkey, classify};
+use sabotenic_proto::{Event, EventView, Filter, HyperLogLog, Id, KindClass, Pubkey, classify};
 use sabotenic_store::{Completeness, Count, Progress, Query, WriteOutcome};
 
 #[derive(Default)]
@@ -194,11 +194,21 @@ impl Model {
         !filter.is_empty_set() && filter.limit.is_some_and(is_full)
     }
 
-    fn count(&self, filters: &[Filter], now: u64) -> u64 {
+    fn counted(&self, filters: &[Filter], now: u64) -> impl Iterator<Item = &Event> {
         self.events
             .iter()
-            .filter(|ev| alive(ev, now) && filters.iter().any(|f| f.matches(*ev)))
-            .count() as u64
+            .filter(move |ev| alive(ev, now) && filters.iter().any(|f| f.matches(*ev)))
+    }
+
+    fn count(&self, filters: &[Filter], now: u64) -> u64 {
+        self.counted(filters, now).count() as u64
+    }
+
+    fn hll(&self, filters: &[Filter], now: u64) -> Option<HyperLogLog> {
+        let mut hll = HyperLogLog::for_filters(filters)?;
+        self.counted(filters, now)
+            .for_each(|ev| hll.add(&ev.pubkey));
+        Some(hll)
     }
 }
 
@@ -525,6 +535,7 @@ proptest! {
                 efforts.insert(count.effort());
                 if count_is_exact(&filters) {
                     prop_assert_eq!(count.total(), model.count(&filters, now));
+                    prop_assert_eq!(count.hll().cloned(), model.hll(&filters, now));
                 }
             }
             prop_assert_eq!(efforts.len(), 1, "分割方法によって累計コストが変わった");

@@ -56,7 +56,12 @@ pub async fn serve(
         source,
         visitor,
     } = opened;
-    let registration = worker.register(source, permit.source_load(), visitor.as_ref());
+    let registration = worker.register(
+        source,
+        permit.source_load(),
+        permit.quota(),
+        visitor.as_ref(),
+    );
     drop(visitor);
     let conn = registration.conn.client.conn;
     tracing::debug!(%peer, conn, "connection opened");
@@ -312,6 +317,10 @@ impl<'w> Connection<'w> {
                 continue;
             }
 
+            if self.conn.session.borrow_mut().register_some(worker) {
+                return Poll::Ready(Step::GiveWay);
+            }
+
             if self.may_read() {
                 if messages_left == 0 {
                     return Poll::Ready(Step::GiveWay);
@@ -384,7 +393,7 @@ impl<'w> Connection<'w> {
             && !self.worker.is_stopping()
             && self.submission_wait.is_none()
             && self.query_wait.is_none()
-            && session.has_room_for_replies()
+            && session.accepts_messages()
     }
 
     fn next_deadline(&self) -> Instant {
@@ -493,7 +502,7 @@ impl<'w> Connection<'w> {
         };
         let mut session = self.conn.session.borrow_mut();
         let mut received = Received::Processed;
-        while input.is_empty() || (*messages_left > 0 && session.has_room_for_replies()) {
+        while input.is_empty() || (*messages_left > 0 && session.accepts_messages()) {
             let message = match decoder.decode(&mut input) {
                 Ok(Some(message)) => message,
                 Ok(None) => break,

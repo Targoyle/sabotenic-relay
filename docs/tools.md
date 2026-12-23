@@ -410,6 +410,9 @@ NIP-11 の `supported_nips` に 42 が無いリレーではすべてスキップ
 | `test_count_zero` | 45 | 定義 | 一致が無ければ 0。 |
 | `test_count_with_multiple_filters` | 45 | 定義 | 複数のフィルターは OR で、1 つの件数にまとめる。重なりは 1 回。 |
 | `test_count_with_tag_filter` | 45 | 定義 | フィルターは NIP-01 と同じ。 |
+| `test_hll_equals_independent_implementation` | 45 | 定義 | `hll` が、本文だけから独立に書いた計算（`tools/nostr/hll.py`）と完全に一致する。本文が挙げる代表的なフィルターと、アドレス、文字列の値を、16 通りの `offset` すべてで調べる。`hll` は任意の項目なので、付けないリレーでは件数だけを確認してスキップする（下の 2 つも同じ）。 |
+| `test_hll_offset_comes_from_the_first_tag_condition` | 45 | 定義 | タグ条件が 2 つあるとき、先に書かれた条件の値で `offset` が決まる。 |
+| `test_hll_of_nothing_is_all_zero` | 45 | 定義 | 一致が無ければ、レジスタはすべて 0。 |
 | `test_count_ignores_limit` | 45 | 決まらない | `limit` は件数に効かせない。 |
 | `test_count_excludes_replaced_and_deleted` | 09、45 | 決まらない | 置き換えや削除で公開をやめたイベントは数えない。NIP-45 は置き換えと削除に触れていない。 |
 | `test_count_does_not_subscribe` | 45 | 決まらない | `COUNT` は購読を作らない。 |
@@ -714,7 +717,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 #### 測るときの注意
 
-- リレー本体は既定設定で接続ごとのレート制限と接続元ごとの量制限を持つ。
+- リレー本体は既定設定で接続ごとと接続元ごとのレート制限、接続元ごとの量制限（書き込みコストと 1 日の保存量を含む）を持つ。
   超過分は `rate-limited:` や `error:` の理由が付いて返りエラーになる。ベンチマーク時はリレー側で外す。
 
   ```toml
@@ -725,7 +728,12 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
   event_burst = 0
   req_rate_per_sec = 0
   req_burst = 0
+  write_cost_per_sec_per_ip = 0
+  write_cost_burst_per_ip = 0
+  max_stored_mib_per_day_per_ip = 0
   ```
+
+  データベースの残量が 2 割を下回ると、これらを 0 にしても接続元ごとに受け付けを絞る。計測に使う量に対して余裕のある `storage.map_size_mib` を設定する。
 
 - 接続 1 本が同時に持てる購読は、既定で 20 個である。`--query-in-flight` はそれ以下にする。
 - 生成側の 1 プロセスが受けられるのは、Windows で優先度を通常以下にした目安で、毎秒 8 万件ほどのイベントか、0 件のクエリで毎秒 8,000 件ほどである。

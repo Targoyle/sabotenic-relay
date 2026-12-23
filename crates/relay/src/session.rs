@@ -13,7 +13,7 @@ use tokio::time::Instant;
 
 use self::auth::Authentication;
 pub use self::auth::Denial;
-use self::query::Subscription;
+use self::query::{Registering, Subscription};
 use crate::access_log::Received;
 use crate::config::Limits;
 use crate::flow::{Client, LiveEvent};
@@ -22,7 +22,8 @@ use crate::memory::MemoryTotal;
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::query::QueryJob;
-use crate::rate::{RateLimit, TokenBucket, WaitMillis};
+use crate::quota::{Quota, StorageCharge};
+use crate::rate::{ClientRate, RateLimit, WaitMillis};
 use crate::worker::Worker;
 
 const MAX_UNREAD_REPLY_BYTES: usize = 64 * 1024;
@@ -38,15 +39,15 @@ pub enum Phase {
 
 #[derive(Debug)]
 pub enum Submission {
-    Write(LiveEvent),
-    Vanish(LiveEvent),
+    Write(LiveEvent, StorageCharge),
+    Vanish(LiveEvent, StorageCharge),
     Broadcast(LiveEvent),
 }
 
 impl Submission {
     pub fn live_event(&self) -> &LiveEvent {
         match self {
-            Self::Write(live) | Self::Vanish(live) | Self::Broadcast(live) => live,
+            Self::Write(live, _) | Self::Vanish(live, _) | Self::Broadcast(live) => live,
         }
     }
 }
@@ -58,6 +59,7 @@ pub struct Session {
     query_slice_bytes: usize,
     outbox: Outbox,
     subscriptions: Vec<Option<Subscription>>,
+    registering: Option<Registering>,
     next_serial: u64,
     waiting_jobs: VecDeque<QueryJob>,
     slice_in_flight: bool,
@@ -67,8 +69,9 @@ pub struct Session {
     receipts_expected: usize,
     received: Received,
     authentication: Authentication,
-    event_rate: TokenBucket,
-    req_rate: TokenBucket,
+    event_rate: ClientRate,
+    req_rate: ClientRate,
+    quota: Quota,
     phase: Phase,
 }
 
@@ -79,6 +82,7 @@ impl Session {
         query_slice_bytes: usize,
         send_memory: &MemoryTotal,
         source_load: SourceLoad,
+        quota: Quota,
     ) -> Self {
         let now = Instant::now();
         let event_rate = RateLimit {
@@ -95,6 +99,7 @@ impl Session {
             query_slice_bytes,
             outbox: Outbox::new(send_memory),
             subscriptions: Vec::new(),
+            registering: None,
             next_serial: 0,
             waiting_jobs: VecDeque::new(),
             slice_in_flight: false,
@@ -104,8 +109,9 @@ impl Session {
             receipts_expected: 0,
             received: Received::default(),
             authentication: Authentication::default(),
-            event_rate: TokenBucket::new(event_rate, now),
-            req_rate: TokenBucket::new(req_rate, now),
+            event_rate: ClientRate::of_events(event_rate, quota.clone(), now),
+            req_rate: ClientRate::of_requests(req_rate, quota.clone(), now),
+            quota,
             phase: Phase::Open,
         }
     }
@@ -137,7 +143,11 @@ impl Session {
         self.receipts_expected > 0
     }
 
-    pub fn has_room_for_replies(&self) -> bool {
+    pub fn accepts_messages(&self) -> bool {
+        self.registering.is_none() && self.has_room_for_replies()
+    }
+
+    fn has_room_for_replies(&self) -> bool {
         let expected = self
             .receipts_expected
             .saturating_mul(RECEIPT_BYTES_ESTIMATE);
@@ -268,6 +278,7 @@ impl Session {
     }
 
     pub fn end_everything(&mut self, worker: &Worker) {
+        self.cancel_registering(worker);
         for slot in 0..self.subscriptions.len() {
             self.end_slot(worker, slot);
         }

@@ -231,11 +231,24 @@ send_buffer_grace_secs = 5
 # send_buffer_bytes の 4 倍と storage.write_queue_bytes の合計以上にする。
 max_send_memory_mib = 256
 # 接続 1 本あたりの EVENT と REQ のレート制限（1 秒あたりの件数とバースト許容量）。0 は無制限。
+# 接続元アドレス 1 つの合計は、この値と max_connections_per_ip の積までに制限する（どちらかが 0 なら無制限）。接続し直しても引き継ぐ。
 # COUNT、AUTH、パース不能メッセージは REQ の枠で計上する。CLOSE は計上しない。
 event_rate_per_sec = 10
 event_burst = 50
 req_rate_per_sec = 20
 req_burst = 100
+# 接続元アドレス 1 つが書き込めるコストの上限（1 秒あたりの回復量とバースト許容量）。0 は無制限。
+# コストはインデックス項目 1 件を 1、サイズ 4 KiB ごとに 1 と数え、イベント 1 件につき 8 を加える（storage.write_budget と同じ単位）。
+# 普通の投稿は 10 から 20、1,700 人のフォローリストは約 1,800 になる。消去依頼（nips.nip62 が有効なときの kind 62）は 1 件につき 1,000 を加える。
+write_cost_per_sec_per_ip = 500
+write_cost_burst_per_ip = 20000
+# 接続元アドレス 1 つが 1 日に保存できる量（MiB。インデックスを含む見積もり）。0 は無制限。
+# 使った分は 1 日かけて均等に回復する。置き換えるイベントも全量を数える。普通の投稿は 1 から 2 KiB、1,700 人のフォローリストは約 370 KiB になる。
+# データベースの残量が 2 割を下回ると、この値とは別に、残量に応じた上限も適用する（crates/relay/README.md の「残量が少ないときの受け付け」）。
+max_stored_mib_per_day_per_ip = 64
+# IPv6 の先頭 48 ビットが同じ接続元の合計に、接続元 1 つの上限の何倍まで許すか。0 なら合計を制限しない。
+# 接続数、EVENT と REQ のレート制限、書き込みのコスト、1 日に保存できる量に適用する。
+ipv6_48_limit_multiple = 8
 
 # kind ごとの本文長上限。指定した kind では max_content_length の代わりにこの値を適用する。0 は該当 kind のみ無制限。
 # "kind = 文字数" の形式で最大 256 個まで指定できる。例：`1 = 5000`、`30023 = 0`。NIP-11 リレー情報には出力されない。

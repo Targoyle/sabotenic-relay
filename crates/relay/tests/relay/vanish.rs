@@ -4,6 +4,7 @@ use sabotenic_relay::config::{Config, PublicUrl};
 use serde_json::json;
 
 use crate::common::*;
+use crate::source_limits::{behind_proxy, connect_from};
 
 const PUBLIC_URL: &str = "wss://relay.example/";
 
@@ -254,4 +255,28 @@ fn 依頼にも投稿のレート制限を適用する() {
         !accepted && reason.starts_with("rate-limited: "),
         "{reason}"
     );
+}
+
+#[test]
+fn 空きが少なく投稿を拒否されている接続元からも依頼を受け付け_消去が進むと投稿できる() {
+    let relay = TestRelay::start(|config| {
+        supporting_vanish(config);
+        behind_proxy(config);
+    });
+    let mut client = connect_from(&relay, "192.0.2.1");
+    let large = |n: usize| note(1, now() - 100, format!("{n}-{}", "x".repeat(120 * 1024)));
+    assert!((0..1000).any(|n| !client.publish(&large(n)).0));
+    let short = note(1, now(), "short");
+    let (is_accepted, reason) = client.publish(&short);
+    assert!(
+        !is_accepted && reason.contains("low on storage space"),
+        "{reason}"
+    );
+
+    let ask = request(1, now() - 50, "ALL_RELAYS");
+    client.publish_accepted(&ask);
+    wait_until("消去が進んで空きが戻る", || {
+        client.publish(&short).0
+    });
+    assert_eq!(remaining(&mut client), ids(&[&short, &ask]));
 }

@@ -8,6 +8,7 @@ use crate::clock::unix_now;
 use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
+use crate::quota::{StorageCharge, StorageCost};
 use crate::rate::WaitMillis;
 use crate::refused_events::EventRefusal;
 use crate::vanish_request::{asks_to_vanish, refuse_vanish_request};
@@ -66,11 +67,12 @@ impl Session {
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
+        let charge = self.charge_for_storing(worker, &event, body.json(), is_vanish_request)?;
         self.receipts_expected += 1;
         let live = LiveEvent { event, body };
         Some(match is_vanish_request {
-            true => Submission::Vanish(live),
-            false => Submission::Write(live),
+            true => Submission::Vanish(live, charge),
+            false => Submission::Write(live, charge),
         })
     }
 
@@ -91,6 +93,34 @@ impl Session {
         self.note_event(worker, event, result.into());
         self.reply_outcome(&event.id, result);
         false
+    }
+
+    fn charge_for_storing(
+        &mut self,
+        worker: &Worker,
+        event: &Event,
+        json: &[u8],
+        is_vanish_request: bool,
+    ) -> Option<StorageCharge> {
+        let cost = match is_vanish_request {
+            true => StorageCost::of_vanish_request(event, json),
+            false => StorageCost::of(event, json),
+        };
+        let scarce_space = worker.shared().free_space.if_scarce();
+        match self.quota.charge(cost, scarce_space, Instant::now()) {
+            Ok(charge) => Some(charge),
+            Err(refusal) => {
+                self.note_event(worker, event, EventResult::Refused(refusal.name_in_log()));
+                let wait = refusal.wait().map(|WaitMillis(wait)| wait.to_string());
+                self.outbox.push_message(RelayMessage::Ok {
+                    event_id: &event.id,
+                    accepted: false,
+                    message: &refusal.to_string(),
+                    params: wait.as_deref(),
+                });
+                None
+            }
+        }
     }
 
     fn refuse_event(&self, worker: &Worker, event: &Event) -> Option<EventRefusal> {

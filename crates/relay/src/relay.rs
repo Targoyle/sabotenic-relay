@@ -15,6 +15,7 @@ use crate::config::{Config, ConfigError, Durability, ListenAddress};
 use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
+use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::listen::Listening;
@@ -115,6 +116,7 @@ impl Relay {
             search,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
             refused_events: RefusedEvents::default(),
@@ -129,6 +131,7 @@ impl Relay {
             writer_options(config),
             incoming,
             inboxes.clone(),
+            shared.free_space.clone(),
             shared.access_log.clone(),
         );
         if let Some(recorder) = recorder {
