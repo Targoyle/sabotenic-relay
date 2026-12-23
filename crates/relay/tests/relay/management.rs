@@ -15,7 +15,7 @@ use crate::common::*;
 use crate::metrics::{read_metrics, serve_metrics};
 use crate::sync::{set_of, synchronize};
 
-const ADMIN: u64 = 100;
+pub const ADMIN: u64 = 100;
 const URL: &str = "wss://relay.example/";
 pub const TRUE: Value = Value::Bool(true);
 
@@ -89,13 +89,13 @@ pub fn send(relay: &TestRelay, request: &[u8]) -> String {
     read_to_end(stream)
 }
 
-fn read_to_end(mut stream: impl Read) -> String {
+pub fn read_to_end(mut stream: impl Read) -> String {
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     response
 }
 
-fn result_of(response: &str) -> Value {
+pub fn result_of(response: &str) -> Value {
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
     assert!(head.contains("\r\nContent-Type: application/nostr+json+rpc\r\n"));
@@ -225,14 +225,14 @@ fn publish_notes(client: &mut Client, seed: u64, count: u64) -> Vec<Event> {
     notes
 }
 
-fn found_in_every_way(client: &mut Client, author: &str) -> [u64; 4] {
-    let filter = json!({"authors": [author]});
+pub fn found_in_every_way(client: &mut Client, filter: &Value) -> [u64; 4] {
     let stored = client.query("stored", filter.clone()).len();
     client.send(json!(["COUNT", "count", filter]));
     let counted = client.recv()[2]["count"].as_u64().unwrap();
-    let search = json!({"authors": [author], "search": "サボテン"});
+    let mut search = filter.clone();
+    search["search"] = json!("サボテン");
     let searched = client.query("search", search).len();
-    let synchronized = synchronize(client, "sync", &filter, &set_of([]), 60_000);
+    let synchronized = synchronize(client, "sync", filter, &set_of([]), 60_000);
     let [stored, searched, synchronized] =
         [stored, searched, synchronized.need.len()].map(|found| u64::try_from(found).unwrap());
     for id in ["stored", "search"] {
@@ -251,33 +251,34 @@ fn 禁止した公開鍵の保存済みのイベントは_応答した時点で_
     let mut client = relay.connect();
     let banned = publish_notes(&mut client, 1, COUNT);
     let others = publish_notes(&mut client, 2, 3);
-    let (banned_author, other_author) = (author(&banned[0]), author(&others[0]));
+    let of = |event: &Event| json!({"authors": [author(event)]});
+    let (of_banned, of_other) = (of(&banned[0]), of(&others[0]));
     wait_until("検索で見つかる", || {
-        found_in_every_way(&mut client, &banned_author) == [COUNT; 4]
-            && found_in_every_way(&mut client, &other_author) == [3; 4]
+        found_in_every_way(&mut client, &of_banned) == [COUNT; 4]
+            && found_in_every_way(&mut client, &of_other) == [3; 4]
     });
 
     let mut admin = Admin::new();
-    let params = json!([banned_author]);
+    let params = json!([author(&banned[0])]);
     assert_eq!(admin.call(&relay, "banpubkey", &params), TRUE);
-    assert_eq!(found_in_every_way(&mut client, &banned_author), [0; 4]);
-    assert_eq!(found_in_every_way(&mut client, &other_author), [3; 4]);
+    assert_eq!(found_in_every_way(&mut client, &of_banned), [0; 4]);
+    assert_eq!(found_in_every_way(&mut client, &of_other), [3; 4]);
 
     assert_eq!(admin.call(&relay, "unbanpubkey", &params), TRUE);
-    assert_eq!(found_in_every_way(&mut client, &banned_author), [0; 4]);
+    assert_eq!(found_in_every_way(&mut client, &of_banned), [0; 4]);
     for event in &banned[..2] {
         client.publish_accepted(event);
     }
     wait_until("投稿し直したものだけが見つかる", || {
-        found_in_every_way(&mut client, &banned_author) == [2; 4]
+        found_in_every_way(&mut client, &of_banned) == [2; 4]
     });
     drop(client);
     relay.restart();
     let mut client = relay.connect();
     wait_until("再起動しても変わらない", || {
-        found_in_every_way(&mut client, &banned_author) == [2; 4]
+        found_in_every_way(&mut client, &of_banned) == [2; 4]
     });
-    assert_eq!(found_in_every_way(&mut client, &other_author), [3; 4]);
+    assert_eq!(found_in_every_way(&mut client, &of_other), [3; 4]);
 }
 
 #[test]
@@ -285,7 +286,7 @@ fn 禁止したイベントは_応答した時点で_どの方法でも読めな
     let relay = TestRelay::start(with_every_way_to_read);
     let mut client = relay.connect();
     let notes = publish_notes(&mut client, 1, 3);
-    let author = author(&notes[0]);
+    let author = json!({"authors": [author(&notes[0])]});
     wait_until("検索で見つかる", || {
         found_in_every_way(&mut client, &author) == [3; 4]
     });
