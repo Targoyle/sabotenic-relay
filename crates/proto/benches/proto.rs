@@ -299,6 +299,17 @@ fn bench_message(c: &mut Criterion) {
             "req_authors_10",
             format!(r#"["REQ","home",{}]"#, authors_filter(10)),
         ),
+        (
+            "req_authors_500",
+            format!(r#"["REQ","home",{}]"#, authors_filter(500)),
+        ),
+        (
+            "req_authors_500_escaped",
+            format!(
+                r##"["REQ","home",{},{{"#t":["\u0061"]}}]"##,
+                authors_filter(500)
+            ),
+        ),
         ("close", r#"["CLOSE","home"]"#.to_owned()),
     ] {
         group.throughput(Throughput::Bytes(message.len() as u64));
