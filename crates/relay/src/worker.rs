@@ -329,8 +329,9 @@ impl Worker {
     }
 
     fn note_subs_memory(&self, subs: &SubIndex<SubKey>) {
-        self.subs_memory.borrow_mut().set(subs.memory_in_use());
-        metrics::note_subscription_index_bytes(subs.memory_in_use());
+        let in_use = subs.memory_in_use();
+        self.subs_memory.borrow_mut().set(in_use);
+        metrics::note_subscription_index_bytes(in_use);
     }
 
     pub fn has_room_for_subscriptions(&self) -> bool {

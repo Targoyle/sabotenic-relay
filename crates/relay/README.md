@@ -1647,6 +1647,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 - 認証は無い。ループバックと Unix ドメインソケット以外を指定すると、起動時に警告する。
   Unix ドメインソケットのアクセス権（`metrics.unix_socket_mode`）と、既存ファイルの扱いは `server.listen` と同じである。
 - 1 接続につき 1 リクエストだけ処理する。リクエストは 4 KiB まで、1 接続は 5 秒まで、同時に 4 接続までとし、超過した接続は空きを待つ。
+  リクエストは接続から 1 秒以内に受信し終える必要があり、間に合わなければ応答せずに閉じる。何も送らない接続が並んでも、ほかの接続を長く待たせないためである。
 - `/metrics` 以外のパスは 404、`GET` と `HEAD` 以外のメソッドは 405 を返す。
 - `metrics.listen` で待ち受けできなければ起動を中止する。
 - 起動ログに `serving metrics listen=<アドレス>` を出力する。ライブラリとして使用する場合は `Relay::metrics_addr()` で取得する。
