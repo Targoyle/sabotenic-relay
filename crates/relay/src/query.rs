@@ -11,6 +11,7 @@ use crate::flow::{ConnId, Inbox, WorkerIndex};
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::policy::Weight;
 use crate::search::{SearchError, SearchQuery};
+use crate::sync::SyncJob;
 
 const QUERY_BYTES: usize = 2048;
 const FILTER_BYTES: usize = 1024;
@@ -28,6 +29,7 @@ pub struct QueryJob {
 pub enum Work {
     Stored(StoredQuery),
     Count(CountQuery),
+    Sync(Box<SyncJob>),
 }
 
 #[derive(Debug)]
@@ -253,10 +255,14 @@ pub fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice
         Work::Count(count) => store
             .count_step(&mut count.count, limits.budget)
             .map_err(SearchError::from),
+        Work::Sync(sync) => sync
+            .advance(store, limits.budget, &mut frames)
+            .map_err(SearchError::from),
     };
     let effort = match &job.work {
         Work::Stored(stored) => stored.effort(),
         Work::Count(count) => count.count.effort(),
+        Work::Sync(sync) => sync.effort(),
     };
     let unfinished = if effort > limits.max_effort {
         SliceEnd::TooMuchWork

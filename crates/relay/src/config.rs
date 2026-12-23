@@ -11,6 +11,7 @@ mod public_url;
 mod search;
 mod server;
 mod storage;
+mod sync;
 mod web;
 
 use std::fmt::{self, Display, Formatter};
@@ -30,6 +31,7 @@ pub use self::public_url::PublicUrl;
 pub use self::search::Search;
 pub use self::server::{ListenAddress, Server, SocketMode};
 pub use self::storage::{Durability, Storage};
+pub use self::sync::Sync;
 pub use self::web::Web;
 use crate::icon::{Icon, IconError};
 use crate::moderation::{Moderation, StateFileError};
@@ -58,6 +60,7 @@ pub struct Config {
     pub storage: Storage,
     pub limits: Limits,
     pub search: Search,
+    pub sync: Sync,
     pub info: Info,
     pub management: Management,
     pub web: Web,
@@ -114,6 +117,7 @@ impl Config {
         self.validate_nips()?;
         self.validate_auth()?;
         self.validate_search()?;
+        self.validate_sync()?;
         self.validate_info()?;
         self.validate_management()?;
         self.validate_access_log()

@@ -96,6 +96,7 @@ define_nips! {
     nip59: 17, 59 = false, requires nip42;
     nip67: 67 = true;
     nip70: 70 = true;
+    nip77: 77 = false;
     nip78: 78 = false, requires nip42;
     nip86: 86, 98 = false, needs server.public_url;
 }

@@ -300,7 +300,7 @@ impl Session {
         refusal.is_none()
     }
 
-    fn refuse_reading_only_hidden_events(
+    pub(super) fn refuse_reading_only_hidden_events(
         &mut self,
         worker: &Worker,
         filters: &[Filter],
@@ -318,6 +318,10 @@ impl Session {
                 "error: too many open subscriptions (at most {max_open})"
             ));
         }
+        self.refuse_for_filter_values(weight)
+    }
+
+    pub(super) fn refuse_for_filter_values(&self, weight: Weight) -> Option<String> {
         let max_load = self.limits.max_filter_values_per_connection;
         (self.load.used() + weight.while_running() > max_load).then(|| {
             format!(
@@ -326,7 +330,7 @@ impl Session {
         })
     }
 
-    fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
+    pub(super) fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
         let max_load = self.limits.max_filter_values_per_ip;
         (!self.load.try_add(weight.while_running())).then(|| {
             format!(
@@ -468,6 +472,7 @@ impl Session {
                 self.pending_counts -= 1;
                 self.load.give_back(count.weight.while_running());
             }
+            Work::Sync(_) => self.on_sync_slice(job, frames, end),
         }
     }
 

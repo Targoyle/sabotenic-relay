@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use sabotenic_negentropy::FrameLimitError;
 use sabotenic_store::{Durability as StoreDurability, Store, StoreError, StoreOptions};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -26,6 +27,7 @@ use crate::query::{SliceLimits, run_query_thread};
 use crate::read_rules::read_rules;
 use crate::refused_events::RefusedEvents;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
+use crate::sync::SyncRules;
 use crate::worker::{Seat, Shared, run_worker};
 use crate::writer::{Writer, WriterOptions};
 
@@ -45,6 +47,8 @@ pub enum StartError {
     Search(#[from] IndexerError),
     #[error(transparent)]
     AccessLog(#[from] AccessLogError),
+    #[error("cannot limit the size of sync responses: {0}")]
+    Sync(#[from] FrameLimitError),
     #[error("cannot listen on {address}: {source}")]
     Listen {
         address: ListenAddress,
@@ -123,6 +127,7 @@ impl Relay {
             free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
+            syncs: SyncRules::new(&config)?,
             refused_events: RefusedEvents::default(),
             access_log,
             inboxes: inboxes.clone(),
