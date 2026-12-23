@@ -165,6 +165,40 @@ fn 索引エントリが破損していても残りを欠落なく返す() {
 }
 
 #[test]
+fn 先読みの途中に破損エントリがあってもエラーは_1_回だけで残りを欠落なく返す() {
+    const SOURCES: u8 = 10;
+    let value = |n: u8| (n % SOURCES).to_string();
+    let events: Vec<Event> = (1..=60u8)
+        .map(|n| event(n, 1, 1, u64::from(n), &[&["t", &value(n)]]))
+        .collect();
+    let of_every_value = Filter {
+        kinds: Some(vec![1]),
+        tags: vec![tag_condition(
+            b't',
+            (0..SOURCES).map(|n| value(n).into_bytes()),
+        )],
+        ..Default::default()
+    };
+    let newest_first: Vec<Id> = (1..=60).rev().map(id).collect();
+    for damaged_at in [59u64, 45, 30, 15, 3] {
+        let t = TestStore::new();
+        t.write_many(&events);
+        let key = [
+            hash_key(&[b"t", value(7).as_bytes()]),
+            (!damaged_at).to_be_bytes().to_vec(),
+            vec![0; 16],
+        ]
+        .concat();
+        let t = t.edit(|dir| put_raw(dir, "by_tag", &key, &[1, 2, 3]));
+        for budget in [usize::from(SOURCES), 13, 25, 70, usize::MAX] {
+            let (got, errors) = query_with_errors(&t.store, of_every_value.clone(), budget);
+            assert_eq!(got, newest_first, "ステップ上限 {budget}");
+            assert_eq!(errors, 1, "ステップ上限 {budget}");
+        }
+    }
+}
+
+#[test]
 fn 破損エントリが先頭にあってもクリーンアップは進む() {
     let t = TestStore::new();
     let mut events = three_events();

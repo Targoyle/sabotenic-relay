@@ -446,7 +446,7 @@ proptest! {
         initial in vec(any::<Index>(), 1..80),
         between in vec((vec(any::<Index>(), 0..4), 0..20usize), 1..30),
         raw in raw_filters(),
-        budget in 1..6usize,
+        budget in 1..24usize,
     ) {
         let t = TestStore::new();
         let mut world = World::default();

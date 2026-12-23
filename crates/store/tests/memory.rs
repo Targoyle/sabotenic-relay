@@ -178,9 +178,10 @@ fn 先行走査が保持するメモリは_kind_の数で決まり切り替え�
 
     let to_open = usize::from(KINDS);
     let of_kinds = usize::from(KINDS) * BYTES_PER_SOURCE;
+    let most_of_kinds = Query::most_entries_held(to_open) * BYTES_PER_SOURCE;
     let held = held_after(to_open);
     assert!(
-        (of_kinds..=of_kinds + BYTES_PER_QUERY).contains(&held),
+        (of_kinds..=most_of_kinds + BYTES_PER_QUERY).contains(&held),
         "{held}"
     );
 
@@ -209,6 +210,63 @@ fn タグ値の範囲はキー長分だけ多くメモリを持つ() {
     assert!(!query.is_done());
     let keys = sources * BYTES_PER_TAG_VALUE;
     assert!((keys..=keys + BYTES_PER_QUERY).contains(&held), "{held}");
+}
+
+fn held_after_opening(t: &TestStore, sources: usize, limit: Option<u64>) -> usize {
+    let values = (0..sources).map(|n| n.to_string().into_bytes());
+    let filter = Filter {
+        tags: vec![tag_condition(b't', values)],
+        limit,
+        ..Default::default()
+    };
+    let filters = vec![filter];
+    let (query, held) = still_held_after(|| {
+        let mut query = Query::new(filters, NOW);
+        let progress = t.store.query_step(&mut query, sources, |_| unreachable!());
+        assert_eq!(progress.unwrap(), Progress::More);
+        query
+    });
+    assert!(!query.is_done());
+    held.checked_sub(sources * BYTES_PER_TAG_VALUE).unwrap()
+}
+
+#[test]
+fn 先読みで増えるメモリは残り件数と上限で決まる() {
+    const SOURCES: usize = 64;
+    const EVENTS_PER_SOURCE: usize = 20;
+    const MOST_READ_AHEAD: usize = 512;
+    let t = TestStore::new();
+    let events: Vec<Event> = (0..SOURCES * EVENTS_PER_SOURCE)
+        .map(|n| {
+            let tag = (n % SOURCES).to_string();
+            let mut ev = event(0, 1, 1, n as u64, &[&["t", &tag]]);
+            ev.id[..2].copy_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+            ev
+        })
+        .collect();
+    t.write_many(&events);
+
+    let expected = [
+        (SOURCES, None, MOST_READ_AHEAD),
+        (SOURCES, Some(1_000), MOST_READ_AHEAD),
+        (SOURCES, Some(100), 3 * SOURCES),
+        (SOURCES, Some(16), SOURCES),
+        (SOURCES, Some(15), 0),
+        (8, None, 8 * 16),
+        (7, None, 0),
+    ];
+    assert_eq!(Query::most_entries_held(SOURCES), SOURCES + MOST_READ_AHEAD);
+    assert_eq!(Query::most_entries_held(8), 8 + 8 * 16);
+    assert_eq!(Query::most_entries_held(7), 7);
+    for (sources, limit, read_ahead) in expected {
+        let held = held_after_opening(&t, sources, limit);
+        let of_heads = (sources + read_ahead) * BYTES_PER_SOURCE;
+        assert!(
+            (of_heads..=of_heads + BYTES_PER_QUERY).contains(&held),
+            "範囲 {sources} 個、limit {limit:?}：{held} バイト"
+        );
+        assert!(sources + read_ahead <= Query::most_entries_held(sources));
+    }
 }
 
 #[test]

@@ -22,6 +22,10 @@ const REPLACED_SOURCES_PER_PROBED_SOURCE: usize = 4;
 const PROBED_ENTRIES_PER_SOURCE: usize = 2;
 const PROBED_ENTRIES_PER_UNIT: usize = 2;
 const PROBE_JUDGEMENT_INTERVAL: usize = 16;
+const MIN_CURSORS_TO_READ_AHEAD: usize = 8;
+const MAX_HEADS_READ_AHEAD: usize = 512;
+const MAX_HEADS_READ_AHEAD_PER_SOURCE: usize = 16;
+const MAX_HEADS_PER_REMAINING: usize = 4;
 const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("malformed index entry");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +56,14 @@ impl Query {
     pub fn sources_needed(filters: &[Filter]) -> usize {
         let can_return = |filter: &&Filter| !returns_nothing(filter);
         filters.iter().filter(can_return).map(count_sources).sum()
+    }
+
+    pub fn most_entries_held(sources: usize) -> usize {
+        if sources < MIN_CURSORS_TO_READ_AHEAD {
+            return sources;
+        }
+        let most_ahead = sources.saturating_mul(MAX_HEADS_READ_AHEAD_PER_SOURCE);
+        sources.saturating_add(most_ahead.min(MAX_HEADS_READ_AHEAD))
     }
 
     pub fn is_done(&self) -> bool {
@@ -367,6 +379,7 @@ struct Head {
     tail: Tail,
     source: usize,
     skip: bool,
+    precedes_unread: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -499,9 +512,62 @@ impl Outlook {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceLeft {
+    Unread,
+    Nothing,
+}
+
 struct Cursor<'t> {
     entries: RoRange<'t, Bytes, Bytes>,
     prefix_len: usize,
+}
+
+impl Cursor<'_> {
+    #[inline(always)]
+    fn next(&mut self, source: usize, kinds: Option<&[u16]>) -> Option<Result<Head>> {
+        let (key, value) = match self.entries.next()? {
+            Ok(entry) => entry,
+            Err(error) => return Some(Err(error.into())),
+        };
+        let skip = match kinds {
+            Some(kinds) => value
+                .try_into()
+                .map(u16::from_be_bytes)
+                .ok()
+                .map(|kind| kinds.binary_search(&kind).is_err()),
+            None => Some(false),
+        };
+        let head = Tail::parse(key, self.prefix_len)
+            .zip(skip)
+            .map(|(tail, skip)| Head {
+                tail,
+                source,
+                skip,
+                precedes_unread: true,
+            });
+        Some(head.ok_or(DAMAGED_ENTRY))
+    }
+
+    fn read_ahead(
+        &mut self,
+        most: usize,
+        source: usize,
+        kinds: Option<&[u16]>,
+        ahead: &mut Vec<Reverse<Head>>,
+    ) -> SourceLeft {
+        for _ in 0..most {
+            match self.next(source, kinds) {
+                Some(Ok(head)) => ahead.push(Reverse(Head {
+                    precedes_unread: false,
+                    ..head
+                })),
+                Some(Err(_)) => return SourceLeft::Unread,
+                None => return SourceLeft::Nothing,
+            }
+        }
+        SourceLeft::Unread
+    }
 }
 
 impl Scan {
@@ -556,6 +622,20 @@ impl Scan {
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>> {
         let mut cursors = Vec::new();
+        let flow = self.run_with(ctx, &mut cursors, meter, sink)?;
+        if self.end.is_none() {
+            self.read_ahead(&mut cursors);
+        }
+        Ok(flow)
+    }
+
+    fn run_with<'t>(
+        &mut self,
+        ctx: &Context<'_, 't, '_>,
+        cursors: &mut Vec<Option<Cursor<'t>>>,
+        meter: &mut Meter,
+        sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
+    ) -> Result<ControlFlow<()>> {
         while self.end.is_none() && meter.left > 0 {
             if let Some(slot) = self.pending.pop_front() {
                 if let Some(probe) = &mut self.probe {
@@ -568,16 +648,16 @@ impl Scan {
                 && let Some(Reverse(head)) = self.heads.pop()
             {
                 let mut next = Some(head);
-                let counted = self.count_entries(ctx, &mut cursors, &mut next, meter, sink);
+                let counted = self.count_entries(ctx, cursors, &mut next, meter, sink);
                 self.heads.extend(next.map(Reverse));
                 if counted?.is_break() {
                     return Ok(ControlFlow::Break(()));
                 }
             } else if self.opened < self.plan.source_count {
-                self.open_next_source(ctx, &mut cursors, meter)?;
+                self.open_next_source(ctx, cursors, meter)?;
             } else if self.leaves_unpromising_probe() {
                 cursors.clear();
-            } else if !self.take_next_group(ctx, &mut cursors, meter)? {
+            } else if !self.take_next_group(ctx, cursors, meter)? {
                 self.finish(End::All, ctx.viewer);
             }
         }
@@ -744,6 +824,7 @@ impl Scan {
             tail: Tail::new(rec.created_at(), rec.id(), slot),
             source,
             skip: false,
+            precedes_unread: false,
         }))
     }
 
@@ -755,11 +836,6 @@ impl Scan {
         after: Option<Tail>,
         damaged: &mut bool,
     ) -> Result<Option<Head>> {
-        let kinds = match self.plan.sources {
-            Sources::TagValues { .. } => self.filter.kinds.as_deref(),
-            _ => None,
-        };
-
         if cursors.len() <= source {
             cursors.resize_with(source + 1, || None);
         }
@@ -786,23 +862,60 @@ impl Scan {
             }
         };
 
-        for entry in cursor.entries.by_ref() {
-            let (key, value) = entry?;
-            let skip = match kinds {
-                Some(kinds) => value
-                    .try_into()
-                    .map(u16::from_be_bytes)
-                    .ok()
-                    .map(|kind| kinds.binary_search(&kind).is_err()),
-                None => Some(false),
-            };
-            match (Tail::parse(key, cursor.prefix_len), skip) {
-                (Some(tail), Some(skip)) => return Ok(Some(Head { tail, source, skip })),
-                _ => *damaged = true,
+        while let Some(head) = cursor.next(source, self.kinds_in_values()) {
+            match head {
+                Err(StoreError::Corrupt(_)) => *damaged = true,
+                head => return head.map(Some),
             }
         }
         cursors[source] = None;
         Ok(None)
+    }
+
+    fn kinds_in_values(&self) -> Option<&[u16]> {
+        match self.plan.sources {
+            Sources::TagValues { .. } => self.filter.kinds.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn read_ahead(&mut self, cursors: &mut [Option<Cursor<'_>>]) {
+        let open = cursors.iter().flatten().count();
+        let remaining = self.remaining.and_then(|left| usize::try_from(left).ok());
+        let remaining = remaining.unwrap_or(usize::MAX);
+        if open < MIN_CURSORS_TO_READ_AHEAD
+            || remaining.saturating_mul(MAX_HEADS_PER_REMAINING) < self.heads.len()
+        {
+            return;
+        }
+
+        let mut heads = std::mem::take(&mut self.heads).into_vec();
+        let most_heads = self.opened.saturating_add(MAX_HEADS_READ_AHEAD);
+        let most_ahead = most_heads.saturating_sub(heads.len());
+        let expected_twice = remaining.saturating_mul(2) / heads.len().max(1);
+        let per_source = (MAX_HEADS_READ_AHEAD / open)
+            .min(expected_twice)
+            .clamp(1, MAX_HEADS_READ_AHEAD_PER_SOURCE);
+        let kinds = self.kinds_in_values();
+        let mut ahead = Vec::new();
+        for Reverse(head) in &mut heads {
+            let Some(Some(cursor)) = cursors.get_mut(head.source) else {
+                continue;
+            };
+            if !head.precedes_unread {
+                continue;
+            }
+            let first = ahead.len();
+            let most = per_source.min(most_ahead.saturating_sub(first));
+            let left = cursor.read_ahead(most, head.source, kinds, &mut ahead);
+            head.precedes_unread = false;
+            let last_read = ahead.get_mut(first..).and_then(<[_]>::last_mut);
+            let last = last_read.map_or(head, |Reverse(last)| last);
+            last.precedes_unread = left == SourceLeft::Unread;
+        }
+        heads.reserve_exact(ahead.len());
+        heads.append(&mut ahead);
+        self.heads = BinaryHeap::from(heads);
     }
 
     fn count_entries<'t>(
@@ -851,14 +964,18 @@ impl Scan {
             if !is_probing {
                 meter.spend(1);
             }
-            let next =
-                match self.read_head(ctx, cursors, head.source, Some(head.tail), &mut damaged) {
-                    Ok(next) => next,
-                    Err(error) => {
-                        failure = Some(error);
-                        break;
-                    }
-                };
+            let next = if head.precedes_unread {
+                self.read_head(ctx, cursors, head.source, Some(head.tail), &mut damaged)
+            } else {
+                Ok(None)
+            };
+            let next = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            };
             if let Some(mut top) = self.heads.peek_mut() {
                 match next {
                     Some(next) => *top = Reverse(next),
