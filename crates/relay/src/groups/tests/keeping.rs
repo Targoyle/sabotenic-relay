@@ -461,6 +461,29 @@ fn 片付けの途中で停止しても_時刻が先の以前の投稿は_作り
 }
 
 #[test]
+fn 時刻が先のイベントでメンバーになった人も_消去依頼でグループから外れる() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.now = NOW + 500;
+    let founding = bench.event(2, KIND_CREATE_GROUP, &[]);
+    let addition = bench.event(2, KIND_PUT_USER, &[&["p", &hex::encode(&pubkey(3))]]);
+    let request_to_join = bench.event(4, KIND_JOIN_REQUEST, &[]);
+    bench.now = NOW;
+    for event in [&founding, &addition, &request_to_join] {
+        assert_eq!(bench.write(event).0, Ok(WriteOutcome::Stored));
+    }
+    bench.now = NOW + 10;
+    for seed in [2, 3, 4] {
+        let tags = vec![tag(&["relay", "ALL_RELAYS"])];
+        let request = key(seed).sign_event(bench.now, KIND_VANISH, tags, "");
+        assert_eq!(bench.write(&request).0, Ok(WriteOutcome::Stored));
+        for registry in [&*bench.live.settled(), &restored(&bench.store)] {
+            let group = registry.group(GROUP).unwrap();
+            assert!(!group.is_member(&pubkey(seed)), "{seed}");
+        }
+    }
+}
+
+#[test]
 fn グループを削除すると_以前の鍵で署名した状態イベントも消す() {
     let mut bench = Bench::new(MAP_SIZE / 4);
     bench.send(2, KIND_CREATE_GROUP, &[]);
