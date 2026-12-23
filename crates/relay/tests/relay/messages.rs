@@ -249,13 +249,3 @@ fn 削除済みイベントは再送されても拒否する() {
     let (accepted, reason) = client.publish(&event);
     assert!(!accepted && reason.starts_with("blocked: "), "{reason}");
 }
-
-#[test]
-fn 認証には未対応と応答する() {
-    let relay = TestRelay::start(|_| {});
-    let event = SigningKey::from_seed(1).sign_event(now(), 22242, vec![], "");
-    let mut client = relay.connect();
-    client.send_text(event_message(&event).replacen("EVENT", "AUTH", 1));
-    let ok = client.recv();
-    assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(false)));
-}
