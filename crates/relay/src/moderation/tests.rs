@@ -23,7 +23,7 @@ fn stage() -> Stage {
 
 impl Stage {
     fn open(&self) -> Moderation {
-        Moderation::open(&self.config).unwrap()
+        Moderation::open(&self.config, None).unwrap()
     }
 
     fn path(&self) -> &PathBuf {
@@ -33,10 +33,10 @@ impl Stage {
     fn is_refused(&self, saved: &str) -> bool {
         std::fs::write(self.path(), saved).unwrap();
         assert_eq!(
-            Moderation::open(&self.config).is_err(),
+            Moderation::open(&self.config, None).is_err(),
             Moderation::check_file(&self.config).is_err()
         );
-        Moderation::open(&self.config).is_err()
+        Moderation::open(&self.config, None).is_err()
     }
 }
 
@@ -66,7 +66,7 @@ fn decide_kind(moderation: &Moderation, decision: Decision, kind: u16) {
 
 #[test]
 fn 何も変更していない間は_設定した_kind_だけで判定する() {
-    let moderation = Moderation::open(&Config::default()).unwrap();
+    let moderation = Moderation::open(&Config::default(), None).unwrap();
     let note = event(1, 1);
     assert_eq!(moderation.refuse(&[], &note), None);
     assert_eq!(moderation.refuse(&[1, 7], &note), None);
@@ -77,7 +77,7 @@ fn 何も変更していない間は_設定した_kind_だけで判定する() {
 
 #[test]
 fn 公開鍵の禁止は_禁止した公開鍵だけに効き_解除できる() {
-    let moderation = Moderation::open(&Config::default()).unwrap();
+    let moderation = Moderation::open(&Config::default(), None).unwrap();
     let (banned, other) = (event(1, 1), event(2, 1));
     decide_pubkey(&moderation, Decision::Ban, &banned);
     let refused = Some(EventRefusal::PubkeyBanned);
@@ -127,7 +127,7 @@ fn イベントの判断は_公開鍵と_kind_の判断より優先する() {
 
 #[test]
 fn kind_の変更は設定より優先し_変更していない_kind_には設定が効く() {
-    let moderation = Moderation::open(&Config::default()).unwrap();
+    let moderation = Moderation::open(&Config::default(), None).unwrap();
     let configured = [1, 7];
     let refused = Some(EventRefusal::KindNotAllowed);
     decide_kind(&moderation, Decision::Ban, 7);
@@ -285,7 +285,7 @@ fn 管理_api_を有効にすると_起動時に状態のファイルを作れ�
     let occupied = stage.dir.path().join("file");
     std::fs::write(&occupied, "").unwrap();
     stage.config.management.state_file = occupied.join("management.json");
-    assert!(Moderation::open(&stage.config).is_err());
+    assert!(Moderation::open(&stage.config, None).is_err());
 }
 
 #[test]
@@ -339,7 +339,7 @@ fn 大きすぎるファイルは読み込まない() {
 
 #[test]
 fn 一覧の件数には上限があり_登録済みの項目は上限でも変更できる() {
-    let moderation = Moderation::open(&Config::default()).unwrap();
+    let moderation = Moderation::open(&Config::default(), None).unwrap();
     let ban = |kind: usize| {
         moderation.change(|state| {
             let mut key = [0; 32];
@@ -398,7 +398,7 @@ fn リレーの名前と説明とアイコンは_変更した項目だけが設�
 
 #[test]
 fn ip_アドレスの禁止は_ipv6_では_64_ビットの範囲に効く() {
-    let moderation = Moderation::open(&Config::default()).unwrap();
+    let moderation = Moderation::open(&Config::default(), None).unwrap();
     let source = |text: &str| Source::from(text.parse::<IpAddr>().unwrap());
     for address in ["192.0.2.1", "2001:db8:0:1::5"] {
         let address = address.parse().unwrap();

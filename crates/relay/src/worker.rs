@@ -18,7 +18,7 @@ use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
 use crate::flow::{
-    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
+    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, Submitter, WorkerIndex,
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
@@ -510,8 +510,11 @@ impl Worker {
     }
 
     pub fn try_submit(&self, client: Client, submission: Submission) -> Result<(), Blocked> {
-        let (Submission::Write(live, _) | Submission::Broadcast(live)) = &submission;
-        match self.shared.event_budget.try_reserve(live) {
+        match self
+            .shared
+            .event_budget
+            .try_reserve(submission.live_event())
+        {
             Some(budget) => self.launch(client, submission, budget),
             None => Err(Blocked::OnBudget(Box::new(submission))),
         }
@@ -521,7 +524,7 @@ impl Worker {
         let undelivered = match blocked {
             Blocked::OnInboxes(undelivered) => undelivered,
             Blocked::OnBudget(submission) => {
-                let (Submission::Write(live, _) | Submission::Broadcast(live)) = &*submission;
+                let live = submission.live_event();
                 let Some(budget) = self.shared.event_budget.reserve(live).await else {
                     return;
                 };
@@ -546,13 +549,14 @@ impl Worker {
         submission: Submission,
         budget: OwnedSemaphorePermit,
     ) -> Result<(), Blocked> {
+        let asks_to_vanish = matches!(submission, Submission::Vanish(..));
         match submission {
-            Submission::Write(live, charge) => {
+            Submission::Write(live, charge) | Submission::Vanish(live, charge) => {
                 let incoming = IncomingEvent {
-                    client,
+                    submitter: Submitter::Client { client, charge },
                     live,
+                    asks_to_vanish,
                     budget,
-                    charge,
                 };
                 if self.writer.send(incoming).is_err() {
                     tracing::error!("cannot store an event because the writer has stopped");
@@ -712,7 +716,7 @@ mod tests {
             read_rules: read_rules(&config.nips),
             rules: HandshakeRules::new(
                 &config,
-                Arc::new(Moderation::open(&config).unwrap()),
+                Arc::new(Moderation::open(&config, None).unwrap()),
                 CountryRules::load(&config.access).unwrap(),
                 None,
             ),

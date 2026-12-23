@@ -14,6 +14,7 @@ mod policy;
 #[cfg(unix)]
 mod process;
 mod rates;
+mod relay_key;
 mod restricted_reads;
 mod search;
 mod search_page;
@@ -22,4 +23,5 @@ mod subscription_memory;
 mod sync;
 #[cfg(unix)]
 mod unix_socket;
+mod vanish;
 mod version;
