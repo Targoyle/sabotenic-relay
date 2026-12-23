@@ -30,6 +30,13 @@ pub struct QuotaLimit {
     pub window: Duration,
     pub keys: usize,
     pub keys_per_network: usize,
+    pub when_full: WhenFull,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenFull {
+    RefuseNewKeys,
+    ForgetOldestKey,
 }
 
 #[derive(Debug)]
@@ -64,7 +71,10 @@ impl<K: QuotaKey> Quota<K> {
         match self.used.get(key) {
             Some(used) if used.times >= self.limit.uses => Err(until_over(used, window, now)),
             Some(_) => Ok(()),
-            None => self.make_room(key, now),
+            None => match self.limit.when_full {
+                WhenFull::RefuseNewKeys => self.make_room(key, now),
+                WhenFull::ForgetOldestKey => Ok(()),
+            },
         }
     }
 
@@ -73,8 +83,21 @@ impl<K: QuotaKey> Quota<K> {
             since: now,
             times: 0,
         };
+        if self.limit.when_full == WhenFull::ForgetOldestKey && !self.used.contains_key(&key) {
+            self.forget_oldest_if_full();
+        }
         let used = self.used.entry(key).or_insert(unused);
         used.times = used.times.saturating_add(1);
+    }
+
+    fn forget_oldest_if_full(&mut self) {
+        if self.used.len() < self.limit.keys {
+            return;
+        }
+        let oldest = self.used.iter().min_by_key(|(_, used)| used.since);
+        if let Some(oldest) = oldest.map(|(key, _)| *key) {
+            self.used.remove(&oldest);
+        }
     }
 
     fn make_room(&mut self, key: &K, now: Instant) -> Result<(), WaitMillis> {
@@ -140,6 +163,7 @@ mod tests {
             window: WINDOW,
             keys: 2,
             keys_per_network: 2,
+            when_full: WhenFull::RefuseNewKeys,
         })
     }
 
@@ -184,12 +208,37 @@ mod tests {
     }
 
     #[test]
+    fn 記録できる数を超えると最も古い記録を忘れる設定では_新しい相手を断らない() {
+        let mut quota = Quota::new(QuotaLimit {
+            uses: 1,
+            window: WINDOW,
+            keys: 2,
+            keys_per_network: 1,
+            when_full: WhenFull::ForgetOldestKey,
+        });
+        let start = Instant::now();
+        for (second, key) in [(0, 10), (1, 11), (2, 12)] {
+            let now = start + Duration::from_secs(second);
+            assert_eq!(quota.check(&key, now), Ok(()));
+            quota.spend(key, now);
+        }
+        let now = start + Duration::from_secs(3);
+        assert_eq!(quota.used.len(), 2);
+        assert_eq!(quota.check(&10, now), Ok(()));
+        assert_eq!(quota.check(&11, now), Err(WaitMillis(58_000)));
+        assert_eq!(quota.check(&12, now), Err(WaitMillis(59_000)));
+        quota.spend(11, now);
+        assert_eq!(quota.used.len(), 2);
+    }
+
+    #[test]
     fn 同じネットワークの記録が上限に達すると_そのネットワークの新しい相手だけを断る() {
         let mut quota = Quota::new(QuotaLimit {
             uses: 3,
             window: WINDOW,
             keys: 4,
             keys_per_network: 2,
+            when_full: WhenFull::RefuseNewKeys,
         });
         let start = Instant::now();
         quota.spend(10, start);

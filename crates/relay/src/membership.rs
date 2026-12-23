@@ -1,6 +1,6 @@
 mod announcements;
 mod desk;
-mod quota;
+pub mod quota;
 
 use sabotenic_proto::{Event, Pubkey};
 use sabotenic_store::{Store, StoreError};

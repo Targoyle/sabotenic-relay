@@ -207,10 +207,10 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 | `admission` | 接続数上限（全体・接続元ごと）と、接続元ごとの購読クォータと使用量の割り当て。使用量は切断後も回復するまで保持する |
 | `load` | 購読と問い合わせが消費する値数とメモリの見積もりを接続ごと・接続元ごとに集計 |
 | `handshake` | HTTP リクエスト応答。接続元、禁止した IP アドレス、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`call` は管理 API の応答、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
-| `management` | 管理 API（NIP-86）。`management/authorization.rs` は NIP-98 の検証、`management/replay.rs` は認証イベントの再利用の拒否、`management/methods.rs` はメソッドの一覧と引数の解析 |
+| `management` | 管理 API（NIP-86）。`management/authorization.rs` は NIP-98 の検証、`management/replay.rs` は認証イベントの再利用の拒否、`management/failures.rs` は認証の失敗の回数の上限、`management/methods.rs` はメソッドの一覧と引数の解析 |
 | `moderation` | 管理 API で変更した内容の保持と適用。`moderation/state.rs` は状態と件数の上限、`moderation/membership.rs` はロールと招待コード、`moderation/file.rs` はファイルの読み書き |
 | `erasure` | 禁止した公開鍵とイベントの、保存済みの分の消去。管理 API からライターへの依頼と、時間の上限を設けた完了待ち |
-| `membership` | メンバー管理（NIP-43）。申請の確認と応答文言。`membership/desk.rs` は申請を処理するスレッド、`membership/quota.rs` は回数の制限、`membership/announcements.rs` は状態の変化から発行するイベントの組み立て |
+| `membership` | メンバー管理（NIP-43）。申請の確認と応答文言。`membership/desk.rs` は申請を処理するスレッド、`membership/quota.rs` は回数の制限（管理 API の認証の失敗にも使う）、`membership/announcements.rs` は状態の変化から発行するイベントの組み立て |
 | `search_page` | ブラウザー向けの検索ページとそのヘッダー |
 | `icon` | リレーアイコンのファイル読み込みと検証 |
 | `client_address` | リバースプロキシが付与したヘッダーから接続元アドレスを決定 |
@@ -631,6 +631,7 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
   `search.max_candidates` にも数えない。
 - `EVENT` で届いたイベントを送信者が読めない場合は、署名を検証してから、保存済みかを調べる。
   署名が正しくなければ、保存済みかによらず `invalid:` で拒否する。
+  再送のたびに署名を検証する処理量は、新しいイベントを受け付ける場合と同じなので、`limits.event_rate_per_sec` による制限（接続ごとと接続元ごと）で足りる。
 - 存在や件数を応答で示すことはないが、処理時間と、処理コストの上限（`storage.max_query_effort`）に達したかどうかは、読めないイベントの量に影響される。
 
 制限のある kind を追加するときは、`src/read_rules.rs` の表に、フラグ、kind、読める人（`Readers`）を 1 行追加する。
@@ -821,6 +822,7 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
 | `Content-Length` がある | 411 |
 | `Content-Length` が 1 つの数である | 400 |
 | 長さが `management.max_body_bytes`（既定は 65536）以下である | 413 |
+| 接続元の認証の失敗が、60 秒あたり 100 回に達していない | 429 |
 | `Authorization` が有効である | 401 |
 
 - 認証できない要求の本文は読まない。`Expect: 100-continue` には、認証できたときだけ `100 Continue` を返す。
@@ -854,6 +856,18 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
   招待コードを返す `listclaims` は一覧の取得だが、例外として保存する。保存できなければ、一覧を返さずに 500 を返す。
 - 同じ秒に同じ内容の要求を 2 回送ると、認証イベントの ID が同じになり、2 回目は 401 になる。
   続けて送るクライアントは、認証イベントに毎回違う値の `nonce` などのタグを付ける。
+
+認証の失敗の回数は、接続元ごとに 60 秒あたり 100 回までに制限する。
+
+- 上限に達した接続元には、署名を検証せずに 429 を返す。正しい管理者の要求も同じである。
+  上限は最初の失敗から 60 秒後に解除する。残りの秒数を `Retry-After` ヘッダーと `error` に載せる。
+- 数えるのは、ID か署名を計算した後に分かる失敗だけである（ID、署名、公開鍵、本文、再利用）。
+  `Authorization` ヘッダーが無い要求、時刻や URL が違う要求は、署名を検証しないため数えない。
+- IPv6 は先頭 64 ビットが同じアドレスを 1 つの接続元とし、先頭 48 ビットが同じ接続元の合計も 800 回までに制限する。
+- 100 回は、1 つの接続元が署名の検証に使える CPU 時間から決めている。1 回を 60 µs（`docs/benchmarks.md`）とすると、60 秒あたり 6 ms、1 コアの 0.01% である。
+- 失敗を記録する接続元は 1,024 個までで、超えたら最も古い記録を忘れる。ほかの接続元の失敗を理由に、失敗していない管理者を拒否しないためである。
+- 管理者と同じ接続元に数えられるほかの利用者が失敗を続けると、管理者も拒否される。
+  リバースプロキシを使う場合は、`server.client_ip_header` を設定しないと、全員が 1 つの接続元になる。
 
 認証の失敗は、理由と接続元を付けて警告ログに出力する。理由ごとに 60 秒に 1 行までとし、省略した件数を `unreported` に出力する。
 
@@ -1676,7 +1690,8 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
   | `out_of_turn` | 前の `NEG-MSG` に応答する前に届いた `NEG-MSG` |
 
 - `management_calls_total` の `result` は、`answered`（一覧などの読み取り）、`changed`（変更を保存した）、`change_refused`（変更の内容を拒否した）、
-  `change_not_saved`（ファイルに保存できなかった）、`not_erased`（禁止は保存したが、保存済みのイベントの消去を確認できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）である。
+  `change_not_saved`（ファイルに保存できなかった）、`not_erased`（禁止は保存したが、保存済みのイベントの消去を確認できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）、
+  `too_many_failures`（認証の失敗が上限に達した接続元からの要求）である。
   メソッド名と管理者は出力しない。変更の内容はログとアクセスログに、認証に失敗した理由はログに記録する。
 
 レイテンシ（ヒストグラム。境界は 0.1 ミリ秒から 10 秒までの 16 個で固定）

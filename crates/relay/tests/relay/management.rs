@@ -439,6 +439,32 @@ fn 認証のない要求には_本文が届く前に_401_を返す() {
 }
 
 #[test]
+fn 認証に失敗し続けた接続元には_429_と待ち時間を返し_ほかの接続元の管理者は受け付ける() {
+    let relay = TestRelay::start(behind_proxy);
+    let mut admin = Admin::new();
+    let by_stranger = authorization(1, now(), b"{}");
+    let refused = request(&format!("{by_stranger}X-Real-IP: 192.0.2.7\r\n"), b"{}");
+    let response = std::iter::repeat_with(|| send(&relay, &refused))
+        .take(1000)
+        .find(|response| status_of(response) != "401")
+        .unwrap();
+    assert_eq!(status_of(&response), "429", "{response}");
+    let (_, rest) = response.split_once("\r\nRetry-After: ").unwrap();
+    let secs: u64 = rest.split_once("\r\n").unwrap().0.parse().unwrap();
+    assert!((1..=60).contains(&secs), "{secs}");
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    let reply: Value = serde_json::from_str(body).unwrap();
+    assert!(reply["result"].is_null());
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains(&format!("in {secs} seconds")), "{error}");
+    for (address, status) in [("192.0.2.7", "429"), ("192.0.2.8", "200")] {
+        let from = format!("X-Real-IP: {address}\r\n");
+        let valid = admin.request_from(&from, "supportedmethods", &json!([]));
+        assert_eq!(status_of(&send(&relay, &valid)), status, "{address}");
+    }
+}
+
+#[test]
 fn 本文が分割されて届いても受け付け_改ざんした本文は拒否する() {
     let relay = TestRelay::start(with_management);
     let mut admin = Admin::new();
