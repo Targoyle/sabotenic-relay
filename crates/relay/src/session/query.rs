@@ -182,7 +182,9 @@ impl Session {
         if !self.is_within_rate_or_closed(id) {
             return false;
         }
-        let refusal = policy::refuse_subscription_id(&self.limits, id)
+        let refusal = self
+            .refuse_unauthenticated_reading(worker)
+            .or_else(|| policy::refuse_subscription_id(&self.limits, id))
             .or_else(|| policy::refuse_heavy_request(&self.limits, weight))
             .or_else(|| self.refuse_for_open_work(weight))
             .or_else(|| {

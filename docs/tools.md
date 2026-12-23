@@ -476,7 +476,7 @@ NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップ
 | `test_repost_embedding_protected_event_is_rejected` | 18、70 | SHOULD | 保護されたイベントを `content` に埋め込んだリポスト（kind 6 と 16）を拒否する。 |
 | `test_repost_without_protected_event_is_accepted` | 18、70 | 定義 | 本文が空のリポストと、保護されていないイベントを埋め込んだリポストは対象ではない。 |
 | `test_other_tags_do_not_protect` | 70 | 定義 | 保護タグは最初の要素が `-` のタグである。ほかの位置の `-` や `-` で始まる別名は保護タグではない。 |
-| `test_protected_event_reason_is_blocked` | 70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。認証を求めるリレーなら `auth-required:` もありうる。 |
+| `test_protected_event_reason_tells_whether_auth_helps` | 42、70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。`supported_nips` に 42 があるリレーでは、認証した本人から受け付ける場合の `auth-required:` も認める。 |
 | `test_tag_with_more_elements_also_protects` | 70 | 決まらない | 後ろに要素が続くタグも保護タグとみなす（`docs/interop.md`）。本文の形式は要素が 1 つの `["-"]` である。 |
 | `test_support_is_announced` | 11、70 | 決まらない | 拒否のみのリレーも、`nips.nip70` が有効なら `supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
 

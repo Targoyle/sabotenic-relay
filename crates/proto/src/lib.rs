@@ -16,7 +16,9 @@ pub use event::{
     embeds_protected_event, verify_schnorr,
 };
 pub use filter::{Filter, FilterError, FilterField, FilterLimits, TagFilter};
-pub use kind::{KIND_DELETION, KIND_GENERIC_REPOST, KIND_REPOST, KindClass, classify};
+pub use kind::{
+    KIND_AUTHENTICATION, KIND_DELETION, KIND_GENERIC_REPOST, KIND_REPOST, KindClass, classify,
+};
 pub use message::{
     ClientMessage, ClientMessageError, EoseHint, ErrorReply, InvalidSubscriptionId,
     MessageErrorKind, MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
