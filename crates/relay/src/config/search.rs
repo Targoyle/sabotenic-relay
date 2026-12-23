@@ -11,7 +11,6 @@ const MAX_SEARCH_QUERY_BYTES: usize = 4096;
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Search {
-    pub enabled: bool,
     pub path: PathBuf,
     pub kinds: Vec<u16>,
     pub memory_mib: usize,
@@ -22,7 +21,6 @@ pub struct Search {
 impl Default for Search {
     fn default() -> Self {
         Self {
-            enabled: false,
             path: PathBuf::new(),
             kinds: vec![1, 30023],
             memory_mib: 16,
@@ -84,11 +82,11 @@ mod tests {
             "[search]\nmax_query_bytes = 0\n",
             "[search]\nmax_query_bytes = 4097\n",
             "[search]\nmax_candidates = 0\n",
-            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n[search]\nenabled = true\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n[nips]\nnip50 = true\n",
         ]);
         assert_valid(&[
             "[search]\nmemory_mib = 1\nmax_query_bytes = 4096\nkinds = [1]\n",
-            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n[search]\nenabled = true\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n[nips]\nnip50 = true\n",
         ]);
     }
 

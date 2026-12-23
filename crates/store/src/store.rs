@@ -44,6 +44,8 @@ pub struct StoreOptions {
     pub max_readers: u32,
     pub durability: Durability,
     pub read_ahead: bool,
+    pub apply_deletion_requests: bool,
+    pub apply_expirations: bool,
 }
 
 impl StoreOptions {
@@ -55,6 +57,8 @@ impl StoreOptions {
             max_readers: 126,
             durability: Durability::default(),
             read_ahead: true,
+            apply_deletion_requests: true,
+            apply_expirations: true,
         }
     }
 }
@@ -64,6 +68,13 @@ pub struct Store {
     pub(crate) env: Env<WithoutTls>,
     pub(crate) dbs: Dbs,
     pub(crate) limits: Limits,
+    pub(crate) rules: Rules,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Rules {
+    pub(crate) apply_deletion_requests: bool,
+    pub(crate) apply_expirations: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -229,7 +240,16 @@ impl Store {
             dbs.meta.stat(&txn)?.page_size
         };
         let limits = Limits::new(options, env.info().map_size, page_size);
-        Ok(Self { env, dbs, limits })
+        let rules = Rules {
+            apply_deletion_requests: options.apply_deletion_requests,
+            apply_expirations: options.apply_expirations,
+        };
+        Ok(Self {
+            env,
+            dbs,
+            limits,
+            rules,
+        })
     }
 
     pub fn contains(&self, id: &Id) -> Result<bool> {

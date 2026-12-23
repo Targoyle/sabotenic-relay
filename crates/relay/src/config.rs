@@ -3,11 +3,13 @@ mod access_log;
 mod info;
 mod limits;
 mod log;
+mod nips;
 mod search;
 mod server;
 mod storage;
 mod web;
 
+use std::fmt::{self, Display, Formatter};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -17,6 +19,7 @@ pub use self::access_log::AccessLog;
 pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
+pub use self::nips::Nips;
 pub use self::search::Search;
 pub use self::server::{ListenAddress, Server, SocketMode};
 pub use self::storage::{Durability, Storage};
@@ -25,10 +28,22 @@ use crate::icon::{Icon, IconError};
 
 const MIB: usize = 1024 * 1024;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
+const REMOVED_KEYS: [RemovedKey; 1] = [RemovedKey {
+    section: "search",
+    key: "enabled",
+    replacement: "nips.nip50",
+}];
+
+struct RemovedKey {
+    section: &'static str,
+    key: &'static str,
+    replacement: &'static str,
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub nips: Nips,
     pub server: Server,
     pub access: Access,
     pub storage: Storage,
@@ -65,7 +80,10 @@ impl Config {
     }
 
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let config: Self = toml::from_str(text)?;
+        let config: Self = toml::from_str(text).map_err(|error| match removed_key_in(text) {
+            Some(removed) => ConfigError::Invalid(removed.to_string()),
+            None => ConfigError::Parse(error),
+        })?;
         config.validate()?;
         Ok(config)
     }
@@ -80,6 +98,7 @@ impl Config {
         self.validate_access()?;
         self.validate_storage()?;
         self.validate_limits()?;
+        self.validate_nips()?;
         self.validate_search()?;
         self.validate_info()?;
         self.validate_access_log()
@@ -93,6 +112,26 @@ impl Config {
         ]
         .concat()
     }
+}
+
+impl Display for RemovedKey {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let Self {
+            section,
+            key,
+            replacement,
+        } = self;
+        write!(f, "{section}.{key} was removed; use {replacement} instead")
+    }
+}
+
+fn removed_key_in(text: &str) -> Option<RemovedKey> {
+    let table: toml::Table = text.parse().ok()?;
+    REMOVED_KEYS.into_iter().find(|removed| {
+        table
+            .get(removed.section)
+            .is_some_and(|section| section.get(removed.key).is_some())
+    })
 }
 
 fn invalid(message: impl Into<String>) -> Result<(), ConfigError> {
@@ -120,7 +159,7 @@ mod tests {
         assert_eq!(example, Config::default());
     }
 
-    fn keys_accepted_in(table: &str) -> BTreeSet<String> {
+    pub fn keys_accepted_in(table: &str) -> BTreeSet<String> {
         match Config::from_toml(&format!("{table}\nunknown = 0\n")) {
             Err(ConfigError::Parse(error)) => {
                 let quoted = error.message().split('`').skip(1).step_by(2);
@@ -164,6 +203,23 @@ mod tests {
             Config::from_toml("[sever]\n"),
             Err(ConfigError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn 廃止した項目が残っていれば_代わりの項目を案内する() {
+        for text in [
+            "[search]\nenabled = true\n",
+            "[search]\nenabled = false\nmemory_mib = 1\n",
+            "search.enabled = true\n",
+            "[nips]\nnip50 = true\n[search]\nenabled = true\n",
+        ] {
+            let error = Config::from_toml(text).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "invalid configuration value: search.enabled was removed; use nips.nip50 instead",
+                "{text:?}"
+            );
+        }
     }
 
     pub fn assert_invalid(texts: &[&str]) {

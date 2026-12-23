@@ -13,6 +13,7 @@ use crate::search::SearchQuery;
 use crate::worker::{SubKey, Worker};
 
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
+const COUNT_TURNED_OFF: &str = "unsupported: this relay does not support COUNT";
 const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
 
@@ -92,9 +93,14 @@ impl Session {
 
     pub(super) fn on_count(&mut self, worker: &Worker, request: Request) {
         self.note_request(worker, RequestKind::Count, &request);
-        if request.filters.iter().any(|filter| filter.search.is_some()) {
+        let has_search = request.filters.iter().any(|filter| filter.search.is_some());
+        let unsupported = match worker.nips().nip45 {
+            false => Some(COUNT_TURNED_OFF),
+            true => has_search.then_some(COUNT_OF_SEARCH),
+        };
+        if let Some(reason) = unsupported {
             if self.passes_request_rate() {
-                self.reply_closed(&request.id, COUNT_OF_SEARCH);
+                self.reply_closed(&request.id, reason);
             }
             return;
         }

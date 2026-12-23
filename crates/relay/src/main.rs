@@ -76,6 +76,7 @@ fn main() -> ExitCode {
             "configuration is valid (workers: {})",
             config.worker_count()
         );
+        println!("supported NIPs: {:?}", config.nips.supported());
         for warning in config.warnings() {
             println!("warning: {warning}");
         }
@@ -97,7 +98,9 @@ fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     for warning in config.warnings() {
         tracing::warn!("{warning}");
     }
+    let supported_nips = config.nips.supported();
     let relay = Relay::start(config)?;
+    tracing::info!(nips = ?supported_nips, "supported NIPs");
     tracing::info!(address = %relay.local_addr(), workers, "started listening");
     wait_for_stop_request()?;
     tracing::info!("received a stop request; finishing pending writes before stopping");

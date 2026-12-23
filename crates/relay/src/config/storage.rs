@@ -70,7 +70,7 @@ impl Config {
         if s.query_threads == 0 || s.query_threads > 256 {
             return invalid("storage.query_threads must be between 1 and 256");
         }
-        let other_readers = match self.search.enabled {
+        let other_readers = match self.nips.nip50 {
             true => WRITER_READERS + INDEXER_READERS,
             false => WRITER_READERS,
         };

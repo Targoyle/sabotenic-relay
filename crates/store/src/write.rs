@@ -11,7 +11,7 @@ use crate::keys::{
 };
 use crate::record::{Record, encode};
 use crate::store::{
-    BYTES_PER_UNIT, Dbs, Limits, META_NEXT_SERIAL, Store, parse_slot, read_next_serial,
+    BYTES_PER_UNIT, Dbs, Limits, META_NEXT_SERIAL, Rules, Store, parse_slot, read_next_serial,
 };
 use crate::{Result, StoreError};
 
@@ -134,6 +134,7 @@ pub(crate) struct Writer<'s> {
     pub(crate) txn: RwTxn<'s>,
     pub(crate) changed: bool,
     limits: Limits,
+    rules: Rules,
     used_pages: Option<u64>,
     next_serial: u64,
     record: Vec<u8>,
@@ -148,6 +149,7 @@ impl<'s> Writer<'s> {
             txn,
             changed: false,
             limits: store.limits,
+            rules: store.rules,
             used_pages: None,
             next_serial,
             record: Vec::new(),
@@ -168,7 +170,8 @@ impl<'s> Writer<'s> {
     }
 
     fn write(&mut self, ev: &Event, json: &[u8], cost: usize, now: u64) -> Result<WriteOutcome> {
-        if ev.expiration().is_some_and(|at| at <= now) {
+        let expiration = ev.expiration().filter(|_| self.rules.apply_expirations);
+        if expiration.is_some_and(|at| at <= now) {
             return Ok(WriteOutcome::Expired);
         }
         if classify(ev.kind) == KindClass::Ephemeral {
@@ -179,7 +182,12 @@ impl<'s> Writer<'s> {
         }
 
         let address = address_key(ev.kind, &ev.pubkey, ev.d_tag());
-        if ev.kind != KIND_DELETION && self.has_deletion_request(ev, address.as_ref())? {
+        let applies_deletions = self.rules.apply_deletion_requests;
+        let requests_deletion = applies_deletions && ev.kind == KIND_DELETION;
+        if applies_deletions
+            && !requests_deletion
+            && self.has_deletion_request(ev, address.as_ref())?
+        {
             return Ok(WriteOutcome::Deleted);
         }
 
@@ -200,21 +208,21 @@ impl<'s> Writer<'s> {
             }
         }
 
-        if !self.has_room(ev.kind, cost)? {
+        if !self.has_room(requests_deletion, cost)? {
             return Ok(WriteOutcome::Full);
         }
         if let Some(slot) = old {
             self.discard(slot)?;
         }
-        self.insert(ev, address.as_ref(), json)?;
-        if ev.kind == KIND_DELETION {
+        self.insert(ev, address.as_ref(), expiration, json)?;
+        if requests_deletion {
             self.apply_deletion_request(ev)?;
         }
         Ok(outcome)
     }
 
-    fn has_room(&mut self, kind: u16, cost: usize) -> Result<bool> {
-        let limit = if kind == KIND_DELETION {
+    fn has_room(&mut self, requests_deletion: bool, cost: usize) -> Result<bool> {
+        let limit = if requests_deletion {
             self.limits.deletion_request_pages
         } else {
             self.limits.save_pages
@@ -229,9 +237,14 @@ impl<'s> Writer<'s> {
         Ok(used <= limit)
     }
 
-    fn insert(&mut self, ev: &Event, address: Option<&Short>, json: &[u8]) -> Result<()> {
-        encode(&mut self.record, ev, address, json)?;
-        let expiration = ev.expiration();
+    fn insert(
+        &mut self,
+        ev: &Event,
+        address: Option<&Short>,
+        expiration: Option<u64>,
+        json: &[u8],
+    ) -> Result<()> {
+        encode(&mut self.record, ev, address, expiration, json)?;
         let slot = Slot::new(self.next_serial, expiration.is_some());
         self.dbs.events.put_with_flags(
             &mut self.txn,
