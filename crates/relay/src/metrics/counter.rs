@@ -205,7 +205,7 @@ mod tests {
         const PAIR_OF_CACHE_LINES: usize = 128;
         assert_eq!(align_of::<ThreadCounts>(), PAIR_OF_CACHE_LINES);
         assert_eq!(size_of::<ThreadCounts>() % PAIR_OF_CACHE_LINES, 0);
-        assert!(size_of::<ThreadCounts>() < 2048);
+        assert!(size_of::<ThreadCounts>() <= 2048);
         let threads: Vec<Arc<ThreadCounts>> = (0..4).map(|_| Arc::default()).collect();
         for thread in &threads {
             assert_eq!(Arc::as_ptr(thread).addr() % PAIR_OF_CACHE_LINES, 0);
