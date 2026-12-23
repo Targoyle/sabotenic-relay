@@ -17,6 +17,8 @@ pub enum EventRefusal {
     AuthEvent,
     #[error("blocked: only the relay itself can publish events of this kind")]
     OnlyFromTheRelay,
+    #[error("blocked: only the relay itself can publish events with its own public key")]
+    AuthorIsTheRelay,
     #[error("blocked: this event is banned from this relay")]
     EventBanned,
     #[error("blocked: this public key is banned from this relay")]
@@ -56,6 +58,7 @@ impl EventRefusal {
             Self::TooNew => "created_at_too_new",
             Self::AuthEvent => "auth_event",
             Self::OnlyFromTheRelay => "only_from_the_relay",
+            Self::AuthorIsTheRelay => "author_is_the_relay",
             Self::EventBanned => "event_banned",
             Self::PubkeyBanned => "pubkey_banned",
             Self::PubkeyNotAllowed => "pubkey_not_allowed",
@@ -126,7 +129,7 @@ mod tests {
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 18] = [
+    const ALL: [EventRefusal; 19] = [
         EventRefusal::AuthRequired,
         EventRefusal::TooOld,
         EventRefusal::TooNew,
@@ -145,6 +148,7 @@ mod tests {
         EventRefusal::Expired,
         EventRefusal::NotForThisRelay,
         EventRefusal::OnlyFromTheRelay,
+        EventRefusal::AuthorIsTheRelay,
     ];
 
     const fn too_long(characters: usize) -> EventRefusal {

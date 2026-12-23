@@ -1,6 +1,7 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, EventLimits, hex};
 use sabotenic_relay::config::Config;
 use sabotenic_relay::{Draft, NoSecretKey, Relay, StartError, Subject};
@@ -172,6 +173,53 @@ fn リレーが署名したイベントは_書き込みの計測値に数え_利
     let page = read_metrics(&relay);
     assert_eq!(page.value("sabotenic_write_queue_events"), 0.0);
     assert_eq!(page.labeled("sabotenic_events_total", "stored"), 1.0);
+}
+
+#[test]
+fn リレーの公開鍵のイベントは_利用者から受け付けず_保存済みのものには重複と答える() {
+    const GROUP: u16 = 39000;
+    let relay_key = SigningKey::from_bytes([0x0b; 32]).unwrap();
+    let other_key = SigningKey::from_seed(1);
+    let tags = |id: &str| vec![vec!["d".to_owned(), id.to_owned()]];
+    let of_relay = [GROUP, 1, 20001].map(|kind| relay_key.sign_event(now(), kind, tags("a"), ""));
+    let of_other = other_key.sign_event(now(), GROUP, tags("a"), "");
+
+    let relay = TestRelay::start(|config| {
+        use_key(config);
+        serve_metrics(config);
+    });
+    let mut client = relay.connect();
+    let refusal = "blocked: only the relay itself can publish events with its own public key";
+    for event in &of_relay {
+        assert_eq!(client.publish(event), (false, refusal.to_owned()));
+    }
+    client.publish_accepted(&of_other);
+    let stored = client.query("live", json!({"kinds": [GROUP, 1]}));
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0]["pubkey"], hex::encode(&other_key.pubkey()));
+    let refused =
+        read_metrics(&relay).labeled("sabotenic_events_refused_total", "author_is_the_relay");
+    assert_eq!(refused, 3.0);
+
+    relay.publish(Draft {
+        subject: Subject::Address {
+            kind: GROUP,
+            identifier: "b".to_owned(),
+        },
+        kind: GROUP,
+        tags: tags("b"),
+        content: String::new(),
+    });
+    let published = client.recv()[2].to_string();
+    let published = Event::from_json_str(&published, &EventLimits::default()).unwrap();
+    let duplicate = "duplicate: already have this event";
+    assert_eq!(client.publish(&published), (true, duplicate.to_owned()));
+
+    let without_key = TestRelay::start(|_| {});
+    let mut client = without_key.connect();
+    for event in of_relay.iter().chain([&of_other]) {
+        client.publish_accepted(event);
+    }
 }
 
 fn created_at(event: &Value) -> u64 {
