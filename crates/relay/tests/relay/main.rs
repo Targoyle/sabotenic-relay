@@ -16,6 +16,7 @@ mod policy;
 mod process;
 mod prometheus;
 mod rates;
+mod relay_key;
 mod restricted_reads;
 mod search;
 mod search_page;

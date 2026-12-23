@@ -378,6 +378,29 @@ def test_content_warning_is_read_with_and_without_a_reason():
     ) == [None, "", "ネタバレ", "a" * 300]
 
 
+def test_only_a_clear_completeness_hint_is_used():
+    hints = [["finish"], ["more"], ["auth", "finish", "later"]]
+    assert call_each("completenessIn", *((hint,) for hint in hints)) == ["finish", "more", "finish"]
+    unclear = [None, [], ["auth"], ["FINISH"], ["finish", "more"], [["finish"]], "finish"]
+    objects = [{"finish": True}, {"0": "finish", "length": 1}, True, 1]
+    answers = call_each("completenessIn", *((hint,) for hint in [*unclear, *objects]))
+    assert answers == ["unknown"] * len(answers)
+
+
+def test_only_a_restricted_address_leaves_the_rest_of_the_relay_readable():
+    refused = "auth-required: this relay only serves authenticated users"
+    address = {"kinds": [30078], "authors": [ALICE_HEX], "#d": ["app"]}
+    assert call_each(
+        "refusesAllReading",
+        ({"kinds": [1]}, refused),
+        ({"kinds": [0], "authors": [ALICE_HEX]}, refused),
+        ({"ids": [EVENT_HEX]}, refused),
+        (address, refused),
+        ({"kinds": [1]}, "error: auth-required: try later"),
+        ({"kinds": [1]}, "rate-limited: too many requests"),
+    ) == [True, True, True, False, False, False]
+
+
 def test_all_wanted_hashtags_are_required():
     tagged = event(tags=[["t", "Cat"], ["t", "猫"]])
     assert call_each(

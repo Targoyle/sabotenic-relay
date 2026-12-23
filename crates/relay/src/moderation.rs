@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
-use sabotenic_proto::Event;
+use sabotenic_proto::{Event, Pubkey};
 
 use self::file::StateFile;
 pub use self::file::StateFileError;
@@ -41,6 +41,7 @@ pub enum ChangeError<R> {
 #[derive(Debug)]
 pub struct Moderation {
     base: Config,
+    relay_pubkey: Option<Pubkey>,
     file: Option<StateFile>,
     judges_events: AtomicBool,
     live: RwLock<Live>,
@@ -54,7 +55,11 @@ struct Live {
 }
 
 impl Live {
-    fn new(base: &Config, state: State) -> Result<Self, serde_json::Error> {
+    fn new(
+        base: &Config,
+        relay_pubkey: Option<&Pubkey>,
+        state: State,
+    ) -> Result<Self, serde_json::Error> {
         let mut config = base.clone();
         for (item, change) in [
             (&mut config.info.name, &state.name),
@@ -65,7 +70,7 @@ impl Live {
                 item.clone_from(change);
             }
         }
-        let information = relay_information(&config)?.into();
+        let information = relay_information(&config, relay_pubkey)?.into();
         Ok(Self { state, information })
     }
 }
@@ -78,7 +83,7 @@ impl Moderation {
         }
     }
 
-    pub fn open(config: &Config) -> Result<Self, ModerationError> {
+    pub fn open(config: &Config, relay_pubkey: Option<Pubkey>) -> Result<Self, ModerationError> {
         let file = state_file(config);
         let mut state = State::default();
         if let Some(file) = &file {
@@ -90,9 +95,10 @@ impl Moderation {
         }
         let moderation = Self {
             base: config.clone(),
+            relay_pubkey,
             file,
             judges_events: AtomicBool::new(false),
-            live: RwLock::new(Live::new(config, state)?),
+            live: RwLock::new(Live::new(config, relay_pubkey.as_ref(), state)?),
             one_change_at_a_time: Mutex::new(()),
         };
         moderation.note_what_is_judged();
@@ -125,7 +131,8 @@ impl Moderation {
             .unwrap_or_else(PoisonError::into_inner);
         let mut state = self.read(State::clone);
         let changed = change(&mut state).map_err(ChangeError::Refused)?;
-        let next = Live::new(&self.base, state).map_err(ModerationError::from)?;
+        let next = Live::new(&self.base, self.relay_pubkey.as_ref(), state)
+            .map_err(ModerationError::from)?;
         if let Some(file) = &self.file {
             file.save(&next.state).map_err(ModerationError::from)?;
         }

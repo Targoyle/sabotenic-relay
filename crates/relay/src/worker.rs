@@ -18,7 +18,7 @@ use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
 use crate::flow::{
-    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
+    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, Submitter, WorkerIndex,
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
@@ -558,10 +558,9 @@ impl Worker {
         match submission {
             Submission::Write(live, charge) => {
                 let incoming = IncomingEvent {
-                    client,
+                    submitter: Submitter::Client { client, charge },
                     live,
                     budget,
-                    charge,
                 };
                 match self.writer.send(incoming) {
                     Ok(()) => metrics::count_requested_write(),
@@ -724,7 +723,7 @@ mod tests {
             read_rules: read_rules(&config.nips),
             rules: HandshakeRules::new(
                 &config,
-                Arc::new(Moderation::open(&config).unwrap()),
+                Arc::new(Moderation::open(&config, None).unwrap()),
                 CountryRules::load(&config.access).unwrap(),
                 None,
             ),

@@ -8,12 +8,13 @@ use crate::access_log::AccessLog;
 use crate::admission::SourceKey;
 use crate::clock::unix_now;
 use crate::fair_queue::FairQueue;
-use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult};
+use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult};
 use crate::free_space::{FreeSpace, SpaceWarnings};
 use crate::metrics;
 use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
+const COST_OF_RELAY_EVENTS: usize = 1;
 
 #[derive(Debug, Clone, Copy)]
 pub struct WriterOptions {
@@ -30,11 +31,17 @@ pub struct Writer {
     inboxes: Vec<mpsc::Sender<Inbox>>,
     free_space: FreeSpace,
     access_log: Option<AccessLog>,
-    waiting: FairQueue<SourceKey, IncomingEvent>,
+    waiting: FairQueue<QueuedFor, IncomingEvent>,
     pace: CommitPace,
     is_refusing: bool,
     refusal_reports: RepeatedReports<bool>,
     space_warnings: SpaceWarnings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum QueuedFor {
+    Client(SourceKey),
+    Relay,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,8 +153,13 @@ impl Writer {
     }
 
     fn enqueue(&mut self, incoming: IncomingEvent) {
-        let source = SourceKey::from(incoming.client.source);
-        self.waiting.push(source, incoming.charge.units(), incoming);
+        let (queued_for, cost) = match &incoming.submitter {
+            Submitter::Client { client, charge } => {
+                (QueuedFor::Client(client.source.into()), charge.units())
+            }
+            Submitter::Relay => (QueuedFor::Relay, COST_OF_RELAY_EVENTS),
+        };
+        self.waiting.push(queued_for, cost, incoming);
     }
 
     fn receive_until_next_step(&mut self, next_clean_up: Instant) -> Step {
@@ -209,21 +221,38 @@ impl Writer {
             let Some(incoming) = self.waiting.pop() else {
                 break;
             };
-            metrics::count_event(result.into());
-            if let Some(log) = &self.access_log {
-                log.event(incoming.client, &incoming.live.event, result.into());
+            let event = &incoming.live.event;
+            let is_accepted =
+                matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast());
+            match incoming.submitter {
+                Submitter::Client { client, charge } => {
+                    metrics::count_event(result.into());
+                    if let Some(log) = &self.access_log {
+                        log.event(client, event, result.into());
+                    }
+                    if let Some(receipts) = receipts.get_mut(client.worker) {
+                        receipts.push(Receipt {
+                            conn: client.conn,
+                            event_id: event.id,
+                            result,
+                        });
+                    }
+                    if matches!(result, WriteResult::Decided(outcome) if outcome.is_stored()) {
+                        charge.keep();
+                    }
+                }
+                Submitter::Relay if is_accepted => {
+                    tracing::debug!(kind = event.kind, "stored an event of the relay");
+                }
+                Submitter::Relay => {
+                    tracing::error!(
+                        kind = event.kind,
+                        ?result,
+                        "cannot store an event of the relay"
+                    );
+                }
             }
-            if let Some(receipts) = receipts.get_mut(incoming.client.worker) {
-                receipts.push(Receipt {
-                    conn: incoming.client.conn,
-                    event_id: incoming.live.event.id,
-                    result,
-                });
-            }
-            if matches!(result, WriteResult::Decided(outcome) if outcome.is_stored()) {
-                incoming.charge.keep();
-            }
-            if matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast()) {
+            if is_accepted {
                 events.push(incoming.live);
                 match &mut budget {
                     Some(budget) => budget.merge(incoming.budget),
@@ -401,19 +430,21 @@ mod tests {
             body: EventBody::from_json(json, &MemoryTotal::default()),
         };
         IncomingEvent {
-            client: Client {
-                worker,
-                conn,
-                source: IpAddr::from(address).into(),
+            submitter: Submitter::Client {
+                client: Client {
+                    worker,
+                    conn,
+                    source: IpAddr::from(address).into(),
+                },
+                charge: Quota::unlimited()
+                    .charge(
+                        StorageCost::of(&live.event, live.body.json()),
+                        None,
+                        tokio::time::Instant::now(),
+                    )
+                    .unwrap(),
             },
             budget: budget.try_reserve(&live).unwrap(),
-            charge: Quota::unlimited()
-                .charge(
-                    StorageCost::of(&live.event, live.body.json()),
-                    None,
-                    tokio::time::Instant::now(),
-                )
-                .unwrap(),
             live,
         }
     }
@@ -844,6 +875,31 @@ mod tests {
     }
 
     #[test]
+    fn リレーのイベントは_利用者のイベントより先に_発行した順で書き込む() {
+        let mut bench = bench(8 * 1024 * 1024, 4096);
+        for n in 0..5 {
+            bench.send(0, 1, note(n, "x".repeat(1000)));
+        }
+        let of_relay: Vec<Event> = (0..3).map(|n| note(n, "relay".to_owned())).collect();
+        for event in &of_relay {
+            let mut incoming = incoming_event(&bench.budget, 0, 1, event.clone());
+            incoming.submitter = Submitter::Relay;
+            bench.incoming.send(incoming).unwrap();
+        }
+        while let Ok(incoming) = bench.writer.incoming.try_recv() {
+            bench.writer.enqueue(incoming);
+        }
+        let waiting = bench.writer.waiting.iter().take(of_relay.len());
+        let first: Vec<_> = waiting.map(|incoming| incoming.live.event.id).collect();
+        assert_eq!(first, of_relay.iter().map(|e| e.id).collect::<Vec<_>>());
+        let store = bench.store.clone();
+        assert_eq!(receipts_in_order(bench).len(), 5);
+        for event in &of_relay {
+            assert!(store.contains(&event.id).unwrap());
+        }
+    }
+
+    #[test]
     fn 保存したイベントの分だけ_接続元の使用量に残す() {
         let limits = Limits {
             write_cost_per_sec_per_ip: 1,
@@ -859,7 +915,10 @@ mod tests {
             let mut incoming = incoming_event(&bench.budget, 0, 1, event.clone());
             let cost = StorageCost::of(&event, incoming.live.body.json());
             assert_eq!(cost.units, 8);
-            incoming.charge = quota.charge(cost, None, now).unwrap();
+            let Submitter::Client { charge, .. } = &mut incoming.submitter else {
+                panic!("利用者のイベントのはず");
+            };
+            *charge = quota.charge(cost, None, now).unwrap();
             bench.incoming.send(incoming).unwrap();
         }
         assert_eq!(receipts_in_order(bench).len(), 100);

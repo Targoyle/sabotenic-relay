@@ -65,7 +65,7 @@ impl Stage {
 }
 
 fn open(config: &Config) -> Management {
-    Management::new(config, Arc::new(Moderation::open(config).unwrap())).unwrap()
+    Management::new(config, Arc::new(Moderation::open(config, None).unwrap())).unwrap()
 }
 
 fn caller() -> Source {
