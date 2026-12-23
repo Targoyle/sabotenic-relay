@@ -1089,7 +1089,9 @@ mod tests {
             let mut first = Peer::join(&stage).await;
             first.send(&json!(["REQ", "q", {"kinds": [7]}])).await;
             stage
-                .until("queue が埋まる", |stage| stage.queries.len() == 1)
+                .until("queue が埋まる", |stage| {
+                    stage.queries.waiting_jobs().count() == 1
+                })
                 .await;
 
             let mut peer = Peer::subscribed_to(&stage, 1).await;

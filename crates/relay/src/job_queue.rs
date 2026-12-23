@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::fmt::{self, Debug, Formatter};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, Thread};
 
@@ -17,13 +18,11 @@ pub fn job_queue<T>(capacity: usize) -> (JobSender<T>, JobReceiver<T>) {
     (sender, JobReceiver(queue))
 }
 
-#[derive(Debug)]
 struct Queue<T> {
     state: Mutex<State<T>>,
     room: Semaphore,
 }
 
-#[derive(Debug)]
 struct State<T> {
     jobs: VecDeque<T>,
     idle_threads: Vec<Thread>,
@@ -46,7 +45,6 @@ impl<T> Queue<T> {
     }
 }
 
-#[derive(Debug)]
 struct ClosingWhenDropped<T>(Arc<Queue<T>>);
 
 impl<T> Drop for ClosingWhenDropped<T> {
@@ -61,7 +59,6 @@ impl<T> Drop for ClosingWhenDropped<T> {
     }
 }
 
-#[derive(Debug)]
 pub struct JobSender<T>(Arc<ClosingWhenDropped<T>>);
 
 impl<T> Clone for JobSender<T> {
@@ -92,7 +89,15 @@ impl<T> JobSender<T> {
     }
 }
 
-#[derive(Debug)]
+impl<T> Debug for JobSender<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let queue = Arc::clone(&self.0.0);
+        f.debug_tuple("JobSender")
+            .field(&WaitingJobs(queue))
+            .finish()
+    }
+}
+
 pub struct JobReceiver<T>(Arc<Queue<T>>);
 
 impl<T> Clone for JobReceiver<T> {
@@ -123,16 +128,43 @@ impl<T> JobReceiver<T> {
         }
     }
 
+    pub fn waiting_jobs(&self) -> WaitingJobs<T> {
+        WaitingJobs(Arc::clone(&self.0))
+    }
+
     #[cfg(test)]
     pub fn try_recv(&self) -> Option<T> {
         let job = self.0.state().jobs.pop_front()?;
         self.0.room.add_permits(1);
         Some(job)
     }
+}
 
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
+impl<T> Debug for JobReceiver<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("JobReceiver")
+            .field(&self.waiting_jobs())
+            .finish()
+    }
+}
+
+pub struct WaitingJobs<T>(Arc<Queue<T>>);
+
+impl<T> WaitingJobs<T> {
+    pub fn count(&self) -> usize {
         self.0.state().jobs.len()
+    }
+}
+
+impl<T> Clone for WaitingJobs<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> Debug for WaitingJobs<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("WaitingJobs").field(&self.count()).finish()
     }
 }
 
@@ -202,6 +234,20 @@ mod tests {
         let received: usize = threads.into_iter().map(|t| t.join().unwrap()).sum();
         assert_eq!(received, 5);
         assert_eq!(receiver.recv(), None);
+    }
+
+    #[test]
+    fn 待機中の件数を読む側が残っていても_送信側が無くなれば閉じる() {
+        let (sender, receiver) = job_queue(4);
+        let waiting = receiver.waiting_jobs();
+        assert_eq!(waiting.count(), 0);
+        sender.try_send(1).unwrap();
+        sender.try_send(2).unwrap();
+        assert_eq!(waiting.count(), 2);
+        assert_eq!(format!("{sender:?}"), "JobSender(WaitingJobs(2))");
+        drop(sender);
+        assert_eq!([receiver.recv(), receiver.recv()], [Some(1), Some(2)]);
+        assert_eq!((receiver.recv(), waiting.count()), (None, 0));
     }
 
     #[test]
