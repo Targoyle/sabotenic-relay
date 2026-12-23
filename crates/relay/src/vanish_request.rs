@@ -17,11 +17,7 @@ pub fn refuse_vanish_request(
     request: &Event,
     now: u64,
 ) -> Option<EventRefusal> {
-    let future = match config.limits.created_at_future_secs {
-        0 => MAX_FUTURE_SECS,
-        secs => secs.min(MAX_FUTURE_SECS),
-    };
-    if request.created_at > now.saturating_add(future) {
+    if is_too_new(config, request, now) {
         return Some(EventRefusal::TooNew);
     }
     if let Some(refusal) = refuse_protected(&config.nips, authenticated, request) {
@@ -34,6 +30,20 @@ pub fn refuse_vanish_request(
         return Some(EventRefusal::Expired);
     }
     None
+}
+
+pub fn applies_to_this_relay(config: &Config, event: &Event, now: u64) -> bool {
+    asks_to_vanish(config, event)
+        && !is_too_new(config, event, now)
+        && names_this_relay(event, config.server.public_url.as_ref())
+}
+
+fn is_too_new(config: &Config, request: &Event, now: u64) -> bool {
+    let future = match config.limits.created_at_future_secs {
+        0 => MAX_FUTURE_SECS,
+        secs => secs.min(MAX_FUTURE_SECS),
+    };
+    request.created_at > now.saturating_add(future)
 }
 
 fn names_this_relay(request: &Event, public_url: Option<&PublicUrl>) -> bool {
@@ -140,6 +150,24 @@ mod tests {
                 assert_eq!(refusal(too_new), Some(EventRefusal::TooNew), "{setting}");
             }
         }
+    }
+
+    #[test]
+    fn 受け付け済みの依頼は_保護されていても_このリレーを対象にしていれば適用する() {
+        let this_relay: &[&str] = &["relay", "wss://relay.example"];
+        let applies = |config: &Config, created_at, tags: &[&[&str]]| {
+            applies_to_this_relay(config, &request(created_at, tags, ""), NOW)
+        };
+        let config = config("");
+        assert!(applies(&config, NOW, &[this_relay, &["-"]]));
+        assert!(applies(&config, NOW + 900, &[this_relay]));
+        assert!(!applies(&config, NOW + 901, &[this_relay]));
+        assert!(!applies(&config, NOW, &[&["relay", "wss://other.example"]]));
+        assert!(!applies(
+            &Config::default(),
+            NOW,
+            &[&["relay", "ALL_RELAYS"]]
+        ));
     }
 
     #[test]

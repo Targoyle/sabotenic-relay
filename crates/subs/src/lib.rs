@@ -19,20 +19,21 @@ mod terms;
 mod tests;
 
 use std::{
-    collections::HashMap,
     fmt,
     hash::{Hash, RandomState},
 };
 
+use hashbrown::HashMap;
 use sabotenic_proto::{EventView, Filter};
 
 pub use crate::size::{count_values, estimate_memory};
 
 use crate::{
+    cost::count_copies,
     draft::Draft,
     filter::Source,
     hash::SecretSeeded,
-    memory::allocated,
+    memory::{allocated, table_bytes_per_entry},
     part::{Part, Scan},
     size::Size,
     slab::NIL,
@@ -43,6 +44,7 @@ const TOLERATED_TIMES_IN_USE: usize = 3;
 const MOST_STEPS_OWED_PER_VALUE: usize = 6;
 const STEPS_AHEAD_PER_INSERTED_VALUE: usize = 2;
 const FEWEST_STEPS_PER_SLICE: usize = 2;
+const MOST_TIMES_ROOM_FOR_INSERTIONS: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Inserted {
@@ -234,12 +236,19 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         size_of::<Self>()
             + self.parts().map(Part::heap_bytes).sum::<usize>()
             + moving.map_or(0, |moving| moving.draft.heap_bytes())
-            + allocated(self.insertions.capacity() * size_of::<(K, Insertion)>())
+            + allocated(self.insertions.allocation_size())
             + self.insertions_heap_bytes
     }
 
     pub fn memory_in_use(&self) -> usize {
-        self.memory_usage() - self.parts().map(Part::free_bytes).sum::<usize>()
+        let free_in_parts: usize = self.parts().map(Part::free_bytes).sum();
+        let free_for_insertions =
+            (self.insertions.allocation_size()).saturating_sub(self.bytes_of_started_insertions());
+        self.memory_usage() - free_in_parts - free_for_insertions
+    }
+
+    fn bytes_of_started_insertions(&self) -> usize {
+        self.insertions.len() * table_bytes_per_entry::<(K, Insertion)>()
     }
 
     fn memory_of_live_subs(&self) -> usize {
@@ -302,10 +311,18 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         let insertion = self.insertions.remove(key)?;
         self.insertions_heap_bytes -= insertion.draft.heap_bytes();
         self.restarted_insertions -= usize::from(insertion.is_restarted);
+        self.return_room_for_insertions();
+        Some(insertion)
+    }
+
+    fn return_room_for_insertions(&mut self) {
+        let most = MOST_TIMES_ROOM_FOR_INSERTIONS * self.bytes_of_started_insertions();
         if self.insertions.is_empty() {
             self.insertions = HashMap::default();
+        } else if self.insertions.allocation_size() > most {
+            count_copies(self.insertions.len());
+            self.insertions.shrink_to(self.insertions.len());
         }
-        Some(insertion)
     }
 
     fn cancel_insertion(&mut self, key: &K) {

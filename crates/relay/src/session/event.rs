@@ -6,6 +6,7 @@ use super::{Phase, Session, Submission};
 use crate::access_log::EventResult;
 use crate::clock::unix_now;
 use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
+use crate::membership::MembershipRequest;
 use crate::metrics;
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
@@ -33,6 +34,11 @@ impl Session {
                 params: Some(&wait.to_string()),
             });
             return None;
+        }
+        if worker.nips().nip43
+            && let Some(request) = MembershipRequest::of(&event)
+        {
+            return self.on_membership_request(worker, event, message_len, request, received_at);
         }
         let is_vanish_request = asks_to_vanish(&worker.shared().config, &event);
         let refusal = match is_vanish_request {
@@ -173,7 +179,13 @@ impl Session {
     }
 
     fn reply_outcome(&mut self, event_id: &Id, result: WriteResult) {
+        let refusal_message;
+        let mut wait = None;
         let (accepted, message) = match result {
+            WriteResult::Membership(answer) => {
+                wait = answer.wait().map(|WaitMillis(wait)| wait.to_string());
+                (answer.is_accepted(), answer.message())
+            }
             WriteResult::Decided(outcome) => match outcome {
                 WriteOutcome::Stored | WriteOutcome::Replaced | WriteOutcome::Ephemeral => {
                     (true, "")
@@ -195,17 +207,21 @@ impl Session {
                 WriteOutcome::Expired => (false, "invalid: event has expired"),
                 WriteOutcome::Full => (false, "error: the relay is out of storage space"),
             },
+            WriteResult::Refused(refusal) => {
+                refusal_message = refusal.to_string();
+                (false, refusal_message.as_str())
+            }
             WriteResult::Failed => (false, "error: could not store the event"),
         };
         self.outbox.push_message(RelayMessage::Ok {
             event_id,
             accepted,
             message,
-            params: None,
+            params: wait.as_deref(),
         });
     }
 
-    fn note_event(&self, worker: &Worker, event: &Event, result: EventResult) {
+    pub(super) fn note_event(&self, worker: &Worker, event: &Event, result: EventResult) {
         metrics::count_event(result);
         if let Some(log) = worker.access_log() {
             log.event(self.client, event, result);

@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sabotenic_proto::hex;
+use sabotenic_relay::commands::{self, Command};
 use sabotenic_relay::config::{Config, LogLevel};
 use sabotenic_relay::signal::wait_for_stop_request;
 use sabotenic_relay::{Relay, generate_key, version};
 
 const USAGE: &str = "\
 usage: sabotenic-relay [options]
+       sabotenic-relay <command> [options]
        sabotenic-relay generate-key <file>
 
   --config <file>       configuration file (TOML); defaults are used without it
@@ -57,7 +59,7 @@ fn parse_args() -> Result<Option<Request>, String> {
                 return Ok(None);
             }
             Some("--help") => {
-                print!("{USAGE}");
+                print!("{USAGE}\n{}", commands::SUMMARY);
                 return Ok(None);
             }
             _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
@@ -67,12 +69,17 @@ fn parse_args() -> Result<Option<Request>, String> {
 }
 
 fn main() -> ExitCode {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(command) = args.next().and_then(|name| Command::named(&name)) {
+        return command.run(args);
+    }
+
     let args = match parse_args() {
         Ok(Some(Request::Relay(args))) => args,
         Ok(Some(Request::GenerateKey(path))) => return make_key(&path),
         Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("{message}\n\n{USAGE}");
+            eprintln!("{message}\n\n{USAGE}\n{}", commands::SUMMARY);
             return ExitCode::from(2);
         }
     };

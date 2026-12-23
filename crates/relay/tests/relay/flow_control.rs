@@ -18,12 +18,15 @@ fn small_buffers(config: &mut sabotenic_relay::config::Config) {
 fn 読むのが遅い接続の問い合わせは待たせるだけで_新しいイベントは_eose_のあとに届く() {
     let relay = TestRelay::start(small_buffers);
     let mut publisher = relay.connect();
-    let base = now() - 1000;
-    for i in 0..MORE_THAN_SOCKET_BUFFERS {
-        publisher.publish_accepted(&note(1, base - i, "x".repeat(LARGE)));
-    }
-
     let mut slow = relay.connect();
+    let base = now() - 1000;
+    let large_note = |i| note(1, base - i, "x".repeat(LARGE));
+    slow.watch_for_delivery_of(&large_note(MORE_THAN_SOCKET_BUFFERS - 1));
+    for i in 0..MORE_THAN_SOCKET_BUFFERS {
+        publisher.publish_accepted(&large_note(i));
+    }
+    slow.wait_for_watched_delivery();
+
     let filter = json!({"kinds": [1], "limit": 500});
     slow.send(json!(["REQ", "slow", filter]));
     let first = slow.recv();
