@@ -6,6 +6,7 @@ use sabotenic_store::{WriteItem, WriteOutcome};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client_address::Source;
+use crate::groups::GroupRefusal;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
 use crate::quota::StorageCharge;
@@ -160,7 +161,17 @@ impl Delivery {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteResult {
     Decided(WriteOutcome),
+    Refused(GroupRefusal),
     Failed,
+}
+
+impl From<Result<WriteOutcome, GroupRefusal>> for WriteResult {
+    fn from(result: Result<WriteOutcome, GroupRefusal>) -> Self {
+        match result {
+            Ok(outcome) => Self::Decided(outcome),
+            Err(refusal) => Self::Refused(refusal),
+        }
+    }
 }
 
 #[derive(Debug)]

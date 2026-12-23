@@ -79,7 +79,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
 | `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`auth` は `AUTH` と認証済みの公開鍵、`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読、`sync` は `NEG-OPEN`・`NEG-MSG`・`NEG-CLOSE` と同期） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
-| `groups` | グループ（NIP-29）の状態機械。権限と親子関係の規則、リレーが発行するイベントの内容。入出力は行わない。リレーの処理には未接続 |
+| `groups` | グループ（NIP-29）。権限と親子関係の規則、閲覧の規則、リレーが発行するイベントの内容、台帳からの復元、書き込み量の見積もり |
 | `read_rules` | 有効な NIP から、読める人を制限する kind の表を作る |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` と `vanish_request` がイベントを拒否する理由、応答文言、間引きログ |
@@ -117,6 +117,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip04` | false | 暗号化ダイレクトメッセージ（kind 4）を誰にでも返す |
 | `nip09` | true | 削除依頼（kind 5）を通常のイベントとして保存し、削除を適用しない |
 | `nip13` | false | Proof of Work を確認しない |
+| `nip29` | false | `h` タグの付いたイベントとグループの管理イベントを、ほかのイベントと同じに扱う。非公開のグループの投稿も誰にでも返す |
 | `nip37` | false | 下書き（kind 31234）とその履歴（kind 1234）を誰にでも返す |
 | `nip40` | true | `expiration` タグを無視して保存し、期限で消さない。クエリでも隠さない |
 | `nip42` | false | challenge を送らず、`AUTH` を `OK` の false（`error:`）で拒否する |
@@ -135,6 +136,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 - `nip09`：有効な間に記録した削除マーカーは、無効にしても残る。無効な間は適用しないため、削除済みのイベントが再送されると保存する。
   有効に戻すと、残っていたマーカーを新しく届くイベントに再び適用する。
   無効な間に保存した削除依頼は、有効に戻しても適用しない。同じ依頼の再送も重複として扱う。無効な間に保存し直したイベントも消えない。
+- `nip29`：グループの状態は、有効な間に受け付けた操作だけで決まる。無効な間に届いた管理イベントは、有効に戻しても適用しない。
 - `nip40`：期限の有無は保存した時点の設定で決まる。
   有効な間に保存した期限付きイベントは、無効にしても期限で隠れて消える。
   無効な間に保存したイベントは、有効に戻しても期限切れにならない。
@@ -566,40 +568,44 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
   `auth.required_to_write` も含めない。どの公開鍵でも認証でき、利用者が方針を事前に知っておく必要が無いためである。
   本文長上限と data URL 拒否も含めない。通常の投稿はいずれにも該当しないためである。
 
-### グループの状態機械（NIP-29）
+### グループ（NIP-29）
 
-`src/groups.rs` と `src/groups/` は、グループの状態と規則だけを扱う。署名、保存、時刻の取得は呼び出し側が行う。
-リレーの処理にはまだ接続していないため、クレートの外に公開している（`sabotenic_relay::groups`）。接続した時点で非公開に戻す。
+`nips.nip29` を有効にすると、`h` タグの付いたイベントをグループの規則で判定する。
 設計は `docs/architecture.md` の「グループ（NIP-29）」、仕様の解釈は `docs/interop.md` の「グループ（NIP-29）」に記載している。
 
-```rust
-use sabotenic_relay::config::Groups;
-use sabotenic_relay::groups::{Circumstances, Registry};
+有効にするには、次の設定が必要である。欠けていれば起動しない。
 
-let mut registry = Registry::new(Groups::default(), relay_admins);
-let change = registry.decide(
-    &event,
-    &Circumstances {
-        now,
-        author_is_relay_member,
-        stored: &stored_events,
-    },
-)?;
-registry.apply(change)?;
-```
+- `nips.nip42` と `server.public_url`：メンバーを認証で確認するため。
+- `server.secret_key_file`：グループの状態をリレーの鍵で署名するため。
+- `nips.nip09`：9005 で削除したイベントの再送を、削除マーカーで拒否するため。
+- `groups.creators` が `"admin"` なら、`management.admins` に 1 つ以上の公開鍵。`nips.nip86` は無効でもよい。
+- `groups.creators` に `"members"` は指定できない。このリレーはメンバーの一覧を持たない。
 
-- `decide` の前に、イベントの ID と署名を検証し、保存済みのイベントの再送でないことを確認しておく。`decide` はどちらも確認しない。
-  確認しないと、以前の 9000 を再送するだけで、除外された利用者が復帰できる。
-- `h` タグの無い通常のイベントには、空の変更（`Change::is_nothing`）を返す。
-- `Change` の内容は、1 回の書き込みトランザクションで保存する。保存に成功したときだけ `apply` を呼ぶ。
-  - `events_to_publish`：リレーの鍵で署名して保存、配信するイベントの内容。本文は空にする。
-  - `event_to_delete`：削除するイベントの ID。作者による再送も拒否できるように、削除マーカーを残す。
-  - `deleted_group`：削除されたグループの ID。`h` タグがこの ID のイベント（9008 自体を除く）と、`d` タグがこの ID の 39000 から 39005 を削除する。
-    終わったら `finish_removal` を呼ぶ。それまでは同じ ID で作成できない。
-- `apply` は、`decide` の後に状態が変わっていれば `StaleChange` を返す。その場合は `decide` からやり直す。
+有効な間は、NIP-11 の文書に `"nip29": {"subgroups": true}` を載せる。
+
+無効に戻すと、非公開のグループの投稿と、隠したグループの状態イベントも、制限なしで返す。
+無効の間に受け付けた消去依頼（NIP-62）は、再び有効にして起動したときに、メンバーの一覧と招待コードへ反映する。
+
+`src/groups.rs` と `src/groups/` の役割は次のとおり。
+
+| モジュール | 内容 |
+| --- | --- |
+| `registry`、`group`、`change` ほか | 状態機械。`decide` が判定して `Change` を返し、`apply` が反映する。入出力は行わない |
+| `reading` | 閲覧の規則 |
+| `vanishing` | 消去依頼による変更 |
+| `ledger`、`restoring` | 台帳の行の形式と、起動時の復元 |
+| `cost` | 1 件の申請が引き起こす書き込み量の見積もり |
+| `live` | ワーカーとクエリスレッドに渡す、確定した状態と commit 中の状態 |
+| `keeper` | ライターのスレッドで、保存層の `Judge` として判定、署名、発行の依頼、削除の続きを行う |
+
+状態機械の約束は次のとおり。
+
+- `decide` は、イベントの ID と署名、保存済みのイベントの再送かどうかを確認しない。ワーカーとライターが確認する。
+- `Change` の内容は 1 回の書き込みトランザクションで保存し、保存に成功したときだけ `apply` を呼ぶ。
+- `apply` は、`decide` の後に状態が変わっていれば `StaleChange` を返す。
 - `StoredEvents` の問い合わせに失敗した場合は、見つからなかったものとして `None` と `false` を返す。どちらもイベントを拒否する結果になる。
 
-設定項目（`config::Groups`）と既定値は次のとおり。`relay.example.toml` には、設定の節をリレーに接続するときに記載する。
+`[groups]` の設定項目（`config::Groups`）と既定値は次のとおり。
 
 | 項目 | 既定 | 範囲 | 内容 |
 | --- | --- | --- | --- |
@@ -1801,6 +1807,7 @@ max_stored_mib_per_day_per_ip = 0
 検索の適合性テストも実行するには `[nips]` に `nip50 = true` を追加する。未設定なら該当テストはスキップされる。
 消去依頼の適合性テストも実行するには、`[nips]` に `nip62 = true` を、`[server]` に `public_url = "ws://relay.example/"` を追加し、`uv run pytest` に `--service-url ws://relay.example/` を付ける。
 認証と閲覧の制限の適合性テスト（`test_nip42.py`）では、`[nips]` に `nip42 = true` と `nip59 = true`、`[server]` に `public_url = "wss://relay.example/"` を追加し、pytest に `--service-url wss://relay.example/` を渡す。
+グループの適合性テスト（`test_nip29.py`）では、さらに `[nips]` に `nip29 = true`、`[server]` に `secret_key_file`、`[groups]` に `creators = "anyone"` を追加する。
 
 検索レイテンシとインデックス構築速度は次のコマンドでベンチマークする。文書数は環境変数 `SEARCH_DOCS` で変更できる（既定は 100000）。
 

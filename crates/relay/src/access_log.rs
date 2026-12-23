@@ -112,6 +112,7 @@ impl From<WriteResult> for EventResult {
                 WriteOutcome::Expired => Self::Refused("expired"),
                 WriteOutcome::Full => Self::Refused("storage_full"),
             },
+            WriteResult::Refused(refusal) => Self::Refused(refusal.name_in_log()),
             WriteResult::Failed => Self::Failed,
         }
     }

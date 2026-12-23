@@ -15,7 +15,7 @@ mod data_url;
 mod fair_queue;
 mod flow;
 mod free_space;
-pub mod groups;
+mod groups;
 mod handshake;
 mod icon;
 mod info;

@@ -1,7 +1,7 @@
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select, subsequence};
-use sabotenic_proto::{Pubkey, hex};
+use sabotenic_proto::{KIND_VANISH, Pubkey, hex};
 
 use super::simulation::*;
 use crate::config::{Creators, Groups};
@@ -129,7 +129,7 @@ impl Operation {
     fn run(self, simulation: &mut Simulation) {
         simulation.now += self.clock_step;
         if self.finishes_removal {
-            simulation.registry.finish_removal(self.group);
+            simulation.finish_removal(self.group);
         }
         let mut tags = vec![tag(&["h", self.group])];
         tags.extend(self.tags(simulation));
@@ -177,6 +177,21 @@ proptest! {
         let mut simulation = Simulation::with(small_limits());
         for operation in operations {
             operation.run(&mut simulation);
+        }
+        simulation.check_restoring();
+    }
+
+    #[test]
+    fn 消去の依頼が混ざっても_記録から同じ状態を再現できる(
+        operations in vec((operation(), prop::bool::weighted(0.1)), 1..120),
+    ) {
+        let mut simulation = Simulation::with(small_limits());
+        for (mut operation, asks_to_vanish) in operations {
+            if asks_to_vanish {
+                operation.kind = KIND_VANISH;
+            }
+            operation.run(&mut simulation);
+            simulation.check_restoring();
         }
     }
 

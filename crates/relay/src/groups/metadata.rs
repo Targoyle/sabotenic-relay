@@ -1,13 +1,14 @@
 use std::collections::BTreeSet;
 
 use sabotenic_proto::Event;
+use serde::{Deserialize, Serialize};
 
 use super::{GroupRefusal, tags};
 use crate::config::Groups;
 
 const SUPPORTED_KINDS: &str = "supported_kinds";
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Metadata {
     pub name: String,
     pub picture: String,
@@ -63,7 +64,8 @@ impl Metadata {
             .map(|(name, text)| vec![name.to_owned(), text.clone()]);
         let flags = flags
             .into_iter()
-            .filter_map(|(name, is_set)| is_set.then(|| vec![name.to_owned()]));
+            .filter(|(_, is_set)| *is_set)
+            .map(|(name, _)| vec![name.to_owned()]);
         let kinds = self.supported_kinds.iter().map(|kinds| {
             let kinds = kinds.iter().map(u16::to_string);
             std::iter::once(SUPPORTED_KINDS.to_owned())

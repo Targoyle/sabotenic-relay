@@ -1,6 +1,8 @@
+mod cost;
+mod keeping;
 mod membership;
 mod metadata;
 mod operations;
 mod posts;
-mod simulation;
+pub mod simulation;
 mod subgroups;

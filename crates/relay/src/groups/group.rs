@@ -3,11 +3,11 @@ use std::sync::Arc;
 
 use sabotenic_proto::{Event, Id, Pubkey, hex};
 
-use super::invite::InviteCode;
+use super::invite::{Invite, InviteCode};
 use super::roles::DESCRIPTIONS;
 use super::{
     Draft, GroupId, KIND_GROUP_ADMINS, KIND_GROUP_MEMBERS, KIND_GROUP_METADATA, KIND_GROUP_PINS,
-    KIND_GROUP_ROLES, KIND_PUT_USER, KIND_REMOVE_USER, Metadata, Pin, Roles,
+    KIND_GROUP_ROLES, KIND_PUT_USER, KIND_REMOVE_USER, Member, Metadata, Pin, Roles,
 };
 
 const MOST_LEAD_OVER_CLOCK_SECS: u64 = 900;
@@ -18,25 +18,27 @@ pub struct Group {
     pub(super) metadata: Metadata,
     pub(super) parent: Option<GroupId>,
     pub(super) children: Vec<GroupId>,
-    pub(super) members: Arc<BTreeMap<Pubkey, Roles>>,
-    pub(super) invites: BTreeMap<Id, InviteCode>,
+    pub(super) members: Arc<BTreeMap<Pubkey, Member>>,
+    pub(super) invites: BTreeMap<Id, Invite>,
     pub(super) pins: Vec<Pin>,
     pub(super) published_at: u64,
 }
 
-impl Group {
-    pub(super) fn founded_by(founder: Pubkey) -> Self {
-        Self {
-            metadata: Metadata::default(),
-            parent: None,
-            children: Vec::new(),
-            members: Arc::new(BTreeMap::from([(founder, Roles::ADMIN)])),
-            invites: BTreeMap::new(),
-            pins: Vec::new(),
-            published_at: 0,
-        }
-    }
+#[derive(Debug, Clone, Copy)]
+pub(super) enum MembershipChange {
+    None,
+    Of(Pubkey),
+    ByVanishing,
+}
 
+pub(super) struct Renewal {
+    pub created_at: u64,
+    pub announcement: Option<Draft>,
+    pub kinds: Vec<u16>,
+}
+
+#[cfg(test)]
+impl Group {
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
     }
@@ -49,12 +51,30 @@ impl Group {
         &self.children
     }
 
-    pub fn members(&self) -> &BTreeMap<Pubkey, Roles> {
+    pub fn members(&self) -> &BTreeMap<Pubkey, Member> {
         &self.members
     }
 
     pub fn pins(&self) -> &[Pin] {
         &self.pins
+    }
+}
+
+impl Group {
+    pub(super) fn founded_by(founder: Pubkey, since: u64) -> Self {
+        let founder_as_member = Member {
+            roles: Roles::ADMIN,
+            since,
+        };
+        Self {
+            metadata: Metadata::default(),
+            parent: None,
+            children: Vec::new(),
+            members: Arc::new(BTreeMap::from([(founder, founder_as_member)])),
+            invites: BTreeMap::new(),
+            pins: Vec::new(),
+            published_at: 0,
+        }
     }
 
     pub fn is_member(&self, pubkey: &Pubkey) -> bool {
@@ -62,14 +82,48 @@ impl Group {
     }
 
     pub fn roles_of(&self, pubkey: &Pubkey) -> Roles {
-        self.members.get(pubkey).copied().unwrap_or_default()
+        self.members
+            .get(pubkey)
+            .map_or(Roles::default(), |member| member.roles)
     }
 
     pub fn admins(&self) -> impl Iterator<Item = (&Pubkey, Roles)> {
         self.members
             .iter()
-            .filter(|(_, roles)| !roles.is_empty())
-            .map(|(pubkey, roles)| (pubkey, *roles))
+            .filter(|(_, member)| !member.roles.is_empty())
+            .map(|(pubkey, member)| (pubkey, member.roles))
+    }
+
+    pub(super) fn add_member(&mut self, pubkey: Pubkey, roles: Roles, since: u64) {
+        Arc::make_mut(&mut self.members)
+            .entry(pubkey)
+            .and_modify(|member| member.roles = roles)
+            .or_insert(Member { roles, since });
+    }
+
+    pub(super) fn remove_member(&mut self, pubkey: &Pubkey) {
+        Arc::make_mut(&mut self.members).remove(pubkey);
+    }
+
+    pub(super) fn without_vanished(&self, pubkey: &Pubkey, until: u64) -> Option<Self> {
+        let was_member = self
+            .members
+            .get(pubkey)
+            .is_some_and(|member| member.since <= until);
+        let is_erased = |invite: &Invite| invite.author == *pubkey && invite.created_at <= until;
+        if !was_member && !self.invites.values().any(is_erased) {
+            return None;
+        }
+        let mut next = self.clone();
+        next.invites.retain(|_, invite| !is_erased(invite));
+        if was_member {
+            next.remove_member(pubkey);
+        }
+        Some(next)
+    }
+
+    pub(super) fn invite_codes(&self) -> impl Iterator<Item = &InviteCode> {
+        self.invites.values().map(|invite| &invite.code)
     }
 
     pub(super) fn changes_too_fast(&self, now: u64) -> bool {
@@ -80,17 +134,17 @@ impl Group {
     pub(super) fn has_other_admin_than(&self, pubkey: &Pubkey) -> bool {
         self.members
             .iter()
-            .any(|(member, roles)| roles.is_admin && member != pubkey)
+            .any(|(other, member)| member.roles.is_admin && other != pubkey)
     }
 
-    pub(super) fn publish(
+    pub(super) fn renew(
         &mut self,
         id: &GroupId,
         before: Option<&Self>,
         cause: &Event,
         now: u64,
-        changed_member: Option<&Pubkey>,
-    ) -> Vec<Draft> {
+        membership: MembershipChange,
+    ) -> Renewal {
         let led_by_cause = cause
             .created_at
             .min(now.saturating_add(MOST_LEAD_OVER_CLOCK_SECS));
@@ -101,18 +155,39 @@ impl Group {
             .max(led_by_cause);
         let is_announced_by_cause = matches!(cause.kind, KIND_PUT_USER | KIND_REMOVE_USER)
             && cause.created_at > self.published_at;
-        let announcement = changed_member
-            .filter(|_| !is_announced_by_cause)
-            .map(|member| self.membership_event(id, member, created_at));
-        let snapshots = self
-            .kinds_to_renew(before, changed_member.is_some())
-            .into_iter()
-            .map(|kind| self.snapshot(id, kind, created_at));
-        let drafts: Vec<_> = announcement.into_iter().chain(snapshots).collect();
-        if !drafts.is_empty() {
+        let announcement = match membership {
+            MembershipChange::Of(member) if !is_announced_by_cause => {
+                Some(self.membership_event(id, &member, created_at))
+            }
+            _ => None,
+        };
+        let renews_members = match membership {
+            MembershipChange::None => false,
+            MembershipChange::Of(_) => true,
+            MembershipChange::ByVanishing => {
+                before.is_none_or(|before| before.members != self.members)
+            }
+        };
+        let kinds = self.kinds_to_renew(before, renews_members);
+        if announcement.is_some() || !kinds.is_empty() {
             self.published_at = created_at;
         }
-        drafts
+        Renewal {
+            created_at,
+            announcement,
+            kinds,
+        }
+    }
+
+    pub(super) fn all_state_kinds(&self) -> Vec<u16> {
+        let mut kinds = self.kinds_to_renew(None, true);
+        kinds.push(KIND_GROUP_PINS);
+        kinds
+    }
+
+    pub(super) fn note_published(&mut self, created_at: u64, now: u64) {
+        let most = now.saturating_add(MOST_LEAD_OVER_CLOCK_SECS);
+        self.published_at = self.published_at.max(created_at.min(most));
     }
 
     fn membership_event(&self, id: &GroupId, member: &Pubkey, created_at: u64) -> Draft {
@@ -152,7 +227,7 @@ impl Group {
             .collect()
     }
 
-    fn snapshot(&self, id: &GroupId, kind: u16, created_at: u64) -> Draft {
+    pub(super) fn state_tags(&self, id: &GroupId, kind: u16) -> Vec<Vec<String>> {
         let mut tags = vec![tag(["d", id.as_str()])];
         match kind {
             KIND_GROUP_METADATA => {
@@ -174,11 +249,7 @@ impl Group {
             KIND_GROUP_PINS => tags.extend(self.pins.iter().map(Pin::to_tag)),
             _ => {}
         }
-        Draft {
-            created_at,
-            kind,
-            tags,
-        }
+        tags
     }
 }
 

@@ -1,7 +1,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use sabotenic_store::{Cleaned, Store, WriteOutcome};
+use sabotenic_store::{Cleaned, Store, StoreError, WriteOutcome};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 use crate::access_log::AccessLog;
@@ -10,6 +10,7 @@ use crate::clock::unix_now;
 use crate::fair_queue::FairQueue;
 use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult};
 use crate::free_space::{FreeSpace, SpaceWarnings};
+use crate::groups::{GroupKeeper, GroupRefusal};
 use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
@@ -36,6 +37,7 @@ pub struct Writer {
     vanish_limit_reports: RepeatedReports<()>,
     refusal_reports: RepeatedReports<bool>,
     space_warnings: SpaceWarnings,
+    groups: Option<GroupKeeper>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -116,7 +118,12 @@ impl Writer {
             vanish_limit_reports: RepeatedReports::default(),
             refusal_reports: RepeatedReports::default(),
             space_warnings: SpaceWarnings::default(),
+            groups: None,
         }
+    }
+
+    pub fn with_groups(self, groups: Option<GroupKeeper>) -> Self {
+        Self { groups, ..self }
     }
 
     pub fn run(mut self) {
@@ -193,27 +200,40 @@ impl Writer {
             .iter()
             .take(MAX_WAITING_EVENTS)
             .map(IncomingEvent::to_write);
-        let (results, backlog) = match self.store.write_batch(items, now, self.options.budget) {
-            Ok(written) => {
-                self.note_outcomes(&written.outcomes);
-                let results = written
-                    .outcomes
-                    .into_iter()
-                    .map(WriteResult::Decided)
-                    .collect();
-                (results, self.backlog_after(written.cleaned))
+        let budget = self.options.budget;
+        let written: Result<(Vec<WriteResult>, Cleaned), StoreError> = match &mut self.groups {
+            None => self.store.write_batch(items, now, budget).map(|written| {
+                let results = written.outcomes.into_iter().map(WriteResult::Decided);
+                (results.collect(), written.cleaned)
+            }),
+            Some(groups) => self
+                .store
+                .write_judged_batch(items, now, budget, groups.at(now))
+                .map(|judged| {
+                    let results = judged.outcomes.into_iter().map(WriteResult::from);
+                    (results.collect(), judged.cleaned)
+                }),
+        };
+        let (results, backlog) = match written {
+            Ok((results, cleaned)) => {
+                self.note_results(&results);
+                (results, self.backlog_after(cleaned))
             }
             Err(error) => {
                 tracing::error!(%error, "cannot store events");
                 (vec![WriteResult::Failed], Backlog::Cleared)
             }
         };
-        self.announce(results);
+        let additions = self.groups.as_mut().map(GroupKeeper::settle);
+        self.announce(results, additions.unwrap_or_default());
         self.pace.note_write(started_at, self.waiting.len());
-        backlog
+        match self.groups.as_ref().is_some_and(GroupKeeper::is_removing) {
+            true => Backlog::Remains,
+            false => backlog,
+        }
     }
 
-    fn announce(&mut self, results: Vec<WriteResult>) {
+    fn announce(&mut self, results: Vec<WriteResult>, additions: Vec<LiveEvent>) {
         let mut receipts: Vec<Vec<Receipt>> = self.inboxes.iter().map(|_| Vec::new()).collect();
         let mut events: Vec<LiveEvent> = Vec::new();
         let mut budget: Option<OwnedSemaphorePermit> = None;
@@ -243,6 +263,9 @@ impl Writer {
                 Submitter::Relay if is_accepted => {
                     tracing::debug!(kind = event.kind, "stored an event of the relay");
                 }
+                Submitter::Relay if result == WriteResult::Refused(GroupRefusal::UnknownGroup) => {
+                    tracing::debug!(kind = event.kind, "left out the state of a deleted group");
+                }
                 Submitter::Relay => {
                     tracing::error!(
                         kind = event.kind,
@@ -259,6 +282,7 @@ impl Writer {
                 }
             }
         }
+        events.extend(additions);
         let delivery = budget.map(|budget| Delivery::new(events, budget));
         for (inbox, receipts) in self.inboxes.iter().zip(receipts) {
             if receipts.is_empty() && delivery.is_none() {
@@ -271,11 +295,28 @@ impl Writer {
         }
     }
 
-    fn clean_up(&self, now: u64) -> Backlog {
+    fn clean_up(&mut self, now: u64) -> Backlog {
         match self.store.clean_up(now, self.options.budget) {
-            Ok(cleaned) => self.backlog_after(cleaned),
+            Ok(cleaned) if cleaned.has_backlog => self.backlog_after(cleaned),
+            Ok(cleaned) => {
+                self.backlog_after(cleaned);
+                self.remove_events_of_deleted_groups()
+            }
             Err(error) => {
                 tracing::error!(%error, "cannot clean up events scheduled for removal");
+                Backlog::Cleared
+            }
+        }
+    }
+
+    fn remove_events_of_deleted_groups(&mut self) -> Backlog {
+        let Some(groups) = self.groups.as_mut().filter(|groups| groups.is_removing()) else {
+            return Backlog::Cleared;
+        };
+        match groups.remove_some(&self.store, self.options.budget) {
+            Ok(_) => Backlog::Remains,
+            Err(error) => {
+                tracing::error!(%error, "cannot remove the events of a deleted group");
                 Backlog::Cleared
             }
         }
@@ -306,8 +347,8 @@ impl Writer {
         }
     }
 
-    fn note_outcomes(&mut self, outcomes: &[WriteOutcome]) {
-        if outcomes.contains(&WriteOutcome::VanishLimitReached)
+    fn note_results(&mut self, results: &[WriteResult]) {
+        if results.contains(&WriteResult::Decided(WriteOutcome::VanishLimitReached))
             && let Some(unreported) = self
                 .vanish_limit_reports
                 .due((), tokio::time::Instant::now())
@@ -317,9 +358,11 @@ impl Writer {
                 "refusing requests to vanish; storage.max_vanish_marks is reached"
             );
         }
-        let is_refusing = if outcomes.contains(&WriteOutcome::Full) {
+        let is_stored =
+            |result: &WriteResult| matches!(result, WriteResult::Decided(o) if o.is_stored());
+        let is_refusing = if results.contains(&WriteResult::Decided(WriteOutcome::Full)) {
             true
-        } else if outcomes.iter().any(|outcome| outcome.is_stored()) {
+        } else if results.iter().any(is_stored) {
             false
         } else {
             return;

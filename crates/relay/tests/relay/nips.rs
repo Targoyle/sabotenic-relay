@@ -7,6 +7,7 @@ use sabotenic_relay::config::{Config, PublicUrl};
 use serde_json::{Value, json};
 
 use crate::common::*;
+use crate::groups::support_groups;
 
 type Switch = fn(&mut Config, bool);
 
@@ -16,7 +17,7 @@ fn enable_authentication(config: &mut Config) {
     config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
 }
 
-const SWITCHES: [(u16, Switch); 17] = [
+const SWITCHES: [(u16, Switch); 18] = [
     (4, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip04 = is_enabled;
@@ -29,6 +30,10 @@ const SWITCHES: [(u16, Switch); 17] = [
     (17, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip59 = is_enabled;
+    }),
+    (29, |config, is_enabled| {
+        support_groups(config);
+        config.nips.nip29 = is_enabled;
     }),
     (37, |config, is_enabled| {
         enable_authentication(config);

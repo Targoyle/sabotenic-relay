@@ -4,12 +4,13 @@ use std::sync::Arc;
 
 use sabotenic_proto::{Event, Id, KIND_DELETION, Pubkey, hex};
 
-use super::invite::InviteCode;
+use super::group::{MembershipChange, Renewal};
+use super::invite::{Invite, InviteCode};
 use super::{
     Change, Group, GroupId, GroupRefusal, KIND_CREATE_GROUP, KIND_CREATE_INVITE, KIND_DELETE_EVENT,
     KIND_DELETE_GROUP, KIND_EDIT_METADATA, KIND_JOIN_REQUEST, KIND_LEAVE_REQUEST, KIND_PUT_USER,
     KIND_REMOVE_USER, KIND_UPDATE_PINS, MODERATION_KINDS, Metadata, Pin, Roles, STATE_KINDS,
-    StaleChange, is_management_kind, tags,
+    StaleChange, State, is_management_kind, tags,
 };
 use crate::config::{Creators, Groups};
 
@@ -33,14 +34,14 @@ pub struct Circumstances<'a, S> {
 
 #[derive(Debug, Clone)]
 pub struct Registry {
-    settings: Groups,
-    operators: BTreeSet<Pubkey>,
-    groups: BTreeMap<GroupId, Arc<Group>>,
-    being_removed: BTreeSet<GroupId>,
+    pub(super) settings: Groups,
+    pub(super) operators: BTreeSet<Pubkey>,
+    pub(super) groups: BTreeMap<GroupId, Arc<Group>>,
+    pub(super) being_removed: BTreeMap<GroupId, Option<Arc<Group>>>,
     revision: u64,
 }
 
-type NextGroups = Vec<(GroupId, Option<Group>)>;
+pub(super) type NextGroups = Vec<(GroupId, Option<Group>)>;
 
 struct Scene<'a> {
     id: &'a GroupId,
@@ -55,7 +56,7 @@ impl Registry {
             settings,
             operators: operators.into_iter().collect(),
             groups: BTreeMap::new(),
-            being_removed: BTreeSet::new(),
+            being_removed: BTreeMap::new(),
             revision: 0,
         }
     }
@@ -64,16 +65,21 @@ impl Registry {
         self.groups.get(id).map(Arc::as_ref)
     }
 
+    pub fn count(&self) -> usize {
+        self.groups.len()
+    }
+
+    #[cfg(test)]
     pub fn groups(&self) -> impl Iterator<Item = (&GroupId, &Group)> {
         self.groups.iter().map(|(id, group)| (id, group.as_ref()))
     }
 
     pub fn groups_being_removed(&self) -> impl Iterator<Item = &GroupId> {
-        self.being_removed.iter()
+        self.being_removed.keys()
     }
 
     pub fn finish_removal(&mut self, id: &str) -> bool {
-        self.being_removed.remove(id)
+        self.being_removed.remove(id).is_some()
     }
 
     pub fn apply(&mut self, change: Change) -> Result<(), StaleChange> {
@@ -89,8 +95,8 @@ impl Registry {
                     self.groups.insert(id, group);
                 }
                 None => {
-                    self.groups.remove(&id);
-                    self.being_removed.insert(id);
+                    let removed = self.groups.remove(&id);
+                    self.being_removed.insert(id, removed);
                 }
             }
         }
@@ -115,6 +121,9 @@ impl Registry {
         let max_age = self.settings.max_event_age_secs;
         if max_age != 0 && event.created_at < at.now.saturating_sub(max_age) {
             return Err(GroupRefusal::TooOld);
+        }
+        if MODERATION_KINDS.contains(&event.kind) && tags::has(event, "expiration") {
+            return Err(GroupRefusal::Expiring);
         }
         let change = match event.kind {
             KIND_CREATE_GROUP => self.create_group(id, event, at),
@@ -163,7 +172,7 @@ impl Registry {
         })
     }
 
-    fn conceals(&self, group: &Group, pubkey: &Pubkey) -> bool {
+    pub(super) fn conceals(&self, group: &Group, pubkey: &Pubkey) -> bool {
         group.metadata.is_hidden && !group.is_member(pubkey) && !self.operators.contains(pubkey)
     }
 
@@ -225,12 +234,12 @@ impl Registry {
         if self.groups.contains_key(&id) {
             return Err(GroupRefusal::GroupExists);
         }
-        if self.being_removed.contains(&id) {
+        if self.being_removed.contains_key(&id) {
             return Err(GroupRefusal::GroupBeingRemoved);
         }
         let count = self.groups.len() + self.being_removed.len();
         require_room("groups", count, self.settings.max_groups)?;
-        let group = Group::founded_by(event.pubkey);
+        let group = Group::founded_by(event.pubkey, event.created_at);
         let scene = Scene {
             id: &id,
             group: &group,
@@ -257,7 +266,7 @@ impl Registry {
             require_other_admin(group, &pubkey)?;
         }
         let mut next = group.clone();
-        Arc::make_mut(&mut next.members).insert(pubkey, after);
+        next.add_member(pubkey, after, scene.event.created_at);
         Ok(self.change_membership(scene, next, pubkey))
     }
 
@@ -284,8 +293,14 @@ impl Registry {
             require_other_admin(group, &pubkey)?;
         }
         let mut next = group.clone();
-        Arc::make_mut(&mut next.members).remove(&pubkey);
+        next.remove_member(&pubkey);
         Ok(self.change_membership(scene, next, pubkey))
+    }
+
+    pub(super) fn admits(group: &Group, request: &Event) -> Result<bool, GroupRefusal> {
+        let code = tags::value(request, "code")?.map(InviteCode::new);
+        let is_invited = code.is_some_and(|code| code.is_among(group.invite_codes()));
+        Ok(is_invited || !group.metadata.is_closed)
     }
 
     fn join(&self, scene: &Scene<'_>) -> Result<Change, GroupRefusal> {
@@ -293,23 +308,21 @@ impl Registry {
         if group.is_member(&event.pubkey) {
             return Err(GroupRefusal::AlreadyMember);
         }
-        let code = tags::value(event, "code")?.map(InviteCode::new);
-        let is_invited = code.is_some_and(|code| code.is_among(group.invites.values()));
-        if group.metadata.is_closed && !is_invited {
+        if !Self::admits(group, event)? {
             return Err(GroupRefusal::Closed);
         }
         require_slow_changes(scene)?;
         self.require_room_for_member(group)?;
         let mut next = Group::clone(group);
-        Arc::make_mut(&mut next.members).insert(event.pubkey, Roles::default());
+        next.add_member(event.pubkey, Roles::default(), event.created_at);
         Ok(self.change_membership(scene, next, event.pubkey))
     }
 
     fn create_invite(&self, scene: &Scene<'_>) -> Result<Change, GroupRefusal> {
         self.require_admin(scene)?;
         let invites = &scene.group.invites;
-        let code = InviteCode::new(tags::required(scene.event, "code")?);
-        if code.is_among(invites.values()) {
+        let invite = Invite::new(tags::required(scene.event, "code")?, scene.event);
+        if invite.code.is_among(scene.group.invite_codes()) {
             return Err(GroupRefusal::InviteExists);
         }
         require_room(
@@ -318,7 +331,7 @@ impl Registry {
             self.settings.max_invites,
         )?;
         let mut next = scene.group.clone();
-        next.invites.insert(scene.event.id, code);
+        next.invites.insert(scene.event.id, invite);
         Ok(self.change(scene, vec![(scene.id.clone(), Some(next))]))
     }
 
@@ -342,11 +355,17 @@ impl Registry {
         self.require_moderator(scene)?;
         let text = tags::required(scene.event, "e")?;
         let id: Id = hex::decode(text.as_bytes()).ok_or(GroupRefusal::MalformedTag { tag: "e" })?;
-        let target = stored
-            .target(&id)
-            .filter(|target| target.group.as_deref() == Some(scene.id.as_str()))
-            .ok_or(GroupRefusal::UnknownTarget)?;
-        let next = match target.kind {
+        let target_kind = match scene.group.invites.contains_key(&id) {
+            true => KIND_CREATE_INVITE,
+            false => {
+                stored
+                    .target(&id)
+                    .filter(|target| target.group.as_deref() == Some(scene.id.as_str()))
+                    .ok_or(GroupRefusal::UnknownTarget)?
+                    .kind
+            }
+        };
+        let next = match target_kind {
             KIND_CREATE_INVITE => {
                 self.require_admin(scene)?;
                 let mut next = scene.group.clone();
@@ -428,42 +447,55 @@ impl Registry {
         Ok((id, parent))
     }
 
-    fn lineage_of<'a>(&'a self, id: &'a GroupId) -> impl Iterator<Item = &'a GroupId> {
+    pub(super) fn lineage_of<'a>(&'a self, id: &'a GroupId) -> impl Iterator<Item = &'a GroupId> {
         successors(Some(id), move |id| self.group(id.as_str())?.parent.as_ref())
             .take(self.groups.len())
     }
 
-    fn nothing(&self) -> Change {
+    pub(super) fn nothing(&self) -> Change {
         Change {
             decided_at: self.revision,
             groups: Vec::new(),
-            to_publish: Vec::new(),
+            announcements: Vec::new(),
+            states: Vec::new(),
             to_delete: None,
         }
     }
 
     fn change(&self, scene: &Scene<'_>, next: NextGroups) -> Change {
-        self.change_with(scene, next, None)
+        self.change_with(scene.event, scene.now, next, MembershipChange::None)
     }
 
     fn change_membership(&self, scene: &Scene<'_>, next: Group, member: Pubkey) -> Change {
-        self.change_with(scene, vec![(scene.id.clone(), Some(next))], Some(member))
+        let next = vec![(scene.id.clone(), Some(next))];
+        self.change_with(scene.event, scene.now, next, MembershipChange::Of(member))
     }
 
-    fn change_with(
+    pub(super) fn change_with(
         &self,
-        scene: &Scene<'_>,
+        cause: &Event,
+        now: u64,
         next: NextGroups,
-        changed_member: Option<Pubkey>,
+        membership: MembershipChange,
     ) -> Change {
         let mut change = self.nothing();
         for (id, group) in next {
             let before = self.group(id.as_str());
-            let changed_member = changed_member.as_ref();
             let group = group.map(|mut group| {
-                let drafts = group.publish(&id, before, scene.event, scene.now, changed_member);
-                change.to_publish.extend(drafts);
-                Arc::new(group)
+                let Renewal {
+                    created_at,
+                    announcement,
+                    kinds,
+                } = group.renew(&id, before, cause, now, membership);
+                let group = Arc::new(group);
+                change.announcements.extend(announcement);
+                change.states.extend(kinds.into_iter().map(|kind| State {
+                    created_at,
+                    kind,
+                    id: id.clone(),
+                    group: Arc::clone(&group),
+                }));
+                group
             });
             change.groups.push((id, group));
         }

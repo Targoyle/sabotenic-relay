@@ -1,11 +1,17 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use sabotenic_proto::{Event, Id, Pubkey, hex};
+use sabotenic_proto::{Event, Id, KIND_VANISH, Pubkey, hex};
+use sabotenic_store::{LedgerRow, writing_cost};
 
 use crate::config::{Creators, Groups};
+use crate::groups::ledger::{self, LedgerReader};
 use crate::groups::*;
 
+const MOST_LEAD_AFTER_RESTORING: u64 = 900;
+const BYTES_PER_UNIT: usize = 4096;
+
 pub const NOW: u64 = 1_700_000_000;
+pub const RELAY: Pubkey = [0x4e; 32];
 pub const OPERATOR: Pubkey = [0xee; 32];
 pub const ALICE: Pubkey = [0xa1; 32];
 pub const BOB: Pubkey = [0xb0; 32];
@@ -36,7 +42,11 @@ pub struct Simulation {
     pub stored: Stored,
     pub now: u64,
     pub relay_members: BTreeSet<Pubkey>,
+    pub charged: usize,
+    pub written: usize,
     state_events: BTreeMap<(String, u16), Draft>,
+    ledger: BTreeMap<(Vec<u8>, Vec<u8>), Vec<u8>>,
+    has_vanished: bool,
     sent: u64,
 }
 
@@ -66,7 +76,11 @@ impl Simulation {
             stored: Stored::default(),
             now: NOW,
             relay_members: BTreeSet::new(),
+            charged: 0,
+            written: 0,
             state_events: BTreeMap::new(),
+            ledger: BTreeMap::new(),
+            has_vanished: false,
             sent: 0,
         }
     }
@@ -109,6 +123,9 @@ impl Simulation {
     }
 
     pub fn decide(&self, event: &Event) -> Result<Change, GroupRefusal> {
+        if event.kind == KIND_VANISH {
+            return Ok(self.registry.decide_vanishing(event, self.now));
+        }
         self.registry.decide(
             event,
             &Circumstances {
@@ -121,10 +138,25 @@ impl Simulation {
 
     pub fn submit(&mut self, event: Event) -> Result<Id, GroupRefusal> {
         let change = self.decide(&event)?;
+        self.check_cost(&event, &change);
+        for entry in ledger::entries_of(&change, &self.registry) {
+            let key = (entry.topic.1, entry.name);
+            match entry.value {
+                Some(value) => self.ledger.insert(key, value),
+                None => self.ledger.remove(&key),
+            };
+        }
+        if event.kind == KIND_VANISH {
+            self.has_vanished = true;
+            self.stored.0.retain(|_, (stored, _)| {
+                stored.pubkey != event.pubkey || stored.created_at > event.created_at
+            });
+        }
         let id = event.id;
         self.record(event);
         if let Some(target) = change.event_to_delete() {
-            self.stored.0.remove(target).expect("保存済みのイベント");
+            let removed = self.stored.0.remove(target);
+            assert!(removed.is_some() || self.has_vanished);
         }
         if let Some(deleted) = change.deleted_group() {
             let deleted = Some(deleted.as_str());
@@ -134,14 +166,14 @@ impl Simulation {
                 .0
                 .retain(|other, (_, group)| *other == id || group.as_deref() != deleted);
         }
-        for draft in change.events_to_publish() {
+        for draft in &change.events_to_publish() {
             if STATE_KINDS.contains(&draft.kind) {
                 let address = (draft.tags[0][1].clone(), draft.kind);
                 assert_eq!(draft.tags[0][0], "d");
                 let replaced = self.state_events.insert(address, draft.clone());
                 assert!(replaced.is_none_or(|old| old.created_at < draft.created_at));
             } else {
-                let mut event = self.event(OPERATOR, draft.kind, draft.tags.clone());
+                let mut event = self.event(RELAY, draft.kind, draft.tags.clone());
                 event.created_at = draft.created_at;
                 self.record(event);
             }
@@ -149,6 +181,65 @@ impl Simulation {
         self.registry.apply(change).unwrap();
         self.check_invariants();
         Ok(id)
+    }
+
+    fn check_cost(&mut self, event: &Event, change: &Change) {
+        let charged = match event.kind {
+            KIND_VANISH => self.registry.cost_added_by_vanishing(event),
+            _ => self.registry.cost_added_by(event),
+        };
+        let published = change.events_to_publish().into_iter().map(|draft| {
+            let event = Event {
+                created_at: draft.created_at,
+                kind: draft.kind,
+                tags: draft.tags,
+                ..event.clone()
+            };
+            let mut json = Vec::new();
+            event.write_json(&mut json);
+            writing_cost(&event, &json)
+        });
+        let entries = ledger::entries_of(change, &self.registry).into_iter();
+        let recorded = entries.map(|entry| {
+            let bytes = entry.value.map_or(0, |value| value.len());
+            1 + bytes / BYTES_PER_UNIT
+        });
+        let written: usize = published.chain(recorded).sum();
+        assert!(written <= charged.units, "{written} {charged:?} {event:?}");
+        self.charged += charged.units;
+        self.written += written;
+    }
+
+    pub fn finish_removal(&mut self, id: &str) {
+        if self.registry.finish_removal(id) {
+            self.ledger.retain(|(group, _), _| group != id.as_bytes());
+        }
+    }
+
+    pub fn check_restoring(&self) {
+        let mut restored = Registry::new(self.settings.clone(), [OPERATOR]);
+        let mut reader = LedgerReader::new(&mut restored, self.now);
+        for ((topic, name), value) in &self.ledger {
+            reader.read(LedgerRow { topic, name, value });
+        }
+        reader.finish();
+        for ((id, _), state) in &self.state_events {
+            restored.note_published(id, state.created_at, self.now);
+        }
+        let removing = restored.groups_being_removed();
+        assert!(removing.eq(self.registry.groups_being_removed()));
+        assert_eq!(restored.count(), self.registry.count());
+        for ((id, restored), (original_id, original)) in
+            restored.groups().zip(self.registry.groups())
+        {
+            assert_eq!(id, original_id);
+            let latest = self.now + MOST_LEAD_AFTER_RESTORING;
+            let expected = Group {
+                published_at: original.published_at.min(latest),
+                ..original.clone()
+            };
+            assert_eq!(*restored, expected, "{id}");
+        }
     }
 
     fn record(&mut self, event: Event) {
@@ -213,10 +304,13 @@ impl Simulation {
             assert!(group.children().len() <= max_children);
             assert!(group.invites.len() <= max_invites);
             assert!(group.pins().len() <= max_pins);
-            assert!(group.members().values().any(|roles| roles.is_admin));
+            let mut members = group.members().values();
+            assert!(self.has_vanished || members.any(|member| member.roles.is_admin));
             self.check_place_in_tree(id, group);
             self.check_state_events(id, group);
-            self.check_membership_events(id, group);
+            if !self.has_vanished {
+                self.check_membership_events(id, group);
+            }
         }
         for (group, _) in self.state_events.keys() {
             assert!(self.registry.group(group).is_some());
@@ -262,8 +356,8 @@ impl Simulation {
         let expected: Vec<_> = group.members().keys().map(|key| hex::encode(key)).collect();
         assert!(members.keys().eq(expected.iter()));
         assert!(admins.keys().all(|admin| members.contains_key(admin)));
-        for (pubkey, roles) in group.members() {
-            let names: Vec<_> = roles.names().map(str::to_owned).collect();
+        for (pubkey, member) in group.members() {
+            let names: Vec<_> = member.roles.names().map(str::to_owned).collect();
             let published = admins.get(hex::encode(pubkey).as_str());
             assert_eq!(published.copied().unwrap_or_default(), names);
         }

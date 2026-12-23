@@ -24,6 +24,7 @@ const COUNT_TURNED_OFF: &str = "unsupported: this relay does not support COUNT";
 const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
 const ONLY_FOR_INVOLVED: &str =
     "events of the requested kinds are only served to their authors or recipients";
+const ONLY_FOR_INVOLVED_OR_MEMBERS: &str = "the requested events are only served to their authors or recipients, or to the members of the group";
 const SEARCH_FOR_NEW_EVENTS: &str =
     "unsupported: `search` returns stored events only, so it cannot be combined with `limit` 0";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
@@ -314,8 +315,12 @@ impl Session {
         worker: &Worker,
         filters: &[Filter],
     ) -> Option<String> {
+        let reason = match worker.groups() {
+            Some(_) => ONLY_FOR_INVOLVED_OR_MEMBERS,
+            None => ONLY_FOR_INVOLVED,
+        };
         policy::asks_only_for_hidden_events(&self.viewer, filters)
-            .then(|| self.deny(worker, ONLY_FOR_INVOLVED))
+            .then(|| self.deny(worker, reason))
     }
 
     fn refuse_for_open_work(&self, weight: Weight) -> Option<String> {

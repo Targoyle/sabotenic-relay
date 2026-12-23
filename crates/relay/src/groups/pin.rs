@@ -17,8 +17,16 @@ impl Pin {
         max_pins: usize,
         max_address_bytes: usize,
     ) -> Result<Vec<Self>, GroupRefusal> {
+        Self::from_tags(&event.tags, max_pins, max_address_bytes)
+    }
+
+    pub fn from_tags(
+        tags: &[Vec<String>],
+        max_pins: usize,
+        max_address_bytes: usize,
+    ) -> Result<Vec<Self>, GroupRefusal> {
         let mut pins = Vec::new();
-        for tag in &event.tags {
+        for tag in tags {
             let Some(pin) = Self::from_tag(tag, max_address_bytes)? else {
                 continue;
             };

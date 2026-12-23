@@ -1,26 +1,37 @@
 mod change;
+mod cost;
 mod group;
 mod id;
 mod invite;
+mod keeper;
+mod ledger;
+mod live;
 mod metadata;
 mod pin;
+mod reading;
 mod refusal;
 mod registry;
+mod restoring;
 mod roles;
 mod tags;
 #[cfg(test)]
 mod tests;
+mod vanishing;
 
 use std::ops::RangeInclusive;
 
-pub use change::{Change, Draft, StaleChange};
+pub use change::{Change, Draft, StaleChange, State};
+pub use cost::AddedCost;
 pub use group::Group;
 pub use id::GroupId;
+pub use keeper::{GroupKeeper, Seen};
+pub use live::LiveGroups;
 pub use metadata::Metadata;
 pub use pin::Pin;
 pub use refusal::GroupRefusal;
 pub use registry::{Circumstances, Registry, StoredEvents, Target};
-pub use roles::Roles;
+pub use restoring::KINDS_KEPT_BY_AUTHORS_REQUESTS;
+pub use roles::{Member, Roles};
 
 pub const KIND_PUT_USER: u16 = 9000;
 pub const KIND_REMOVE_USER: u16 = 9001;

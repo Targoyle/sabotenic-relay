@@ -14,6 +14,8 @@ pub enum GroupRefusal {
     UnknownGroup,
     #[error("invalid: the event is too old to be sent to a group")]
     TooOld,
+    #[error("invalid: moderation events must not have an expiration tag")]
+    Expiring,
     #[error("invalid: the previous tag refers to an event that this relay does not have")]
     UnknownPrevious,
     #[error("blocked: group state events are only created by this relay")]
@@ -78,6 +80,7 @@ impl GroupRefusal {
             Self::InvalidGroupId { .. } => "group_invalid_id",
             Self::UnknownGroup => "group_unknown",
             Self::TooOld => "group_event_too_old",
+            Self::Expiring => "group_expiring_moderation",
             Self::UnknownPrevious => "group_unknown_previous",
             Self::StateEvent => "group_state_event",
             Self::UnsupportedModeration => "group_unsupported_moderation",

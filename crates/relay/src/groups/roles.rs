@@ -9,6 +9,12 @@ pub const DESCRIPTIONS: [[&str; 2]; 2] = [
     ],
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Member {
+    pub roles: Roles,
+    pub since: u64,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Roles {
     pub is_admin: bool,

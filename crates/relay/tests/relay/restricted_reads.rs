@@ -85,7 +85,7 @@ impl Published {
     }
 }
 
-fn challenged_client(relay: &TestRelay, people: &[u64]) -> Client {
+pub fn challenged_client(relay: &TestRelay, people: &[u64]) -> Client {
     let mut client = relay.connect();
     let challenge = client.recv();
     assert_eq!(challenge[0], "AUTH", "{challenge}");

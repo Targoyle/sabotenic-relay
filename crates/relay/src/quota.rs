@@ -6,6 +6,7 @@ use tokio::time::Instant;
 
 use crate::config::Limits;
 use crate::free_space::ScarceSpace;
+use crate::groups::AddedCost;
 use crate::rate::WaitMillis;
 
 const MIB: f64 = 1024.0 * 1024.0;
@@ -244,6 +245,14 @@ impl StorageCost {
             units: cost.units.saturating_add(UNITS_TO_FIND_EVENTS_TO_ERASE),
             requests_deletion: true,
             ..cost
+        }
+    }
+
+    pub fn with(self, added: AddedCost) -> Self {
+        Self {
+            units: self.units.saturating_add(added.units),
+            bytes: self.bytes.saturating_add(added.bytes),
+            ..self
         }
     }
 }

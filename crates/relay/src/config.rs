@@ -69,6 +69,7 @@ pub struct Config {
     pub sync: Sync,
     pub info: Info,
     pub management: Management,
+    pub groups: Groups,
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
@@ -138,6 +139,7 @@ impl Config {
         self.validate_sync()?;
         self.validate_info()?;
         self.validate_management()?;
+        self.validate_groups()?;
         self.validate_access_log()
     }
 

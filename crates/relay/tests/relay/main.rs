@@ -4,6 +4,7 @@ mod common;
 mod completeness;
 mod countries;
 mod flow_control;
+mod groups;
 mod icon;
 mod lifecycle;
 mod limits;

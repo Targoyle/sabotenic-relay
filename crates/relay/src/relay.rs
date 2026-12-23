@@ -13,12 +13,13 @@ use tokio::task::LocalSet;
 
 use crate::access_log::{AccessLog, AccessLogError};
 use crate::admission::Admission;
-use crate::clock::Clock;
+use crate::clock::{Clock, unix_now};
 use crate::config::{Config, ConfigError, Durability, ListenAddress};
 use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
 use crate::free_space::FreeSpace;
+use crate::groups::{GroupKeeper, KINDS_KEPT_BY_AUTHORS_REQUESTS, LiveGroups, Registry};
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::listen::Listening;
@@ -127,17 +128,47 @@ impl Relay {
         };
         let (writer_sender, incoming) = std::sync::mpsc::channel();
         let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
+        let event_budget = EventBudget::new(config.storage.write_queue_bytes);
+        let send_memory = MemoryTotal::default();
+        let publishing = key.clone().map(|key| {
+            Publisher::new(PublisherParts {
+                key,
+                store: store.clone(),
+                clock: Clock::of_system(),
+                event_budget: event_budget.clone(),
+                send_memory: send_memory.clone(),
+                writer: writer_sender.clone(),
+            })
+        });
+        let (publisher, publisher_thread) = publishing.unzip();
+        let (groups, group_keeper) = match (key, &publisher) {
+            (Some(key), Some(publisher)) if config.nips.nip29 => {
+                let groups = open_groups(&config, &store, &key)?;
+                let keeper = GroupKeeper::new(
+                    Arc::clone(&groups),
+                    key,
+                    publisher.clone(),
+                    send_memory.clone(),
+                );
+                (Some(groups), Some(keeper))
+            }
+            _ => (None, None),
+        };
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            read_rules: read_rules(&config.nips),
+            read_rules: match &groups {
+                Some(groups) => read_rules(&config.nips).with_groups(Arc::clone(groups) as _),
+                None => read_rules(&config.nips),
+            },
+            groups,
             rules: HandshakeRules::new(&config, moderation, countries, icon),
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits),
-            event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            event_budget,
             free_space: FreeSpace::default(),
-            send_memory: MemoryTotal::default(),
+            send_memory,
             subscription_memory: MemoryTotal::default(),
             syncs: SyncRules::new(&config)?,
             refused_events: RefusedEvents::default(),
@@ -154,22 +185,17 @@ impl Relay {
             inboxes.clone(),
             shared.free_space.clone(),
             shared.access_log.clone(),
-        );
+        )
+        .with_groups(group_keeper.map(|keeper| keeper.having_published_all_states(unix_now())));
         if let Some(recorder) = recorder {
             relay.spawn("access-log".to_owned(), move || recorder.run())?;
         }
         relay.spawn("writer".to_owned(), move || writer.run())?;
-        if let Some(key) = key {
-            tracing::info!(pubkey = %hex::encode(&key.pubkey()), "loaded the key of the relay");
-            let (publisher, thread) = Publisher::new(PublisherParts {
-                key,
-                store: store.clone(),
-                clock: Clock::of_system(),
-                event_budget: shared.event_budget.clone(),
-                send_memory: shared.send_memory.clone(),
-                writer: writer_sender.clone(),
-            });
-            relay.publisher = Some(publisher);
+        if let Some(pubkey) = pubkey {
+            tracing::info!(pubkey = %hex::encode(&pubkey), "loaded the key of the relay");
+        }
+        relay.publisher = publisher;
+        if let Some(thread) = publisher_thread {
             relay.spawn("publisher".to_owned(), move || thread.run())?;
         }
 
@@ -270,7 +296,9 @@ impl Relay {
         }
         self.stop_updating_countries = None;
         self.stop_indexing = None;
-        self.publisher = None;
+        if let Some(publisher) = self.publisher.take() {
+            publisher.stop();
+        }
         for inbox in std::mem::take(&mut self.inboxes) {
             let _ = inbox.blocking_send(Inbox::Shutdown);
         }
@@ -314,6 +342,18 @@ fn open_search(
     Ok(Some((index, indexer)))
 }
 
+fn open_groups(
+    config: &Config,
+    store: &Store,
+    key: &SigningKey,
+) -> Result<Arc<LiveGroups>, StoreError> {
+    let operators = config.management.admins.iter().copied();
+    let settings = config.groups.clone();
+    let registry = Registry::restored_from(store, settings, key.pubkey(), operators, unix_now())?;
+    tracing::info!(groups = registry.count(), "restored the groups");
+    Ok(Arc::new(LiveGroups::new(registry)))
+}
+
 fn new_runtime() -> io::Result<Runtime> {
     Builder::new_current_thread()
         .enable_io()
@@ -337,6 +377,10 @@ fn store_options(config: &Config) -> StoreOptions {
         read_ahead: storage.read_ahead,
         apply_deletion_requests: config.nips.nip09,
         apply_expirations: config.nips.nip40,
+        kinds_kept_by_authors_requests: match config.nips.nip29 {
+            true => &KINDS_KEPT_BY_AUTHORS_REQUESTS,
+            false => &[],
+        },
         ..StoreOptions::new(config.map_size())
     }
 }

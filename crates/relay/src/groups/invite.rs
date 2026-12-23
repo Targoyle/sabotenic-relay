@@ -1,6 +1,7 @@
 use std::fmt::{self, Debug, Formatter};
 use std::hint::black_box;
 
+use sabotenic_proto::{Event, Pubkey};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -9,6 +10,14 @@ pub struct InviteCode([u8; 32]);
 impl InviteCode {
     pub fn new(text: &str) -> Self {
         Self(Sha256::digest(text).into())
+    }
+
+    pub fn from_bytes(digest: [u8; 32]) -> Self {
+        Self(digest)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
     }
 
     fn matches(&self, other: &Self) -> bool {
@@ -24,6 +33,23 @@ impl InviteCode {
         codes
             .into_iter()
             .fold(false, |found, code| found | self.matches(code))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invite {
+    pub code: InviteCode,
+    pub author: Pubkey,
+    pub created_at: u64,
+}
+
+impl Invite {
+    pub fn new(code: &str, event: &Event) -> Self {
+        Self {
+            code: InviteCode::new(code),
+            author: event.pubkey,
+            created_at: event.created_at,
+        }
     }
 }
 

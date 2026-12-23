@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use super::{ConfigError, check_interval, invalid};
+use super::{Config, ConfigError, check_interval, invalid};
 
 const MOST_MEMBERS_OF_ALL_GROUPS: usize = 10_000_000;
 
@@ -86,9 +86,38 @@ impl Groups {
     }
 }
 
+impl Config {
+    pub(super) fn validate_groups(&self) -> Result<(), ConfigError> {
+        self.groups.validate()?;
+        if !self.nips.nip29 {
+            return Ok(());
+        }
+        if self.server.secret_key_file.as_os_str().is_empty() {
+            return invalid(
+                "nips.nip29 is true but server.secret_key_file is empty, so the relay cannot sign the state of groups; set server.secret_key_file, or set nips.nip29 to false",
+            );
+        }
+        if !self.nips.nip09 {
+            return invalid(
+                "nips.nip29 is true but nips.nip09 is false, so events deleted by moderators could be sent again; set nips.nip09 to true, or set nips.nip29 to false",
+            );
+        }
+        match self.groups.creators {
+            Creators::Admin if self.management.admins.is_empty() => invalid(
+                "nips.nip29 is true and groups.creators is \"admin\", but management.admins is empty, so nobody can create a group; set management.admins, or set groups.creators to \"anyone\"",
+            ),
+            Creators::Members => invalid(
+                "nips.nip29 is true and groups.creators is \"members\", but this relay does not keep a list of members; set groups.creators to \"admin\" or \"anyone\"",
+            ),
+            Creators::Admin | Creators::Anyone => Ok(()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::tests::{assert_invalid, assert_valid};
 
     fn read(text: &str) -> Groups {
         toml::from_str(text).unwrap_or_else(|error| panic!("読めるはず: {text:?}: {error}"))
@@ -107,6 +136,35 @@ mod tests {
             assert_eq!(read(&format!("creators = \"{text}\"")).creators, expected);
         }
         assert!(toml::from_str::<Groups>("creators = \"everyone\"").is_err());
+    }
+
+    fn config_with(nips: &str, server: &str, management: &str, groups: &str) -> String {
+        format!(
+            "[nips]\nnip29 = true\nnip42 = true\n{nips}\n[server]\n\
+             public_url = \"wss://relay.example/\"\n{server}\n\
+             [management]\n{management}\n[groups]\n{groups}\n"
+        )
+    }
+
+    #[test]
+    fn 有効にするには_署名の鍵と_nip_09_と_作成できる人を必要とする() {
+        let key = "secret_key_file = \"relay.key\"";
+        let admins = format!("admins = [\"{}\"]", "ab".repeat(32));
+        let anyone = "creators = \"anyone\"";
+        assert_valid(&[
+            &config_with("", key, &admins, ""),
+            &config_with("", key, "", anyone),
+        ]);
+        assert_invalid(&[
+            &config_with("", "", &admins, ""),
+            &config_with("nip09 = false", key, &admins, ""),
+            &config_with("", key, "", ""),
+            &config_with("", key, &admins, "creators = \"members\""),
+            &config_with("", key, &admins, "max_groups = 0"),
+            "[nips]\nnip29 = true\n[server]\nsecret_key_file = \"relay.key\"\n[groups]\ncreators = \"anyone\"",
+            "[groups]\nmax_groups = 0",
+        ]);
+        assert_valid(&["[groups]\ncreators = \"members\""]);
     }
 
     #[test]

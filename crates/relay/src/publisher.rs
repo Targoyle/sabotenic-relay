@@ -14,7 +14,9 @@ use crate::memory::MemoryTotal;
 
 const LONGEST_WAIT_SECS: u64 = 2;
 const REMEMBERED_SECS: u64 = 60 * 60;
+const SECS_BETWEEN_FORGETTING: u64 = 60;
 const MILLIS: u64 = 1000;
+pub const TIME_BETWEEN_STATES: Duration = Duration::from_secs(1);
 const NO_LIMITS: EventLimits = EventLimits {
     max_bytes: usize::MAX,
     max_tags: usize::MAX,
@@ -42,9 +44,22 @@ pub struct Draft {
     pub content: String,
 }
 
+pub struct StateDraft {
+    pub subject: Subject,
+    pub kind: u16,
+    pub created_at: u64,
+    pub tags: Box<dyn FnOnce() -> Vec<Vec<String>> + Send>,
+}
+
+enum Order {
+    Publish(Draft),
+    PublishState(StateDraft),
+    Stop,
+}
+
 #[derive(Debug, Clone)]
 pub struct Publisher {
-    drafts: Sender<Draft>,
+    orders: Sender<Order>,
 }
 
 pub struct PublisherThread {
@@ -53,10 +68,14 @@ pub struct PublisherThread {
     clock: Clock,
     event_budget: EventBudget,
     send_memory: MemoryTotal,
-    drafts: Receiver<Draft>,
+    orders: Receiver<Order>,
     writer: Sender<IncomingEvent>,
     waiting: Vec<Draft>,
     published_at: HashMap<Subject, u64>,
+    waiting_states: HashMap<Subject, StateDraft>,
+    states_sent_at: HashMap<Subject, Duration>,
+    forgets_at: u64,
+    is_stopping: bool,
 }
 
 pub struct PublisherParts {
@@ -123,38 +142,52 @@ impl Publisher {
             send_memory,
             writer,
         } = parts;
-        let (sender, drafts) = channel();
+        let (sender, orders) = channel();
         let thread = PublisherThread {
             key,
             store,
             clock,
             event_budget,
             send_memory,
-            drafts,
+            orders,
             writer,
             waiting: Vec::new(),
             published_at: HashMap::new(),
+            waiting_states: HashMap::new(),
+            states_sent_at: HashMap::new(),
+            forgets_at: 0,
+            is_stopping: false,
         };
-        (Self { drafts: sender }, thread)
+        (Self { orders: sender }, thread)
     }
 
     pub fn publish(&self, draft: Draft) {
-        if self.drafts.send(draft).is_err() {
+        if self.orders.send(Order::Publish(draft)).is_err() {
             tracing::error!("cannot publish an event of the relay because its thread has stopped");
         }
+    }
+
+    pub fn publish_state(&self, state: StateDraft) {
+        if self.orders.send(Order::PublishState(state)).is_err() {
+            tracing::debug!("leaving the state of a group to be published after the next start");
+        }
+    }
+
+    pub fn stop(&self) {
+        let _ = self.orders.send(Order::Stop);
     }
 }
 
 impl PublisherThread {
     pub fn run(mut self) {
-        loop {
+        while !self.is_stopping {
             let received = match self.publish_due() {
-                Some(wait) => self.drafts.recv_timeout(wait),
-                None => self.drafts.recv().map_err(RecvTimeoutError::from),
+                Some(wait) => self.orders.recv_timeout(wait),
+                None => self.orders.recv().map_err(RecvTimeoutError::from),
             };
             match received {
-                Ok(draft) => {
-                    self.wait_in_line(draft);
+                Ok(order) => {
+                    self.follow(order);
                     self.receive_all_sent_so_far();
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -162,13 +195,26 @@ impl PublisherThread {
             }
         }
         for draft in std::mem::take(&mut self.waiting) {
-            self.publish(draft);
+            self.publish_now(draft);
+        }
+        for (_, state) in std::mem::take(&mut self.waiting_states) {
+            self.publish_state(state);
         }
     }
 
     fn receive_all_sent_so_far(&mut self) {
-        while let Ok(draft) = self.drafts.try_recv() {
-            self.wait_in_line(draft);
+        while let Ok(order) = self.orders.try_recv() {
+            self.follow(order);
+        }
+    }
+
+    fn follow(&mut self, order: Order) {
+        match order {
+            Order::Publish(draft) => self.wait_in_line(draft),
+            Order::PublishState(state) => {
+                self.waiting_states.insert(state.subject.clone(), state);
+            }
+            Order::Stop => self.is_stopping = true,
         }
     }
 
@@ -178,6 +224,12 @@ impl PublisherThread {
     }
 
     fn publish_due(&mut self) -> Option<Duration> {
+        let until_event = self.publish_due_events();
+        let until_state = self.publish_due_states();
+        until_event.into_iter().chain(until_state).min()
+    }
+
+    fn publish_due_events(&mut self) -> Option<Duration> {
         let mut shortest: Option<Duration> = None;
         for draft in std::mem::take(&mut self.waiting) {
             match self.time_left(&draft.subject) {
@@ -185,10 +237,34 @@ impl PublisherThread {
                     shortest = Some(shortest.map_or(left, |shortest| shortest.min(left)));
                     self.waiting.push(draft);
                 }
-                None => self.publish(draft),
+                None => self.publish_now(draft),
             }
         }
         shortest
+    }
+
+    fn publish_due_states(&mut self) -> Option<Duration> {
+        let mut shortest: Option<Duration> = None;
+        for (subject, state) in std::mem::take(&mut self.waiting_states) {
+            match self.time_left_for_state(&subject) {
+                Some(left) => {
+                    shortest = Some(shortest.map_or(left, |shortest| shortest.min(left)));
+                    self.waiting_states.insert(subject, state);
+                }
+                None => self.publish_state(state),
+            }
+        }
+        shortest
+    }
+
+    fn time_left_for_state(&self, subject: &Subject) -> Option<Duration> {
+        let next = *self.states_sent_at.get(subject)? + TIME_BETWEEN_STATES;
+        let left = next.saturating_sub(self.now());
+        (!left.is_zero() && left <= TIME_BETWEEN_STATES).then_some(left)
+    }
+
+    fn now(&self) -> Duration {
+        Duration::from_millis(self.clock.unix_millis())
     }
 
     fn time_left(&self, subject: &Subject) -> Option<Duration> {
@@ -200,7 +276,41 @@ impl PublisherThread {
             .then(|| Duration::from_millis(left))
     }
 
-    fn publish(&mut self, draft: Draft) {
+    fn publish_state(&mut self, state: StateDraft) {
+        let StateDraft {
+            subject,
+            kind,
+            created_at,
+            tags,
+        } = state;
+        let draft = Draft {
+            subject,
+            kind,
+            tags: tags(),
+            content: String::new(),
+        };
+        let now = self.now();
+        self.forget_long_past(now.as_secs());
+        let last = self.states_sent_at.insert(draft.subject.clone(), now);
+        if last.is_none() {
+            match self.newest_stored(&draft.subject, now.as_secs()) {
+                Ok(Some(newest)) if draft.says_the_same_as(&newest) => return,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::error!(%error, "cannot read the previous event of the relay");
+                }
+            }
+        }
+        let Draft {
+            kind,
+            tags,
+            content,
+            ..
+        } = draft;
+        self.send(sign(&self.key, created_at, kind, tags, content));
+    }
+
+    fn publish_now(&mut self, draft: Draft) {
         let now = self.clock.unix_millis() / MILLIS;
         self.forget_long_past(now);
         let last = match self.published_at.get(&draft.subject) {
@@ -222,8 +332,7 @@ impl PublisherThread {
             content,
         } = draft;
         self.published_at.insert(subject, created_at);
-        let event = self.sign(created_at, kind, tags, content);
-        self.send(event);
+        self.send(sign(&self.key, created_at, kind, tags, content));
     }
 
     fn newest_stored(&self, subject: &Subject, now: u64) -> Result<Option<Event>, StoreError> {
@@ -238,15 +347,6 @@ impl PublisherThread {
             })?;
         }
         Ok(events.into_iter().max_by_key(|event| event.created_at))
-    }
-
-    fn sign(&self, created_at: u64, kind: u16, tags: Vec<Vec<String>>, content: String) -> Event {
-        let mut randomness = [0; 32];
-        if let Err(error) = getrandom::fill(&mut randomness) {
-            tracing::warn!(%error, "signing an event of the relay without random numbers");
-        }
-        self.key
-            .sign_event_with_randomness(created_at, kind, tags, content, &randomness)
     }
 
     fn send(&self, event: Event) {
@@ -271,9 +371,29 @@ impl PublisherThread {
     }
 
     fn forget_long_past(&mut self, now: u64) {
+        if now < self.forgets_at && self.forgets_at <= now.saturating_add(SECS_BETWEEN_FORGETTING) {
+            return;
+        }
+        self.forgets_at = now.saturating_add(SECS_BETWEEN_FORGETTING);
         self.published_at
             .retain(|_, at| at.saturating_add(REMEMBERED_SECS) >= now);
+        self.states_sent_at
+            .retain(|_, at| at.as_secs().saturating_add(REMEMBERED_SECS) >= now);
     }
+}
+
+pub fn sign(
+    key: &SigningKey,
+    created_at: u64,
+    kind: u16,
+    tags: Vec<Vec<String>>,
+    content: String,
+) -> Event {
+    let mut randomness = [0; 32];
+    if let Err(error) = getrandom::fill(&mut randomness) {
+        tracing::warn!(%error, "signing an event of the relay without random numbers");
+    }
+    key.sign_event_with_randomness(created_at, kind, tags, content, &randomness)
 }
 
 #[cfg(test)]
@@ -410,8 +530,16 @@ mod tests {
             events
         }
 
+        fn ask_states(&mut self, states: impl IntoIterator<Item = StateDraft>) -> Vec<Event> {
+            for state in states {
+                self.publisher.publish_state(state);
+            }
+            self.ask([])
+        }
+
         fn restart(&mut self) {
             self.thread.published_at.clear();
+            self.thread.states_sent_at.clear();
         }
 
         fn stored(&self, kind: u16) -> Vec<Event> {
@@ -540,6 +668,67 @@ mod tests {
         bench.restart();
         assert_eq!(times(&bench.ask([change_of(ADDED, 2)])), [NOW + 2]);
         assert_eq!(bench.stored(ADDED).len(), 3);
+    }
+
+    fn state(identifier: &str, value: &str, created_at: u64) -> StateDraft {
+        let Draft {
+            subject,
+            kind,
+            mut tags,
+            ..
+        } = role(identifier, "");
+        tags.push(vec!["name".to_owned(), value.to_owned()]);
+        StateDraft {
+            subject,
+            kind,
+            created_at,
+            tags: Box::new(move || tags),
+        }
+    }
+
+    #[test]
+    fn 状態は指定した時刻のまま_対象ごとに_1_秒に_1_回_最新の内容だけを発行する() {
+        let mut bench = bench();
+        assert_eq!(
+            times(&bench.ask_states([state("a", "1", NOW + 9)])),
+            [NOW + 9]
+        );
+        let waiting = [state("a", "2", NOW + 10), state("a", "3", NOW + 11)];
+        assert!(bench.ask_states(waiting).is_empty());
+        let other = bench.ask_states([state("b", "1", NOW + 3)]);
+        assert_eq!(times(&other), [NOW + 3]);
+        assert!(bench.pass(Duration::from_millis(999)).is_empty());
+        let latest = bench.pass(Duration::from_millis(1));
+        assert_eq!(times(&latest), [NOW + 11]);
+        assert_eq!(latest[0].tags[2], ["name", "3"]);
+        assert!(bench.pass(Duration::from_secs(10)).is_empty());
+    }
+
+    #[test]
+    fn 起動し直したあとの状態は_保存済みと違うものだけを発行する() {
+        let mut bench = bench();
+        bench.ask_states([state("a", "1", NOW), state("b", "1", NOW)]);
+        bench.restart();
+        let renewed = [state("a", "1", NOW + 1), state("b", "2", NOW + 1)];
+        let published = bench.ask_states(renewed);
+        assert_eq!(times(&published), [NOW + 1]);
+        assert_eq!(published[0].tags[1], ["d", "b"]);
+    }
+
+    #[test]
+    fn 止める指示を受けると_待っていた状態を発行して_依頼する側が残っていても終わる() {
+        let Bench {
+            thread,
+            publisher,
+            written,
+            ..
+        } = bench();
+        publisher.publish_state(state("a", "1", NOW));
+        publisher.publish_state(state("b", "1", NOW));
+        publisher.stop();
+        thread.run();
+        assert_eq!(written.try_iter().count(), 2);
+        publisher.publish_state(state("a", "2", NOW + 1));
     }
 
     #[test]

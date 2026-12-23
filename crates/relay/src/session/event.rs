@@ -2,10 +2,13 @@ use sabotenic_proto::{Event, Id, KindClass, RelayMessage, classify};
 use sabotenic_store::WriteOutcome;
 use tokio::time::Instant;
 
-use super::{Phase, Session, Submission};
+use super::{Denial, Phase, Session, Submission};
 use crate::access_log::EventResult;
 use crate::clock::unix_now;
 use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
+use crate::groups::{
+    self, Circumstances, GroupRefusal, KIND_CREATE_GROUP, KIND_JOIN_REQUEST, Seen,
+};
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::quota::{StorageCharge, StorageCost};
@@ -63,6 +66,12 @@ impl Session {
 
         let body = EventBody::from_json(json, worker.send_memory());
         if classify(event.kind) == KindClass::Ephemeral {
+            if let Some(refusal) = refuse_broadcast_in_group(worker, &event) {
+                worker.shared().refused_events.report(&refusal, event.kind);
+                self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
+                self.reply_ok(&event, false, &refusal.to_string());
+                return None;
+            }
             self.note_event(worker, &event, EventResult::Broadcast);
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
@@ -106,6 +115,13 @@ impl Session {
             true => StorageCost::of_vanish_request(event, json),
             false => StorageCost::of(event, json),
         };
+        let cost = match worker.groups() {
+            Some(groups) if is_vanish_request => {
+                cost.with(groups.settled().cost_added_by_vanishing(event))
+            }
+            Some(groups) => cost.with(groups.settled().cost_added_by(event)),
+            None => cost,
+        };
         let scarce_space = worker.shared().free_space.if_scarce();
         match self.quota.charge(cost, scarce_space, Instant::now()) {
             Ok(charge) => Some(charge),
@@ -136,6 +152,27 @@ impl Session {
             event,
             unix_now(),
         )
+        .or_else(|| self.refuse_group_event(worker, event))
+    }
+
+    fn refuse_group_event(&self, worker: &Worker, event: &Event) -> Option<EventRefusal> {
+        let groups = worker.groups()?;
+        if groups::STATE_KINDS.contains(&event.kind) {
+            return Some(EventRefusal::Group(GroupRefusal::StateEvent));
+        }
+        let is_accepted_from_anyone = matches!(event.kind, KIND_CREATE_GROUP | KIND_JOIN_REQUEST);
+        let id = event.tag_value("h")?;
+        if is_accepted_from_anyone || !groups.settled().requires_known_author(id) {
+            return None;
+        }
+        let authenticated = self.authenticated_pubkeys();
+        if authenticated.contains(&event.pubkey) {
+            return None;
+        }
+        Some(match Denial::of(authenticated) {
+            Denial::AuthRequired => EventRefusal::GroupNotAuthenticated,
+            Denial::Restricted => EventRefusal::GroupNotTheAuthor,
+        })
     }
 
     fn refuse_vanish_request(&self, worker: &Worker, request: &Event) -> Option<EventRefusal> {
@@ -151,7 +188,12 @@ impl Session {
     }
 
     fn reply_outcome(&mut self, event_id: &Id, result: WriteResult) {
+        let refused;
         let (accepted, message) = match result {
+            WriteResult::Refused(refusal) => {
+                refused = refusal.to_string();
+                (false, refused.as_str())
+            }
             WriteResult::Decided(outcome) => match outcome {
                 WriteOutcome::Stored | WriteOutcome::Replaced | WriteOutcome::Ephemeral => {
                     (true, "")
@@ -188,4 +230,28 @@ impl Session {
             log.event(self.client, event, result);
         }
     }
+}
+
+fn refuse_broadcast_in_group(worker: &Worker, event: &Event) -> Option<EventRefusal> {
+    let registry = worker.groups()?.settled();
+    event.tag_value("h")?;
+    let snapshot = match worker.store().snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            tracing::error!(%error, "cannot read the stored events of a group");
+            return Some(EventRefusal::Group(GroupRefusal::UnknownPrevious));
+        }
+    };
+    let seen = Seen {
+        stored: snapshot.stored(),
+        registry: &registry,
+        author: event.pubkey,
+    };
+    let circumstances = Circumstances {
+        now: unix_now(),
+        author_is_relay_member: false,
+        stored: &seen,
+    };
+    let decided = registry.decide(event, &circumstances);
+    decided.err().map(EventRefusal::Group)
 }
