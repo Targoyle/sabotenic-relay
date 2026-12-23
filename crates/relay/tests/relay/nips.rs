@@ -16,7 +16,7 @@ fn enable_authentication(config: &mut Config) {
     config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
 }
 
-const SWITCHES: [(u16, Switch); 12] = [
+const SWITCHES: [(u16, Switch); 13] = [
     (4, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip04 = is_enabled;
@@ -45,6 +45,7 @@ const SWITCHES: [(u16, Switch); 12] = [
         enable_authentication(config);
         config.nips.nip59 = is_enabled;
     }),
+    (67, |config, is_enabled| config.nips.nip67 = is_enabled),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),
     (78, |config, is_enabled| {
         enable_authentication(config);
@@ -184,6 +185,32 @@ fn nip_50_を無効にすると_search_を含む_req_を拒否する() {
             false => json!(["CLOSED", "s", "unsupported: filter contains `search`"]),
         };
         assert_eq!(client.recv(), expected);
+    }
+}
+
+#[test]
+fn nip_67_を無効にすると_eose_に何も付けない() {
+    for is_enabled in [true, false] {
+        let relay = TestRelay::start(|config| config.nips.nip67 = is_enabled);
+        let mut client = relay.connect();
+        for seed in 1..=2 {
+            client.publish_accepted(&event_of(seed, 1, &[]));
+        }
+        for (filter, sent, hint) in [
+            (json!({"kinds": [1]}), 2, "finish"),
+            (json!({"kinds": [1], "limit": 1}), 1, "more"),
+            (json!({"kinds": []}), 0, "finish"),
+        ] {
+            client.send(json!(["REQ", "s", filter]));
+            for _ in 0..sent {
+                assert_eq!(client.recv()[0], "EVENT");
+            }
+            let expected = match is_enabled {
+                true => json!(["EOSE", "s", [hint]]),
+                false => json!(["EOSE", "s"]),
+            };
+            assert_eq!(client.recv(), expected);
+        }
     }
 }
 

@@ -1,6 +1,7 @@
 mod access_log;
 mod auth;
 mod common;
+mod completeness;
 mod countries;
 mod flow_control;
 mod icon;

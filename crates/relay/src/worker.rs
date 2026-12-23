@@ -603,7 +603,7 @@ mod tests {
     use bytes::Bytes;
     use sabotenic_proto::signing::SigningKey;
     use sabotenic_proto::{Event, hex};
-    use sabotenic_store::StoreOptions;
+    use sabotenic_store::{Completeness, StoreOptions};
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role, client};
     use serde_json::{Value, json};
     use socket2::SockRef;
@@ -731,6 +731,7 @@ mod tests {
                 job,
                 frames: Bytes::new(),
                 end: SliceEnd::Done,
+                completeness: Completeness::Unknown,
             };
             self.worker.shared.inboxes[0]
                 .try_send(Inbox::Slice(Box::new(slice)))
@@ -1291,6 +1292,7 @@ mod tests {
                     job: job.unwrap(),
                     frames: Bytes::new(),
                     end: SliceEnd::Done,
+                    completeness: Completeness::Unknown,
                 };
                 stage.worker.shared.inboxes[0]
                     .try_send(Inbox::Slice(Box::new(late)))

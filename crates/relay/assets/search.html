@@ -16,6 +16,7 @@
   --link: #1a5fb4;
   --accent: #2b6a4a;
   --on-accent: #ffffff;
+  --error: #b3261e;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -27,6 +28,7 @@
     --link: #8ab8f5;
     --accent: #8fd0ae;
     --on-accent: #0e1a14;
+    --error: #ffb4ab;
   }
 }
 * {
@@ -46,8 +48,11 @@ body {
 }
 h1,
 h2,
+h3,
 p,
-ol {
+ol,
+dl,
+dd {
   margin: 0;
   padding: 0;
 }
@@ -55,16 +60,22 @@ h1 {
   font-size: 1.375rem;
   line-height: 1.4;
 }
-h1 a {
+h1 a,
+.author {
   color: inherit;
   text-decoration: none;
 }
-h1 a:hover {
+h1 a:hover,
+.author:hover {
   text-decoration: underline;
 }
 h2 {
   margin-top: 1.5rem;
   font-size: 1.125rem;
+}
+h3 {
+  margin-top: 1rem;
+  font-size: 1rem;
 }
 a {
   color: var(--link);
@@ -82,9 +93,29 @@ button {
   color: inherit;
   font: inherit;
 }
+input {
+  min-width: 0;
+  padding: 0 0.75rem;
+}
 button {
   padding: 0 1.25rem;
   cursor: pointer;
+}
+summary {
+  padding: 0.375rem 0;
+  color: var(--muted);
+  font-size: 0.875rem;
+  cursor: pointer;
+}
+dl {
+  font-size: 0.875rem;
+}
+dt {
+  margin-top: 0.5rem;
+  font-weight: 600;
+}
+dd {
+  color: var(--muted);
 }
 .search {
   display: flex;
@@ -92,26 +123,54 @@ button {
   gap: 0.5rem;
   margin-top: 1rem;
 }
-.search label {
+.search > * {
   flex-basis: 100%;
+}
+.search label {
   font-weight: 600;
 }
-.search input {
+#query {
   flex: 1;
-  min-width: 0;
-  padding: 0 0.75rem;
 }
-.search button {
+.submit,
+.fresh {
   border-color: var(--accent);
   background: var(--accent);
   color: var(--on-accent);
   font-weight: 600;
+}
+.submit {
+  flex: none;
+}
+.dates {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
 }
 .note {
   margin-top: 0.5rem;
   color: var(--muted);
   font-size: 0.875rem;
   white-space: pre-wrap;
+}
+.note:empty {
+  margin: 0;
+}
+.error {
+  color: var(--error);
+}
+.unseen {
+  position: absolute;
+  overflow: hidden;
+  width: 1px;
+  height: 1px;
+  clip-path: inset(50%);
+}
+.fresh {
+  display: block;
+  position: sticky;
+  top: 0.5rem;
+  margin: 0.75rem auto 0;
 }
 .posts {
   margin-top: 0.75rem;
@@ -122,7 +181,15 @@ button {
   padding: 0.875rem 0.25rem;
   border-top: 1px solid var(--border);
 }
-.about {
+.card {
+  overflow: hidden;
+  margin-top: 0.75rem;
+  padding: 0.875rem;
+  border: 1px solid var(--border);
+  border-radius: 0.5rem;
+}
+.about,
+.actions {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
@@ -130,9 +197,12 @@ button {
   color: var(--muted);
   font-size: 0.875rem;
 }
-.name {
+.author .name {
   color: var(--text);
   font-weight: 600;
+}
+.author .unknown {
+  display: none;
 }
 .about time {
   margin-left: auto;
@@ -141,11 +211,18 @@ button {
   margin-top: 0.25rem;
   white-space: pre-wrap;
 }
-.fold {
-  min-height: 2.25rem;
+.actions {
+  align-items: center;
+  gap: 0.25rem 1rem;
   margin-top: 0.5rem;
+}
+.small {
+  min-height: 2.25rem;
   padding: 0 0.875rem;
   font-size: 0.875rem;
+}
+.fold {
+  margin-top: 0.5rem;
 }
 .more {
   display: block;
@@ -157,667 +234,1291 @@ button {
 <body>
 <header>
 <h1><a id="relay-name" href="./">Nostr リレー</a></h1>
-<p id="relay-description" class="note" hidden></p>
+<p id="relay-description" class="note"></p>
 </header>
 <main>
 <noscript><p class="note">このページで投稿を閲覧・検索するには、JavaScript を有効にしてください。</p></noscript>
 <div id="app" hidden>
+<details>
+<summary>このリレーについて</summary>
+<dl id="relay-details"></dl>
+</details>
 <form id="search" class="search" role="search">
 <label for="query">投稿を検索</label>
-<input id="query" type="search" maxlength="200" autocomplete="off" enterkeyhint="search">
-<button type="submit">検索</button>
+<input id="query" type="search" maxlength="5000" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" aria-describedby="problem">
+<button class="submit" type="submit">検索</button>
+<p id="problem" class="note error" role="alert"></p>
+<details>
+<summary>期間の指定と検索のしかた</summary>
+<div class="dates">
+<label>開始日 <input id="since" type="date" max="9999-12-31"></label>
+<label>終了日 <input id="until" type="date" max="9999-12-31"></label>
+</div>
+<dl>
+<dt>猫 写真</dt>
+<dd>すべての語を本文に含む投稿</dd>
+<dt>#写真</dt>
+<dd>タグが付いた投稿</dd>
+<dt>npub1…</dt>
+<dd>その人のプロフィールと投稿</dd>
+<dt>note1…、nevent1…</dt>
+<dd>その投稿と、投稿への返信</dd>
+<dt>since:2026-12-01 until:2026-12-31</dt>
+<dd>期間内の投稿（終了日を含む）</dd>
+</dl>
+<p class="note">空白で区切ると、すべての条件に一致する投稿を探します。</p>
+</details>
 </form>
 <p id="connection" class="note" role="status"></p>
-<h2 id="heading">最新の投稿</h2>
-<p id="summary" class="note" role="status"></p>
-<ol id="posts" class="posts" aria-labelledby="heading"></ol>
-<p id="ending" class="note" role="status"></p>
-<button id="more" class="more" type="button" hidden>さらに読み込む</button>
+<button id="reconnect" class="small fold" type="button" hidden>今すぐ再接続する</button>
+<p id="announcement" class="unseen" role="status"></p>
+<div id="view"></div>
 </div>
 </main>
+<template id="view-template">
+<h2 id="heading" class="heading" tabindex="-1"></h2>
+<div class="pinned"></div>
+<p class="note summary" role="status">読み込み中…</p>
+<button class="fresh" type="button" hidden></button>
+<ol class="posts" aria-labelledby="heading"></ol>
+<p class="note ending" role="status"></p>
+<button class="more" type="button" hidden></button>
+</template>
 <script>
 "use strict";
-(() => {
-  const FEED_LIMIT = 50;
-  const SEARCH_LIMIT = 100;
-  const MAX_POSTS = 500;
-  const MAX_QUERY_CHARS = 200;
-  const MAX_MESSAGE_CHARS = 1000000;
-  const MAX_CONTENT_CHARS = 131072;
-  const MAX_INFORMATION_CHARS = 65536;
-  const MAX_NAME_CHARS = 50;
-  const MAX_DESCRIPTION_CHARS = 1000;
-  const MAX_REASON_CHARS = 300;
-  const MAX_LINK_CHARS = 2048;
-  const MAX_KNOWN_NAMES = 2000;
-  const LAST_SECOND_OF_YEAR_9999 = 253402300799;
-  const FOLDED_CHARS = 600;
-  const FOLDED_LINES = 12;
-  const NAMES_DELAY_MS = 400;
-  const FIRST_RETRY_MS = 1000;
-  const LAST_RETRY_MS = 60000;
-  const EMPTY_PAGES_TO_SKIP = 5;
-  const SEARCH_NIP = 50;
+const FEED_LIMIT = 50;
+const SEARCH_LIMIT = 100;
+const MAX_POSTS = 500;
+const MAX_INPUT_CHARS = 5000;
+const MAX_QUERY_CHARS = 500;
+const MAX_MESSAGE_CHARS = 1000000;
+const MAX_CONTENT_CHARS = 131072;
+const MAX_INFORMATION_CHARS = 65536;
+const MAX_NAME_CHARS = 50;
+const MAX_DESCRIPTION_CHARS = 1000;
+const MAX_REASON_CHARS = 300;
+const MAX_LINK_CHARS = 2048;
+const MAX_LINKS_IN_CONTENT = 200;
+const MAX_KNOWN_PROFILES = 2000;
+const MAX_PROFILES_PER_REQUEST = 500;
+const MAX_KEPT_VIEWS = 8;
+const LAST_SECOND_OF_YEAR_9999 = 253402300799;
+const FOLDED_CHARS = 600;
+const FOLDED_LINES = 12;
+const SHORT_CODE_CHARS = 13;
+const PROFILES_DELAY_MS = 400;
+const COPIED_LABEL_MS = 2000;
+const FIRST_RETRY_MS = 1000;
+const LAST_RETRY_MS = 60000;
+const EMPTY_PAGES_TO_SKIP = 5;
+const READING_SCROLL_PX = 300;
+const SEARCH_NIP = 50;
+const NOTE = 1;
+const REPOSTS = [6, 16];
+const MAX_KIND = 65535;
 
-  const HEX_64 = /^[0-9a-f]{64}$/;
-  const INVISIBLE_CONTROLS = /[\p{Cc}\p{Cs}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-  const VISIBLE = /[\p{L}\p{N}\p{P}\p{S}]/u;
-  const WEB_ADDRESS = /https?:\/\/[\w\-.~:/?#@!$&'()*+,;=%]+/gi;
-  const TRAILING_PUNCTUATION = ".,;:!?'*";
+const BECH32_CHARS = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32_GENERATORS = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+const [SPECIAL, RELAY, AUTHOR, KIND] = [0, 1, 2, 3];
 
-  const byId = (id) => document.getElementById(id);
-  const queryInput = byId("query");
-  const postList = byId("posts");
-  const moreButton = byId("more");
-  const timeFormat = new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "short" });
-  const relayAddress =
-    `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${location.pathname}`;
+const HEX_64 = /^[0-9a-f]{64}$/;
+const INVISIBLE_CONTROLS = /[\p{Cc}\p{Cs}\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+const VISIBLE = /[\p{L}\p{N}\p{P}\p{S}]/u;
+const TRAILING_PUNCTUATION = ".,;:!?'*";
+const SECRET_KEY = /n(?:crypt)?sec1[0-9a-z]{20}/i;
+const CODE = /^(?:npub|nprofile|note|nevent|naddr)1[0-9a-z]{20,}$/i;
+const LINKABLE =
+  /([hH][tT]{2}[pP][sS]?:\/\/[A-Za-z0-9_\-.~:/?#@!$&'()*+,;=%]+)|(?:nostr:|@)?((?:npub|nprofile|note|nevent|naddr)1[02-9ac-hj-np-z]{50,})|[#＃]([\p{L}\p{N}\p{M}_]+)/gu;
 
-  const subscriptions = new Map();
-  const names = new Map();
-  const requestedNames = new Set();
-  let subscriptionCount = 0;
-  let socket = null;
-  let failures = 0;
-  let retryTimer = 0;
-  let namesTimer = 0;
-  let relayName = "Nostr リレー";
-  let supportedNips = null;
-  let view = newView("");
+const isText = (value) => typeof value === "string";
+const isHex = (value) => isText(value) && HEX_64.test(value);
 
-  function newView(query) {
+function cleanLine(text) {
+  return text.replace(/\s+/g, " ").replace(INVISIBLE_CONTROLS, "").trim();
+}
+
+function cleanText(value, maxChars) {
+  const text = isText(value) ? cleanLine(value.slice(0, maxChars * 4)) : "";
+  return VISIBLE.test(text) ? Array.from(text).slice(0, maxChars).join("") : "";
+}
+
+function parseObject(text) {
+  try {
+    const value = JSON.parse(text);
+    return typeof value === "object" && value !== null ? value : {};
+  } catch {
+    return {};
+  }
+}
+
+function readEvent(value) {
+  const { id, pubkey, kind, tags, content, created_at: createdAt } = value || {};
+  const isExpected =
+    isHex(id) &&
+    isHex(pubkey) &&
+    Number.isInteger(kind) &&
+    kind >= 0 &&
+    kind <= MAX_KIND &&
+    Number.isInteger(createdAt) &&
+    createdAt >= 0 &&
+    createdAt <= LAST_SECOND_OF_YEAR_9999 &&
+    Array.isArray(tags) &&
+    tags.every((tag) => Array.isArray(tag) && tag.every(isText)) &&
+    isText(content) &&
+    content.length <= MAX_CONTENT_CHARS;
+  return isExpected ? { id, pubkey, kind, createdAt, tags, content } : null;
+}
+
+const toHex = (bytes) => bytes.map((byte) => byte.toString(16).padStart(2, "0")).join("");
+const fromHex = (hex) => hex.match(/../g).map((pair) => parseInt(pair, 16));
+const charCodes = (text) => Array.from(text, (char) => char.charCodeAt(0));
+
+function bech32Checksum(prefix, words) {
+  const codes = charCodes(prefix);
+  const high = codes.map((code) => code >> 5);
+  const low = codes.map((code) => code & 31);
+  let sum = 1;
+  for (const word of [...high, 0, ...low, ...words]) {
+    const top = sum >>> 25;
+    sum = ((sum & 0x1ffffff) << 5) ^ word;
+    BECH32_GENERATORS.forEach((generator, bit) => {
+      sum ^= (top >>> bit) & 1 ? generator : 0;
+    });
+  }
+  return sum;
+}
+
+function regroupBits(values, from, to) {
+  const groups = [];
+  let held = 0;
+  let heldBits = 0;
+  for (const value of values) {
+    held = (held << from) | value;
+    heldBits += from;
+    while (heldBits >= to) {
+      heldBits -= to;
+      groups.push(held >> heldBits);
+      held &= (1 << heldBits) - 1;
+    }
+  }
+  return { groups, held, heldBits };
+}
+
+function encodeBech32(prefix, bytes) {
+  const { groups, held, heldBits } = regroupBits(bytes, 8, 5);
+  const words = heldBits > 0 ? [...groups, held << (5 - heldBits)] : groups;
+  const sum = bech32Checksum(prefix, [...words, 0, 0, 0, 0, 0, 0]) ^ 1;
+  const check = [25, 20, 15, 10, 5, 0].map((shift) => (sum >>> shift) & 31);
+  return `${prefix}1${[...words, ...check].map((word) => BECH32_CHARS[word]).join("")}`;
+}
+
+function decodeBech32(text) {
+  const lower = text.toLowerCase();
+  const isMixedCase = text !== lower && text !== text.toUpperCase();
+  const [, prefix, data] = /^(.+)1(.{6,})$/.exec(lower) || [];
+  if (data === undefined || text.length > MAX_INPUT_CHARS || isMixedCase) {
+    return null;
+  }
+  const words = Array.from(data, (char) => BECH32_CHARS.indexOf(char));
+  if (words.includes(-1) || bech32Checksum(prefix, words) !== 1) {
+    return null;
+  }
+  const { groups: bytes, held, heldBits } = regroupBits(words.slice(0, -6), 5, 8);
+  return heldBits < 5 && held === 0 ? { prefix, bytes } : null;
+}
+
+const writeRecord = (type, bytes) => [type, bytes.length, ...bytes];
+
+function readRecords(bytes) {
+  const records = new Map();
+  let start = 0;
+  while (start < bytes.length) {
+    const end = start + 2 + bytes[start + 1];
+    if (!(end <= bytes.length)) {
+      return new Map();
+    }
+    if (!records.has(bytes[start])) {
+      records.set(bytes[start], bytes.slice(start + 2, end));
+    }
+    start = end;
+  }
+  return records;
+}
+
+const encodeKey = (pubkey) => encodeBech32("npub", fromHex(pubkey));
+const encodeNote = (id) => encodeBech32("note", fromHex(id));
+
+function encodeEvent({ id, pubkey, kind }, relay) {
+  return encodeBech32("nevent", [
+    ...writeRecord(SPECIAL, fromHex(id)),
+    ...(relay.length <= 255 ? writeRecord(RELAY, charCodes(relay)) : []),
+    ...writeRecord(AUTHOR, fromHex(pubkey)),
+    ...writeRecord(KIND, [0, 0, kind >> 8, kind & 255]),
+  ]);
+}
+
+function decodeReference(code) {
+  const { prefix, bytes } = decodeBech32(code) || { bytes: [] };
+  const isBare = prefix === "npub" || prefix === "note";
+  const records = isBare ? new Map([[SPECIAL, bytes]]) : readRecords(bytes);
+  if (prefix === "naddr") {
+    return decodeAddress(records);
+  }
+  const special = records.get(SPECIAL) || [];
+  const hex = toHex(special);
+  if (special.length !== 32) {
+    return null;
+  }
+  if (prefix === "npub" || prefix === "nprofile") {
+    return { code: encodeKey(hex), pubkey: hex };
+  }
+  const isEvent = prefix === "note" || prefix === "nevent";
+  return isEvent ? { code: encodeNote(hex), target: { ids: [hex] } } : null;
+}
+
+function decodeAddress(records) {
+  const [special, author, kind] = [SPECIAL, AUTHOR, KIND].map((type) => records.get(type));
+  try {
+    const identifier = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      Uint8Array.from(special),
+    );
+    const number = kind.reduce((sum, byte) => sum * 256 + byte, 0);
+    if (author.length !== 32 || kind.length !== 4 || number > MAX_KIND) {
+      return null;
+    }
     return {
-      query,
-      posts: new Map(),
-      cursor: 0,
-      isLoading: true,
-      isRefused: false,
-      isSearched: false,
-      hasOlder: false,
+      code: encodeBech32("naddr", [
+        ...writeRecord(SPECIAL, special),
+        ...writeRecord(AUTHOR, author),
+        ...writeRecord(KIND, kind),
+      ]),
+      target: { kinds: [number], authors: [toHex(author)], "#d": [identifier] },
     };
+  } catch {
+    return null;
   }
+}
 
-  function cleanText(value, maxChars) {
-    if (typeof value !== "string") {
-      return "";
-    }
-    const text = value
-      .slice(0, maxChars * 4)
-      .replace(/\s+/g, " ")
-      .replace(INVISIBLE_CONTROLS, "")
-      .trim();
-    return VISIBLE.test(text) ? Array.from(text).slice(0, maxChars).join("") : "";
+function shorten(code) {
+  return code.length > SHORT_CODE_CHARS ? `${code.slice(0, SHORT_CODE_CHARS)}…` : code;
+}
+
+function readDate(text) {
+  const [, year, month, day] = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/.exec(text) || [];
+  const start = new Date(year, month - 1, day);
+  if (!(year >= 1970) || start.getMonth() !== month - 1) {
+    return null;
   }
+  const end = new Date(year, month - 1, Number(day) + 1);
+  return {
+    text: `${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}`,
+    since: Math.max(0, start.getTime() / 1000),
+    until: end.getTime() / 1000 - 1,
+  };
+}
 
-  function parseObject(text) {
-    try {
-      const value = JSON.parse(text);
-      return typeof value === "object" && value !== null ? value : {};
-    } catch {
-      return {};
-    }
+function parseQuery(input) {
+  const query = {
+    text: "",
+    label: "",
+    problem: "",
+    target: null,
+    mayBeKey: false,
+    authors: [],
+    tags: [],
+    words: [],
+    dates: {},
+  };
+  const fail = (problem) => ({ ...parseQuery(""), problem });
+  const line = cleanLine(input.slice(0, MAX_INPUT_CHARS));
+  const parts = line === "" ? [] : line.split(" ");
+  if (SECRET_KEY.test(line)) {
+    return fail(
+      "秘密鍵（nsec1…）が含まれているため、検索しませんでした。秘密鍵は、検索欄にもアドレス欄にも入力しないでください。",
+    );
   }
-
-  function readEvent(value, kind) {
-    if (typeof value !== "object" || value === null) {
-      return null;
-    }
-    const { id, pubkey, created_at: createdAt, content } = value;
-    const isExpected =
-      value.kind === kind &&
-      typeof id === "string" &&
-      HEX_64.test(id) &&
-      typeof pubkey === "string" &&
-      HEX_64.test(pubkey) &&
-      Number.isInteger(createdAt) &&
-      createdAt >= 0 &&
-      createdAt <= LAST_SECOND_OF_YEAR_9999 &&
-      typeof content === "string" &&
-      content.length <= MAX_CONTENT_CHARS;
-    return isExpected ? { id, pubkey, createdAt, content } : null;
-  }
-
-  function newElement(tag, className, text) {
-    const element = document.createElement(tag);
-    element.className = className;
-    element.textContent = text;
-    return element;
-  }
-
-  function linkLength(text) {
-    let unopened = 0;
-    for (const char of text) {
-      unopened += char === ")" ? 1 : char === "(" ? -1 : 0;
-    }
-    let end = text.length;
-    while (end > 0) {
-      const last = text[end - 1];
-      if (last === ")" && unopened > 0) {
-        unopened -= 1;
-      } else if (!TRAILING_PUNCTUATION.includes(last)) {
-        break;
+  const shown = [];
+  for (const part of parts) {
+    const code = part.replace(/^(?:nostr:|@)/i, "");
+    const [, limit, date] = /^(since|until):(.*)$/i.exec(part) || [];
+    if (limit !== undefined) {
+      const name = limit.toLowerCase();
+      const day = readDate(date);
+      if (day === null || query.dates[name] !== undefined) {
+        return fail(`「${part}」を読み取れません。期間は since:2026-12-01 の形式で 1 つずつ入力してください。`);
       }
-      end -= 1;
-    }
-    return end;
-  }
-
-  function linkTarget(text) {
-    if (text.length > MAX_LINK_CHARS) {
-      return null;
-    }
-    try {
-      const url = new URL(text);
-      const isWeb = url.protocol === "https:" || url.protocol === "http:";
-      return isWeb && url.username === "" && url.password === "" ? url.href : null;
-    } catch {
-      return null;
-    }
-  }
-
-  function showContent(element, text, isCut) {
-    const parts = [];
-    let shownTo = 0;
-    for (const match of text.matchAll(WEB_ADDRESS)) {
-      const mayContinue = isCut && match.index + match[0].length === text.length;
-      const address = match[0].slice(0, linkLength(match[0]));
-      const target = mayContinue ? null : linkTarget(address);
-      if (target === null) {
-        continue;
+      query.dates[name] = day;
+      shown.push(`${name}:${day.text}`);
+    } else if (isHex(code.toLowerCase())) {
+      const hex = code.toLowerCase();
+      query.mayBeKey = parts.length === 1;
+      query.target = query.mayBeKey ? { ids: [hex] } : query.target;
+      query.authors.push(hex);
+      shown.push(hex);
+    } else if (CODE.test(code)) {
+      const reference = decodeReference(code);
+      if (reference === null) {
+        return fail(`「${shorten(code)}」を読み取れません。文字の欠けや誤りがないか確認してください。`);
       }
-      const link = newElement("a", "", address);
-      link.href = target;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer nofollow";
+      if (reference.pubkey) {
+        query.authors.push(reference.pubkey);
+      } else if (parts.length > 1) {
+        return fail("投稿の ID は、ほかの条件と組み合わせられません。ID だけを入力してください。");
+      }
+      query.target = reference.target || null;
+      shown.push(reference.code);
+    } else if (/^[#＃][^#＃]/.test(part)) {
+      query.tags.push(part.slice(1));
+      shown.push(`#${part.slice(1)}`);
+    } else {
+      query.words.push(part);
+      shown.push(part);
+    }
+  }
+  const { since, until } = query.dates;
+  if (since && until && since.since > until.until) {
+    return fail("開始日が終了日より後になっています。");
+  }
+  const isCode = (part) => CODE.test(part) || isHex(part);
+  query.text = shown.join(" ");
+  query.label = shown.map((part) => (isCode(part) ? shorten(part) : part)).join(" ");
+  return query.text.length > MAX_QUERY_CHARS
+    ? fail(`検索の条件は ${MAX_QUERY_CHARS} 文字以内で入力してください。`)
+    : query;
+}
+
+function replaceDate(text, name, date) {
+  const others = text.split(/\s+/).filter((part) => !part.toLowerCase().startsWith(`${name}:`));
+  return [...others, date && `${name}:${date}`].filter(Boolean).join(" ");
+}
+
+function dropFirstOver(map, maxSize) {
+  while (map.size > maxSize) {
+    map.delete(map.keys().next().value);
+  }
+}
+
+const unique = (values) => Array.from(new Set(values));
+
+function listFilter({ authors, tags, words, dates }) {
+  return {
+    kinds: [NOTE],
+    ...(authors.length > 0 && { authors: unique(authors) }),
+    ...(tags.length > 0 && { "#t": unique([tags[0], tags[0].toLowerCase()]) }),
+    ...(dates.since && { since: dates.since.since }),
+    ...(dates.until && { until: dates.until.until }),
+    ...(words.length > 0 && { search: words.join(" ") }),
+  };
+}
+
+function tagValues({ tags }, name) {
+  return tags.filter((tag) => tag[0] === name && tag.length > 1).map((tag) => tag[1]);
+}
+
+function hashtagsOf(event) {
+  return new Set(tagValues(event, "t").map((tag) => tag.toLowerCase()));
+}
+
+function hasAllTags(event, wanted) {
+  const hashtags = hashtagsOf(event);
+  return wanted.every((tag) => hashtags.has(tag.toLowerCase()));
+}
+
+function parentOf({ kind, tags }) {
+  const references = tags.filter((tag) => tag[0] === "e" && isHex(tag[1]));
+  const marked = (marker) => references.find((tag) => tag[3] === marker);
+  const tag = marked("reply") || marked("root") || references.filter((item) => !item[3]).pop();
+  const hasParent = tag !== undefined && [NOTE, ...REPOSTS].includes(kind);
+  return hasParent ? { id: tag[1], pubkey: isHex(tag[4]) ? tag[4] : "" } : null;
+}
+
+function warningOf({ tags }) {
+  const tag = tags.find((item) => item[0] === "content-warning");
+  return tag === undefined ? null : cleanText(tag[1], MAX_REASON_CHARS);
+}
+
+function linkLength(text) {
+  let unopened = 0;
+  for (const char of text) {
+    unopened += char === ")" ? 1 : char === "(" ? -1 : 0;
+  }
+  let end = text.length;
+  while (end > 0) {
+    const last = text[end - 1];
+    if (last === ")" && unopened > 0) {
+      unopened -= 1;
+    } else if (!TRAILING_PUNCTUATION.includes(last)) {
+      break;
+    }
+    end -= 1;
+  }
+  return end;
+}
+
+function linkTarget(text) {
+  if (text.length > MAX_LINK_CHARS) {
+    return null;
+  }
+  try {
+    const url = new URL(text);
+    const isWeb = url.protocol === "https:" || url.protocol === "http:";
+    return isWeb && url.username === "" && url.password === "" ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function readLink([whole, address, code, hashtag], hashtags) {
+  if (address !== undefined) {
+    const label = address.slice(0, linkLength(address));
+    const target = linkTarget(label);
+    return target && { length: label.length, label, address: target };
+  }
+  if (code !== undefined) {
+    const reference = decodeReference(code);
+    return reference && { length: whole.length, label: shorten(reference.code), ...reference };
+  }
+  const isTagged = hashtags.has(hashtag.toLowerCase());
+  return isTagged ? { length: whole.length, label: whole, code: `#${hashtag}` } : null;
+}
+
+function splitContent(text, hashtags, isCut) {
+  const parts = [];
+  let shownTo = 0;
+  for (const match of text.matchAll(LINKABLE)) {
+    const mayContinue = isCut && match.index + match[0].length === text.length;
+    const link = mayContinue ? null : readLink(match, hashtags);
+    if (link !== null) {
       parts.push(text.slice(shownTo, match.index), link);
-      shownTo = match.index + address.length;
+      shownTo = match.index + link.length;
     }
-    element.replaceChildren(...parts, text.slice(shownTo));
-  }
-
-  function foldedLength(text) {
-    let end = -1;
-    for (let line = 0; line < FOLDED_LINES; line += 1) {
-      end = text.indexOf("\n", end + 1);
-      if (end === -1) {
-        end = text.length;
-        break;
-      }
+    if (parts.length >= MAX_LINKS_IN_CONTENT * 2) {
+      break;
     }
-    end = Math.min(end, FOLDED_CHARS);
-    const splitsPair = end < text.length && /[\ud800-\udbff]/.test(text[end - 1]);
-    return splitsPair ? end - 1 : end;
   }
+  return [...parts, text.slice(shownTo)].filter((part) => part !== "");
+}
 
-  function fillContent(item, content) {
-    const text = content.trimEnd();
-    const body = newElement("p", "content", "");
-    body.dir = "auto";
-    item.append(body);
-    const folded = foldedLength(text);
-    if (folded === text.length) {
-      showContent(body, text, false);
+function foldedLength(text) {
+  let end = -1;
+  for (let line = 0; line < FOLDED_LINES; line += 1) {
+    end = text.indexOf("\n", end + 1);
+    if (end === -1) {
+      end = text.length;
+      break;
+    }
+  }
+  end = Math.min(end, FOLDED_CHARS);
+  const splitsPair = end < text.length && /[\ud800-\udbff]/.test(text[end - 1]);
+  return splitsPair ? end - 1 : end;
+}
+
+function describeEmpty({ text, target, words, tags, authors, dates }) {
+  if (text === "") {
+    return "まだ投稿はありません。";
+  }
+  if (target !== null) {
+    return "このリレーに、この投稿への返信はありません。";
+  }
+  return [
+    "一致する投稿は見つかりませんでした。",
+    words.length > 0 &&
+      "検索語をすべて本文に含む投稿を探しました。語を減らすか、短くしてください。ひらがなとカタカナは区別します。",
+    tags.length > 0 && "# を付けた語は、投稿に付いたタグだけを探します。本文から探すには # を外してください。",
+    authors.length > 0 && "このリレーに保存されていない投稿は表示できません。",
+    (dates.since || dates.until) && "期間を広げると見つかる場合があります。",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+const byId = (id) => document.getElementById(id);
+const queryInput = byId("query");
+const announcement = byId("announcement");
+const dateInputs = [byId("since"), byId("until")];
+const timeFormat = new Intl.DateTimeFormat("ja-JP", { dateStyle: "medium", timeStyle: "short" });
+const relayAddress =
+  `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}${location.pathname}`;
+
+const subscriptions = new Map();
+const profiles = new Map();
+const requestedProfiles = new Set();
+const keptViews = new Map();
+let subscriptionCount = 0;
+let socket = null;
+let failures = 0;
+let retryTimer = 0;
+let profilesTimer = 0;
+let relayName = "Nostr リレー";
+let supportedNips = null;
+let view = newView(parseQuery(""));
+
+function newView(query) {
+  const root = newElement("div");
+  root.append(byId("view-template").content.cloneNode(true));
+  const part = (name) => root.querySelector(`.${name}`);
+  const created = {
+    query,
+    root,
+    heading: part("heading"),
+    pinned: part("pinned"),
+    summary: part("summary"),
+    freshButton: part("fresh"),
+    list: part("posts"),
+    ending: part("ending"),
+    more: part("more"),
+    filter: query.target === null ? listFilter(query) : null,
+    posts: new Map(),
+    fresh: new Map(),
+    restartsAt: null,
+    cursor: 0,
+    isLoading: true,
+    refusal: null,
+    isSearched: false,
+    hasOlder: false,
+    scrollTop: 0,
+    focused: null,
+  };
+  created.freshButton.addEventListener("click", () => {
+    showFresh();
+    scrollTo(0, 0);
+    created.heading.focus({ preventScroll: true });
+  });
+  created.more.addEventListener("click", loadMore);
+  showHeading(created);
+  return created;
+}
+
+function showHeading({ query, heading, pinned }) {
+  const { text, label, target, authors } = query;
+  heading.textContent =
+    text === "" ? "最新の投稿" : target === null ? `「${label}」の検索結果` : "投稿";
+  if (target === null && authors.length === 1) {
+    pinned.replaceChildren(newProfileCard(authors[0]));
+  }
+}
+
+function newElement(tag, className = "", ...children) {
+  const element = document.createElement(tag);
+  element.className = className;
+  element.append(...children);
+  return element;
+}
+
+function newButton(label, className, onClick) {
+  const button = newElement("button", className, label);
+  button.type = "button";
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function newCopyButton(label, text) {
+  const button = newButton(label, "small", async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      const field = newElement("input");
+      field.readOnly = true;
+      field.value = text;
+      field.setAttribute("aria-label", "コピーする文字列");
+      button.replaceWith(field);
+      field.select();
       return;
     }
-    const button = newElement("button", "fold", "");
-    button.type = "button";
-    let isOpen = true;
-    const toggle = () => {
-      isOpen = !isOpen;
-      showContent(body, isOpen ? text : text.slice(0, folded), !isOpen);
-      button.textContent = isOpen ? "折りたたむ" : "続きを表示";
-      button.setAttribute("aria-expanded", String(isOpen));
-    };
-    toggle();
-    button.addEventListener("click", toggle);
-    item.append(button);
-  }
+    button.textContent = "コピーしました";
+    announcement.textContent = "コピーしました。";
+    setTimeout(() => {
+      button.textContent = label;
+      announcement.textContent = "";
+    }, COPIED_LABEL_MS);
+  });
+  return button;
+}
 
-  function newPost(event) {
-    const item = newElement("li", "post", "");
-    item.dataset.id = event.id;
-    const about = newElement("p", "about", "");
-    const name = newElement("bdi", "name", "");
-    const key = newElement("span", "key", event.pubkey.slice(0, 8));
-    key.title = event.pubkey;
-    const date = new Date(event.createdAt * 1000);
-    const time = newElement("time", "", timeFormat.format(date));
-    time.dateTime = date.toISOString();
-    about.append(name, key, time);
-    item.append(about);
-    fillContent(item, event.content);
-    const post = { pubkey: event.pubkey, createdAt: event.createdAt, item, name };
-    showName(post);
-    return post;
-  }
+function newToggle(closedLabel, openLabel, onChange) {
+  let isOpen = false;
+  const show = () => {
+    button.textContent = isOpen ? openLabel : closedLabel;
+    button.setAttribute("aria-expanded", String(isOpen));
+    onChange(isOpen);
+  };
+  const button = newButton("", "small fold", () => {
+    isOpen = !isOpen;
+    show();
+    requestProfilesSoon();
+  });
+  show();
+  return button;
+}
 
-  function showName(post) {
-    const known = names.get(post.pubkey);
-    post.name.textContent = known || "";
-    post.name.hidden = !known;
-  }
+function newWebLink(label, address) {
+  const link = newElement("a", "", label);
+  link.href = address;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer nofollow";
+  link.dir = "ltr";
+  return link;
+}
 
-  function addPost(event, place) {
-    if (view.posts.has(event.id)) {
-      return false;
-    }
-    const post = newPost(event);
-    view.posts.set(event.id, post);
-    postList[place](post.item);
-    return true;
-  }
+function newQueryLink(code, className, ...children) {
+  const link = newElement("a", className, ...children);
+  link.href = addressOf(code);
+  return link;
+}
 
-  function clearPosts() {
+function newAuthorLink(pubkey) {
+  const code = encodeKey(pubkey);
+  return newQueryLink(code, "author", newName(pubkey), " ", newElement("span", "", shorten(code)));
+}
+
+function newName(pubkey) {
+  const name = newElement("bdi", "name");
+  name.dataset.key = pubkey;
+  showName(name);
+  return name;
+}
+
+function newActions(copyLabel, code, ...links) {
+  const opening = newElement("a", "", "アプリで開く");
+  opening.href = `nostr:${code}`;
+  return newElement("p", "actions", ...links, newCopyButton(copyLabel, code), opening);
+}
+
+function newProfileCard(pubkey) {
+  const introduction = newElement("p", "content");
+  introduction.dir = "auto";
+  introduction.dataset.introduced = pubkey;
+  showIntroduction(introduction);
+  return newElement(
+    "div",
+    "card",
+    newElement("p", "about", newAuthorLink(pubkey)),
+    introduction,
+    newActions("公開鍵をコピー", encodeKey(pubkey)),
+  );
+}
+
+function newPost(event, isPinned) {
+  const { id, pubkey, kind, createdAt } = event;
+  const date = new Date(createdAt * 1000);
+  const time = newElement("time", "", timeFormat.format(date));
+  time.dateTime = date.toISOString();
+  const post = newElement(isPinned ? "div" : "li", isPinned ? "card" : "post");
+  post.append(newElement("p", "about", newAuthorLink(pubkey), time));
+  const isRepost = REPOSTS.includes(kind);
+  const parent = parentOf(event);
+  if (parent !== null) {
+    const label = parent.pubkey ? ["@", newName(parent.pubkey), " の投稿"] : ["元の投稿"];
+    const link = newQueryLink(encodeNote(parent.id), "", ...label);
+    post.append(newElement("p", "note", isRepost ? "リポスト元：" : "返信先：", link));
+  }
+  if (kind !== NOTE) {
+    const [title] = tagValues(event, "title");
+    post.append(newElement("p", "note", `kind ${kind} ${cleanText(title, MAX_REASON_CHARS)}`));
+  }
+  if (!isRepost) {
+    post.append(...newContent(event));
+  }
+  const replies = isPinned ? [] : [newQueryLink(encodeNote(id), "", "返信を表示")];
+  post.append(newActions("ID をコピー", encodeEvent(event, relayAddress), ...replies));
+  return post;
+}
+
+function newContent(event) {
+  const text = event.content.trimEnd();
+  const folded = foldedLength(text);
+  const hashtags = hashtagsOf(event);
+  const warning = warningOf(event);
+  const body = newElement("p", "content");
+  const box = newElement("div", "", body);
+  body.dir = "auto";
+  if (folded === text.length) {
+    showContent(body, splitContent(text, hashtags, false));
+  } else {
+    const show = (isOpen) =>
+      showContent(body, splitContent(isOpen ? text : text.slice(0, folded), hashtags, !isOpen));
+    box.append(newToggle("続きを表示", "折りたたむ", show));
+  }
+  if (warning === null) {
+    return [box];
+  }
+  const reveal = newToggle("本文を表示", "本文を隠す", (isOpen) => {
+    box.hidden = !isOpen;
+  });
+  return [newElement("p", "note", `閲覧注意${warning && `：${warning}`}`), reveal, box];
+}
+
+function showContent(element, parts) {
+  element.replaceChildren(
+    ...parts.map((part) => {
+      if (isText(part)) {
+        return part;
+      }
+      if (part.address) {
+        return newWebLink(part.label, part.address);
+      }
+      return part.pubkey
+        ? newQueryLink(part.code, "", "@", newName(part.pubkey))
+        : newQueryLink(part.code, "", part.label);
+    }),
+  );
+}
+
+function showName(element) {
+  const { key } = element.dataset;
+  const name = profiles.get(key)?.name;
+  element.textContent = name || shorten(encodeKey(key));
+  element.classList.toggle("unknown", !name);
+}
+
+function showIntroduction(element) {
+  const profile = profiles.get(element.dataset.introduced);
+  if (profile !== undefined) {
+    const text = profile.about || "自己紹介は、このリレーに保存されていません。";
+    showContent(element, splitContent(text, new Set(), false));
+  }
+}
+
+function showProfiles() {
+  document.querySelectorAll("[data-key]").forEach(showName);
+  document.querySelectorAll("[data-introduced]").forEach(showIntroduction);
+}
+
+function isConnected() {
+  return socket !== null && socket.readyState === WebSocket.OPEN;
+}
+
+function send(message) {
+  if (isConnected()) {
+    socket.send(JSON.stringify(message));
+  }
+}
+
+function subscribe(filter, handlers) {
+  subscriptionCount += 1;
+  const id = `web-${subscriptionCount}`;
+  subscriptions.set(id, handlers);
+  send(["REQ", id, filter]);
+  return id;
+}
+
+function unsubscribe(id) {
+  if (subscriptions.delete(id)) {
+    send(["CLOSE", id]);
+  }
+}
+
+function onMessage(data) {
+  if (!isText(data) || data.length > MAX_MESSAGE_CHARS) {
+    return;
+  }
+  const message = parseObject(data);
+  if (!Array.isArray(message)) {
+    return;
+  }
+  const [type, id, payload] = message;
+  const handlers = subscriptions.get(id);
+  if (type === "NOTICE" && view.isLoading) {
+    view.ending.textContent = `リレーからの通知：${cleanText(id, MAX_REASON_CHARS)}`;
+  } else if (type === "EVENT") {
+    handlers?.onEvent(readEvent(payload));
+  } else if (type === "EOSE") {
+    handlers?.onStoredEnd();
+  } else if (type === "CLOSED" && subscriptions.delete(id)) {
+    handlers.onRefused(cleanText(payload, MAX_REASON_CHARS) || "記載なし");
+  }
+}
+
+function requestProfilesSoon() {
+  if (profilesTimer === 0) {
+    profilesTimer = setTimeout(requestProfiles, PROFILES_DELAY_MS);
+  }
+}
+
+function requestProfiles() {
+  clearTimeout(profilesTimer);
+  profilesTimer = 0;
+  if (!isConnected()) {
+    return;
+  }
+  if (profiles.size > MAX_KNOWN_PROFILES) {
+    profiles.clear();
+  }
+  const shown = Array.from(document.querySelectorAll("[data-key]"), ({ dataset }) => dataset.key);
+  const authors = unique(shown)
+    .slice(0, MAX_KNOWN_PROFILES)
+    .filter((pubkey) => !profiles.has(pubkey) && !requestedProfiles.has(pubkey))
+    .slice(0, MAX_PROFILES_PER_REQUEST);
+  if (authors.length === 0) {
+    return;
+  }
+  const received = new Map(authors.map((pubkey) => [pubkey, {}]));
+  const forgetRequest = () => authors.forEach((pubkey) => requestedProfiles.delete(pubkey));
+  authors.forEach((pubkey) => requestedProfiles.add(pubkey));
+  const id = subscribe({ kinds: [0], authors, limit: authors.length }, {
+    onEvent(event) {
+      if (event !== null && event.kind === 0 && received.has(event.pubkey)) {
+        const profile = parseObject(event.content);
+        const name =
+          cleanText(profile.display_name, MAX_NAME_CHARS) ||
+          cleanText(profile.name, MAX_NAME_CHARS);
+        const about = cleanText(profile.about, MAX_DESCRIPTION_CHARS);
+        received.set(event.pubkey, { name, about });
+      }
+    },
+    onStoredEnd() {
+      unsubscribe(id);
+      forgetRequest();
+      received.forEach((profile, pubkey) => profiles.set(pubkey, profile));
+      showProfiles();
+      requestProfilesSoon();
+    },
+    onRefused: forgetRequest,
+  });
+}
+
+function lacksSearch() {
+  const isSearch = view.query.words.length > 0;
+  return isSearch && supportedNips !== null && !supportedNips.includes(SEARCH_NIP);
+}
+
+function refreshControls() {
+  const isRefused = view.refusal !== null;
+  const isFull = view.posts.size >= MAX_POSTS;
+  const isList = view.query.words.length === 0;
+  const canLoadOlder = isList && view.hasOlder && !isFull;
+  view.more.hidden = !canLoadOlder && (!isRefused || lacksSearch());
+  view.more.setAttribute("aria-disabled", String(view.isLoading));
+  view.more.textContent = view.isLoading
+    ? "読み込み中…"
+    : isRefused
+      ? "もう一度試す"
+      : "さらに読み込む";
+  if (isList && !view.isLoading && !isRefused && !canLoadOlder && view.posts.size > 0) {
+    view.ending.textContent = isFull
+      ? `表示できるのは最大 ${MAX_POSTS} 件までです。`
+      : "これより古い投稿はありません。";
+  }
+  view.freshButton.hidden = view.fresh.size === 0;
+  view.freshButton.textContent = `新しい投稿 ${view.fresh.size} 件を表示`;
+}
+
+function finishLoading(summary) {
+  view.isLoading = false;
+  view.ending.textContent = "";
+  view.summary.textContent = summary;
+  refreshControls();
+  requestProfiles();
+}
+
+function showRefusal(message, reason) {
+  const hint = lacksSearch() ? "このリレーは検索に対応していません。" : "";
+  view.refusal = [message, reason];
+  finishLoading(`${message}${hint}\n理由：${reason}`);
+}
+
+function isWanted(event) {
+  return event !== null && event.kind === NOTE && hasAllTags(event, view.query.tags);
+}
+
+function addPost(event, place) {
+  if (!isWanted(event) || view.posts.has(event.id)) {
+    return false;
+  }
+  const post = newPost(event, false);
+  post.dataset.id = event.id;
+  view.posts.set(event.id, event.createdAt);
+  view.list[place](post);
+  return true;
+}
+
+function startTarget() {
+  let found = null;
+  const id = subscribe({ ...view.query.target, limit: 1 }, {
+    onEvent(event) {
+      found = event || found;
+    },
+    onStoredEnd() {
+      unsubscribe(id);
+      if (found !== null) {
+        view.pinned.replaceChildren(newPost(found, true), newElement("h3", "", "返信"));
+        view.filter = { kinds: [NOTE], "#e": [found.id] };
+        startList();
+      } else if (view.query.mayBeKey) {
+        view.query = parseQuery(encodeKey(view.query.authors[0]));
+        view.filter = listFilter(view.query);
+        showHeading(view);
+        showTitle();
+        startList();
+      } else {
+        view.pinned.replaceChildren(newActions("ID をコピー", view.query.text));
+        finishLoading(
+          "この投稿は、このリレーに保存されていません。削除されたか、別のリレーにある可能性があります。",
+        );
+      }
+    },
+    onRefused(reason) {
+      showRefusal("投稿の読み込みがリレーに拒否されました。", reason);
+    },
+  });
+}
+
+function startList() {
+  const stored = [];
+  let isLive = false;
+  view.isLoading = true;
+  view.refusal = null;
+  subscribe({ ...view.filter, limit: FEED_LIMIT }, {
+    onEvent(event) {
+      if (isLive) {
+        addFresh([event]);
+      } else if (event !== null && stored.length < MAX_POSTS) {
+        stored.push(event);
+      }
+    },
+    onStoredEnd() {
+      isLive = true;
+      showStoredPosts(stored);
+    },
+    onRefused(reason) {
+      showRefusal("投稿の配信がリレーにより中断されました。", reason);
+    },
+  });
+}
+
+function showStoredPosts(stored) {
+  const isFirst = view.posts.size === 0;
+  const mayHaveGap = !stored.some(({ id }) => view.posts.has(id) || view.fresh.has(id));
+  if (mayHaveGap && stored.length > 0) {
+    view.fresh.clear();
+    view.restartsAt = Math.min(...stored.map(({ createdAt }) => createdAt));
+  }
+  addFresh(stored.reverse());
+  if (isFirst && view.hasOlder && stored.length < FEED_LIMIT) {
+    loadOlder(view.cursor, EMPTY_PAGES_TO_SKIP);
+  } else {
+    finishList();
+  }
+}
+
+function finishList() {
+  const count = view.posts.size;
+  finishLoading(count + view.fresh.size === 0 ? describeEmpty(view.query) : "");
+  announcement.textContent = count > 0 ? `投稿を ${count} 件表示しています。` : "";
+}
+
+function isReading() {
+  const isAway = scrollY > READING_SCROLL_PX || view.list.matches(":hover, :focus-within");
+  return isAway && view.posts.size > 0;
+}
+
+function addFresh(events) {
+  events
+    .filter((event) => isWanted(event) && !view.posts.has(event.id))
+    .forEach((event) => view.fresh.set(event.id, event));
+  dropFirstOver(view.fresh, MAX_POSTS);
+  if (isReading()) {
+    refreshControls();
+  } else {
+    showFresh();
+  }
+}
+
+function showFresh() {
+  if (view.restartsAt !== null) {
     view.posts.clear();
-    postList.replaceChildren();
+    view.list.replaceChildren();
+    view.cursor = view.restartsAt;
+    view.hasOlder = true;
+    view.restartsAt = null;
   }
-
-  function isConnected() {
-    return socket !== null && socket.readyState === WebSocket.OPEN;
+  if (view.fresh.size > 0) {
+    view.summary.textContent = "";
   }
-
-  function send(message) {
-    if (isConnected()) {
-      socket.send(JSON.stringify(message));
-    }
+  view.fresh.forEach((event) => addPost(event, "prepend"));
+  view.fresh.clear();
+  while (view.posts.size > MAX_POSTS && view.list.lastElementChild !== null) {
+    view.posts.delete(view.list.lastElementChild.dataset.id);
+    view.list.lastElementChild.remove();
   }
+  refreshControls();
+  requestProfilesSoon();
+}
 
-  function subscribe(filter, handlers) {
-    subscriptionCount += 1;
-    const id = `web-${subscriptionCount}`;
-    subscriptions.set(id, handlers);
-    send(["REQ", id, filter]);
-    return id;
-  }
-
-  function unsubscribe(id) {
-    if (subscriptions.delete(id)) {
-      send(["CLOSE", id]);
-    }
-  }
-
-  function onMessage(data) {
-    if (typeof data !== "string" || data.length > MAX_MESSAGE_CHARS) {
-      return;
-    }
-    const message = parseObject(data);
-    if (!Array.isArray(message)) {
-      return;
-    }
-    const [type, id, payload] = message;
-    const handlers = subscriptions.get(id);
-    if (type === "NOTICE" && view.isLoading) {
-      byId("ending").textContent = `リレーからの通知：${cleanText(id, MAX_REASON_CHARS)}`;
-    } else if (handlers === undefined) {
-      return;
-    } else if (type === "EVENT") {
-      handlers.onEvent(payload);
-    } else if (type === "EOSE") {
-      handlers.onStoredEnd();
-    } else if (type === "CLOSED") {
-      subscriptions.delete(id);
-      handlers.onRefused(cleanText(payload, MAX_REASON_CHARS) || "記載なし");
-    }
-  }
-
-  function requestNamesSoon() {
-    if (namesTimer === 0) {
-      namesTimer = setTimeout(requestNames, NAMES_DELAY_MS);
-    }
-  }
-
-  function requestNames() {
-    clearTimeout(namesTimer);
-    namesTimer = 0;
-    if (!isConnected()) {
-      return;
-    }
-    if (names.size > MAX_KNOWN_NAMES) {
-      names.clear();
-    }
-    const shown = new Set(Array.from(view.posts.values(), (post) => post.pubkey));
-    const authors = Array.from(shown).filter(
-      (pubkey) => !names.has(pubkey) && !requestedNames.has(pubkey),
-    );
-    if (authors.length === 0) {
-      return;
-    }
-    const wanted = new Set(authors);
-    const forgetRequest = () => authors.forEach((pubkey) => requestedNames.delete(pubkey));
-    authors.forEach((pubkey) => requestedNames.add(pubkey));
-    const id = subscribe(
-      { kinds: [0], authors, limit: authors.length },
-      {
-        onEvent(payload) {
-          const event = readEvent(payload, 0);
-          if (event !== null && wanted.has(event.pubkey)) {
-            const profile = parseObject(event.content);
-            const name =
-              cleanText(profile.display_name, MAX_NAME_CHARS) ||
-              cleanText(profile.name, MAX_NAME_CHARS);
-            names.set(event.pubkey, name);
-          }
-        },
-        onStoredEnd() {
-          unsubscribe(id);
-          forgetRequest();
-          authors.filter((pubkey) => !names.has(pubkey)).forEach((pubkey) => names.set(pubkey, ""));
-          view.posts.forEach(showName);
-        },
-        onRefused: forgetRequest,
-      },
-    );
-  }
-
-  function refreshControls() {
-    const isFeed = view.query === "";
-    const isFull = view.posts.size >= MAX_POSTS;
-    const canLoadOlder = isFeed && view.hasOlder && !isFull;
-    moreButton.hidden = !canLoadOlder && !view.isRefused;
-    moreButton.setAttribute("aria-disabled", String(view.isLoading));
-    moreButton.textContent = view.isLoading
-      ? "読み込み中…"
-      : view.isRefused
-        ? "もう一度試す"
-        : "さらに読み込む";
-    if (isFeed && !view.isLoading && !view.isRefused && !canLoadOlder && view.posts.size > 0) {
-      byId("ending").textContent = isFull
-        ? `表示できるのは最大 ${MAX_POSTS} 件までです。`
-        : "これより古い投稿はありません。";
-    }
-  }
-
-  function showRefusal(message, reason) {
-    const lacksSearch =
-      view.query !== "" && supportedNips !== null && !supportedNips.includes(SEARCH_NIP);
-    view.isLoading = false;
-    view.isRefused = !lacksSearch;
-    const hint = lacksSearch ? "このリレーは検索に対応していません。" : "";
-    byId("summary").textContent = `${message}${hint}\n理由：${reason}`;
-    refreshControls();
-  }
-
-  function startFeed() {
-    const stored = [];
-    let isLive = false;
-    view.isLoading = true;
-    view.isRefused = false;
-    subscribe(
-      { kinds: [1], limit: FEED_LIMIT },
-      {
-        onEvent(payload) {
-          const event = readEvent(payload, 1);
-          if (event === null) {
-            return;
-          }
-          if (isLive) {
-            showLivePost(event);
-          } else if (stored.length < MAX_POSTS) {
-            stored.push(event);
-          }
-        },
-        onStoredEnd() {
-          isLive = true;
-          showStoredPosts(stored);
-        },
-        onRefused(reason) {
-          showRefusal("投稿の配信がリレーにより中断されました。", reason);
-        },
-      },
-    );
-  }
-
-  function showStoredPosts(stored) {
-    const mayHaveGap = !stored.some((event) => view.posts.has(event.id));
-    if (mayHaveGap && stored.length > 0) {
-      clearPosts();
-      view.cursor = stored.reduce((oldest, event) => Math.min(oldest, event.createdAt), Infinity);
-      view.hasOlder = true;
-    }
-    stored.reverse().forEach((event) => addPost(event, "prepend"));
-    dropOldestOverLimit();
-    view.isLoading = false;
-    byId("ending").textContent = "";
-    byId("summary").textContent = view.posts.size === 0 ? "まだ投稿はありません。" : "";
-    refreshControls();
-    requestNames();
-  }
-
-  function showLivePost(event) {
-    if (addPost(event, "prepend")) {
-      byId("summary").textContent = "";
-      dropOldestOverLimit();
-      refreshControls();
-      requestNamesSoon();
-    }
-  }
-
-  function dropOldestOverLimit() {
-    while (view.posts.size > MAX_POSTS && postList.lastElementChild !== null) {
-      view.posts.delete(postList.lastElementChild.dataset.id);
-      postList.lastElementChild.remove();
-    }
-  }
-
-  function loadOlder(until, emptyPagesLeft) {
-    let received = 0;
-    let added = 0;
-    let oldest = until;
-    const shownAtSameTime = Array.from(view.posts.values()).filter(
-      (post) => post.createdAt === until,
-    ).length;
-    view.isLoading = true;
-    refreshControls();
-    const id = subscribe(
-      { kinds: [1], until, limit: FEED_LIMIT + shownAtSameTime },
-      {
-        onEvent(payload) {
-          received += 1;
-          const event = readEvent(payload, 1);
-          if (event !== null && view.posts.size < MAX_POSTS) {
-            oldest = Math.min(oldest, event.createdAt);
-            added += addPost(event, "append") ? 1 : 0;
-          }
-        },
-        onStoredEnd() {
-          unsubscribe(id);
-          view.cursor = added > 0 ? oldest : Math.min(oldest, until - 1);
-          view.hasOlder = received > 0 && view.cursor >= 0;
-          if (view.hasOlder && added === 0 && emptyPagesLeft > 0) {
-            loadOlder(view.cursor, emptyPagesLeft - 1);
-            return;
-          }
-          view.isLoading = false;
-          byId("ending").textContent = "";
-          refreshControls();
-          requestNames();
-        },
-        onRefused(reason) {
-          view.isLoading = false;
-          byId("ending").textContent = `古い投稿の読み込みがリレーに拒否されました。\n理由：${reason}`;
-          refreshControls();
-        },
-      },
-    );
-  }
-
-  function startSearch() {
-    clearPosts();
-    view.isLoading = true;
-    byId("summary").textContent = "検索中…";
-    const id = subscribe(
-      { kinds: [1], search: view.query, limit: SEARCH_LIMIT },
-      {
-        onEvent(payload) {
-          const event = readEvent(payload, 1);
-          if (event !== null && view.posts.size < SEARCH_LIMIT && addPost(event, "append")) {
-            requestNamesSoon();
-          }
-        },
-        onStoredEnd() {
-          unsubscribe(id);
-          view.isLoading = false;
-          view.isSearched = true;
-          byId("ending").textContent = "";
-          byId("summary").textContent = describeResults(view.posts.size);
-          refreshControls();
-          requestNames();
-        },
-        onRefused(reason) {
-          view.isSearched = true;
-          showRefusal("検索リクエストがリレーに拒否されました。", reason);
-        },
-      },
-    );
-  }
-
-  function describeResults(count) {
-    if (count === 0) {
-      return "一致する投稿は見つかりませんでした。";
-    }
-    return count < SEARCH_LIMIT
-      ? `${count} 件の投稿が見つかりました。`
-      : `上限の ${count} 件を表示しています。さらに絞り込むには検索語を追加してください。`;
-  }
-
-  function readQuery(value) {
-    const text = (value || "").replace(/\s+/g, " ").replace(INVISIBLE_CONTROLS, "").trim();
-    return Array.from(text).slice(0, MAX_QUERY_CHARS).join("");
-  }
-
-  function queryInAddress() {
-    return readQuery(new URLSearchParams(location.search).get("q"));
-  }
-
-  function openView(query) {
-    Array.from(subscriptions.keys()).forEach(unsubscribe);
-    requestedNames.clear();
-    view = newView(query);
-    clearPosts();
-    queryInput.value = query;
-    byId("heading").textContent = query === "" ? "最新の投稿" : `「${query}」の検索結果`;
-    byId("summary").textContent = "読み込み中…";
-    byId("ending").textContent = "";
-    showTitle();
-    refreshControls();
-    resumeView();
-  }
-
-  function resumeView() {
-    if (!isConnected()) {
-      return;
-    }
-    if (view.query === "") {
-      startFeed();
-    } else if (!view.isSearched) {
-      startSearch();
-    }
-  }
-
-  function showTitle() {
-    document.title = view.query === "" ? relayName : `${view.query} - ${relayName}`;
-  }
-
-  function connect() {
-    clearTimeout(retryTimer);
-    retryTimer = 0;
-    let opening;
-    try {
-      opening = new WebSocket(relayAddress);
-    } catch {
-      retryLater();
-      return;
-    }
-    let openedAt = Infinity;
-    socket = opening;
-    opening.addEventListener("open", () => {
-      openedAt = Date.now();
-      byId("connection").textContent = "";
-      resumeView();
-    });
-    opening.addEventListener("message", (message) => onMessage(message.data));
-    opening.addEventListener("close", () => {
-      const wasStable = Date.now() - openedAt >= LAST_RETRY_MS;
-      failures = wasStable ? 0 : failures;
-      socket = null;
-      subscriptions.clear();
-      requestedNames.clear();
-      retryLater();
-    });
-  }
-
-  function retryLater() {
-    const longest = Math.min(LAST_RETRY_MS, FIRST_RETRY_MS * 2 ** failures);
-    failures = Math.min(failures + 1, 10);
-    byId("connection").textContent = "リレーに接続されていません。自動で再接続します。";
-    retryTimer = setTimeout(() => {
-      retryTimer = 0;
-      if (!document.hidden) {
-        connect();
+function loadOlder(until, emptyPagesLeft) {
+  let received = 0;
+  let added = 0;
+  let oldest = until;
+  const shownAtSameTime = Array.from(view.posts.values()).filter((time) => time === until).length;
+  view.isLoading = true;
+  refreshControls();
+  const id = subscribe({ ...view.filter, until, limit: FEED_LIMIT + shownAtSameTime }, {
+    onEvent(event) {
+      received += 1;
+      if (event !== null && view.posts.size < MAX_POSTS) {
+        oldest = Math.min(oldest, event.createdAt);
+        added += addPost(event, "append") ? 1 : 0;
       }
-    }, longest * (0.5 + Math.random() / 2));
-  }
-
-  async function showInformation() {
-    let text;
-    try {
-      const response = await fetch(location.pathname, {
-        headers: { Accept: "application/nostr+json" },
-        cache: "no-store",
-      });
-      text = response.ok ? await response.text() : "";
-    } catch {
-      return;
-    }
-    if (text.length > MAX_INFORMATION_CHARS) {
-      return;
-    }
-    const information = parseObject(text);
-    const description = cleanText(information.description, MAX_DESCRIPTION_CHARS);
-    relayName = cleanText(information.name, MAX_NAME_CHARS) || relayName;
-    supportedNips = Array.isArray(information.supported_nips) ? information.supported_nips : null;
-    byId("relay-name").textContent = relayName;
-    byId("relay-description").textContent = description;
-    byId("relay-description").hidden = description === "";
-    showTitle();
-  }
-
-  byId("search").addEventListener("submit", (submission) => {
-    submission.preventDefault();
-    const query = readQuery(queryInput.value);
-    if (query !== queryInAddress()) {
-      const search = query === "" ? "" : `?${new URLSearchParams({ q: query })}`;
-      history.pushState(null, "", `${location.pathname}${search}`);
-    }
-    if (matchMedia("(pointer: coarse)").matches) {
-      queryInput.blur();
-    }
-    openView(query);
+    },
+    onStoredEnd() {
+      unsubscribe(id);
+      view.cursor = added > 0 ? oldest : Math.min(oldest, until - 1);
+      view.hasOlder = received > 0 && view.cursor >= 0;
+      if (view.hasOlder && added === 0 && emptyPagesLeft > 0) {
+        loadOlder(view.cursor, emptyPagesLeft - 1);
+      } else {
+        finishList();
+      }
+    },
+    onRefused(reason) {
+      finishLoading("");
+      view.ending.textContent = `古い投稿の読み込みがリレーに拒否されました。\n理由：${reason}`;
+    },
   });
-  moreButton.addEventListener("click", () => {
-    if (view.isRefused) {
-      openView(view.query);
-    } else if (!view.isLoading && isConnected()) {
-      loadOlder(view.cursor, EMPTY_PAGES_TO_SKIP);
-    }
+}
+
+function loadMore() {
+  if (view.refusal !== null) {
+    showView(newView(view.query));
+  } else if (!view.isLoading && isConnected()) {
+    loadOlder(view.cursor, EMPTY_PAGES_TO_SKIP);
+  }
+}
+
+function startSearch() {
+  view.posts.clear();
+  view.list.replaceChildren();
+  const id = subscribe({ ...view.filter, limit: SEARCH_LIMIT }, {
+    onEvent(event) {
+      if (view.posts.size < SEARCH_LIMIT && addPost(event, "append")) {
+        requestProfilesSoon();
+      }
+    },
+    onStoredEnd() {
+      const count = view.posts.size;
+      unsubscribe(id);
+      view.isSearched = true;
+      finishLoading(
+        count === 0
+          ? describeEmpty(view.query)
+          : count < SEARCH_LIMIT
+            ? `${count} 件の投稿が見つかりました。`
+            : `上限の ${count} 件を表示しています。検索語や期間を追加すると絞り込めます。`,
+      );
+    },
+    onRefused(reason) {
+      view.isSearched = true;
+      showRefusal("検索リクエストがリレーに拒否されました。", reason);
+    },
   });
-  window.addEventListener("popstate", () => openView(queryInAddress()));
-  window.addEventListener("online", () => {
-    if (socket === null) {
+}
+
+function resumeView() {
+  if (!isConnected()) {
+    return;
+  }
+  if (view.filter === null) {
+    startTarget();
+  } else if (view.query.words.length === 0) {
+    startList();
+  } else if (!view.isSearched) {
+    startSearch();
+  }
+  requestProfilesSoon();
+}
+
+function showView(next) {
+  Array.from(subscriptions.keys()).forEach(unsubscribe);
+  requestedProfiles.clear();
+  view.scrollTop = scrollY;
+  view.focused = document.activeElement;
+  view = next;
+  const { key } = history.state;
+  keptViews.delete(key);
+  keptViews.set(key, view);
+  dropFirstOver(keptViews, MAX_KEPT_VIEWS);
+  byId("view").replaceChildren(view.root);
+  announcement.textContent = "";
+  queryInput.value = view.query.text;
+  dateInputs.forEach((input) => {
+    input.value = view.query.dates[input.id]?.text || "";
+  });
+  showTitle();
+  showProfiles();
+  resumeView();
+  scrollTo(0, view.scrollTop);
+}
+
+function showTitle() {
+  document.title = view.query.text === "" ? relayName : `${view.query.label} - ${relayName}`;
+}
+
+function showProblem(problem) {
+  byId("problem").textContent = problem;
+  queryInput.setAttribute("aria-invalid", String(problem !== ""));
+}
+
+function addressOf(text) {
+  return text === "" ? "./" : `?${new URLSearchParams({ q: text })}`;
+}
+
+function queryIn(search) {
+  return parseQuery(new URLSearchParams(search).get("q") || "");
+}
+
+function openQuery(query) {
+  if (query.text !== queryIn(location.search).text) {
+    history.pushState({ key: Date.now() }, "", addressOf(query.text));
+  }
+  showProblem("");
+  showView(newView(query));
+}
+
+function openAddress() {
+  const query = queryIn(location.search);
+  const kept = keptViews.get(history.state?.key);
+  if (kept === undefined) {
+    history.replaceState({ key: Date.now() }, "", addressOf(query.text));
+  }
+  showProblem(query.problem);
+  showView(kept || newView(query));
+  if (kept !== undefined) {
+    const focused = view.root.contains(view.focused) ? view.focused : view.heading;
+    focused.focus({ preventScroll: true });
+  }
+}
+
+function connect() {
+  clearTimeout(retryTimer);
+  retryTimer = 0;
+  let opening;
+  try {
+    opening = new WebSocket(relayAddress);
+  } catch {
+    retryLater();
+    return;
+  }
+  let openedAt = Infinity;
+  socket = opening;
+  opening.addEventListener("open", () => {
+    openedAt = Date.now();
+    byId("connection").textContent = "";
+    byId("reconnect").hidden = true;
+    resumeView();
+  });
+  opening.addEventListener("message", (message) => onMessage(message.data));
+  opening.addEventListener("close", () => {
+    failures = Date.now() - openedAt >= LAST_RETRY_MS ? 0 : failures;
+    socket = null;
+    subscriptions.clear();
+    requestedProfiles.clear();
+    retryLater();
+  });
+}
+
+function connectIfClosed() {
+  if (socket === null) {
+    connect();
+  }
+}
+
+function retryLater() {
+  const longest = Math.min(LAST_RETRY_MS, FIRST_RETRY_MS * 2 ** failures);
+  failures = Math.min(failures + 1, 10);
+  byId("connection").textContent = "リレーに接続されていません。自動で再接続します。";
+  byId("reconnect").hidden = false;
+  retryTimer = setTimeout(() => {
+    retryTimer = 0;
+    if (!document.hidden) {
       connect();
     }
-  });
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden && socket === null && retryTimer === 0) {
-      connect();
-    }
-  });
+  }, longest * (0.5 + Math.random() / 2));
+}
 
-  byId("app").hidden = false;
-  openView(queryInAddress());
-  connect();
-  showInformation();
-})();
+async function showInformation() {
+  let text;
+  try {
+    const response = await fetch(location.pathname, {
+      headers: { Accept: "application/nostr+json" },
+      cache: "no-store",
+    });
+    text = response.ok ? await response.text() : "";
+  } catch {
+    return;
+  }
+  if (text.length > MAX_INFORMATION_CHARS) {
+    return;
+  }
+  const information = parseObject(text);
+  const description = cleanText(information.description, MAX_DESCRIPTION_CHARS);
+  const contact = cleanText(information.contact, MAX_REASON_CHARS);
+  relayName = cleanText(information.name, MAX_NAME_CHARS) || relayName;
+  supportedNips = Array.isArray(information.supported_nips) ? information.supported_nips : null;
+  byId("relay-name").textContent = relayName;
+  byId("relay-description").textContent = description;
+  if (isHex(information.pubkey)) {
+    addDetail("管理者", newAuthorLink(information.pubkey));
+  }
+  if (contact !== "") {
+    const address = linkTarget(contact);
+    addDetail("連絡先", address === null ? contact : newWebLink(contact, address));
+  }
+  if (supportedNips !== null) {
+    addDetail("対応する NIP", supportedNips.filter(Number.isInteger).slice(0, 200).join(", "));
+  }
+  if (view.refusal !== null) {
+    showRefusal(...view.refusal);
+  }
+  showTitle();
+  requestProfilesSoon();
+}
+
+function addDetail(term, ...children) {
+  byId("relay-details").append(newElement("dt", "", term), newElement("dd", "", ...children));
+}
+
+byId("search").addEventListener("submit", (submission) => {
+  submission.preventDefault();
+  const query = parseQuery(queryInput.value);
+  if (query.problem !== "") {
+    showProblem(query.problem);
+    queryInput.value = SECRET_KEY.test(queryInput.value) ? "" : queryInput.value;
+    return;
+  }
+  if (matchMedia("(pointer: coarse)").matches) {
+    queryInput.blur();
+  }
+  openQuery(query);
+});
+dateInputs.forEach((input) => {
+  input.addEventListener("change", () => {
+    queryInput.value = replaceDate(queryInput.value, input.id, input.value);
+  });
+});
+document.addEventListener("click", (click) => {
+  const link = click.target.closest("a");
+  const isModified = click.ctrlKey || click.metaKey || click.shiftKey || click.altKey;
+  if (link !== null && link.target === "" && link.host === location.host && !isModified) {
+    click.preventDefault();
+    openQuery(queryIn(link.search));
+    view.heading.focus({ preventScroll: true });
+  }
+});
+byId("reconnect").addEventListener("click", connectIfClosed);
+window.addEventListener("popstate", openAddress);
+window.addEventListener("online", connectIfClosed);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && retryTimer === 0) {
+    connectIfClosed();
+  }
+});
+
+history.scrollRestoration = "manual";
+addDetail("クライアントに登録する URL", `${relayAddress} `, newCopyButton("URL をコピー", relayAddress));
+byId("app").hidden = false;
+openAddress();
+connect();
+showInformation();
 </script>
 </body>
 </html>

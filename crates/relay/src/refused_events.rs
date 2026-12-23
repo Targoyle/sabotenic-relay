@@ -19,6 +19,8 @@ pub enum EventRefusal {
     KindNotAllowed,
     #[error("blocked: this relay does not accept protected events")]
     Protected,
+    #[error("blocked: reposts of protected events must not embed the reposted event")]
+    ProtectedRepost,
     #[error("auth-required: this event may only be published by its author")]
     AuthorNotAuthenticated,
     #[error("restricted: this event may only be published by its author")]
@@ -45,6 +47,7 @@ impl EventRefusal {
             Self::AuthEvent => "auth_event",
             Self::KindNotAllowed => "kind_not_allowed",
             Self::Protected => "protected",
+            Self::ProtectedRepost => "protected_repost",
             Self::AuthorNotAuthenticated => "protected_auth_required",
             Self::NotTheAuthor => "protected_not_the_author",
             Self::AppDataNotAuthenticated => "app_data_auth_required",
@@ -107,13 +110,14 @@ mod tests {
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 12] = [
+    const ALL: [EventRefusal; 13] = [
         EventRefusal::AuthRequired,
         EventRefusal::TooOld,
         EventRefusal::TooNew,
         EventRefusal::AuthEvent,
         EventRefusal::KindNotAllowed,
         EventRefusal::Protected,
+        EventRefusal::ProtectedRepost,
         EventRefusal::AuthorNotAuthenticated,
         EventRefusal::NotTheAuthor,
         EventRefusal::AppDataNotAuthenticated,

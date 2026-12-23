@@ -181,7 +181,7 @@ fn 読めない_kind_だけを求める要求は_認証を求めて_closed_で�
     }
     client.send(json!(["REQ", "mixed", {"kinds": [1059]}, {"kinds": [1]}]));
     assert_eq!(client.recv()[2]["kind"], 1);
-    assert_eq!(client.recv(), json!(["EOSE", "mixed"]));
+    assert_eq!(client.recv(), json!(["EOSE", "mixed", ["finish"]]));
 }
 
 #[test]
