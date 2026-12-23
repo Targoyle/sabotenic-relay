@@ -13,6 +13,7 @@ publish = false
 # ここに無いものを足すときは、まずそのクレートの Cargo.toml に書き、複数のクレートで使うようになったらここへ移す。
 [workspace.dependencies]
 sabotenic-proto = { path = "crates/proto" }
+sabotenic-search = { path = "crates/search" }
 sabotenic-store = { path = "crates/store" }
 sabotenic-subs = { path = "crates/subs" }
 sabotenic-ws = { path = "crates/ws" }

@@ -1136,6 +1136,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sabotenic-search"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "proptest",
+ "thiserror",
+]
+
+[[package]]
 name = "sabotenic-store"
 version = "0.1.0"
 dependencies = [
