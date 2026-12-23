@@ -112,21 +112,24 @@ impl Store {
     }
 }
 
-fn writing_cost(ev: &Event, json: &[u8]) -> usize {
-    let mut entries = FIXED_ENTRIES;
+pub fn writing_cost(ev: &Event, json: &[u8]) -> usize {
+    let mut entries = FIXED_ENTRIES + deletion_targets(ev) * COST_PER_DELETION_TARGET;
     let mut bytes = json.len();
     for (_, value) in ev.indexed_tags() {
         entries += 1;
         bytes = bytes.saturating_add(value.len());
     }
-    if ev.kind == KIND_DELETION {
-        let targets = ev
-            .tags
-            .iter()
-            .filter(|tag| matches!(tag.first().map(String::as_str), Some("e" | "a")));
-        entries += targets.count() * COST_PER_DELETION_TARGET;
-    }
     entries + bytes / BYTES_PER_UNIT
+}
+
+pub(crate) fn deletion_targets(ev: &Event) -> usize {
+    if ev.kind != KIND_DELETION {
+        return 0;
+    }
+    ev.tags
+        .iter()
+        .filter(|tag| matches!(tag.first().map(String::as_str), Some("e" | "a")))
+        .count()
 }
 
 pub(crate) struct Writer<'s> {

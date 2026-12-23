@@ -12,10 +12,10 @@ fn rules(config: &Config) -> HandshakeRules {
     config.validate().unwrap();
     HandshakeRules::new(
         config,
+        Arc::new(Moderation::open(config, None).unwrap()),
         CountryRules::load(&config.access).unwrap(),
         Icon::load(&config.web).unwrap(),
     )
-    .unwrap()
 }
 
 fn exchange(config: &Config, request: &str) -> (Option<Answer<'static>>, String) {
@@ -26,6 +26,7 @@ fn exchange(config: &Config, request: &str) -> (Option<Answer<'static>>, String)
         .answer(request.as_bytes(), peer, |_| true, &mut out)
         .map(|reply| match reply.answer {
             Answer::Upgraded { head_len } => Answer::Upgraded { head_len },
+            Answer::Called(call) => Answer::Called(call),
             Answer::Finished | Answer::FinishedWithSharedBody(_) => Answer::Finished,
         });
     (answer, String::from_utf8(out).unwrap())
@@ -342,7 +343,7 @@ fn アイコン本文はコピーせずに起動時に読み込んだスライ�
         lines,
         [
             "HTTP/1.1 200 OK",
-            "Access-Control-Allow-Headers: *",
+            "Access-Control-Allow-Headers: *, Authorization",
             "Access-Control-Allow-Methods: GET, HEAD, OPTIONS",
             "Access-Control-Allow-Origin: *",
             "Cache-Control: public, max-age=86400",
@@ -482,5 +483,151 @@ fn 国別制限は接続元特定後かつ接続元カウント前に検証す�
         assert_eq!(refused, ("403".to_owned(), false));
         let without_source = answer("X-Country: US\r\n", true);
         assert_eq!(without_source, ("400".to_owned(), false));
+    }
+}
+
+fn with_management() -> (Config, TemporaryDir) {
+    let dir = temporary_dir();
+    let mut config = Config::default();
+    config.nips.nip86 = true;
+    config.server.public_url = Some("wss://relay.example".to_owned().try_into().unwrap());
+    config.management.admins = vec![[1; 32]];
+    config.management.state_file = dir.path().join("management.json");
+    (config, dir)
+}
+
+fn line_of<'r>(response: &'r str, name: &str) -> Option<&'r str> {
+    let (head, _) = response.split_once("\r\n\r\n")?;
+    head.split("\r\n")
+        .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+}
+
+#[test]
+fn 管理_api_が有効なときだけ_ルートへの_post_を受け付けると答える() {
+    let (config, _dir) = with_management();
+    let ask = |config: &Config, line: &str| {
+        let request = format!("{line} HTTP/1.1\r\nHost: relay.example\r\n\r\n");
+        exchange(config, &request).1
+    };
+    for (config, methods) in [
+        (&config, "GET, HEAD, POST, OPTIONS"),
+        (&Config::default(), "GET, HEAD, OPTIONS"),
+    ] {
+        let preflight = ask(config, "OPTIONS /");
+        assert!(preflight.starts_with("HTTP/1.1 204 "));
+        let allowed = line_of(&preflight, "Access-Control-Allow-Methods");
+        assert_eq!(allowed, Some(methods));
+        let headers = line_of(&preflight, "Access-Control-Allow-Headers");
+        assert_eq!(headers, Some("*, Authorization"));
+        let refused = ask(config, "PUT /");
+        assert!(refused.starts_with("HTTP/1.1 405 "));
+        assert_eq!(line_of(&refused, "Allow"), Some(methods));
+    }
+}
+
+#[test]
+fn 管理_api_の要求は_本文を読む前に_形式と長さと認証の順に確認する() {
+    const TYPE: &str = "Content-Type: application/nostr+json+rpc\r\n";
+    let (config, _dir) = with_management();
+    let answer = |lines: &str| {
+        let request = format!("POST / HTTP/1.1\r\nHost: relay.example\r\n{lines}\r\n");
+        let (answer, response) = exchange(&config, &request);
+        assert_eq!(answer, Some(Answer::Finished), "{lines}");
+        response
+    };
+    for (lines, status) in [
+        (String::new(), "415"),
+        (
+            "Content-Type: application/json\r\nContent-Length: 2\r\n".to_owned(),
+            "415",
+        ),
+        (format!("{TYPE}{TYPE}Content-Length: 2\r\n"), "415"),
+        (TYPE.to_owned(), "411"),
+        (
+            format!("{TYPE}Content-Length: 2\r\nContent-Length: 2\r\n"),
+            "400",
+        ),
+        (format!("{TYPE}Content-Length: -1\r\n"), "400"),
+        (format!("{TYPE}Transfer-Encoding: chunked\r\n"), "501"),
+        (
+            format!("{TYPE}Content-Length: 2\r\nTransfer-Encoding: chunked\r\n"),
+            "501",
+        ),
+        (format!("{TYPE}Content-Length: 65537\r\n"), "413"),
+        (
+            format!("{TYPE}Content-Length: 99999999999999999999\r\n"),
+            "400",
+        ),
+        (format!("{TYPE}Content-Length: 65536\r\n"), "401"),
+        (format!("{TYPE}Content-Length: 0\r\n"), "401"),
+        (format!("{TYPE}{UPGRADE}Content-Length: 0\r\n"), "405"),
+        (format!("{UPGRADE}Content-Length: 5\r\n"), "405"),
+    ] {
+        let response = answer(&lines);
+        assert_eq!(response.split(' ').nth(1), Some(status), "{lines}");
+        assert_eq!(line_of(&response, "Connection"), Some("close"), "{lines}");
+        assert_eq!(
+            line_of(&response, "Access-Control-Allow-Headers"),
+            Some("*, Authorization")
+        );
+        let is_challenged = line_of(&response, "WWW-Authenticate").is_some();
+        assert_eq!(is_challenged, status == "401", "{lines}");
+    }
+}
+
+#[test]
+fn 認証の失敗の応答からは_理由が分からない() {
+    let (config, _dir) = with_management();
+    let answer = |authorization: &str| {
+        let request = format!(
+            "POST / HTTP/1.1\r\nHost: relay.example\r\nContent-Length: 2\r\n\
+             Content-Type: application/nostr+json+rpc\r\n{authorization}\r\n"
+        );
+        exchange(&config, &request).1
+    };
+    let without = answer("");
+    assert!(without.starts_with("HTTP/1.1 401 Unauthorized\r\n"));
+    assert!(without.ends_with(r#"{"error":"unauthorized","result":null}"#));
+    for authorization in [
+        "Authorization: Nostr e30=\r\n",
+        "Authorization: Bearer x\r\n",
+        "Authorization: Nostr e30=\r\nAuthorization: Nostr e30=\r\n",
+    ] {
+        assert_eq!(answer(authorization), without, "{authorization}");
+    }
+}
+
+#[test]
+fn 禁止した接続元の要求は種別によらず_403_で拒否する() {
+    let mut config = Config::default();
+    config.server.client_ip_header = "x-real-ip".to_owned();
+    config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
+    let rules = rules(&config);
+    let blocked = IpAddr::from([192, 0, 2, 1]);
+    rules
+        .moderation
+        .change(|state| state.block_ip(blocked, String::new()))
+        .unwrap();
+    let ask = |line: &str, address: &str, more: &str| {
+        let request =
+            format!("{line} HTTP/1.1\r\nHost: relay.example\r\nX-Real-IP: {address}\r\n{more}\r\n");
+        let mut out = Vec::new();
+        let mut is_counted = false;
+        let admit = |_| {
+            is_counted = true;
+            true
+        };
+        let peer = IpAddr::from([127, 0, 0, 1]).into();
+        rules.answer(request.as_bytes(), peer, admit, &mut out);
+        (status_of(&out).unwrap(), is_counted)
+    };
+    for (line, more, usual) in [
+        ("GET /", UPGRADE, 101),
+        ("GET /", "Accept: application/nostr+json\r\n", 200),
+        ("GET /", "", 426),
+    ] {
+        assert_eq!(ask(line, "192.0.2.1", more), (403, false), "{line}");
+        assert_eq!(ask(line, "::ffff:192.0.2.1", more), (403, false), "{line}");
+        assert_eq!(ask(line, "192.0.2.2", more), (usual, true), "{line}");
     }
 }

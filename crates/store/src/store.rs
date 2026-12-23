@@ -179,6 +179,24 @@ pub struct DatabaseStats {
     pub bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Space {
+    pub used_bytes: u64,
+    pub save_limit_bytes: u64,
+    pub deletion_request_limit_bytes: u64,
+}
+
+impl Space {
+    pub fn left_bytes(self) -> u64 {
+        self.save_limit_bytes.saturating_sub(self.used_bytes)
+    }
+
+    pub fn left_for_deletion_requests_bytes(self) -> u64 {
+        self.deletion_request_limit_bytes
+            .saturating_sub(self.used_bytes)
+    }
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>, options: &StoreOptions) -> Result<Self> {
         std::fs::create_dir_all(&path)?;
@@ -283,6 +301,16 @@ impl Store {
             peak_readers: info.number_of_readers,
             max_readers: info.maximum_number_of_readers,
             databases,
+        })
+    }
+
+    pub fn space(&self) -> Result<Space> {
+        let txn = self.env.read_txn()?;
+        let page_size = u64::from(self.dbs.events.stat(&txn)?.page_size);
+        Ok(Space {
+            used_bytes: self.dbs.used_pages(&txn)? * page_size,
+            save_limit_bytes: self.limits.save_pages * page_size,
+            deletion_request_limit_bytes: self.limits.deletion_request_pages * page_size,
         })
     }
 

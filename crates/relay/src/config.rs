@@ -5,11 +5,13 @@ mod info;
 mod limits;
 mod link;
 mod log;
+mod management;
 mod nips;
 mod public_url;
 mod search;
 mod server;
 mod storage;
+mod sync;
 mod web;
 
 use std::fmt::{self, Display, Formatter};
@@ -23,16 +25,23 @@ pub use self::auth::Auth;
 pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
+pub use self::management::Management;
 pub use self::nips::Nips;
 pub use self::public_url::PublicUrl;
 pub use self::search::Search;
 pub use self::server::{ListenAddress, Server, SocketMode};
 pub use self::storage::{Durability, Storage};
+pub use self::sync::Sync;
 pub use self::web::Web;
 use crate::icon::{Icon, IconError};
+use crate::moderation::{Moderation, StateFileError};
+use crate::relay_key::{self, KeyFileError};
 
 const MIB: usize = 1024 * 1024;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
+const SECRET_KEY_START: &str = "nsec1";
+const LETTERS_AFTER_START: usize = 58;
+const SECRET_KEY_DIGITS: usize = 64;
 const REMOVED_KEYS: [RemovedKey; 1] = [RemovedKey {
     section: "search",
     key: "enabled",
@@ -55,7 +64,9 @@ pub struct Config {
     pub storage: Storage,
     pub limits: Limits,
     pub search: Search,
+    pub sync: Sync,
     pub info: Info,
+    pub management: Management,
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
@@ -74,6 +85,10 @@ pub enum ConfigError {
     Invalid(String),
     #[error(transparent)]
     Icon(#[from] IconError),
+    #[error(transparent)]
+    RelayKey(#[from] KeyFileError),
+    #[error(transparent)]
+    ManagementState(#[from] StateFileError),
 }
 
 impl Config {
@@ -86,8 +101,17 @@ impl Config {
     }
 
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
+        if has_secret_key(text) {
+            return Err(ConfigError::Invalid(
+                "there is a secret key (nsec1...) in the file; keep the key in another file, and set server.secret_key_file to its path; if this was the real key, make a new one".to_owned(),
+            ));
+        }
         let config: Self = toml::from_str(text).map_err(|error| match removed_key_in(text) {
             Some(removed) => ConfigError::Invalid(removed.to_string()),
+            None if may_show_a_secret_key(&error, text) => ConfigError::Invalid(format!(
+                "{}; the value is not shown because it may be a secret key, which belongs in the file at server.secret_key_file",
+                error.message()
+            )),
             None => ConfigError::Parse(error),
         })?;
         config.validate()?;
@@ -96,6 +120,8 @@ impl Config {
 
     pub fn check_files(&self) -> Result<(), ConfigError> {
         Icon::load(&self.web)?;
+        relay_key::load(&self.server)?;
+        Moderation::check_file(self)?;
         Ok(())
     }
 
@@ -107,7 +133,9 @@ impl Config {
         self.validate_nips()?;
         self.validate_auth()?;
         self.validate_search()?;
+        self.validate_sync()?;
         self.validate_info()?;
+        self.validate_management()?;
         self.validate_access_log()
     }
 
@@ -141,6 +169,27 @@ fn removed_key_in(text: &str) -> Option<RemovedKey> {
             .get(removed.section)
             .is_some_and(|section| section.get(removed.key).is_some())
     })
+}
+
+fn has_secret_key(text: &str) -> bool {
+    text.match_indices(SECRET_KEY_START).any(|(at, start)| {
+        text.as_bytes()
+            .get(at + start.len()..)
+            .and_then(|rest| rest.get(..LETTERS_AFTER_START))
+            .is_some_and(|letters| letters.iter().all(u8::is_ascii_alphanumeric))
+    })
+}
+
+fn may_show_a_secret_key(error: &toml::de::Error, text: &str) -> bool {
+    let start = error.span().map_or(0, |span| span.start);
+    let line = text
+        .get(start..)
+        .and_then(|rest| rest.lines().next())
+        .unwrap_or(text);
+    error.message().starts_with("unknown field")
+        && line
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|digits| digits.len() == SECRET_KEY_DIGITS)
 }
 
 fn invalid(message: impl Into<String>) -> Result<(), ConfigError> {
@@ -229,6 +278,32 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn 設定に鍵そのものが書かれていれば_値を示さずにエラーにする() {
+        let digits = "0b".repeat(32);
+        let nsec = format!("nsec1{}", "q".repeat(58));
+        for text in [
+            format!("[server]\nsecret_key = \"{digits}\"\n"),
+            format!("[server]\nworkers = 1\nsecret_key = '{digits}'\n"),
+            format!("secret_key = \"{digits}\"\n"),
+            format!("[server]\nsecret_key = \"{nsec}\"\n"),
+            format!("[server]\nsecret_key_file = \"{nsec}\"\n"),
+            format!("# {nsec}\n"),
+        ] {
+            let error = Config::from_toml(&text).unwrap_err();
+            let shown = format!("{error} {error:?}");
+            assert!(shown.contains("server.secret_key_file"), "{shown}");
+            assert!(
+                !shown.contains("0b0b") && !shown.contains("qqqq"),
+                "{shown}"
+            );
+        }
+        assert_valid(&[
+            "# nsec1...\n",
+            "[info]\ndescription = \"nsec1 is a prefix\"\n",
+        ]);
     }
 
     pub fn assert_invalid(texts: &[&str]) {

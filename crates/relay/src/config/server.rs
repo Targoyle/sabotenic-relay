@@ -1,16 +1,18 @@
 use std::fmt::{self, Display, Formatter};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::public_url::{PublicUrl, optional_public_url};
 use super::{Config, ConfigError, invalid};
+use crate::relay_key::is_open_to_others;
 
 const MAX_WORKERS: usize = 1024;
 const MAX_HEADER_NAME_BYTES: usize = 64;
 const UNIX_SOCKET_PREFIX: &str = "unix:";
 const OWNER_CAN_CONNECT: u32 = 0o600;
+const SECRET_KEY_DIGITS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,6 +25,7 @@ pub struct Server {
     pub pin_workers: bool,
     pub client_ip_header: String,
     pub trusted_proxies: Vec<IpAddr>,
+    pub secret_key_file: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -104,6 +107,7 @@ impl Default for Server {
             pin_workers: false,
             client_ip_header: String::new(),
             trusted_proxies: Vec::new(),
+            secret_key_file: PathBuf::new(),
         }
     }
 }
@@ -115,6 +119,11 @@ impl Config {
             return invalid(format!("server.workers must be at most {MAX_WORKERS}"));
         }
         self.validate_socket_path()?;
+        if has_only_key_digits(&server.secret_key_file) {
+            return invalid(
+                "server.secret_key_file must be the path of a file with the secret key, not the key itself; if this was the real key, make a new one",
+            );
+        }
         let header = &server.client_ip_header;
         if !is_lowercase_header_name(header) {
             return invalid(
@@ -171,12 +180,19 @@ impl Config {
     pub(super) fn server_warnings(&self) -> Vec<&'static str> {
         let limits = &self.limits;
         let counts_the_proxy_as_everyone = self.cannot_tell_clients_apart()
-            && (limits.max_connections_per_ip != 0 || limits.max_filter_values_per_ip != 0);
-        counts_the_proxy_as_everyone
-            .then_some(
-                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and limits.max_connections_per_ip and limits.max_filter_values_per_ip become limits for the whole relay",
-            )
+            && (limits.max_connections_per_ip != 0
+                || limits.max_filter_values_per_ip != 0
+                || limits.write_cost_per_sec_per_ip != 0
+                || limits.max_stored_mib_per_day_per_ip != 0);
+        let counts_the_proxy_as_everyone = counts_the_proxy_as_everyone.then_some(
+            "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and the limits per source in [limits] (the keys with per_ip in their names) become limits for the whole relay",
+        );
+        let others_can_use_the_key = is_open_to_others(&self.server.secret_key_file).then_some(
+            "other users can read or change the file in server.secret_key_file; let only its owner read it (chmod 600)",
+        );
+        [counts_the_proxy_as_everyone, others_can_use_the_key]
             .into_iter()
+            .flatten()
             .collect()
     }
 
@@ -186,6 +202,12 @@ impl Config {
             n => n,
         }
     }
+}
+
+fn has_only_key_digits(path: &Path) -> bool {
+    path.to_str().is_some_and(|text| {
+        text.len() == SECRET_KEY_DIGITS && text.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 pub(super) fn is_lowercase_header_name(name: &str) -> bool {
@@ -243,13 +265,50 @@ mod tests {
         assert!(warned("[server]\nlisten = \"[::ffff:127.0.0.1]:7777\"\n"));
         assert!(!warned("[server]\nlisten = \"0.0.0.0:7777\"\n"));
         assert!(warned("[limits]\nmax_connections_per_ip = 0\n"));
-        assert!(warned("[limits]\nmax_filter_values_per_ip = 0\n"));
-        assert!(!warned(
-            "[limits]\nmax_connections_per_ip = 0\nmax_filter_values_per_ip = 0\n"
-        ));
+        let unlimited = [
+            "max_connections_per_ip = 0\n",
+            "max_filter_values_per_ip = 0\n",
+            "write_cost_per_sec_per_ip = 0\nwrite_cost_burst_per_ip = 0\n",
+            "max_stored_mib_per_day_per_ip = 0\n",
+        ];
+        for limited in 0..unlimited.len() {
+            let mut others = unlimited.to_vec();
+            others.remove(limited);
+            assert!(warned(&format!("[limits]\n{}", others.concat())));
+        }
+        assert!(!warned(&format!("[limits]\n{}", unlimited.concat())));
         assert!(!warned(
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
         ));
+    }
+
+    #[test]
+    fn 鍵のファイルのパスに鍵そのものを書くと_値を示さずにエラーにする() {
+        for key in ["0b".repeat(32), "0B".repeat(32)] {
+            let text = format!("[server]\nsecret_key_file = \"{key}\"\n");
+            let error = Config::from_toml(&text).unwrap_err();
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            assert!(!format!("{error} {error:?}").contains(&key[..4]), "{error}");
+        }
+        assert_valid(&["[server]\nsecret_key_file = \"relay.key\"\n"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn 鍵のファイルをほかの利用者が読めるときだけ警告する() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::test_support::temporary_dir();
+        let mut config = Config::default();
+        config.server.secret_key_file = dir.path().join("relay.key");
+        std::fs::write(&config.server.secret_key_file, "").unwrap();
+        for (mode, is_warned) in [(0o600, false), (0o644, true)] {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&config.server.secret_key_file, permissions).unwrap();
+            let warnings = config.server_warnings();
+            let mentions_the_key = |warning: &&str| warning.contains("server.secret_key_file");
+            assert_eq!(warnings.iter().any(mentions_the_key), is_warned, "{mode:o}");
+        }
     }
 
     #[test]
