@@ -315,8 +315,8 @@ fn 壊れたメッセージは_invalid_で拒否し_未対応のバージョン�
 fn 同期の_id_は_購読の_id_と別に扱い_同じ_id_で開き直せる() {
     let events = notes(1, 10, |n| n);
     let relay = start(|config| config.sync.max_syncs_per_connection = 2);
-    publish_all(&relay, &events);
     let mut client = relay.connect();
+    client.receive_all_published(events.len(), || publish_all(&relay, &events));
     assert_eq!(client.query("a", json!({"limit": 3})).len(), 3);
     for id in ["a", "b", "a", "a"] {
         open_empty(&mut client, id, &json!({}));

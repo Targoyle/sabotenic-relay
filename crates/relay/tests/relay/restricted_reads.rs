@@ -471,6 +471,59 @@ fn 検索にも_対象の_kind_に読めないものがあり得れば_auth_を�
 }
 
 #[test]
+fn 検索で確認する候補の上限に_読めないイベントを数えない() {
+    let relay = start(|config| {
+        config.nips.nip78 = true;
+        config.nips.nip50 = true;
+        config.search.memory_mib = 1;
+        config.search.kinds = vec![1, 30078];
+        config.search.max_candidates = 3;
+    });
+    let start = now() - 100;
+    let mut alice = challenged_client(&relay, &[ALICE]);
+    let notes = [0, 1, 2].map(|n| signed(ALICE, start + n, 1, &[]));
+    let settings = [3, 4, 5, 6].map(|n| signed(ALICE, start + n, 30078, &[["d", "settings"]]));
+    for event in notes.iter().chain(&settings) {
+        alice.publish_accepted(event);
+    }
+    let search = json!({"search": "x"});
+    let [oldest, middle, newest] = &notes;
+    let of_alice = ids(&[&settings[3], newest, middle]);
+    wait_until("最後の投稿が検索で見つかる", || {
+        queried(&mut alice, &search) == of_alice
+    });
+    let mut anonymous = challenged_client(&relay, &[]);
+    let expected = ids(&[newest, middle, oldest]);
+    assert_eq!(queried(&mut anonymous, &search), expected);
+}
+
+#[test]
+fn 読めないイベントが再送されたら_署名が正しい場合だけ重複と答える() {
+    let relay = start(restrict_everything);
+    let published = Published::to(&relay);
+    let with_wrong_signature = |event: &Event| {
+        let mut event = event.clone();
+        event.sig[63] ^= 1;
+        event
+    };
+    let duplicate = (true, "duplicate: already have this event".to_owned());
+    let unknown = signed(ALICE, now() - 50, 30078, &[["d", "unknown"]]);
+    let mut carol = challenged_client(&relay, &[CAROL]);
+    let refused = carol.publish(&with_wrong_signature(&unknown));
+    assert!(
+        !refused.0 && refused.1.starts_with("invalid: "),
+        "{refused:?}"
+    );
+    for event in published.newest_first() {
+        let is_readable = event.id == published.note.id;
+        let expected = if is_readable { &duplicate } else { &refused };
+        let answer = carol.publish(&with_wrong_signature(event));
+        assert_eq!(&answer, expected, "kind {}", event.kind);
+        assert_eq!(carol.publish(event), duplicate, "kind {}", event.kind);
+    }
+}
+
+#[test]
 fn ヒントか閲覧の制限が無効なら_auth_を付けない() {
     let without_hints = start(|config| {
         restrict_everything(config);
