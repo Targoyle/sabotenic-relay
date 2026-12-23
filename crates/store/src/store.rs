@@ -26,6 +26,7 @@ const MIN_RESERVED_SIZE: usize = 256 * 1024;
 const MAX_DEFAULT_RESERVED_SIZE: usize = 512 * 1024 * 1024;
 const DEFAULT_MAX_DELETION_MARKS: u64 = 1_000_000;
 const DEFAULT_MAX_VANISH_MARKS: u64 = 100_000;
+const DEFAULT_MAX_VANISHED_WRAPS: u64 = 1_000_000;
 
 const MAX_DATABASES: u32 = 16;
 
@@ -45,6 +46,7 @@ pub struct StoreOptions {
     pub reserved_size: usize,
     pub max_deletion_marks: u64,
     pub max_vanish_marks: u64,
+    pub max_vanished_wraps: u64,
     pub max_readers: u32,
     pub durability: Durability,
     pub read_ahead: bool,
@@ -59,6 +61,7 @@ impl StoreOptions {
             reserved_size: (map_size / RESERVED_FRACTION).min(MAX_DEFAULT_RESERVED_SIZE),
             max_deletion_marks: DEFAULT_MAX_DELETION_MARKS,
             max_vanish_marks: DEFAULT_MAX_VANISH_MARKS,
+            max_vanished_wraps: DEFAULT_MAX_VANISHED_WRAPS,
             max_readers: 126,
             durability: Durability::default(),
             read_ahead: true,
@@ -91,6 +94,7 @@ pub(crate) struct Limits {
     pub(crate) deletion_request_pages: u64,
     pub(crate) deletion_marks: u64,
     pub(crate) vanish_marks: u64,
+    pub(crate) vanished_wraps: u64,
 }
 
 impl Limits {
@@ -102,6 +106,7 @@ impl Limits {
             deletion_request_pages: pages(map_size.saturating_sub(reserved / 2)),
             deletion_marks: options.max_deletion_marks,
             vanish_marks: options.max_vanish_marks,
+            vanished_wraps: options.max_vanished_wraps,
         }
     }
 }

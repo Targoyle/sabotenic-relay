@@ -193,6 +193,63 @@ fn 依頼より後に届いた_gift_wrap_は時刻が古くても受け付け次
 }
 
 #[test]
+fn 消した_gift_wrap_の記録が上限に達したら_その宛先だけ依頼の時刻で拒否する() {
+    const LIMIT: u64 = 3;
+    let limited = |max_vanished_wraps| StoreOptions {
+        max_vanished_wraps,
+        ..options()
+    };
+    let old: Vec<Event> = (0..5)
+        .map(|n| gift_wrap(n, &[1; 32], 90 + u64::from(n)))
+        .collect();
+    for budget in [0, 3, 8, BUDGET] {
+        let t = TestStore::with(&limited(LIMIT));
+        t.write_many(&old);
+        accept(&t, &request(50, 1, 100), budget);
+        clean_all(&t.store, NOW, budget.max(1));
+        assert_eq!(t.all(), [id(50)]);
+        assert!(t.store.stats().unwrap().vanished_wraps <= LIMIT);
+        assert_eq!(t.write_many(&old), [Vanished; 5]);
+        assert_eq!(t.write(&gift_wrap(10, &[1; 32], 100)), Vanished);
+        assert_eq!(t.write(&gift_wrap(11, &[1; 32], 101)), Stored);
+        assert_eq!(t.write(&gift_wrap(12, &[2; 32], 100)), Stored);
+        t.verify();
+
+        let t = t.reopen_with(&limited(1_000));
+        assert_eq!(t.write_many(&old), [Vanished; 5]);
+        let recorded = t.store.stats().unwrap().vanished_wraps;
+        accept(&t, &request(51, 1, 200), BUDGET);
+        accept(&t, &request(52, 2, 200), BUDGET);
+        t.clean_all(NOW);
+        assert_eq!(t.store.stats().unwrap().vanished_wraps, recorded + 2);
+        assert_eq!(t.write_many(&old), [Vanished; 5]);
+        assert_eq!(t.write(&gift_wrap(10, &[1; 32], 100)), Vanished);
+        assert_eq!(t.write(&gift_wrap(11, &[1; 32], 101)), Vanished);
+        assert_eq!(t.write(&gift_wrap(12, &[2; 32], 100)), Vanished);
+        assert_eq!(t.write(&gift_wrap(13, &[1; 32], 101)), Stored);
+        assert_eq!(t.write(&gift_wrap(14, &[2; 32], 100)), Stored);
+        t.verify();
+    }
+}
+
+#[test]
+fn gift_wrap_の記録が上限に達している間の依頼は_消すものが無くても時刻で拒否する() {
+    let t = TestStore::with(&StoreOptions {
+        max_vanished_wraps: 1,
+        ..options()
+    });
+    t.write(&gift_wrap(1, &[1; 32], 90));
+    accept(&t, &request(50, 1, 100), BUDGET);
+    assert_eq!(t.write(&gift_wrap(2, &[1; 32], 90)), Stored);
+    accept(&t, &request(51, 2, 100), BUDGET);
+    assert_eq!(t.write(&gift_wrap(3, &[2; 32], 100)), Vanished);
+    assert_eq!(t.write(&gift_wrap(4, &[2; 32], 101)), Stored);
+    assert_eq!(t.write(&gift_wrap(5, &[3; 32], 0)), Stored);
+    assert_eq!(t.store.stats().unwrap().vanished_wraps, 1);
+    t.verify();
+}
+
+#[test]
 fn 古い依頼を後から送っても_gift_wrap_は消えない() {
     let t = TestStore::new();
     accept(&t, &request(50, 1, 100), BUDGET);

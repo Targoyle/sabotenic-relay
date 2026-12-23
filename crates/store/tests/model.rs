@@ -18,6 +18,7 @@ struct Model {
     deleted_addresses: HashMap<String, u64>,
     vanished_until: HashMap<Pubkey, u64>,
     vanished_wraps: HashSet<Id>,
+    refuses_wraps_by_time: bool,
 }
 
 fn address(ev: &Event) -> Option<String> {
@@ -131,8 +132,12 @@ impl Model {
 
     fn has_vanished(&self, ev: &Event) -> bool {
         let until = self.vanished_until.get(&ev.pubkey);
+        let covers_wrap = |(recipient, until): (&Pubkey, &u64)| {
+            ev.created_at <= *until && is_gift_wrap_for(ev, recipient)
+        };
         ev.kind != 62 && until.is_some_and(|until| ev.created_at <= *until)
             || self.vanished_wraps.contains(&ev.id)
+            || self.refuses_wraps_by_time && self.vanished_until.iter().any(covers_wrap)
     }
 
     fn vanish(&mut self, request: &Event, now: u64) -> WriteOutcome {
@@ -453,9 +458,14 @@ proptest! {
         ops in ops(),
         filters in vec(raw_filters(), 1..6),
         budget in 2..20usize,
+        refuses_wraps_by_time in prop::bool::weighted(0.3),
     ) {
-        let t = TestStore::new();
-        let mut model = Model::default();
+        let mut options = options();
+        if refuses_wraps_by_time {
+            options.max_vanished_wraps = 0;
+        }
+        let t = TestStore::with(&options);
+        let mut model = Model { refuses_wraps_by_time, ..Model::default() };
         let mut now = NOW;
         for op in ops {
             match op {
@@ -526,6 +536,7 @@ proptest! {
         prop_assert_eq!(stats.events, model.count(&[Filter::default()], 2_000));
         prop_assert_eq!((stats.removing, stats.vanishing), (0, 0));
         prop_assert_eq!(stats.vanish_marks, model.vanished_until.len() as u64);
+        prop_assert!(!refuses_wraps_by_time || stats.vanished_wraps == 0);
         prop_assert_eq!(t.entries("events"), stats.events);
     }
 }

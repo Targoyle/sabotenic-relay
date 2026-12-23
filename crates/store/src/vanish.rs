@@ -38,12 +38,24 @@ impl Writer<'_> {
         if ev.kind() == KIND_VANISH {
             return Ok(false);
         }
-        let until = read_vanish_mark(&self.dbs, &self.txn, ev.pubkey())?;
-        if until.is_some_and(|until| ev.created_at() <= until) {
+        let mark = VanishMark::read(&self.dbs, &self.txn, ev.pubkey())?;
+        if mark.is_some_and(|mark| ev.created_at() <= mark.until) {
             return Ok(true);
         }
-        let marks = self.dbs.vanished_wraps;
-        Ok(ev.kind() == KIND_GIFT_WRAP && marks.get(&self.txn, &short(ev.id()))?.is_some())
+        if ev.kind() != KIND_GIFT_WRAP {
+            return Ok(false);
+        }
+        let erased_wraps = self.dbs.vanished_wraps;
+        if erased_wraps.get(&self.txn, &short(ev.id()))?.is_some() {
+            return Ok(true);
+        }
+        for recipient in gift_wrap_recipients(ev) {
+            let mark = self.readable_vanish_mark(&recipient)?;
+            if mark.is_some_and(|mark| mark.refuses_wrap_of(ev.created_at())) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn is_wrap_being_erased(&self, ev: &Event, slot: Slot) -> Result<bool> {
@@ -86,7 +98,8 @@ impl Writer<'_> {
             return Ok((WriteOutcome::Expired, 0));
         }
         let is_stored = self.find(Index::Id, &short(&request.id))?.is_some();
-        let erasure = self.erasure_for(request)?;
+        let mark = self.readable_vanish_mark(&request.pubkey)?;
+        let erasure = self.erasure_for(request, mark)?;
         if is_stored && erasure.is_none() {
             return Ok((WriteOutcome::Duplicate, 0));
         }
@@ -108,21 +121,38 @@ impl Writer<'_> {
             self.insert(request, None, expiration, json)?;
         }
         if let Some(erasure) = erasure {
-            let until = request.created_at.to_be_bytes();
+            let until = request.created_at;
+            let refuses_wraps_until = match self.room_for_vanished_wraps()? {
+                0 => Some(until),
+                _ => mark.and_then(|mark| mark.refuses_wraps_until),
+            };
+            let mark = VanishMark {
+                until,
+                refuses_wraps_until,
+            };
             self.dbs
                 .vanished
-                .put(&mut self.txn, &request.pubkey, &until)?;
+                .put(&mut self.txn, &request.pubkey, &mark.to_bytes())?;
             self.erasing_changed = true;
             self.save_erasure(&request.pubkey, Some(erasure))?;
         }
         Ok((WriteOutcome::Stored, searched))
     }
 
-    fn erasure_for(&self, request: &Event) -> Result<Option<Erasure>> {
-        let known_until = match read_vanish_mark(&self.dbs, &self.txn, &request.pubkey) {
-            Err(StoreError::Corrupt(_)) => None,
-            known_until => known_until?,
-        };
+    fn readable_vanish_mark(&self, pubkey: &Pubkey) -> Result<Option<VanishMark>> {
+        match VanishMark::read(&self.dbs, &self.txn, pubkey) {
+            Err(StoreError::Corrupt(_)) => Ok(None),
+            mark => mark,
+        }
+    }
+
+    fn room_for_vanished_wraps(&self) -> Result<u64> {
+        let recorded = self.dbs.vanished_wraps.len(&self.txn)?;
+        Ok(self.limits.vanished_wraps.saturating_sub(recorded))
+    }
+
+    fn erasure_for(&self, request: &Event, mark: Option<VanishMark>) -> Result<Option<Erasure>> {
+        let known_until = mark.map(|mark| mark.until);
         if known_until.is_some_and(|until| request.created_at <= until) {
             return Ok(None);
         }
@@ -182,14 +212,36 @@ impl Writer<'_> {
         for slot in &found.targets {
             self.discard(*slot)?;
         }
-        for id in &found.wraps {
-            self.dbs.vanished_wraps.put(&mut self.txn, id, &[])?;
-        }
+        self.refuse_erased_wraps(pubkey, erasure.until, &found.wraps)?;
         self.save_erasure(pubkey, found.next)?;
         Ok(EraseStep {
             spent: found.spent,
             damaged: found.damaged.len() as u64,
         })
+    }
+
+    fn refuse_erased_wraps(&mut self, pubkey: &Pubkey, until: u64, wraps: &[Short]) -> Result<()> {
+        if wraps.is_empty() {
+            return Ok(());
+        }
+        let mark = self.readable_vanish_mark(pubkey)?;
+        if mark.is_some_and(|mark| mark.refuses_wrap_of(until)) {
+            return Ok(());
+        }
+        if wraps.len() as u64 <= self.room_for_vanished_wraps()? {
+            for id in wraps {
+                self.dbs.vanished_wraps.put(&mut self.txn, id, &[])?;
+            }
+            return Ok(());
+        }
+        let mark = VanishMark {
+            until: mark.map_or(until, |mark| mark.until),
+            refuses_wraps_until: Some(until),
+        };
+        Ok(self
+            .dbs
+            .vanished
+            .put(&mut self.txn, pubkey, &mark.to_bytes())?)
     }
 
     fn find_targets(&self, pubkey: &Pubkey, erasure: Erasure, budget: usize) -> Result<Found> {
@@ -397,8 +449,8 @@ impl Erasure {
         if let Some(erasure) = Self::parse(value) {
             return Ok(Some((pubkey, erasure)));
         }
-        let restarted = match read_vanish_mark(dbs, txn, &pubkey) {
-            Ok(until) => until.map(|until| Self::new(0, until, u64::MAX)),
+        let restarted = match VanishMark::read(dbs, txn, &pubkey) {
+            Ok(mark) => mark.map(|mark| Self::new(0, mark.until, u64::MAX)),
             Err(StoreError::Corrupt(_)) => None,
             Err(error) => return Err(error),
         };
@@ -406,14 +458,45 @@ impl Erasure {
     }
 }
 
-fn read_vanish_mark(dbs: &Dbs, txn: &RoTxn<'_>, pubkey: &Pubkey) -> Result<Option<u64>> {
-    let Some(bytes) = dbs.vanished.get(txn, pubkey)? else {
-        return Ok(None);
-    };
-    bytes
-        .try_into()
-        .map(|until| Some(u64::from_be_bytes(until)))
-        .map_err(|_| StoreError::Corrupt("malformed vanish mark"))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VanishMark {
+    until: u64,
+    refuses_wraps_until: Option<u64>,
+}
+
+impl VanishMark {
+    fn read(dbs: &Dbs, txn: &RoTxn<'_>, pubkey: &Pubkey) -> Result<Option<Self>> {
+        let Some(bytes) = dbs.vanished.get(txn, pubkey)? else {
+            return Ok(None);
+        };
+        Self::parse(bytes)
+            .map(Some)
+            .ok_or(StoreError::Corrupt("malformed vanish mark"))
+    }
+
+    fn refuses_wrap_of(self, created_at: u64) -> bool {
+        self.refuses_wraps_until
+            .is_some_and(|until| created_at <= until)
+    }
+
+    fn to_bytes(self) -> Vec<u8> {
+        let wraps_until = self.refuses_wraps_until.map(u64::to_be_bytes);
+        let mut out = self.until.to_be_bytes().to_vec();
+        out.extend(wraps_until.iter().flatten());
+        out
+    }
+
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let (until, rest) = bytes.split_first_chunk::<8>()?;
+        let refuses_wraps_until = match rest {
+            [] => None,
+            _ => Some(u64::from_be_bytes(rest.try_into().ok()?)),
+        };
+        Some(Self {
+            until: u64::from_be_bytes(*until),
+            refuses_wraps_until,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -506,13 +589,13 @@ pub(crate) fn verify_vanish_marks(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<()> {
         let (key, _) = entry?;
         let pubkey = Pubkey::try_from(key)
             .map_err(|_| StoreError::Corrupt("wrong length of a vanish mark key"))?;
-        read_vanish_mark(dbs, txn, &pubkey)?;
+        VanishMark::read(dbs, txn, &pubkey)?;
     }
     for entry in dbs.vanishing.iter(txn)? {
         let (key, value) = entry?;
         let erasure = Erasure::parse(value).ok_or(StoreError::Corrupt("malformed erasure"))?;
-        let mark = dbs.vanished.get(txn, key)?;
-        if mark != Some(&erasure.until.to_be_bytes()) {
+        let mark = dbs.vanished.get(txn, key)?.and_then(VanishMark::parse);
+        if mark.map(|mark| mark.until) != Some(erasure.until) {
             return Err(StoreError::Corrupt("erasure without a matching mark"));
         }
     }
@@ -590,9 +673,21 @@ mod tests {
         }
 
         #[test]
+        fn 消去マーカーをデコードできる(until: u64, refuses_wraps_until: Option<u64>) {
+            let mark = VanishMark { until, refuses_wraps_until };
+            let bytes = mark.to_bytes();
+            prop_assert_eq!(VanishMark::parse(&bytes), Some(mark));
+            prop_assert_eq!(VanishMark::parse(&bytes[..bytes.len() - 1]), None);
+            prop_assert_eq!(VanishMark::parse(&[&bytes[..], &[0]].concat()), None);
+        }
+
+        #[test]
         fn 任意のバイト列をデコードしてもパニックしない(
             bytes in proptest::collection::vec(any::<u8>(), 0..60),
         ) {
+            if let Some(mark) = VanishMark::parse(&bytes) {
+                prop_assert_eq!(&mark.to_bytes()[..], &bytes[..]);
+            }
             if let Some(erasure) = Erasure::parse(&bytes) {
                 prop_assert_eq!(&erasure.to_bytes()[..], &bytes[..]);
             }
