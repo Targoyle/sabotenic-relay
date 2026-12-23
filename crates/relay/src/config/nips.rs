@@ -4,8 +4,36 @@ use super::{Config, ConfigError, invalid};
 
 const ALWAYS_SUPPORTED: [u16; 2] = [1, 11];
 
+#[derive(Debug, Clone, Copy)]
+struct Need {
+    nip: &'static str,
+    is_enabled: bool,
+    setting: &'static str,
+    is_set: bool,
+}
+
+impl Need {
+    fn check(self) -> Result<(), ConfigError> {
+        let Self {
+            nip,
+            is_enabled,
+            setting,
+            is_set,
+        } = self;
+        if is_enabled && !is_set {
+            return invalid(format!(
+                "nips.{nip} is true but {setting} is empty; set {setting}, or set nips.{nip} to false"
+            ));
+        }
+        Ok(())
+    }
+}
+
 macro_rules! define_nips {
-    ($($key:ident: $number:literal = $default:literal;)+) => {
+    ($(
+        $key:ident: $number:literal = $default:literal
+        $(, needs $section:ident.$item:ident)?;
+    )+) => {
         #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
         #[serde(default, deny_unknown_fields)]
         pub struct Nips {
@@ -29,6 +57,17 @@ macro_rules! define_nips {
                 numbers
             }
         }
+
+        impl Config {
+            fn needs_of_nips(&self) -> Vec<Need> {
+                vec![$($(Need {
+                    nip: stringify!($key),
+                    is_enabled: self.nips.$key,
+                    setting: concat!(stringify!($section), ".", stringify!($item)),
+                    is_set: self.$section.$item.is_some(),
+                },)?)+]
+            }
+        }
     };
 }
 
@@ -43,6 +82,7 @@ define_nips! {
 
 impl Config {
     pub(super) fn validate_nips(&self) -> Result<(), ConfigError> {
+        self.needs_of_nips().into_iter().try_for_each(Need::check)?;
         match (self.nips.nip13, self.limits.min_pow_difficulty) {
             (true, 0) => invalid(
                 "nips.nip13 is true but limits.min_pow_difficulty is 0, so no work is required; set limits.min_pow_difficulty to at least 1, or set nips.nip13 to false",
@@ -80,6 +120,24 @@ mod tests {
             let result = Config::from_toml(&format!("[nips]\n{key} = false\n"));
             assert!(matches!(result, Err(ConfigError::Parse(_))), "{key}");
         }
+    }
+
+    #[test]
+    fn 有効な_nip_が必要とする項目が空ならエラーにする() {
+        let need = |is_enabled, is_set| Need {
+            nip: "nip98",
+            is_enabled,
+            setting: "server.public_url",
+            is_set,
+        };
+        for (is_enabled, is_set) in [(true, true), (false, true), (false, false)] {
+            need(is_enabled, is_set).check().unwrap();
+        }
+        assert_eq!(
+            need(true, false).check().unwrap_err().to_string(),
+            "invalid configuration value: nips.nip98 is true but server.public_url is empty; \
+             set server.public_url, or set nips.nip98 to false"
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use super::public_url::{PublicUrl, optional_public_url};
 use super::{Config, ConfigError, invalid};
 
 const MAX_WORKERS: usize = 1024;
@@ -16,6 +17,8 @@ const OWNER_CAN_CONNECT: u32 = 0o600;
 pub struct Server {
     pub listen: ListenAddress,
     pub unix_socket_mode: SocketMode,
+    #[serde(deserialize_with = "optional_public_url")]
+    pub public_url: Option<PublicUrl>,
     pub workers: usize,
     pub pin_workers: bool,
     pub client_ip_header: String,
@@ -96,6 +99,7 @@ impl Default for Server {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 7777)).into(),
             unix_socket_mode: SocketMode::OWNER_AND_GROUP,
+            public_url: None,
             workers: 0,
             pin_workers: false,
             client_ip_header: String::new(),
@@ -208,6 +212,24 @@ mod tests {
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\", \"::1\"]\n",
             "[server]\nclient_ip_header = \"cf-connecting-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n",
         ]);
+    }
+
+    #[test]
+    fn 公開_url_は空なら未設定とし_形式が違えばエラーにする() {
+        let read = |url: &str| Config::from_toml(&format!("[server]\npublic_url = {url:?}\n"));
+        assert_eq!(read("").unwrap().server.public_url, None);
+        let config = read("wss://relay.example/").unwrap();
+        let url = config.server.public_url.unwrap();
+        assert!(url.matches("https://relay.example"));
+        for bad in [
+            "relay.example",
+            "https://relay.example/",
+            "wss://relay.example/?a",
+        ] {
+            let error = read(bad).unwrap_err();
+            assert!(matches!(error, ConfigError::Parse(_)), "{bad}");
+            assert!(error.to_string().contains("public URL must be"), "{error}");
+        }
     }
 
     #[test]
