@@ -5,6 +5,7 @@ use sabotenic_proto::{Event, Id, RelayMessage};
 use sabotenic_store::WriteOutcome;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::client_address::Source;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
 
@@ -13,6 +14,13 @@ const TAG_ELEMENT_OVERHEAD_BYTES: usize = 64;
 
 pub type WorkerIndex = usize;
 pub type ConnId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Client {
+    pub worker: WorkerIndex,
+    pub conn: ConnId,
+    pub source: Source,
+}
 
 #[derive(Debug)]
 struct CountedJson {
@@ -103,8 +111,7 @@ impl EventBudget {
 
 #[derive(Debug)]
 pub struct IncomingEvent {
-    pub worker: WorkerIndex,
-    pub conn: ConnId,
+    pub client: Client,
     pub live: LiveEvent,
     pub budget: OwnedSemaphorePermit,
 }

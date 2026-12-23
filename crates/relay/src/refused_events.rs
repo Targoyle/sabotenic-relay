@@ -27,7 +27,7 @@ pub enum EventRefusal {
 }
 
 impl EventRefusal {
-    fn name_in_log(&self) -> &'static str {
+    pub fn name_in_log(&self) -> &'static str {
         match self {
             Self::TooOld => "created_at_too_old",
             Self::TooNew => "created_at_too_new",

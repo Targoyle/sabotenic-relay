@@ -8,7 +8,9 @@ use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::LocalSet;
 
+use crate::access_log::{AccessLog, AccessLogError};
 use crate::admission::Admission;
+use crate::clock::Clock;
 use crate::config::{Config, ConfigError, Durability, ListenAddress};
 use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
@@ -38,6 +40,8 @@ pub enum StartError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Search(#[from] IndexerError),
+    #[error(transparent)]
+    AccessLog(#[from] AccessLogError),
     #[error("cannot listen on {address}: {source}")]
     Listen {
         address: ListenAddress,
@@ -76,6 +80,12 @@ impl Relay {
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
+        let (access_log, recorder) = config
+            .access_log
+            .enabled
+            .then(|| AccessLog::open(&config.access_log, Clock::of_system()))
+            .transpose()?
+            .unzip();
         let Listening {
             address: local_addr,
             sources,
@@ -108,6 +118,7 @@ impl Relay {
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
             refused_events: RefusedEvents::default(),
+            access_log,
             inboxes: inboxes.clone(),
             config,
         });
@@ -118,7 +129,11 @@ impl Relay {
             writer_options(config),
             incoming,
             inboxes.clone(),
+            shared.access_log.clone(),
         );
+        if let Some(recorder) = recorder {
+            relay.spawn("access-log".to_owned(), move || recorder.run())?;
+        }
         relay.spawn("writer".to_owned(), move || writer.run())?;
 
         if let Some(indexer) = indexer {
@@ -180,8 +195,9 @@ impl Relay {
             let runtime = new_runtime()?;
             let admission = Arc::clone(&shared.admission);
             let addresses = shared.rules.addresses.clone();
+            let access_log = shared.access_log.clone();
             relay.spawn("acceptor".to_owned(), move || {
-                runtime.block_on(acceptor.run(admission, addresses, stopped));
+                runtime.block_on(acceptor.run(admission, addresses, access_log, stopped));
             })?;
         }
         Ok(relay)

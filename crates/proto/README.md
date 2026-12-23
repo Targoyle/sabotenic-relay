@@ -248,6 +248,7 @@ NIP-01 が範囲を決めていない kind は、`Regular` として扱う。
 | `ErrorReply::Notice` | `NOTICE` | 相手を特定できない |
 
 - `write_reply` は、この表のとおりのメッセージを組み立てる。
+- 壊れていたのが `EVENT` か `AUTH` かのように、`reply` だけでは分からない種類は、`ClientMessage::label_of` で調べる。
 - `request` は、断ったのが `REQ` か `COUNT` かを表す。
   `RequestKind::Req` なら、リレーは同じ ID の古い購読を消す。
   クライアントは、`REQ` で置き換えたつもりの購読が `CLOSED` で終わったとみなすためである。

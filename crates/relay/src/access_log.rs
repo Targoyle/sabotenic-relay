@@ -1,0 +1,618 @@
+mod day_files;
+mod recorder;
+mod text;
+mod utc;
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+
+use sabotenic_geoip::CountryCode;
+use sabotenic_proto::{Event, Id, VerifyError, hex};
+use sabotenic_store::WriteOutcome;
+use serde::{Serialize, Serializer};
+
+use self::day_files::DayFiles;
+pub use self::recorder::Recorder;
+use self::text::{OneLine, shortened};
+use self::utc::{Day, UtcTime};
+use crate::client_address::Source;
+use crate::clock::Clock;
+use crate::config;
+use crate::flow::{Client, WriteResult};
+use crate::handshake::Visit;
+
+const QUEUE_LINES: usize = 8192;
+const USUAL_LINE_BYTES: usize = 384;
+
+#[derive(Debug, thiserror::Error)]
+#[error("cannot use the access log folder ({path}): {source}")]
+pub struct AccessLogError {
+    path: PathBuf,
+    source: io::Error,
+}
+
+#[derive(Debug, Clone)]
+pub struct AccessLog {
+    lines: SyncSender<Line>,
+    lost: Arc<AtomicU64>,
+    clock: Clock,
+    records_queries: bool,
+}
+
+#[derive(Debug)]
+struct Line {
+    day: Day,
+    json: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventResult {
+    Stored,
+    Replaced,
+    Duplicate,
+    Broadcast,
+    Refused(&'static str),
+    Failed,
+}
+
+impl EventResult {
+    pub const RATE_LIMITED: Self = Self::Refused("rate_limited");
+    pub const TOO_LITTLE_WORK: Self = Self::Refused("proof_of_work");
+    const MALFORMED: Self = Self::Refused("malformed");
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Stored => "stored",
+            Self::Replaced => "replaced",
+            Self::Duplicate => "duplicate",
+            Self::Broadcast => "broadcast",
+            Self::Refused(_) => "refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    fn reason(self) -> Option<&'static str> {
+        match self {
+            Self::Refused(reason) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+impl From<WriteResult> for EventResult {
+    fn from(result: WriteResult) -> Self {
+        match result {
+            WriteResult::Decided(outcome) => match outcome {
+                WriteOutcome::Stored => Self::Stored,
+                WriteOutcome::Replaced => Self::Replaced,
+                WriteOutcome::Duplicate => Self::Duplicate,
+                WriteOutcome::Ephemeral => Self::Broadcast,
+                WriteOutcome::Superseded => Self::Refused("superseded"),
+                WriteOutcome::Deleted => Self::Refused("deleted"),
+                WriteOutcome::Expired => Self::Refused("expired"),
+                WriteOutcome::Full => Self::Refused("storage_full"),
+            },
+            WriteResult::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<VerifyError> for EventResult {
+    fn from(error: VerifyError) -> Self {
+        Self::Refused(match error {
+            VerifyError::IdMismatch => "id_mismatch",
+            VerifyError::InvalidPubkey => "invalid_pubkey",
+            VerifyError::InvalidSignature => "invalid_signature",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum QueryVerb {
+    Req,
+    Count,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Received {
+    pub events: u64,
+    pub queries: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct Record<'a, D> {
+    #[serde(serialize_with = "as_text")]
+    t: UtcTime,
+    e: &'static str,
+    #[serde(serialize_with = "as_text_if_known")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    src: Option<Source>,
+    #[serde(flatten)]
+    details: &'a D,
+}
+
+#[derive(Debug, Serialize)]
+struct Http {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
+    status: u16,
+    #[serde(flatten)]
+    visitor: Visitor,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Visitor {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ua: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    origin: Option<String>,
+    #[serde(serialize_with = "as_text_if_known")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    country: Option<CountryCode>,
+}
+
+impl From<&Visit<'_>> for Visitor {
+    fn from(visit: &Visit<'_>) -> Self {
+        let request = visit.request.as_ref();
+        Self {
+            path: request.map(|request| shortened(request.path.as_bytes())),
+            ua: request.and_then(|request| request.user_agent.map(shortened)),
+            origin: request.and_then(|request| request.origin.map(shortened)),
+            country: visit.country,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct OfConnection<D> {
+    conn: u64,
+    worker: usize,
+    #[serde(flatten)]
+    details: D,
+}
+
+#[derive(Debug, Serialize)]
+struct End {
+    reason: &'static str,
+    secs: u64,
+    events: u64,
+    queries: u64,
+}
+
+#[derive(Debug, Serialize)]
+struct EventDetails {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<u16>,
+    result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct Query {
+    verb: QueryVerb,
+    sub: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filters: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct Lost {
+    count: u64,
+}
+
+fn as_text<S: Serializer>(value: &impl ToString, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&value.to_string())
+}
+
+fn as_text_if_known<S: Serializer>(
+    value: &Option<impl ToString>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match value {
+        Some(value) => as_text(value, serializer),
+        None => serializer.serialize_none(),
+    }
+}
+
+impl Line {
+    fn new(
+        unix_millis: u64,
+        e: &'static str,
+        src: Option<Source>,
+        details: &impl Serialize,
+    ) -> Option<Self> {
+        let t = UtcTime::new(unix_millis);
+        let record = Record { t, e, src, details };
+        let mut json = Vec::with_capacity(USUAL_LINE_BYTES);
+        let mut serializer = serde_json::Serializer::with_formatter(&mut json, OneLine);
+        record.serialize(&mut serializer).ok()?;
+        json.push(b'\n');
+        Some(Self { day: t.day(), json })
+    }
+
+    fn of_lost_lines(unix_millis: u64, count: u64) -> Option<Self> {
+        Self::new(unix_millis, "dropped", None, &Lost { count })
+    }
+}
+
+impl AccessLog {
+    pub fn open(
+        config: &config::AccessLog,
+        clock: Clock,
+    ) -> Result<(Self, Recorder), AccessLogError> {
+        Self::with_queue_of(QUEUE_LINES, config, clock)
+    }
+
+    fn with_queue_of(
+        lines: usize,
+        config: &config::AccessLog,
+        clock: Clock,
+    ) -> Result<(Self, Recorder), AccessLogError> {
+        let failed = |source| AccessLogError {
+            path: config.dir.clone(),
+            source,
+        };
+        let files = DayFiles::in_folder(&config.dir, config.keep_days).map_err(failed)?;
+        let (lines, incoming) = sync_channel(lines);
+        let lost = Arc::new(AtomicU64::new(0));
+        let recorder =
+            Recorder::new(incoming, Arc::clone(&lost), clock.clone(), files).map_err(failed)?;
+        let log = Self {
+            lines,
+            lost,
+            clock,
+            records_queries: config.queries,
+        };
+        Ok((log, recorder))
+    }
+
+    pub fn answered(&self, visit: &Visit<'_>, status: u16) {
+        let details = Http {
+            method: visit
+                .request
+                .map(|request| shortened(request.method.as_bytes())),
+            status,
+            visitor: visit.into(),
+        };
+        self.record("http", visit.source, &details);
+    }
+
+    pub fn opened(&self, client: Client, visitor: &Visitor) {
+        self.record_of_connection("open", client, visitor);
+    }
+
+    pub fn closed(&self, client: Client, reason: &'static str, secs: u64, received: Received) {
+        let Received { events, queries } = received;
+        let end = End {
+            reason,
+            secs,
+            events,
+            queries,
+        };
+        self.record_of_connection("close", client, end);
+    }
+
+    pub fn event(&self, client: Client, event: &Event, result: EventResult) {
+        let details = EventDetails {
+            id: hex::encode(&event.id),
+            pubkey: Some(hex::encode(&event.pubkey)),
+            kind: Some(event.kind),
+            result: result.name(),
+            reason: result.reason(),
+        };
+        self.record_of_connection("event", client, details);
+    }
+
+    pub fn malformed_event(&self, client: Client, id: &Id) {
+        let result = EventResult::MALFORMED;
+        let details = EventDetails {
+            id: hex::encode(id),
+            pubkey: None,
+            kind: None,
+            result: result.name(),
+            reason: result.reason(),
+        };
+        self.record_of_connection("event", client, details);
+    }
+
+    pub fn query(&self, client: Client, verb: QueryVerb, sub: &str, filters: Option<usize>) {
+        if !self.records_queries {
+            return;
+        }
+        let details = Query {
+            verb,
+            sub: shortened(sub.as_bytes()),
+            filters,
+        };
+        self.record_of_connection("query", client, details);
+    }
+
+    fn record_of_connection(&self, e: &'static str, client: Client, details: impl Serialize) {
+        let Client {
+            worker,
+            conn,
+            source,
+        } = client;
+        let details = OfConnection {
+            conn,
+            worker,
+            details,
+        };
+        self.record(e, source, &details);
+    }
+
+    fn record(&self, e: &'static str, source: Source, details: &impl Serialize) {
+        let line = Line::new(self.clock.unix_millis(), e, Some(source), details);
+        let is_queued = line.is_some_and(|line| self.lines.try_send(line).is_ok());
+        if !is_queued {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::IpAddr;
+    use std::path::Path;
+
+    use proptest::prelude::*;
+    use sabotenic_proto::EventLimits;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::handshake::RequestSummary;
+    use crate::test_support::{TemporaryDir, country, temporary_dir};
+
+    const NOON: u64 = 1_798_027_200_000;
+    const FILE_OF_NOON: &str = "access-2026-12-23.jsonl";
+
+    fn config_for(dir: &Path) -> config::AccessLog {
+        config::AccessLog {
+            enabled: true,
+            dir: dir.to_owned(),
+            keep_days: 0,
+            queries: true,
+        }
+    }
+
+    fn open_at_noon(queue: usize) -> (AccessLog, Recorder, TemporaryDir) {
+        let dir = temporary_dir();
+        let clock = Clock::showing(Arc::new(AtomicU64::new(NOON)));
+        let config = config_for(dir.path());
+        let (log, recorder) = AccessLog::with_queue_of(queue, &config, clock).unwrap();
+        (log, recorder, dir)
+    }
+
+    fn recorded(record: impl FnOnce(&AccessLog)) -> Vec<Value> {
+        let (log, recorder, dir) = open_at_noon(100);
+        record(&log);
+        drop(log);
+        recorder.run();
+        let text = std::fs::read_to_string(dir.path().join(FILE_OF_NOON)).unwrap();
+        assert!(text.is_empty() || text.ends_with('\n'));
+        text.split_terminator('\n')
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn client() -> Client {
+        Client {
+            worker: 1,
+            conn: 7,
+            source: source(),
+        }
+    }
+
+    fn source() -> Source {
+        IpAddr::from([192, 0, 2, 1]).into()
+    }
+
+    fn event() -> Event {
+        let json = json!({
+            "id": "ab".repeat(32),
+            "pubkey": "cd".repeat(32),
+            "created_at": 1,
+            "kind": 1,
+            "tags": [["t", "secret tag"]],
+            "content": "secret content",
+            "sig": "ef".repeat(64),
+        });
+        Event::from_json_str(&json.to_string(), &EventLimits::default()).unwrap()
+    }
+
+    #[test]
+    fn 行の種類ごとに_決めた項目だけを書く() {
+        let visit = Visit {
+            source: source(),
+            country: Some(country("JP")),
+            request: Some(RequestSummary {
+                method: "GET",
+                path: "/",
+                user_agent: Some(b"test"),
+                origin: Some(b"https://client.example"),
+            }),
+        };
+        let without_headers = Visit {
+            country: None,
+            request: visit.request.map(|request| RequestSummary {
+                user_agent: None,
+                origin: None,
+                ..request
+            }),
+            ..visit
+        };
+        let received = Received {
+            events: 3,
+            queries: 2,
+        };
+        let refused = EventResult::Refused("content_too_long");
+        let lines = recorded(|log| {
+            log.answered(&visit, 200);
+            log.answered(&without_headers, 404);
+            log.answered(&Visit::without_request(source()), 503);
+            log.opened(client(), &(&visit).into());
+            log.event(client(), &event(), EventResult::Stored);
+            log.event(client(), &event(), refused);
+            log.malformed_event(client(), &event().id);
+            log.query(client(), QueryVerb::Req, "sub", Some(2));
+            log.query(client(), QueryVerb::Close, "sub", None);
+            log.closed(client(), "closed", 12, received);
+        });
+
+        let (t, src) = ("2026-12-23T12:00:00.000Z", "192.0.2.1");
+        let (id, pubkey) = ("ab".repeat(32), "cd".repeat(32));
+        let (ua, origin) = ("test", "https://client.example");
+        let expected = [
+            json!({"t": t, "e": "http", "src": src, "method": "GET", "status": 200,
+                "path": "/", "ua": ua, "origin": origin, "country": "JP"}),
+            json!({"t": t, "e": "http", "src": src, "method": "GET", "status": 404, "path": "/"}),
+            json!({"t": t, "e": "http", "src": src, "status": 503}),
+            json!({"t": t, "e": "open", "src": src, "conn": 7, "worker": 1,
+                "path": "/", "ua": ua, "origin": origin, "country": "JP"}),
+            json!({"t": t, "e": "event", "src": src, "conn": 7, "worker": 1,
+                "id": id, "pubkey": pubkey, "kind": 1, "result": "stored"}),
+            json!({"t": t, "e": "event", "src": src, "conn": 7, "worker": 1,
+                "id": id, "pubkey": pubkey, "kind": 1, "result": "refused",
+                "reason": "content_too_long"}),
+            json!({"t": t, "e": "event", "src": src, "conn": 7, "worker": 1,
+                "id": id, "result": "refused", "reason": "malformed"}),
+            json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,
+                "verb": "REQ", "sub": "sub", "filters": 2}),
+            json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,
+                "verb": "CLOSE", "sub": "sub"}),
+            json!({"t": t, "e": "close", "src": src, "conn": 7, "worker": 1,
+                "reason": "closed", "secs": 12, "events": 3, "queries": 2}),
+        ];
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
+    fn 書き込みの結果は_保存したか_すでにあったか_断ったかを区別する() {
+        let decided = |outcome| EventResult::from(WriteResult::Decided(outcome));
+        for (result, name, reason) in [
+            (decided(WriteOutcome::Stored), "stored", None),
+            (decided(WriteOutcome::Replaced), "replaced", None),
+            (decided(WriteOutcome::Duplicate), "duplicate", None),
+            (decided(WriteOutcome::Ephemeral), "broadcast", None),
+            (
+                decided(WriteOutcome::Superseded),
+                "refused",
+                Some("superseded"),
+            ),
+            (decided(WriteOutcome::Deleted), "refused", Some("deleted")),
+            (decided(WriteOutcome::Expired), "refused", Some("expired")),
+            (decided(WriteOutcome::Full), "refused", Some("storage_full")),
+            (WriteResult::Failed.into(), "failed", None),
+            (
+                VerifyError::IdMismatch.into(),
+                "refused",
+                Some("id_mismatch"),
+            ),
+        ] {
+            assert_eq!((result.name(), result.reason()), (name, reason));
+        }
+    }
+
+    #[test]
+    fn 問い合わせは_記録する設定のときだけ記録する() {
+        let (mut log, recorder, _dir) = open_at_noon(1);
+        log.records_queries = false;
+        log.query(client(), QueryVerb::Req, "sub", Some(1));
+        drop(log);
+        assert_eq!(recorder.queued_lines(), 0);
+    }
+
+    #[test]
+    fn queue_がいっぱいなら捨てて_捨てた数を後で書く() {
+        let (log, recorder, dir) = open_at_noon(3);
+        for _ in 0..10 {
+            log.event(client(), &event(), EventResult::Stored);
+        }
+        assert_eq!(log.lost.load(Ordering::Relaxed), 7);
+        drop(log);
+        recorder.run();
+        let text = std::fs::read_to_string(dir.path().join(FILE_OF_NOON)).unwrap();
+        let lines: Vec<Value> = text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[3],
+            json!({"t": "2026-12-23T12:00:00.000Z", "e": "dropped", "count": 7})
+        );
+    }
+
+    #[test]
+    fn フォルダを作れなければ開けない() {
+        let dir = temporary_dir();
+        let occupied = dir.path().join("occupied");
+        std::fs::write(&occupied, "").unwrap();
+        let error = AccessLog::open(&config_for(&occupied), Clock::of_system()).unwrap_err();
+        assert!(error.to_string().contains("occupied"), "{error}");
+    }
+
+    proptest! {
+        #[test]
+        fn どんなバイト列でも_1_行の正しい_json_になり_項目がそろう(
+            ua in prop::collection::vec(any::<u8>(), 0..600),
+            origin in prop::collection::vec(any::<u8>(), 0..600),
+            path in any::<String>(),
+            sub in any::<String>(),
+        ) {
+            let visit = Visit {
+                source: source(),
+                country: None,
+                request: Some(RequestSummary {
+                    method: "GET",
+                    path: &path,
+                    user_agent: Some(&ua),
+                    origin: Some(&origin),
+                }),
+            };
+            let open = OfConnection { conn: 7, worker: 1, details: Visitor::from(&visit) };
+            let query = OfConnection {
+                conn: 7,
+                worker: 1,
+                details: Query {
+                    verb: QueryVerb::Count,
+                    sub: shortened(sub.as_bytes()),
+                    filters: Some(1),
+                },
+            };
+            let open = Line::new(NOON, "open", Some(source()), &open).unwrap().json;
+            let query = Line::new(NOON, "query", Some(source()), &query).unwrap().json;
+            for line in [&open, &query] {
+                let text = std::str::from_utf8(line).unwrap();
+                let body = text.strip_suffix('\n').unwrap();
+                prop_assert!(!body.contains(char::is_control));
+                prop_assert_eq!(body.lines().count(), 1);
+            }
+            let open: Value = serde_json::from_slice(&open).unwrap();
+            let query: Value = serde_json::from_slice(&query).unwrap();
+            for (value, given) in [
+                (&open["ua"], ua.as_slice()),
+                (&open["origin"], &origin),
+                (&open["path"], path.as_bytes()),
+                (&query["sub"], sub.as_bytes()),
+            ] {
+                let read = value.as_str().unwrap();
+                prop_assert!(read.len() <= text::MAX_BYTES);
+                prop_assert!(String::from_utf8_lossy(given).starts_with(read));
+            }
+            let names = |value: &Value| value.as_object().unwrap().len();
+            prop_assert_eq!((names(&open), names(&query)), (8, 8));
+        }
+    }
+}

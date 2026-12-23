@@ -11,10 +11,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::yield_now;
 use tokio::time::{Instant, Sleep, sleep_until, timeout};
 
+use crate::access_log::Visitor;
 use crate::admission::ConnectionPermit;
 use crate::backlog::BacklogWatch;
 use crate::client_address::Source;
-use crate::handshake::Answer;
+use crate::handshake::{Answer, Reply, status_of};
 use crate::outbox::Outbox;
 use crate::session::Phase;
 use crate::stream::Stream;
@@ -41,8 +42,8 @@ pub async fn serve(
         shake_hands(&worker, &mut stream, peer, &mut permit),
     )
     .await;
-    let early_bytes = match greeting {
-        Ok(Ok(Greeting::Opened { early_bytes })) => early_bytes,
+    let opened = match greeting {
+        Ok(Ok(Greeting::Opened(opened))) => opened,
         Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
         Ok(Err(error)) => {
             return tracing::debug!(%peer, %error, "connection broke during the handshake");
@@ -50,8 +51,15 @@ pub async fn serve(
         Err(_) => return tracing::debug!(%peer, "handshake did not finish in time"),
     };
 
-    let registration = worker.register(permit.source_load());
-    tracing::debug!(%peer, conn = registration.conn.id, "connection opened");
+    let Opened {
+        early_bytes,
+        source,
+        visitor,
+    } = opened;
+    let registration = worker.register(source, permit.source_load(), visitor.as_ref());
+    drop(visitor);
+    let conn = registration.conn.client.conn;
+    tracing::debug!(%peer, conn, "connection opened");
     let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
     let ending = connection.run().await;
     let Connection {
@@ -59,7 +67,8 @@ pub async fn serve(
         submission_wait,
         ..
     } = connection;
-    tracing::debug!(%peer, conn = registration.conn.id, ?ending, "connection closed");
+    tracing::debug!(%peer, conn, ?ending, "connection closed");
+    registration.record_end(ending.name_in_log());
     registration.end_subscriptions();
     let close = async {
         if ending == Ending::Closed {
@@ -74,8 +83,14 @@ pub async fn serve(
     tokio::join!(close, hand_over_the_last_event);
 }
 
+struct Opened {
+    early_bytes: Vec<u8>,
+    source: Source,
+    visitor: Option<Visitor>,
+}
+
 enum Greeting {
-    Opened { early_bytes: Vec<u8> },
+    Opened(Opened),
     Answered,
 }
 
@@ -88,7 +103,7 @@ async fn shake_hands(
     let rules = &worker.shared().rules;
     let mut head = Vec::new();
     let mut out = Vec::new();
-    let answer = loop {
+    let reply = loop {
         let room = rules.max_head_bytes().saturating_sub(head.len());
         head.reserve(room.min(HEAD_READ_BYTES));
         let read_from = head.len();
@@ -102,8 +117,20 @@ async fn shake_hands(
             continue;
         }
         let admit = |source| permit.count_against(source);
-        if let Some(answer) = rules.answer(&head, peer, admit, &mut out) {
-            break answer;
+        if let Some(reply) = rules.answer(&head, peer, admit, &mut out) {
+            break reply;
+        }
+    };
+    let Reply { answer, visit } = reply;
+    let source = visit.source;
+    let visitor = match (worker.access_log(), answer) {
+        (None, _) => None,
+        (Some(_), Answer::Upgraded { .. }) => Some(Visitor::from(&visit)),
+        (Some(log), Answer::Finished | Answer::FinishedWithSharedBody(_)) => {
+            if let Some(status) = status_of(&out) {
+                log.answered(&visit, status);
+            }
+            None
         }
     };
     stream.write_all(&out).await?;
@@ -112,9 +139,11 @@ async fn shake_hands(
     }
     Ok(match answer {
         Answer::Finished | Answer::FinishedWithSharedBody(_) => Greeting::Answered,
-        Answer::Upgraded { head_len } => Greeting::Opened {
+        Answer::Upgraded { head_len } => Greeting::Opened(Opened {
             early_bytes: head.split_off(head_len.min(head.len())),
-        },
+            source,
+            visitor,
+        }),
     })
 }
 
@@ -142,6 +171,18 @@ enum Ending {
     Broken,
     TooSlow,
     CloseTimedOut,
+}
+
+impl Ending {
+    fn name_in_log(self) -> &'static str {
+        match self {
+            Self::Closed => "closed",
+            Self::PeerLeft => "peer_left",
+            Self::Broken => "broken",
+            Self::TooSlow => "too_slow",
+            Self::CloseTimedOut => "close_timed_out",
+        }
+    }
 }
 
 enum Step {
@@ -278,7 +319,7 @@ impl<'w> Connection<'w> {
                 match self.poll_read(cx, &mut messages_left) {
                     Poll::Ready(Received::Processed) => continue,
                     Poll::Ready(Received::Blocked(blocked)) => {
-                        let submission = worker.submit_blocked(self.conn.id, blocked);
+                        let submission = worker.submit_blocked(self.conn.client, blocked);
                         self.submission_wait = Some(Box::pin(submission));
                         continue;
                     }
@@ -466,7 +507,7 @@ impl<'w> Connection<'w> {
                 Message::Text(text) => {
                     let submission = session.on_text(self.worker, text);
                     if let Some(submission) = submission
-                        && let Err(blocked) = self.worker.try_submit(self.conn.id, submission)
+                        && let Err(blocked) = self.worker.try_submit(self.conn.client, submission)
                     {
                         received = Received::Blocked(blocked);
                         break;

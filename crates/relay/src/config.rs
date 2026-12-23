@@ -30,6 +30,7 @@ const OWNER_CAN_CONNECT: u32 = 0o600;
 const MAX_HEADER_NAME_BYTES: usize = 64;
 const MAX_ALLOWED_KINDS: usize = 256;
 const MAX_KINDS_WITH_OWN_CONTENT_LENGTH: usize = 256;
+const MAX_KEEP_DAYS: u32 = 36_500;
 pub const COUNTRY_NOT_KNOWN: &str = "XX";
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -43,6 +44,7 @@ pub struct Config {
     pub info: Info,
     pub web: Web,
     pub log: Log,
+    pub access_log: AccessLog,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -323,6 +325,15 @@ pub enum LogLevel {
     Info,
     Debug,
     Trace,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AccessLog {
+    pub enabled: bool,
+    pub dir: PathBuf,
+    pub keep_days: u32,
+    pub queries: bool,
 }
 
 impl Default for Server {
@@ -671,6 +682,21 @@ impl Config {
         if !pubkey.is_empty() && !is_hex64 {
             return invalid("info.pubkey must be empty or 64 lowercase hexadecimal digits");
         }
+        self.validate_access_log()
+    }
+
+    fn validate_access_log(&self) -> Result<(), ConfigError> {
+        let access_log = &self.access_log;
+        if access_log.enabled && access_log.dir.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid(
+                "access_log.dir must not be empty when access_log.enabled is true".to_owned(),
+            ));
+        }
+        if access_log.keep_days > MAX_KEEP_DAYS {
+            return Err(ConfigError::Invalid(format!(
+                "access_log.keep_days must be at most {MAX_KEEP_DAYS}"
+            )));
+        }
         Ok(())
     }
 
@@ -769,6 +795,10 @@ impl Config {
                 access.restricts_countries() && access.uses_database() && cannot_tell_clients_apart,
                 "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, access.geoip_database is looked up with the address of the proxy, and the country of every client is unknown",
             ),
+            (
+                self.access_log.enabled && cannot_tell_clients_apart,
+                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, the access log has the address of the proxy instead of the addresses of the clients",
+            ),
         ]
         .into_iter()
         .filter_map(|(applies, warning)| applies.then_some(warning))
@@ -845,6 +875,7 @@ mod tests {
         assert_eq!(count("info"), 7);
         assert_eq!(count("web"), 2);
         assert_eq!(count("log"), 1);
+        assert_eq!(count("access_log"), 4);
     }
 
     #[test]
@@ -920,6 +951,9 @@ mod tests {
             "[search]\nmax_query_bytes = 4097\n",
             "[search]\nmax_candidates = 0\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n[search]\nenabled = true\n",
+            "[access_log]\nenabled = true\n",
+            "[access_log]\nenabled = true\ndir = \"\"\nkeep_days = 7\n",
+            "[access_log]\nkeep_days = 36501\n",
         ];
         for text in bad {
             assert!(
@@ -946,6 +980,8 @@ mod tests {
             "[access]\ngeoip_database = \"country.mmdb\"\n",
             "[search]\nmemory_mib = 1\nmax_query_bytes = 4096\nkinds = [1]\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n[search]\nenabled = true\n",
+            "[access_log]\nenabled = true\ndir = \"log\"\n",
+            "[access_log]\nkeep_days = 36500\nqueries = true\n",
         ];
         for text in good {
             Config::from_toml(text).unwrap_or_else(|e| panic!("読めるはず: {text:?}: {e}"));
@@ -1096,6 +1132,21 @@ mod tests {
         let on_loopback = warnings(&format!("{database}{only_japan}"));
         assert_eq!(on_loopback.len(), 2);
         assert!(on_loopback[1].contains("access.geoip_database"));
+    }
+
+    #[test]
+    fn アクセスログに前段のアドレスだけが残る設定に注意する() {
+        let warns = |server: &str| {
+            let text = format!("{server}[access_log]\nenabled = true\ndir = \"log\"\n");
+            let config = Config::from_toml(&text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            let mut warnings = config.warnings().into_iter();
+            warnings.any(|warning| warning.contains("the access log"))
+        };
+        assert!(warns(""));
+        assert!(!warns("[server]\nlisten = \"0.0.0.0:7777\"\n"));
+        assert!(!warns(
+            "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
+        ));
     }
 
     #[test]

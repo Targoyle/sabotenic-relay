@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use sabotenic_store::{Cleaned, Store, WriteOutcome};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
+use crate::access_log::AccessLog;
 use crate::clock::unix_now;
 use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult};
 
@@ -23,6 +24,7 @@ pub struct Writer {
     options: WriterOptions,
     incoming: Receiver<IncomingEvent>,
     inboxes: Vec<mpsc::Sender<Inbox>>,
+    access_log: Option<AccessLog>,
     waiting: VecDeque<IncomingEvent>,
     pace: CommitPace,
     is_refusing: bool,
@@ -84,12 +86,14 @@ impl Writer {
         options: WriterOptions,
         incoming: Receiver<IncomingEvent>,
         inboxes: Vec<mpsc::Sender<Inbox>>,
+        access_log: Option<AccessLog>,
     ) -> Self {
         Self {
             store,
             options,
             incoming,
             inboxes,
+            access_log,
             waiting: VecDeque::new(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
@@ -171,9 +175,12 @@ impl Writer {
         let mut budget: Option<OwnedSemaphorePermit> = None;
         let decided = results.len().min(self.waiting.len());
         for (incoming, result) in self.waiting.drain(..decided).zip(results) {
-            if let Some(receipts) = receipts.get_mut(incoming.worker) {
+            if let Some(log) = &self.access_log {
+                log.event(incoming.client, &incoming.live.event, result.into());
+            }
+            if let Some(receipts) = receipts.get_mut(incoming.client.worker) {
                 receipts.push(Receipt {
-                    conn: incoming.conn,
+                    conn: incoming.client.conn,
                     event_id: incoming.live.event.id,
                     result,
                 });
@@ -252,6 +259,7 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
+    use std::net::IpAddr;
     use std::thread::JoinHandle;
 
     use sabotenic_proto::Event;
@@ -259,7 +267,7 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
-    use crate::flow::{EventBody, EventBudget};
+    use crate::flow::{Client, EventBody, EventBudget};
     use crate::memory::MemoryTotal;
     use crate::test_support::{TemporaryDir, temporary_store};
 
@@ -306,7 +314,7 @@ mod tests {
         let (incoming, receiver) = std::sync::mpsc::channel();
         let (senders, inboxes) = (0..2).map(|_| mpsc::channel(16)).unzip();
         Bench {
-            writer: Writer::new(store.clone(), options, receiver, senders),
+            writer: Writer::new(store.clone(), options, receiver, senders, None),
             store,
             _dir: dir,
             budget: EventBudget::new(64 * 1024 * 1024),
@@ -328,8 +336,11 @@ mod tests {
             body: EventBody::from_json(json, &MemoryTotal::default()),
         };
         IncomingEvent {
-            worker,
-            conn,
+            client: Client {
+                worker,
+                conn,
+                source: IpAddr::from([192, 0, 2, 1]).into(),
+            },
             budget: budget.try_reserve(&live).unwrap(),
             live,
         }

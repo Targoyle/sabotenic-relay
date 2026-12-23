@@ -1,3 +1,6 @@
+use std::ops::Range;
+
+use sabotenic_geoip::CountryCode;
 use sabotenic_ws::{Request, ResponseError, parse_request, write_response, write_response_head};
 
 use crate::client_address::{ClientAddressPolicy, Source};
@@ -7,6 +10,7 @@ use crate::icon::{ICON_PATH, Icon};
 use crate::info::relay_information;
 use crate::search_page::SearchPage;
 
+const STATUS_IN_RESPONSE: Range<usize> = 9..12;
 const NOSTR_JSON: &str = "application/nostr+json";
 const HTML: &str = "text/html";
 const CLOSE: (&str, &str) = ("Connection", "close");
@@ -52,6 +56,48 @@ pub enum Answer<'r> {
     FinishedWithSharedBody(&'r [u8]),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestSummary<'b> {
+    pub method: &'b str,
+    pub path: &'b str,
+    pub user_agent: Option<&'b [u8]>,
+    pub origin: Option<&'b [u8]>,
+}
+
+impl<'b> From<&Request<'b>> for RequestSummary<'b> {
+    fn from(request: &Request<'b>) -> Self {
+        Self {
+            method: request.method(),
+            path: request.path(),
+            user_agent: request.user_agent(),
+            origin: request.origin(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Visit<'b> {
+    pub source: Source,
+    pub country: Option<CountryCode>,
+    pub request: Option<RequestSummary<'b>>,
+}
+
+impl Visit<'_> {
+    pub fn without_request(peer: Source) -> Self {
+        Self {
+            source: peer,
+            country: None,
+            request: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Reply<'r, 'b> {
+    pub answer: Answer<'r>,
+    pub visit: Visit<'b>,
+}
+
 impl HandshakeRules {
     pub fn new(
         config: &Config,
@@ -75,13 +121,14 @@ impl HandshakeRules {
         self.max_head_bytes
     }
 
-    pub fn answer(
+    pub fn answer<'b>(
         &self,
-        head: &[u8],
+        head: &'b [u8],
         peer: Source,
         admit: impl FnOnce(Source) -> bool,
         out: &mut Vec<u8>,
-    ) -> Option<Answer<'_>> {
+    ) -> Option<Reply<'_, 'b>> {
+        let mut visit = Visit::without_request(peer);
         let request = match parse_request(head, self.max_head_bytes) {
             Ok(None) => return None,
             Ok(Some(request)) => request,
@@ -89,20 +136,28 @@ impl HandshakeRules {
                 if write_refusal(out, error.status(), error.headers()).is_err() {
                     out.clear();
                 }
-                return Some(Answer::Finished);
+                return Some(Reply {
+                    answer: Answer::Finished,
+                    visit,
+                });
             }
         };
-        let written = self.answer_request(&request, peer, admit, out);
-        Some(written.unwrap_or(Answer::Finished))
+        visit.request = Some((&request).into());
+        let written = self.answer_request(&request, &mut visit, admit, out);
+        Some(Reply {
+            answer: written.unwrap_or(Answer::Finished),
+            visit,
+        })
     }
 
     fn answer_request(
         &self,
         request: &Request<'_>,
-        peer: Source,
+        visit: &mut Visit<'_>,
         admit: impl FnOnce(Source) -> bool,
         out: &mut Vec<u8>,
     ) -> Result<Answer<'_>, ResponseError> {
+        let peer = visit.source;
         let finished = |written: Result<(), ResponseError>| written.map(|()| Answer::Finished);
         let source = match self.addresses.resolve(peer, request) {
             Ok(source) => source,
@@ -111,11 +166,14 @@ impl HandshakeRules {
                 return finished(write_refusal(out, 400, &[CLOSE]));
             }
         };
-        if let Some(countries) = &self.countries
-            && let Err(refusal) = countries.check(source, self.addresses.trusts(peer), request)
-        {
-            countries.report(refusal, source);
-            return finished(write_refusal(out, 403, &[CLOSE]));
+        visit.source = source;
+        if let Some(countries) = &self.countries {
+            let checked = countries.check(source, self.addresses.trusts(peer), request);
+            visit.country = checked.country;
+            if let Err(refusal) = checked.result {
+                countries.report(refusal, source);
+                return finished(write_refusal(out, 403, &[CLOSE]));
+            }
         }
         let icon = match (request.path(), &self.icon) {
             ("/", _) => None,
@@ -178,6 +236,11 @@ impl HandshakeRules {
             other => answer_without_body(other, out),
         }
     }
+}
+
+pub fn status_of(response: &[u8]) -> Option<u16> {
+    let digits = response.get(STATUS_IN_RESPONSE)?;
+    std::str::from_utf8(digits).ok()?.parse().ok()
 }
 
 fn answer_for_icon<'i>(
@@ -258,7 +321,7 @@ mod tests {
         let peer = IpAddr::from([127, 0, 0, 1]).into();
         let answer = rules
             .answer(request.as_bytes(), peer, |_| true, &mut out)
-            .map(|answer| match answer {
+            .map(|reply| match reply.answer {
                 Answer::Upgraded { head_len } => Answer::Upgraded { head_len },
                 Answer::Finished | Answer::FinishedWithSharedBody(_) => Answer::Finished,
             });
@@ -300,6 +363,56 @@ mod tests {
         for target in ["/chat", "//", "/index.html?x=/", "*"] {
             assert_eq!(status(&request(target)), "404", "{target}");
         }
+    }
+
+    #[test]
+    fn 答えと一緒に_接続元と国と要求の要点を伝える() {
+        let config = only_japan();
+        let rules = rules(&config);
+        let proxy = Source::from(IpAddr::from([127, 0, 0, 1]));
+        let client = Source::from(IpAddr::from([192, 0, 2, 1]));
+        let from_japan = "X-Real-IP: 192.0.2.1\r\nX-Country: JP\r\n";
+        let from_abroad = "X-Real-IP: 192.0.2.1\r\nX-Country: US\r\n";
+        for (line, more, status, source, code) in [
+            ("GET /?q=a", UPGRADE, 101, client, Some("JP")),
+            ("GET /other?q=a", "", 404, client, Some("JP")),
+            ("OPTIONS /", "", 204, client, Some("JP")),
+            ("GET /", "", 403, client, Some("US")),
+            ("GET /", "", 400, proxy, None),
+        ] {
+            let about_client = match status {
+                400 => "",
+                403 => from_abroad,
+                _ => from_japan,
+            };
+            let request = format!(
+                "{line} HTTP/1.1\r\nHost: relay.example\r\nOrigin: https://client.example\r\n\
+                 User-Agent: test\r\nUser-Agent: second\r\n{about_client}{more}\r\n"
+            );
+            let mut out = Vec::new();
+            let reply = rules.answer(request.as_bytes(), proxy, |_| true, &mut out);
+            assert_eq!(status_of(&out), Some(status), "{line}");
+            let (method, target) = line.split_once(' ').unwrap();
+            let expected = Visit {
+                source,
+                country: code.map(country),
+                request: Some(RequestSummary {
+                    method,
+                    path: target.split('?').next().unwrap(),
+                    user_agent: Some(b"test"),
+                    origin: Some(b"https://client.example"),
+                }),
+            };
+            assert_eq!(reply.unwrap().visit, expected, "{line}");
+        }
+
+        let mut out = Vec::new();
+        let unreadable = rules.answer(b"nonsense\r\n\r\n", proxy, |_| true, &mut out);
+        assert_eq!(unreadable.unwrap().visit, Visit::without_request(proxy));
+        assert_eq!(status_of(&out), Some(400));
+        assert_eq!(status_of(b""), None);
+        assert_eq!(status_of(REFUSAL_WHEN_FULL), Some(503));
+        assert_eq!(status_of(REFUSAL_FOR_SOURCE), Some(429));
     }
 
     #[test]
@@ -510,7 +623,7 @@ mod tests {
             let mut out = Vec::new();
             let peer = IpAddr::from([127, 0, 0, 1]).into();
             let answer = rules.answer(request.as_bytes(), peer, |_| true, &mut out);
-            (answer.unwrap(), String::from_utf8(out).unwrap())
+            (answer.unwrap().answer, String::from_utf8(out).unwrap())
         };
         let (answer, head) = ask("GET");
         let Answer::FinishedWithSharedBody(body) = answer else {
@@ -571,8 +684,9 @@ mod tests {
         let rules = rules(&config);
         let mut out = Vec::new();
         let mut seen = None;
+        let from_client = request("X-Real-IP: 192.0.2.1\r\n");
         let answer = rules.answer(
-            request("X-Real-IP: 192.0.2.1\r\n").as_bytes(),
+            from_client.as_bytes(),
             IpAddr::from([127, 0, 0, 1]).into(),
             |source| {
                 seen = Some(source);
@@ -580,8 +694,11 @@ mod tests {
             },
             &mut out,
         );
-        assert_eq!(answer, Some(Answer::Finished));
-        assert_eq!(seen, Some(IpAddr::from([192, 0, 2, 1]).into()));
+        let reply = answer.unwrap();
+        assert_eq!(reply.answer, Answer::Finished);
+        let client = IpAddr::from([192, 0, 2, 1]).into();
+        assert_eq!(seen, Some(client));
+        assert_eq!(reply.visit.source, client);
         assert!(out.starts_with(b"HTTP/1.1 429 "));
         assert_readable_from_browsers(std::str::from_utf8(&out).unwrap());
     }

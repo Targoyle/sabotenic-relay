@@ -1,3 +1,4 @@
+mod access_log;
 mod common;
 mod countries;
 mod flow_control;
