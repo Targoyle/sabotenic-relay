@@ -22,4 +22,5 @@ mod source_limits;
 mod sync;
 #[cfg(unix)]
 mod unix_socket;
+mod vanish;
 mod version;

@@ -176,7 +176,7 @@ impl Tail {
         }
     }
 
-    fn to_bytes(self) -> [u8; TAIL_LEN] {
+    pub(crate) fn to_bytes(self) -> [u8; TAIL_LEN] {
         let mut out = [0; TAIL_LEN];
         out[..8].copy_from_slice(&self.inverted_created_at.to_be_bytes());
         out[8..16].copy_from_slice(&self.id_head.to_be_bytes());

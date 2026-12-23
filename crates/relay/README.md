@@ -81,7 +81,8 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `policy` | 設定上限のイベントおよび要求への適用 |
 | `read_rules` | 有効な NIP から、読める人を制限する kind の表を作る |
 | `data_url` | 文字列内の base64 data URL 検出 |
-| `refused_events` | `policy` がイベントを拒否する理由、応答文言、間引きログ |
+| `refused_events` | `policy` と `vanish_request` がイベントを拒否する理由、応答文言、間引きログ |
+| `vanish_request` | 消去依頼（NIP-62）かどうかの判定と、受け付ける条件の確認 |
 | `relay_key` | リレーの秘密鍵のファイルの作成、読み込み、権限の確認 |
 | `publisher` | リレーの鍵で署名するイベントの発行。`created_at` の決定と署名を専用のスレッドで行い、ライターへ渡す |
 | `proof_of_work` | イベントの Proof of Work 検証（NIP-13） |
@@ -121,6 +122,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 | `nip45` | true | `COUNT` を `CLOSED`（`unsupported:`）で拒否する |
 | `nip50` | false | `search` を含むリクエストを `CLOSED`（`unsupported:`）で拒否する。インデックスの更新もしない |
 | `nip59` | false | gift wrap（kind 1059 と 21059）を誰にでも返す。有効なら `supported_nips` に 17 と 59 の両方を載せる |
+| `nip62` | false | 消去依頼（kind 62）を通常のイベントとして保存し、消去しない。有効にするには `server.public_url` が必要である |
 | `nip67` | true | `EOSE` にヒントを付けず、`["EOSE", <購読 ID>]` の形で返す。全件を送ったかの判定もしない |
 | `nip70` | true | `["-"]` の付いたイベントを、`nip42` が有効でも、認証済みの本人からも含めて拒否する |
 | `nip77` | false | `NEG-OPEN` と `NEG-MSG` を `NEG-ERR`（`unsupported:`）で拒否する |
@@ -139,6 +141,8 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
 - `nip50`：無効な間はインデックスを更新しない。有効に戻すと、続きから追いつく。
 - `nip04`、`nip37`、`nip59`、`nip78`：保存済みのイベントにも、切り替えた時点の設定を適用する。
   無効な間に誰かが読み取ったイベントは、有効にしても取り戻せない。
+- `nip62`：有効な間に受け付けた消去は、無効にしても取り消さない。途中の消去は完了まで進み、消したイベントの再投稿も拒否し続ける。
+  無効な間に保存した依頼は、有効に戻しただけでは適用しない。同じ依頼が再送されると適用する。
 
 その他の規則：
 
@@ -161,7 +165,7 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 
 ### リレーの公開 URL
 
-`server.public_url` に、利用者が接続に使う URL を設定する。既定は空（未設定）で、`nips.nip42` か `nips.nip86` を有効にする場合は必須である。
+`server.public_url` に、利用者が接続に使う URL を設定する。既定は空（未設定）で、`nips.nip42`、`nips.nip62`、`nips.nip86` のいずれかを有効にする場合は必須である。
 認証などのイベントには接続先の URL が書かれるため、それがこのリレーを指すかを `PublicUrl::matches` で判定する。
 設定できるのは `wss://` と `ws://`（開発用）で、形式が違えば起動を中止する。
 
@@ -227,8 +231,10 @@ sabotenic-relay generate-key relay.key
 | 保存した、置き換えた、保存しない kind を配信した | `OK` の true |
 | 保存済み | `OK` の true、`duplicate:` |
 | より新しいイベントが保存済み | `OK` の false、`duplicate:` |
-| 削除済み | `OK` の false、`blocked:` |
+| 削除済み、消去依頼（NIP-62）の対象 | `OK` の false、`blocked:` |
 | 期限切れ、時刻範囲外、ID または署名エラー | `OK` の false、`invalid:` |
+| このリレーを指さない消去依頼（`nips.nip62` が有効なとき） | `OK` の false、`invalid:` |
+| 消去依頼の記録数の上限（`storage.max_vanish_marks`） | `OK` の false、`error:` |
 | 非許可 kind（`limits.allowed_kinds`）、`EVENT` で届いた認証イベント（kind 22242） | `OK` の false、`blocked:` |
 | 保護イベント（NIP-70）で、`nips.nip42` か `nips.nip70` が無効 | `OK` の false、`blocked:` |
 | 保護イベントで、両方有効 | 認証していなければ `OK` の false、`auth-required:`。別の公開鍵だけを認証していれば `restricted:` |
@@ -298,6 +304,43 @@ sabotenic-relay generate-key relay.key
   同一イベントが再送されるたびに配信する。
   保存しないためインデックスで判定できず、排除するには直近の ID を別メモリに保持する必要がある。
   再送による配信増加は `EVENT` のレート制限で抑制する。
+
+### 消去依頼（NIP-62）
+
+`nips.nip62` を有効にすると、kind 62 を消去依頼として扱う。
+対象の範囲と消去の仕組みは `crates/store/README.md` の「消去依頼」にある。
+
+**受け付ける条件。** `relay` タグのどれかが `ALL_RELAYS`（大文字のみ）か、`server.public_url` と一致する URL であること。
+どれも一致しない依頼は保存せずに拒否する。受理だけして何も消さないと、利用者が消去されたと誤解するためである。
+
+**投稿の制限の例外。** NIP-62 は、投稿できる利用者を制限しているリレーにも依頼に従うことを求めている（MUST）。
+そのため、次の設定は消去依頼に適用しない。
+
+- `limits.allowed_kinds`、`limits.max_content_length`、`limits.max_content_length_by_kind`、`limits.refuse_data_urls`
+- `limits.created_at_past_secs`、`limits.min_pow_difficulty`
+- `auth.required_to_write`
+- 管理 API による公開鍵、イベント ID、kind の禁止と、`management.only_allowed_pubkeys_can_write`
+
+禁止した公開鍵からの依頼も受け付けるのは、依頼が本人のデータを減らす操作だからである。
+依頼自体は本文を含めて保存し、購読者へ配信する。送れる量は接続元ごとの使用量で制限する。
+繰り返し送る相手を止めるには、接続元を `blockip` で禁止する。
+
+次の確認は消去依頼にも適用する。
+
+- メッセージの大きさとタグ数の上限、ID と署名の検証、`EVENT` のレート制限
+- 未来の時刻。`limits.created_at_future_secs` に従い、0（無制限）や 900 を超える設定でも 900 秒までに制限する。
+  依頼の時刻より前の投稿はすべて拒否するため、遠い未来の依頼を受け付けると、その公開鍵は長い間投稿できなくなる。
+- 保護されたイベント（NIP-70）。`nips.nip42` と `nips.nip70` が有効で、本人が認証済みの場合だけ受け付ける
+- 期限切れ（NIP-40）
+- 接続元ごとの使用量（「接続元ごとの使用量」）。残量が少ないときは削除依頼と同じ別枠で計上するため、通常の投稿を保存できない状態でも受け付ける。
+  消去が進むと空きが増えるためである。
+
+消去依頼かどうかは `Session::on_event` で 1 回だけ判定する（`vanish_request::asks_to_vanish`）。
+投稿の制限を追加するときは、この判定の結果を見て消去依頼を除外する。
+
+**処理の順序。** 消去依頼は通常のイベントと同じ queue でライターに渡し、同じ接続元のイベントと届いた順に、同じトランザクションの中で適用する。
+応答を返した時点で、対象のイベントはどの接続からも見えない。依頼自体は通常のイベントと同じように購読者へ配信する。
+保存済みかどうかの事前確認は省く。`nip62` が無効な間に保存した依頼を、再送されたときに適用するためである。
 
 ### 値の多い `REQ` の分割登録
 
@@ -387,6 +430,7 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
 
 - 1 接続で複数の公開鍵を認証でき、すべてを認証済みとして扱う。認証は接続が閉じるまで有効で、取り消す手段は無い。
 - `auth.required_to_write` を true にすると、公開鍵を 1 つも認証していない接続からの `EVENT` を拒否する。
+  `nips.nip62` が有効なときの消去依頼だけは例外で、認証していなくても受け付ける（「消去依頼（NIP-62）」）。
   投稿者と認証した公開鍵が異なっていても受け付ける。ほかの人のイベントを転送するクライアントを妨げないためである。
 - `auth.required_to_read` を true にすると、同じ接続からの `REQ`、`COUNT`、`NEG-OPEN` を拒否する。拒否した `REQ` と同じ ID の購読、`NEG-OPEN` と同じ ID の同期は終了する。
   検索ページ（`web.search_page`）は認証に対応していないため、投稿を表示できなくなる。
@@ -466,7 +510,7 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
 
 ### 拒否したイベントのログ
 
-認証の要求・時刻・管理 API による禁止・kind・保護タグ・本文長・data URL・期限のいずれかで拒否すると、`info` ログに `refusing events` 行を出力する。
+認証の要求・時刻・管理 API による禁止・kind・保護タグ・本文長・data URL・期限・消去依頼の `relay` タグのいずれかで拒否すると、`info` ログに `refusing events` 行を出力する。
 
 ```text
 INFO sabotenic_relay::refused_events: refusing events reason=content_too_long kind=1 characters=6120 max_characters=5000 unreported=37
@@ -477,7 +521,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
 - `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
-  `protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired` のいずれかである。
+  `protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` のいずれかである。
   `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
@@ -490,7 +534,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
 - 検証タイミングは ID 照合の後、保存済み判定の前である。
   ビットカウントはインデックスルックアップや署名検証より低コストである。ID 照合前に数えると宣言された ID だけを数えてしまう。
   この順序のため、下限引き上げ前に保存された難易度不足のイベントが再送されると、重複ではなく `pow:` で拒否する。
-- kind で区別せず、保存しない kind や削除依頼にも適用する。
+- 消去依頼（`nips.nip62` が有効なときの kind 62）を除いて kind で区別せず、保存しない kind や削除依頼にも適用する。
   NIP-11 は「新規イベントに少なくともこの難易度が必要」とのみ定めており、例外を伝える手段がないためである。
 - `nonce` タグの 3 番目の要素（目標難易度）が下限未満のイベントは、ID の難易度が足りていても拒否する。
   低い目標で大量生成したイベントの一部が偶然高い難易度になるケースを排除するためであり、NIP-13 で拒否が許容されている。
@@ -684,6 +728,7 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
   `listallowedkinds` は両方を合わせた結果を返す。`limits.allowed_kinds` が空（すべて許可）のときは、`allowkind` で許可した kind だけを返す。
 - イベントの判定は、イベント ID の禁止、イベント ID の許可、公開鍵の禁止、公開鍵の許可（フラグが true の場合）、kind の順に行い、最初に決まった結果を使う。
   許可した ID でも、時刻、本文の長さ、Proof of Work、ID と署名の検証、レート制限は適用する。
+- `nips.nip62` が有効なときの消去依頼（kind 62）は、公開鍵、イベント ID、kind のどれを禁止していても受け付ける（「消去依頼（NIP-62）」）。
 - IPv6 のアドレスは、先頭 64 ビットが同じ範囲をまとめて禁止する。接続元ごとの上限と同じ単位である。一覧には範囲の先頭のアドレスを載せる。
 - 理由（省略可）は 512 バイトまでの 1 行で、管理者向けの一覧だけに載せる。拒否した利用者には表示しない。
 - 一覧はそれぞれ 10,000 件までで、超える追加はエラーになる。名前は 256 バイト、説明は 8 KiB、アイコンの URL は 1 KiB まで。
@@ -1038,7 +1083,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
@@ -1049,6 +1094,8 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 | `storage_scarce` | 残量が少ないときの受け付け制限 |
 | `superseded` | より新しいイベントが保存済み |
 | `deleted` | 削除済み |
+| `vanished` | 消去依頼（NIP-62）の対象 |
+| `vanish_limit` | 消去依頼の記録数の上限に達した |
 | `storage_full` | 空き容量不足 |
 
 `close` の `reason`：
@@ -1314,7 +1361,7 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
   本文読み込み時に JSON 64 バイトごとに 1 を加算する。いずれもインデックス・レコード読み取りのコスト 1 と同等の処理時間になるよう調整した。
   既定の候補上限（10,000）まで短文投稿を確認しても累計コスト上限には達しない。
 - ライターは書き込み後にクリーンアップ対象が残っている場合、次の書き込み前にクリーンアップを 1 回挟む。
-- 空き容量不足時も、削除依頼は予約領域の半分までを使用して受け入れる。
+- 空き容量不足時も、削除依頼と消去依頼（`nips.nip62` が有効なとき）は予約領域の半分までを使用して受け入れる。
   削除依頼 1 件の必要領域は対象 1 つにつき 12 KiB と見積もる。
   `reserved_size_mib` を小さくしすぎると対象数の多い依頼が拒否される場合がある。
 - 問い合わせ結果は送信待ちが `query_slice_bytes` 未満になってから次スライスを開始するため、配信上限には計上しない。
@@ -1340,6 +1387,11 @@ ID インデックスを 1 回ルックアップするだけで、再送イベ�
 - どの使用量も時間とともに一定の速さで回復する。1 日の保存量は、上限まで使うと 1 日かけて 0 に戻る。
 - 保存しなかったイベント（保存済み、より新しいイベントがある、削除済みなど）の書き込みコストと保存量は、結果が決まった時点で戻す。
   同じ投稿を何度も送り直しても使用量は増えない。
+  記録数の上限で拒否した消去依頼だけは戻さない。消す対象の有無を調べるために、ライターの時間を使うためである。
+- 消去依頼（`nips.nip62` が有効なときの kind 62）の書き込みコストには、1 件につき 1,000 を加える。
+  依頼を受け付けるたびに、その公開鍵を `p` タグに持つイベントのインデックス項目をすべて読むためである。1,000 は 8,000 項目を読むコストに当たる。
+  既定値では続けて 19 件、その後は 2 秒に 1 件まで受け付ける。通常は公開鍵ごとに 1 回だけ送るものなので、利用者への影響は小さい。
+  消すイベントの数は保存した時点の使用量に含まれているため、加算しない。消去そのものは `storage.write_budget` ごとに分割して実行する。
 - 保存しない kind は件数だけで数える。
 - 置き換えるイベントも全量を数える。古いイベントの分は差し引かない。
 - 上限より大きい 1 件は、使用量が 0 のときに限って受け付け、超えた分だけ次を長く待たせる。
@@ -1387,10 +1439,10 @@ IPv6 では、1 契約に /56 や /48 が割り当てられることがある。
 - 使用量は 1 日の保存量と同じ値を使う。残量が少ない間は、回復の速さも上限に比例して遅くなる。
   接続元 1 つが送り続けても、減る量は最初に残量の 8 分の 1、その後は 1 日に 8 分の 1 ずつまでで、使い切ることはできない。
   接続し直しても使用量と回復の速さは変わらない。
-- 削除依頼（kind 5）は別に計上する。`reserved_size_mib` の半分まで使えるため、上限は「残量にその領域を加えた量」の 8 分の 1（/48 の合計は 4 分の 1）とする。
+- 削除依頼（kind 5）と、`nips.nip62` が有効なときの消去依頼（kind 62）は別に計上する。`reserved_size_mib` の半分まで使えるため、上限は「残量にその領域を加えた量」の 8 分の 1（/48 の合計は 4 分の 1）とする。
   1 日の保存量を使い切った接続元からも、残量が 0 になった後も受け付ける。
 - 残量が減るほど、まず大きいイベントを、次に使用量の多い接続元を拒否する。
-  普通の利用者の短い投稿、プロフィール、フォローリスト、削除依頼は最後まで受け付ける。
+  普通の利用者の短い投稿、プロフィール、フォローリスト、削除依頼、消去依頼は最後まで受け付ける。
 - 大きなフォローリストには、途中の書き込みに必要な領域も要る（`crates/store/README.md` の「容量上限への備え」）。
   1,700 人のフォローリストは、残量が約 7 MiB を下回ると `error: the relay is out of storage space` になる。
 - 保存済みのイベントを自動で削除する機能は無い。保存量が増え続ければ、いずれ残量は無くなる。
@@ -1624,6 +1676,7 @@ max_stored_mib_per_day_per_ip = 0
 管理 API の適合性テストには、`nips.nip86` を有効にした設定と、環境変数 `RELAY_ADMIN_SECRET` が必要である（`docs/tools.md` の「適合性テスト」）。
 
 検索の適合性テストも実行するには `[nips]` に `nip50 = true` を追加する。未設定なら該当テストはスキップされる。
+消去依頼の適合性テストも実行するには、`[nips]` に `nip62 = true` を、`[server]` に `public_url = "ws://relay.example/"` を追加し、`uv run pytest` に `--service-url ws://relay.example/` を付ける。
 認証と閲覧の制限の適合性テスト（`test_nip42.py`）では、`[nips]` に `nip42 = true` と `nip59 = true`、`[server]` に `public_url = "wss://relay.example/"` を追加し、pytest に `--service-url wss://relay.example/` を渡す。
 
 検索レイテンシとインデックス構築速度は次のコマンドでベンチマークする。文書数は環境変数 `SEARCH_DOCS` で変更できる（既定は 100000）。

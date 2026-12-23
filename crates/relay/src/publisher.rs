@@ -261,6 +261,7 @@ impl PublisherThread {
         };
         let incoming = IncomingEvent {
             submitter: Submitter::Relay,
+            asks_to_vanish: false,
             budget,
             live,
         };

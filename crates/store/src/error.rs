@@ -13,6 +13,8 @@ pub enum StoreError {
     Corrupt(&'static str),
     #[error("event is too large to store")]
     TooLarge,
+    #[error("event is not a request to vanish")]
+    NotVanishRequest,
 }
 
 impl From<heed::Error> for StoreError {
