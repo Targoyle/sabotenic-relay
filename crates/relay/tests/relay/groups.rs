@@ -1,5 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::channel;
+use std::time::Duration;
 
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, hex};
@@ -12,6 +14,7 @@ use crate::relay_key::use_key;
 use crate::restricted_reads::challenged_client;
 use crate::sync::{expect_refusal, open_empty, set_of, synchronize};
 
+const LONGEST_STOP: Duration = Duration::from_secs(10);
 const OPERATOR: u64 = 1;
 const MEMBER: u64 = 2;
 const OTHER_MEMBER: u64 = 3;
@@ -210,6 +213,36 @@ fn 再起動しても_権限と設定が同じで_変わっていない状態イ
     let refused = "restricted: only members can write to this group";
     assert_eq!(other.refusal_of(1, TECH, &[]), refused);
     operator.wait_for_members(TECH, &[OPERATOR, MEMBER]);
+}
+
+fn stop_in_time(mut relay: TestRelay) -> TestRelay {
+    let (stopped, stopping) = channel();
+    std::thread::spawn(move || {
+        relay.stop();
+        stopped.send(relay).unwrap();
+    });
+    let relay = stopping.recv_timeout(LONGEST_STOP);
+    relay.expect("決めた時間内に停止が終わらない")
+}
+
+#[test]
+fn グループの発行がある構成でも_決めた時間内に停止し_途中だった状態は次の起動で発行する() {
+    let mut relay = stop_in_time(start(support_groups));
+    relay.restart();
+    let mut operator = Person::join(&relay, OPERATOR);
+    let groups: Vec<_> = (0..20).map(|n| format!("group-{n}")).collect();
+    for group in &groups {
+        operator.found(group, &[]);
+        operator.send(9000, group, &[&["p", &pubkey(MEMBER)]]);
+    }
+    let mut relay = stop_in_time(relay);
+    drop(operator);
+    relay.restart();
+    let mut operator = Person::join(&relay, OPERATOR);
+    for group in &groups {
+        operator.wait_for_members(group, &[OPERATOR, MEMBER]);
+    }
+    stop_in_time(relay);
 }
 
 #[test]
