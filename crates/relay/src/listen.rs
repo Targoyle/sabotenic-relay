@@ -16,11 +16,12 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::spawn_local;
 use tokio::time::{Instant, sleep, timeout};
 
+use crate::access_log::AccessLog;
 use crate::admission::{Admission, ConnectionPermit};
 use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::{ListenAddress, Server, SocketMode};
 use crate::connection::{finish_writing, serve};
-use crate::handshake::{REFUSAL_FOR_SOURCE, REFUSAL_WHEN_FULL};
+use crate::handshake::{REFUSAL_FOR_SOURCE, REFUSAL_WHEN_FULL, Visit, status_of};
 use crate::repeated::RepeatedReports;
 use crate::stream::{DetachedStream, Stream};
 #[cfg(unix)]
@@ -117,6 +118,7 @@ struct Reception<'a> {
     listener: Listener,
     admission: &'a Arc<Admission>,
     addresses: &'a ClientAddressPolicy,
+    access_log: Option<&'a AccessLog>,
     room_for_refusals: Arc<Semaphore>,
     failures: RepeatedReports<Option<i32>>,
 }
@@ -126,11 +128,13 @@ impl<'a> Reception<'a> {
         listener: BoundListener,
         admission: &'a Arc<Admission>,
         addresses: &'a ClientAddressPolicy,
+        access_log: Option<&'a AccessLog>,
     ) -> io::Result<Self> {
         Ok(Self {
             listener: listener.try_into()?,
             admission,
             addresses,
+            access_log,
             room_for_refusals: Arc::new(Semaphore::new(REFUSALS_IN_PROGRESS_PER_LISTENER)),
             failures: RepeatedReports::default(),
         })
@@ -152,12 +156,12 @@ impl<'a> Reception<'a> {
         };
         let Some(mut permit) = self.admission.enter() else {
             tracing::debug!(%peer, "refused a connection over the total limit");
-            self.refuse(stream, REFUSAL_WHEN_FULL);
+            self.refuse(stream, peer, REFUSAL_WHEN_FULL);
             return None;
         };
         if self.addresses.trusted_header(peer).is_none() && !permit.count_against(peer) {
             tracing::debug!(%peer, "refused a connection over the per-source limit");
-            self.refuse(stream, REFUSAL_FOR_SOURCE);
+            self.refuse(stream, peer, REFUSAL_FOR_SOURCE);
             return None;
         }
         Some(Accepted {
@@ -167,7 +171,12 @@ impl<'a> Reception<'a> {
         })
     }
 
-    fn refuse(&self, stream: Stream, response: &'static [u8]) {
+    fn refuse(&self, stream: Stream, peer: Source, response: &'static [u8]) {
+        if let Some(log) = self.access_log
+            && let Some(status) = status_of(response)
+        {
+            log.answered(&Visit::without_request(peer), status);
+        }
         let Ok(room) = Arc::clone(&self.room_for_refusals).try_acquire_owned() else {
             return refuse_without_waiting(stream, response);
         };
@@ -313,7 +322,13 @@ impl ConnectionSource {
 #[cfg(target_os = "linux")]
 async fn accept_for(worker: &Rc<Worker>, listener: BoundListener) {
     let shared = worker.shared();
-    let mut reception = match Reception::new(listener, &shared.admission, &shared.rules.addresses) {
+    let reception = Reception::new(
+        listener,
+        &shared.admission,
+        &shared.rules.addresses,
+        shared.access_log.as_ref(),
+    );
+    let mut reception = match reception {
         Ok(reception) => reception,
         Err(error) => return tracing::error!(%error, "cannot start listening"),
     };
@@ -431,9 +446,11 @@ impl Acceptor {
         mut self,
         admission: Arc<Admission>,
         addresses: ClientAddressPolicy,
+        access_log: Option<AccessLog>,
         stop: oneshot::Receiver<()>,
     ) {
-        let mut reception = match Reception::new(self.listener, &admission, &addresses) {
+        let reception = Reception::new(self.listener, &admission, &addresses, access_log.as_ref());
+        let mut reception = match reception {
             Ok(reception) => reception,
             Err(error) => return tracing::error!(%error, "cannot start listening"),
         };

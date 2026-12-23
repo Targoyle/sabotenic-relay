@@ -21,6 +21,12 @@ pub enum CountryRefusal {
     DatabaseDoesNotTell,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Checked {
+    pub country: Option<CountryCode>,
+    pub result: Result<(), CountryRefusal>,
+}
+
 #[derive(Debug)]
 pub struct CountryRules {
     allowed: Vec<CountryCode>,
@@ -58,11 +64,24 @@ impl CountryRules {
         source: Source,
         is_from_trusted_proxy: bool,
         request: &Request<'_>,
+    ) -> Checked {
+        let mut country = None;
+        let result = self.check_each(source, is_from_trusted_proxy, request, &mut country);
+        Checked { country, result }
+    }
+
+    fn check_each(
+        &self,
+        source: Source,
+        is_from_trusted_proxy: bool,
+        request: &Request<'_>,
+        last_known: &mut Option<CountryCode>,
     ) -> Result<(), CountryRefusal> {
         if let Some(header) = &self.header {
             let country = is_from_trusted_proxy
                 .then(|| country_written_by_proxy(request, header))
                 .flatten();
+            *last_known = country;
             self.judge(
                 country,
                 CountryRefusal::HeaderSaysElsewhere,
@@ -70,8 +89,10 @@ impl CountryRules {
             )?;
         }
         if let Some(database) = &self.database {
+            let country = country_in_database(database, source);
+            *last_known = country.or(*last_known);
             self.judge(
-                country_in_database(database, source),
+                country,
                 CountryRefusal::DatabaseSaysElsewhere,
                 CountryRefusal::DatabaseDoesNotTell,
             )?;
@@ -174,6 +195,15 @@ mod tests {
         is_from_trusted_proxy: bool,
         countries: &[&str],
     ) -> Result<(), CountryRefusal> {
+        check_with_country(rules, address, is_from_trusted_proxy, countries).result
+    }
+
+    fn check_with_country(
+        rules: &CountryRules,
+        address: &str,
+        is_from_trusted_proxy: bool,
+        countries: &[&str],
+    ) -> Checked {
         let mut head = "GET / HTTP/1.1\r\nHost: relay.example\r\n".to_owned();
         for country in countries {
             head += &format!("X-Country: {country}\r\n");
@@ -295,7 +325,9 @@ mod tests {
             (UnknownCountry::Allow, Ok(())),
         ] {
             let (rules, _dir) = with_database("", unknown_country);
-            assert_eq!(rules.check(Source::UnixSocket, true, &request), expected);
+            let checked = rules.check(Source::UnixSocket, true, &request);
+            assert_eq!(checked.result, expected);
+            assert_eq!(checked.country, None);
         }
     }
 
@@ -327,6 +359,27 @@ mod tests {
                 check(&lenient, address, true, &[country]),
                 expected_if_lenient,
                 "{address} {country}"
+            );
+        }
+    }
+
+    #[test]
+    fn 分かった国は_断ったときも伝え_両方で分かればデータベースのものを使う() {
+        let (rules, _dir) = with_database(HEADER, UnknownCountry::Allow);
+        for (address, in_header, expected) in [
+            (IN_JAPAN, "JP", Some("JP")),
+            (IN_JAPAN, "US", Some("US")),
+            (IN_JAPAN, "XX", Some("JP")),
+            (ABROAD, "JP", Some("US")),
+            (ABROAD, "XX", Some("US")),
+            (NOT_LISTED, "JP", Some("JP")),
+            (NOT_LISTED, "XX", None),
+        ] {
+            let checked = check_with_country(&rules, address, true, &[in_header]);
+            assert_eq!(
+                checked.country,
+                expected.map(country),
+                "{address} {in_header}"
             );
         }
     }

@@ -12,9 +12,13 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::task::{spawn_local, yield_now};
 use tokio::time::{Instant, sleep};
 
+use crate::access_log::{AccessLog, Visitor};
 use crate::admission::Admission;
+use crate::client_address::Source;
 use crate::config::{Config, Limits};
-use crate::flow::{ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex};
+use crate::flow::{
+    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
+};
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
@@ -32,6 +36,7 @@ const TIDY_STEPS_PER_TURN: usize = 500;
 const TIDY_TURNS_BEFORE_REFUSAL: usize = 8;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+const ENDED_BY_FORCE: &str = "aborted";
 
 #[derive(Debug)]
 pub struct Shared {
@@ -46,6 +51,7 @@ pub struct Shared {
     pub send_memory: MemoryTotal,
     pub subscription_memory: MemoryTotal,
     pub refused_events: RefusedEvents,
+    pub access_log: Option<AccessLog>,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
 
@@ -56,7 +62,7 @@ pub struct SubKey {
 }
 
 pub struct Conn {
-    pub id: ConnId,
+    pub client: Client,
     pub session: RefCell<Session>,
     waker: Cell<Option<Waker>>,
 }
@@ -195,6 +201,10 @@ impl Worker {
         self.shared.search.as_ref()
     }
 
+    pub fn access_log(&self) -> Option<&AccessLog> {
+        self.shared.access_log.as_ref()
+    }
+
     pub fn send_memory(&self) -> &MemoryTotal {
         &self.shared.send_memory
     }
@@ -265,25 +275,40 @@ impl Worker {
         self.subscription_memory().used() < limit
     }
 
-    pub fn register(self: &Rc<Self>, source_load: SourceLoad) -> Registration {
+    pub fn register(
+        self: &Rc<Self>,
+        source: Source,
+        source_load: SourceLoad,
+        visitor: Option<&Visitor>,
+    ) -> Registration {
         let id = self.next_conn.get();
         self.next_conn.set(id + 1);
+        let client = Client {
+            worker: self.index,
+            conn: id,
+            source,
+        };
         let session = Session::new(
-            id,
+            client,
             Arc::clone(&self.shared.limits),
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
             source_load,
         );
         let conn = Rc::new(Conn {
-            id,
+            client,
             session: RefCell::new(session),
             waker: Cell::new(None),
         });
         self.conns.borrow_mut().insert(id, Rc::clone(&conn));
+        let recorded_since = self.access_log().zip(visitor).map(|(log, visitor)| {
+            log.opened(client, visitor);
+            Instant::now()
+        });
         Registration {
             worker: Rc::clone(self),
             conn,
+            recorded_since: Cell::new(recorded_since),
         }
     }
 
@@ -417,15 +442,15 @@ impl Worker {
         }
     }
 
-    pub fn try_submit(&self, conn: ConnId, submission: Submission) -> Result<(), Blocked> {
+    pub fn try_submit(&self, client: Client, submission: Submission) -> Result<(), Blocked> {
         let (Submission::Write(live) | Submission::Broadcast(live)) = &submission;
         match self.shared.event_budget.try_reserve(live) {
-            Some(budget) => self.launch(conn, submission, budget),
+            Some(budget) => self.launch(client, submission, budget),
             None => Err(Blocked::OnBudget(Box::new(submission))),
         }
     }
 
-    pub async fn submit_blocked(&self, conn: ConnId, blocked: Blocked) {
+    pub async fn submit_blocked(&self, client: Client, blocked: Blocked) {
         let undelivered = match blocked {
             Blocked::OnInboxes(undelivered) => undelivered,
             Blocked::OnBudget(submission) => {
@@ -433,7 +458,7 @@ impl Worker {
                 let Some(budget) = self.shared.event_budget.reserve(live).await else {
                     return;
                 };
-                match self.launch(conn, *submission, budget) {
+                match self.launch(client, *submission, budget) {
                     Err(Blocked::OnInboxes(undelivered)) => undelivered,
                     Ok(()) | Err(Blocked::OnBudget(_)) => return,
                 }
@@ -450,15 +475,14 @@ impl Worker {
 
     fn launch(
         &self,
-        conn: ConnId,
+        client: Client,
         submission: Submission,
         budget: OwnedSemaphorePermit,
     ) -> Result<(), Blocked> {
         match submission {
             Submission::Write(live) => {
                 let incoming = IncomingEvent {
-                    worker: self.index,
-                    conn,
+                    client,
                     live,
                     budget,
                 };
@@ -515,9 +539,24 @@ impl Worker {
 pub struct Registration {
     worker: Rc<Worker>,
     pub conn: Rc<Conn>,
+    recorded_since: Cell<Option<Instant>>,
 }
 
 impl Registration {
+    pub fn record_end(&self, reason: &'static str) {
+        if let Some(since) = self.recorded_since.take()
+            && let Some(log) = self.worker.access_log()
+        {
+            let received = self.conn.session.borrow().received();
+            log.closed(
+                self.conn.client,
+                reason,
+                since.elapsed().as_secs(),
+                received,
+            );
+        }
+    }
+
     pub fn end_subscriptions(&self) {
         self.conn.session.borrow_mut().end_everything(&self.worker);
     }
@@ -525,9 +564,10 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
+        self.record_end(ENDED_BY_FORCE);
         self.end_subscriptions();
         let mut conns = self.worker.conns.borrow_mut();
-        conns.remove(&self.conn.id);
+        conns.remove(&self.conn.client.conn);
         if conns.is_empty() {
             self.worker.last_conn_left.notify_one();
         }
@@ -603,6 +643,7 @@ mod tests {
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
             refused_events: RefusedEvents::default(),
+            access_log: None,
             inboxes: vec![inbox_sender],
             config,
         });

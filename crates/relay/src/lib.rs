@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+mod access_log;
 mod admission;
 #[cfg(target_os = "linux")]
 mod affinity;

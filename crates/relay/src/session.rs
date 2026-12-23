@@ -3,15 +3,17 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use sabotenic_proto::{
-    ClientMessage, Event, Filter, KindClass, RelayMessage, Request, SubscriptionId, classify,
+    ClientMessage, ErrorReply, Event, Filter, KindClass, RelayMessage, Request, RequestKind,
+    SubscriptionId, classify,
 };
 use sabotenic_store::WriteOutcome;
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
+use crate::access_log::{EventResult, QueryVerb, Received};
 use crate::clock::unix_now;
 use crate::config::Limits;
-use crate::flow::{ConnId, EventBody, LiveEvent, Receipt, WriteResult};
+use crate::flow::{Client, EventBody, LiveEvent, Receipt, WriteResult};
 use crate::load::{ConnectionLoad, SourceLoad};
 use crate::memory::MemoryTotal;
 use crate::outbox::Outbox;
@@ -61,7 +63,7 @@ pub enum Submission {
 
 #[derive(Debug)]
 pub struct Session {
-    conn: ConnId,
+    client: Client,
     limits: Arc<Limits>,
     query_slice_bytes: usize,
     outbox: Outbox,
@@ -73,6 +75,7 @@ pub struct Session {
     load: ConnectionLoad,
     held_bytes: usize,
     receipts_expected: usize,
+    received: Received,
     event_rate: TokenBucket,
     req_rate: TokenBucket,
     phase: Phase,
@@ -80,7 +83,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(
-        conn: ConnId,
+        client: Client,
         limits: Arc<Limits>,
         query_slice_bytes: usize,
         send_memory: &MemoryTotal,
@@ -96,7 +99,7 @@ impl Session {
             burst: limits.req_burst,
         };
         Self {
-            conn,
+            client,
             limits,
             query_slice_bytes,
             outbox: Outbox::new(send_memory),
@@ -108,6 +111,7 @@ impl Session {
             load: ConnectionLoad::new(source_load),
             held_bytes: 0,
             receipts_expected: 0,
+            received: Received::default(),
             event_rate: TokenBucket::new(event_rate, now),
             req_rate: TokenBucket::new(req_rate, now),
             phase: Phase::Open,
@@ -116,6 +120,10 @@ impl Session {
 
     pub fn phase(&self) -> Phase {
         self.phase
+    }
+
+    pub fn received(&self) -> Received {
+        self.received
     }
 
     pub fn outbox(&self) -> &Outbox {
@@ -156,15 +164,27 @@ impl Session {
     pub fn on_text(&mut self, worker: &Worker, text: &str) -> Option<Submission> {
         match ClientMessage::parse_str(text, worker.message_limits()) {
             Ok(ClientMessage::Event(event)) => return self.on_event(worker, event, text.len()),
-            Ok(ClientMessage::Req(request)) => self.on_req(worker, request),
-            Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
-            Ok(ClientMessage::Close(id)) => self.end_subscription(worker, id.as_str()),
+            Ok(ClientMessage::Req(request)) => {
+                self.note_request(worker, RequestKind::Req, &request);
+                self.on_req(worker, request);
+            }
+            Ok(ClientMessage::Count(request)) => {
+                self.note_request(worker, RequestKind::Count, &request);
+                self.on_count(worker, request);
+            }
+            Ok(ClientMessage::Close(id)) => {
+                if let Some(log) = worker.access_log() {
+                    log.query(self.client, QueryVerb::Close, id.as_str(), None);
+                }
+                self.end_subscription(worker, id.as_str());
+            }
             Ok(ClientMessage::Auth(event)) => {
                 if self.passes_request_rate() {
                     self.reply_ok(&event, false, "error: authentication is not supported");
                 }
             }
             Err(error) => {
+                self.note_malformed(worker, text, &error.reply);
                 if self.passes_request_rate() {
                     if let Some(id) = policy::subscription_ended_by(&error) {
                         self.end_subscription(worker, id);
@@ -174,6 +194,53 @@ impl Session {
             }
         }
         None
+    }
+
+    fn note_request(&mut self, worker: &Worker, kind: RequestKind, request: &Request) {
+        self.received.queries += 1;
+        self.note_query(
+            worker,
+            kind,
+            request.id.as_str(),
+            Some(request.filters.len()),
+        );
+    }
+
+    fn note_query(&self, worker: &Worker, kind: RequestKind, id: &str, filters: Option<usize>) {
+        if let Some(log) = worker.access_log() {
+            let verb = match kind {
+                RequestKind::Req => QueryVerb::Req,
+                RequestKind::Count => QueryVerb::Count,
+            };
+            log.query(self.client, verb, id, filters);
+        }
+    }
+
+    fn note_malformed(&mut self, worker: &Worker, text: &str, reply: &ErrorReply) {
+        let label = ClientMessage::label_of(text);
+        match label {
+            Some("EVENT") => self.received.events += 1,
+            Some("REQ" | "COUNT") => self.received.queries += 1,
+            _ => {}
+        }
+        match reply {
+            ErrorReply::Ok(event_id) if label == Some("EVENT") => {
+                if let Some(log) = worker.access_log() {
+                    log.malformed_event(self.client, event_id);
+                }
+            }
+            ErrorReply::Notice | ErrorReply::Ok(_) => {}
+            ErrorReply::Closed {
+                request,
+                subscription_id,
+            } => self.note_query(worker, *request, subscription_id, None),
+        }
+    }
+
+    fn note_event(&self, worker: &Worker, event: &Event, result: EventResult) {
+        if let Some(log) = worker.access_log() {
+            log.event(self.client, event, result);
+        }
     }
 
     pub fn on_unsupported_data(&mut self) {
@@ -212,7 +279,9 @@ impl Session {
         event: Event,
         message_len: usize,
     ) -> Option<Submission> {
+        self.received.events += 1;
         if let Err(WaitMillis(wait)) = self.event_rate.take(Instant::now()) {
+            self.note_event(worker, &event, EventResult::RATE_LIMITED);
             self.outbox.push_message(RelayMessage::Ok {
                 event_id: &event.id,
                 accepted: false,
@@ -223,37 +292,44 @@ impl Session {
         }
         if let Some(refusal) = policy::refuse_event(&self.limits, &event, unix_now()) {
             worker.shared().refused_events.report(&refusal, event.kind);
+            self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
             self.reply_ok(&event, false, &refusal.to_string());
             return None;
         }
         let mut json = Vec::with_capacity(message_len);
         if let Err(error) = event.verify_id_and_write_json(&mut json) {
+            self.note_event(worker, &event, error.into());
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
         if let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, &event) {
+            self.note_event(worker, &event, EventResult::TOO_LITTLE_WORK);
             self.reply_ok(&event, false, &reason);
             return None;
         }
         match worker.store().contains(&event.id) {
             Ok(false) => {}
             Ok(true) => {
+                self.note_event(worker, &event, EventResult::Duplicate);
                 self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Duplicate));
                 return None;
             }
             Err(error) => {
                 tracing::error!(%error, "cannot check whether the event is already stored");
+                self.note_event(worker, &event, EventResult::Failed);
                 self.reply_outcome(&event.id, WriteResult::Failed);
                 return None;
             }
         }
         if let Err(error) = event.verify_signature_of_claimed_id() {
+            self.note_event(worker, &event, error.into());
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
 
         let body = EventBody::from_json(json, worker.send_memory());
         if classify(event.kind) == KindClass::Ephemeral {
+            self.note_event(worker, &event, EventResult::Broadcast);
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
@@ -350,7 +426,7 @@ impl Session {
         } else {
             self.waiting_jobs.push_back(QueryJob {
                 worker: worker.index(),
-                conn: self.conn,
+                conn: self.client.conn,
                 work: Work::Stored(stored),
             });
         }
@@ -371,7 +447,7 @@ impl Session {
         self.pending_counts += 1;
         self.waiting_jobs.push_back(QueryJob {
             worker: worker.index(),
-            conn: self.conn,
+            conn: self.client.conn,
             work: Work::Count(CountQuery::new(
                 id,
                 filters,
@@ -439,7 +515,7 @@ impl Session {
 
     fn key(&self, slot: usize) -> SubKey {
         SubKey {
-            conn: self.conn,
+            conn: self.client.conn,
             slot,
         }
     }

@@ -52,6 +52,20 @@ fn write(message: RelayMessage<'_>) -> String {
 }
 
 #[test]
+fn 読めないメッセージでも_種類の名前は分かる() {
+    for (message, label) in [
+        ("[\"EVENT\",{}]", Some("EVENT")),
+        (" [ \"REQ\"", Some("REQ")),
+        ("[\"\"]", Some("")),
+        ("[1]", None),
+        ("[\"EVENT", None),
+        ("", None),
+    ] {
+        assert_eq!(ClientMessage::label_of(message), label, "{message}");
+    }
+}
+
+#[test]
 fn event_と_auth_を読む() {
     let event = event();
     let json = json(&event);

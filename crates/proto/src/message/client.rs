@@ -144,6 +144,10 @@ impl From<MessageErrorKind> for ClientMessageError {
 }
 
 impl ClientMessage {
+    pub fn label_of(message: &str) -> Option<&str> {
+        split_label(message).ok().map(|(label, _)| label)
+    }
+
     pub fn parse(message: &[u8], limits: &MessageLimits) -> Result<Self, ClientMessageError> {
         check_size(message.len(), limits)?;
         let message = std::str::from_utf8(message).map_err(|_| MessageErrorKind::InvalidUtf8)?;
