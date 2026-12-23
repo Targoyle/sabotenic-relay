@@ -1,7 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use sabotenic_devcheck::{rust_comment_lines, shell_comment_lines};
+use sabotenic_devcheck::{
+    css_comment_lines, html_comment_lines, javascript_comment_lines, rust_comment_lines,
+    shell_comment_lines,
+};
 
 const SKIPPED_DIRS: &[&str] = &[
     ".git",
@@ -56,6 +59,19 @@ fn is_shell_script(path: &Path) -> bool {
     in_hooks || matches!(extension, Some("sh" | "bash"))
 }
 
+fn comment_finder(path: &Path) -> Option<fn(&str) -> Vec<usize>> {
+    if is_shell_script(path) {
+        return Some(shell_comment_lines);
+    }
+    match path.extension()?.to_str()? {
+        "rs" => Some(rust_comment_lines),
+        "html" => Some(html_comment_lines),
+        "css" => Some(css_comment_lines),
+        "js" => Some(javascript_comment_lines),
+        _ => None,
+    }
+}
+
 #[test]
 fn コードとスクリプトにコメントが無い() {
     let root = repository_root();
@@ -65,17 +81,11 @@ fn コードとスクリプトにコメントが無い() {
     let mut checked = 0;
     let mut offenders = Vec::new();
     for path in files {
-        let is_rust = path.extension().is_some_and(|ext| ext == "rs");
-        let is_shell = is_shell_script(&path);
-        if !is_rust && !is_shell {
+        let Some(find_comments) = comment_finder(&path) else {
             continue;
-        }
-        let source = fs::read_to_string(&path).expect("ファイルを読める");
-        let lines = if is_rust {
-            rust_comment_lines(&source)
-        } else {
-            shell_comment_lines(&source)
         };
+        let source = fs::read_to_string(&path).expect("ファイルを読める");
+        let lines = find_comments(&source);
         checked += 1;
         let shown = path
             .strip_prefix(&root)
@@ -156,5 +166,112 @@ fn シェルの引用の中や語の途中はコメントではない() {
     ];
     for source in clean {
         assert_eq!(shell_comment_lines(source), [], "{source:?}");
+    }
+}
+
+#[test]
+fn 調べる対象は_拡張子で決まる() {
+    for name in [
+        "a.rs",
+        "a.html",
+        "a.css",
+        "a.js",
+        "a.sh",
+        ".githooks/pre-commit",
+    ] {
+        assert!(comment_finder(Path::new(name)).is_some(), "{name}");
+    }
+    for name in ["a.toml", "a.md", "a.json", "js", "LICENSE"] {
+        assert!(comment_finder(Path::new(name)).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn javascript_のコメントを見つける() {
+    for (source, lines) in [
+        ("let a = 1; // x\nlet b;\n", vec![1]),
+        ("a /* x\n */ b\n/** y */\n", vec![1, 3]),
+        ("let s = \"a\"; // b\n", vec![1]),
+        ("let s = `a${b}c`; // d\n", vec![1]),
+        ("let s = `a\n${{ b: 1 /* c */ }}//`;\n", vec![2]),
+        ("let r = /[/]/g; // b\n", vec![1]),
+        ("let n = a / b; // c / d\n", vec![1]),
+        ("let n = (a) / b / c; // d\n", vec![1]),
+        ("let n = list[0] / 2; // d\n", vec![1]),
+        ("<!-- a\n", vec![1]),
+        ("let s = \"a\n// b\n", vec![2]),
+    ] {
+        assert_eq!(javascript_comment_lines(source), lines, "{source:?}");
+    }
+}
+
+#[test]
+fn javascript_の文字列_テンプレート_正規表現の中はコメントではない() {
+    for source in [
+        "let url = \"https://example.invalid/a\";\n",
+        "let url = 'https://example.invalid/*';\n",
+        "let s = \"a \\\" // b\"; let t = 'a \\' /* b';\n",
+        "let url = `${secure ? \"wss:\" : \"ws:\"}//${host}/*`;\n",
+        "let s = `a \\` // b ${`// ${c} //`} /* d */`;\n",
+        "let s = `${{ a: { b: 1 } }.a.b}//`;\n",
+        "let r = /https?:\\/\\//;\n",
+        "text.replace(/[/*]+//2, '');\n",
+        "return /[\\]//]/.test(a);\n",
+        "let n = a / b / c;\n",
+        "#!/usr/bin/env -S a//b\nlet a;\n",
+    ] {
+        assert_eq!(javascript_comment_lines(source), [], "{source:?}");
+    }
+}
+
+#[test]
+fn css_のコメントだけを見つける() {
+    for (source, lines) in [
+        ("a { color: red; } /* x\n */\nb {} /**/\n", vec![1, 3]),
+        ("a::before { content: \"/*\"; } /* x */\n", vec![1]),
+        ("a { background: url(\"a.png\") /* x */; }\n", vec![1]),
+        ("a::before { content: '/* \\' */'; }\n", vec![]),
+        (
+            "a { background: url(https://example.invalid/*.png); }\n",
+            vec![],
+        ),
+        ("a { background: URL( data:,/*x*/ ); }\n", vec![]),
+        ("a { font: 1rem/1.5 serif; }\n", vec![]),
+    ] {
+        assert_eq!(css_comment_lines(source), lines, "{source:?}");
+    }
+}
+
+#[test]
+fn html_のコメントを_スクリプトとスタイルの中も含めて見つける() {
+    for (source, lines) in [
+        ("<!doctype html>\n<!-- a\n b -->\n<p>c</p>\n", vec![2]),
+        ("<!-->\n<!-- a -->\n", vec![1, 2]),
+        ("<? a ?>\n<![CDATA[ a ]]>\n<! a>\n", vec![1, 2, 3]),
+        (
+            "<p>\n<script>\nlet a; // b\n</script>\n<!-- c -->\n",
+            vec![3, 5],
+        ),
+        ("<SCRIPT type=\"module\">\n/* a */</SCRIPT>\n", vec![2]),
+        ("<style>\na {} /* b */\n</style>\n", vec![2]),
+        (
+            "<style>a {}</style>\n<script>let a;</script>\n<!-- b -->\n",
+            vec![3],
+        ),
+    ] {
+        assert_eq!(html_comment_lines(source), lines, "{source:?}");
+    }
+}
+
+#[test]
+fn html_の属性_本文_文字列の中はコメントではない() {
+    for source in [
+        "<!DOCTYPE html>\n<a href=\"https://example.invalid/\" title='<!-- a -->'>// b /* c */</a>\n",
+        "<p>1 < 2 && 3 > 2</p>\n",
+        "<title><!-- a --></title><textarea><!-- b --></textarea>\n",
+        "<script>let url = \"https://example.invalid/\";</script>\n",
+        "<style>a::before { content: \"/*\"; }</style><p>*/</p>\n",
+    ] {
+        assert_eq!(html_comment_lines(source), [], "{source:?}");
     }
 }
