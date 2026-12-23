@@ -22,6 +22,7 @@ use crate::refused_events::EventRefusal;
 use crate::repeated::RepeatedReports;
 
 pub const CLEANING_BUDGET: usize = 1_024;
+const WRITTEN_PER_EXTRA_CLEANING: usize = 2;
 const MAX_WAITING_EVENTS: usize = 1024;
 const COST_OF_RELAY_EVENTS: usize = 1;
 const UNKNOWN_GROUP: WriteResult =
@@ -111,7 +112,10 @@ fn next_step(until_write: Option<Duration>, until_clean_up: Duration) -> (Step, 
 }
 
 fn cleaning_budget(write_budget: usize, just_written: usize) -> usize {
-    write_budget.min(CLEANING_BUDGET).max(just_written)
+    let extra = just_written / WRITTEN_PER_EXTRA_CLEANING;
+    write_budget
+        .min(CLEANING_BUDGET)
+        .max(just_written.saturating_add(extra))
 }
 
 fn in_order_of_arrival(
@@ -976,16 +980,50 @@ mod tests {
     }
 
     #[test]
-    fn クリーンアップの処理量は_直前の書き込みが多いときだけ_書いた分まで増やす() {
+    fn クリーンアップの処理量は_直前の書き込みが多いときだけ_書いた分とその半分まで増やす() {
         for (write_budget, just_written, expected) in [
             (4_096, 0, 1_024),
-            (4_096, 1_024, 1_024),
-            (4_096, 3_000, 3_000),
-            (4_096, 5_000, 5_000),
+            (4_096, 600, 1_024),
+            (4_096, 1_024, 1_536),
+            (4_096, 4_096, 6_144),
             (256, 0, 256),
-            (256, 300, 300),
+            (256, 256, 384),
+            (4_096, usize::MAX, usize::MAX),
         ] {
             assert_eq!(cleaning_budget(write_budget, just_written), expected);
+        }
+    }
+
+    const FULL_BUDGET: usize = 4 * CLEANING_BUDGET;
+    const EVENTS_PER_FULL_BATCH: u32 = 512;
+    const NOON: u64 = 1_000_000;
+
+    fn unsigned(n: u32, pubkey: u8, kind: u32, expiration: Option<u64>) -> Event {
+        let mut id = [0; 32];
+        id[..4].copy_from_slice(&n.to_be_bytes());
+        let tag = expiration.map(|at| vec!["expiration".to_owned(), at.to_string()]);
+        Event {
+            id,
+            pubkey: [pubkey; 32],
+            created_at: u64::from(n),
+            kind: kind as u16,
+            tags: tag.into_iter().collect(),
+            content: String::new(),
+            sig: [0; 64],
+        }
+    }
+
+    fn bench_without_readers() -> Bench {
+        let mut bench = bench(64 * 1024 * 1024, FULL_BUDGET);
+        bench.inboxes.clear();
+        bench
+    }
+
+    impl Bench {
+        fn write_and_clean_up(&mut self, now: u64) {
+            if self.writer.write_waiting(now) == Backlog::Remains {
+                self.writer.clean_up(now);
+            }
         }
     }
 
@@ -993,35 +1031,65 @@ mod tests {
     fn 置き換えを上限いっぱいまで書き込み続けても_消し終えていないイベントが増え続けない() {
         const ADDRESSES: u32 = 1_000;
         const ROUNDS: u32 = 8;
-        let mut bench = bench(64 * 1024 * 1024, 4 * CLEANING_BUDGET);
-        bench.inboxes.clear();
+        let mut bench = bench_without_readers();
         for n in 0..ADDRESSES * ROUNDS {
-            let mut id = [0; 32];
-            id[..4].copy_from_slice(&n.to_be_bytes());
-            let replacement = Event {
-                id,
-                pubkey: [1; 32],
-                created_at: u64::from(n),
-                kind: 10_000 + (n % ADDRESSES) as u16,
-                tags: vec![],
-                content: String::new(),
-                sig: [0; 64],
-            };
-            bench.send(0, 1, replacement);
+            bench.send(0, 1, unsigned(n, 1, 10_000 + n % ADDRESSES, None));
         }
         let mut left = Vec::new();
-        loop {
-            if bench.writer.write_waiting(1_000_000) == Backlog::Remains {
-                bench.writer.clean_up(1_000_000);
-            }
+        while left.is_empty() || !bench.writer.waiting.is_empty() {
+            bench.write_and_clean_up(NOON);
             left.push(bench.store.stats().unwrap().removing);
-            if bench.writer.waiting.is_empty() {
-                break;
-            }
         }
         assert!(left.len() > 10, "{left:?}");
         assert!(left.iter().all(|left| *left < 100), "{left:?}");
         assert_eq!(bench.store.stats().unwrap().events, u64::from(ADDRESSES));
+    }
+
+    #[test]
+    fn 期限付きの置き換えを上限いっぱいまで書き込み続けても_禁止による消去が進む() {
+        const ADDRESSES: u32 = 2 * EVENTS_PER_FULL_BATCH;
+        const BANNED: u32 = 300;
+        const BATCHES: u32 = 8;
+        let mut bench = bench_without_readers();
+        for n in 0..BANNED {
+            store_before_it_expires(&bench.store, &unsigned(1_000_000 + n, 2, 1, None));
+        }
+        let replacement = |n| unsigned(n, 1, 10_000 + n % ADDRESSES, Some(2 * NOON));
+        for n in 0..ADDRESSES + BATCHES * EVENTS_PER_FULL_BATCH {
+            bench.send(0, 1, replacement(n));
+        }
+        for _ in 0..ADDRESSES / EVENTS_PER_FULL_BATCH {
+            bench.write_and_clean_up(NOON);
+        }
+        assert!(bench.store.erase_author(&[2; 32], &[]).unwrap());
+        for _ in 0..BATCHES {
+            assert!(!bench.writer.waiting.is_empty());
+            bench.write_and_clean_up(NOON);
+        }
+        assert!(bench.writer.waiting.is_empty());
+        let stats = bench.store.stats().unwrap();
+        assert_eq!((stats.erasing_banned, stats.removing), (0, 0), "{stats:?}");
+        assert_eq!(stats.events, u64::from(ADDRESSES));
+    }
+
+    #[test]
+    fn 期限切れになるイベントを上限いっぱいまで書き込み続けても_消し終えていないイベントが増えない()
+    {
+        const BATCHES: u32 = 12;
+        let mut bench = bench_without_readers();
+        let written_at = |n: u32| NOON + u64::from(n / EVENTS_PER_FULL_BATCH);
+        for n in 0..BATCHES * EVENTS_PER_FULL_BATCH {
+            bench.send(0, 1, unsigned(n, 1, 10_000 + n, Some(written_at(n) + 1)));
+        }
+        let mut left = Vec::new();
+        for batch in 0..BATCHES {
+            bench.write_and_clean_up(NOON + u64::from(batch));
+            let stats = bench.store.stats().unwrap();
+            left.push(stats.events + stats.removing);
+        }
+        assert!(bench.writer.waiting.is_empty());
+        let one_batch = u64::from(EVENTS_PER_FULL_BATCH);
+        assert_eq!(left, [one_batch; BATCHES as usize]);
     }
 
     fn receipts_in_order(bench: Bench) -> Vec<Receipt> {
