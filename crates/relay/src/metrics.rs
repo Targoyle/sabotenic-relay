@@ -56,7 +56,7 @@ impl Metrics {
         Recorder(counts)
     }
 
-    fn totals(&self) -> Totals {
+    pub fn totals(&self) -> Totals {
         Totals::of(&*self.threads.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }

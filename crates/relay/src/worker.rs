@@ -635,6 +635,7 @@ mod tests {
     use crate::connection::serve;
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
+    use crate::metrics::Metrics;
     use crate::policy;
     use crate::query::{Slice, SliceEnd, SliceLimits, run_slice};
     use crate::stream::Stream;
@@ -1617,6 +1618,25 @@ mod tests {
         assert!(turns <= 30, "{turns}");
         assert!(!caller.register_some(&stage));
         assert_eq!(stage.worker.subs.borrow().len(), 3);
+    }
+
+    #[test]
+    fn 分割登録の途中の数を計測値に出し_接続が終われば引く() {
+        let metrics = Metrics::default();
+        metrics.recorder().count_on_this_thread();
+        let ongoing = || metrics.totals().ongoing_registrations();
+        let stage = stage(|_| {});
+        for finishes in [true, false] {
+            let caller = Caller::join(&stage);
+            caller.send(&stage, &json!(["REQ", "s", many_topics(0, 2000)]));
+            assert_eq!(ongoing(), 1);
+            if finishes {
+                caller.finish_registering(&stage);
+                assert_eq!(ongoing(), 0);
+            }
+            drop(caller);
+            assert_eq!(ongoing(), 0);
+        }
     }
 
     #[test]

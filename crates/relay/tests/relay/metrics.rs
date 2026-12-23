@@ -7,7 +7,9 @@ use sabotenic_relay::config::Config;
 use serde_json::json;
 use tungstenite::Message;
 
-use crate::common::{PATIENCE, TestRelay, author, exchange, hex_id, note, now, wait_until};
+use crate::common::{
+    PATIENCE, TestRelay, author, event_message, exchange, hex_id, note, now, wait_until,
+};
 use crate::prometheus::{Kind, Page};
 
 const GET_METRICS: &str = "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n";
@@ -150,6 +152,26 @@ fn 購読と配信と_closed_の理由を数え_終わった購読は今の数�
     page_where(&relay, "切断で全部減る", |page| {
         page.value("sabotenic_subscriptions_open") == 0.0
     });
+}
+
+#[test]
+fn 書き込みを待つイベントの数とメモリを出し_書き終われば_0_に戻る() {
+    let relay = start(|config| {
+        config.storage.commit_interval_ms = 1_000;
+    });
+    let mut client = relay.connect();
+    client.publish_accepted(&note(1, now(), "a"));
+    client.send_text(event_message(&note(1, now(), "b")));
+    let page = page_where(&relay, "2 件目が書き込みを待つ", |page| {
+        page.value("sabotenic_write_queue_events") == 1.0
+    });
+    assert!(page.labeled("sabotenic_memory_bytes", "write_queue") > 0.0);
+    assert_eq!(client.recv()[2], true);
+    let page = read_metrics(&relay);
+    assert_eq!(page.value("sabotenic_write_queue_events"), 0.0);
+    assert_eq!(page.value("sabotenic_commit_seconds_count"), 2.0);
+    let waited = page.value("sabotenic_event_ok_seconds_sum");
+    assert!((0.3..PATIENCE.as_secs_f64()).contains(&waited), "{waited}");
 }
 
 #[test]
