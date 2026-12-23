@@ -2,7 +2,7 @@ import asyncio
 import contextlib
 import time
 import unicodedata
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator, Awaitable, Callable
 from random import Random
 from typing import Any
@@ -96,6 +96,7 @@ class Load:
         self.probe_seconds: list[float] = []
         self.readers = [Key.from_label(f"soak recipient {n}") for n in range(4)]
         self.recipients = [key.pubkey for key in self.readers]
+        self._subscriptions = 0
         self._listed_at = 0.0
         self._listed: dict[int, list[Event]] = {}
 
@@ -109,6 +110,10 @@ class Load:
         self.note("faults")
         if len(self.faults) < MOST_REPORTED_FAULTS:
             self.faults.append(text[:500])
+
+    def new_subscription(self) -> str:
+        self._subscriptions += 1
+        return f"soak{self._subscriptions}"
 
     def refusal(self, what: str, reason: str) -> None:
         prefix = prefix_of(reason)
@@ -142,11 +147,11 @@ async def keep_acting(load: Load, name: str, act: Act, index: int) -> None:
     while load.is_running():
         try:
             await act(load, index)
+        except TimeoutError:
+            load.fault(f"{name}: no answer in {PATIENCE_SECONDS} seconds")
         except INTERRUPTIONS as error:
             load.note(f"{name} interrupted: {type(error).__name__}")
             await asyncio.sleep(0.2)
-        except TimeoutError:
-            load.fault(f"{name}: no answer in {PATIENCE_SECONDS} seconds")
         except (Closed, ProtocolError, ManagementError, ValueError) as error:
             load.fault(f"{name}: {type(error).__name__}: {error}")
 
@@ -214,8 +219,13 @@ def many_value_filters(load: Load) -> list[dict[str, Any]]:
 
 
 async def request(
-    load: Load, client: DiscardingClient, subscription: str, filters: list[dict[str, Any]]
+    load: Load,
+    client: DiscardingClient,
+    filters: list[dict[str, Any]],
+    *,
+    stays_open: str | None = None,
 ) -> list[Event] | None:
+    subscription = stays_open or load.new_subscription()
     moment = len(load.ledger.gone)
     try:
         events = await client.req(subscription, *filters)
@@ -230,37 +240,39 @@ async def request(
     revived = load.ledger.gone_before(moment, ids)
     if revived:
         load.fault(f"removed events were returned: {revived[:3]}")
+    if stays_open is None:
+        await client.close_subscription(subscription)
     return events
 
 
 async def reader(load: Load, index: int) -> None:
+    opened: deque[str] = deque()
     async with load.client(f"198.51.100.{10 + index // 2}") as client:
-        for number in range(200):
+        for _ in range(200):
             if not load.is_running():
                 return
             filters = many_value_filters(load)
-            subscription = f"s{number % 12}"
-            events = await request(load, client, subscription, filters)
+            opened.append(load.new_subscription())
+            events = await request(load, client, filters, stays_open=opened[-1])
             parsed = [parse_filter(filter_) for filter_ in filters]
             for event in events or ():
                 if not any(matches(filter_, event) for filter_ in parsed):
                     load.fault(f"an event outside of the filter was returned: {event['id']}")
-            if load.rng.random() < 0.3:
-                await client.close_subscription(f"s{load.rng.randrange(12)}")
+            while len(opened) > load.rng.randint(6, 18):
+                await client.close_subscription(opened.popleft())
 
 
 async def finder(load: Load, _index: int) -> None:
     async with load.client("198.51.100.40") as client:
         while load.is_running():
             wanted = load.some_kept(200, KIND_NOTE, KIND_ARTICLE)
-            events = await request(load, client, "find", [{"ids": [e["id"] for e in wanted]}])
+            events = await request(load, client, [{"ids": [event["id"] for event in wanted]}])
             if events is not None:
                 missing = {event["id"] for event in wanted} & load.ledger.kept.keys()
                 missing -= {event["id"] for event in events}
                 if missing:
                     load.fault(f"stored events were not returned: {sorted(missing)[:3]}")
                 load.note("kept events found", len(events))
-            await client.close_subscription("find")
             await asyncio.sleep(0.2)
 
 
@@ -269,7 +281,7 @@ async def searcher(load: Load, index: int) -> None:
         while load.is_running():
             word = load.rng.choice(WORDS)
             filter_ = {"search": word, "limit": load.rng.choice((20, 500))}
-            events = await request(load, client, "search", [filter_])
+            events = await request(load, client, [filter_])
             for event in events or ():
                 if folded(word) not in folded(event["content"]):
                     load.fault(f"a search for {word} returned {event['id']}")
@@ -360,7 +372,7 @@ async def private_reader(load: Load, index: int) -> None:
             return
         load.note("AUTH accepted")
         for _ in range(load.rng.randint(1, 10)):
-            events = await request(load, client, "wraps", wraps)
+            events = await request(load, client, wraps)
             if any(["p", key.pubkey] not in event["tags"] for event in events or ()):
                 load.fault("a gift wrap for another recipient was returned")
             load.note("gift wraps read", len(events or ()))
@@ -525,7 +537,7 @@ async def odd_message_sender(load: Load, index: int) -> None:
                 await client.send_raw(mutated(rng, rng.choice(valid))[:MOST_MESSAGE_CHARACTERS])
             await client.send_raw(rng.randbytes(rng.randint(0, 2000)))
             load.note("odd messages sent", 31)
-            await request(load, client, "still alive", [{"limit": 1}])
+            await request(load, client, [{"limit": 1}])
             await asyncio.sleep(0.2)
 
 
@@ -558,7 +570,7 @@ async def probe(load: Load, _index: int) -> None:
                 continue
             while (await listener.next_event("live"))["id"] != plan.id:
                 pass
-            events = await request(load, client, "probe", [{"ids": [plan.id]}])
+            events = await request(load, client, [{"ids": [plan.id]}])
             if events is not None and [event["id"] for event in events] != [plan.id]:
                 load.fault("an event of the probe was not returned")
             load.probe_seconds.append(time.monotonic() - started_at)
@@ -568,6 +580,8 @@ async def probe(load: Load, _index: int) -> None:
 async def supervised_probe(load: Load, index: int) -> None:
     try:
         await probe(load, index)
+    except TimeoutError:
+        raise
     except INTERRUPTIONS as error:
         load.fault(f"the relay cut the connection of the probe: {error}")
 

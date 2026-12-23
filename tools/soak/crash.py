@@ -135,6 +135,8 @@ class Crasher:
     async def until_lost(self, work: Awaitable[None]) -> None:
         try:
             await work
+        except TimeoutError:
+            self.failures.append(f"no answer in {PATIENCE_SECONDS} seconds before the kill")
         except LOST_CONNECTION:
             self.seen["connections lost"] += 1
 
