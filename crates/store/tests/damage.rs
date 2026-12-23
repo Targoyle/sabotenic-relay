@@ -91,6 +91,43 @@ fn 破損レコードはエラーになり次回呼び出しでスキップで�
 }
 
 #[test]
+fn 先行走査中の破損もエラーごとに累計コストが増え残りを欠落なく返す() {
+    let author = |n| if n % 2 == 1 { 1 } else { 200 };
+    let events: Vec<Event> = (1..=6u8)
+        .map(|n| event(n, author(n), 1, u64::from(n), &[]))
+        .collect();
+    let short_key = |created_at: u64| [&[0, 1][..], &(!created_at).to_be_bytes(), &[0; 3]].concat();
+    let recent = Filter {
+        authors: Some((1..=8).map(|author| [author; 32]).collect()),
+        kinds: Some(vec![1]),
+        since: Some(1),
+        ..Default::default()
+    };
+    for broken in 1..=6u8 {
+        let t = TestStore::new();
+        t.write_many(&events);
+        let kept = |n: &u8| author(*n) == 1 && *n != broken;
+        let expected: Vec<Id> = (1..=6).rev().filter(kept).map(id).collect();
+        let t = t.edit(|dir| {
+            let serial = u64::from(broken).to_be_bytes();
+            put_raw(dir, "events", &serial, b"broken");
+        });
+        for budget in [1, 2, 3, usize::MAX] {
+            let found = query_with_errors(&t.store, recent.clone(), budget);
+            assert_eq!(found, (expected.clone(), 1), "{broken} 番のレコード");
+        }
+
+        let t = TestStore::new();
+        t.write_many(&events);
+        let t = t.edit(|dir| put_raw(dir, "by_kind", &short_key(broken.into()), &[]));
+        for budget in [1, 2, 3, usize::MAX] {
+            let found = query_with_errors(&t.store, recent.clone(), budget);
+            assert_eq!(found, (vec![id(5), id(3), id(1)], 1), "{broken} 番の項目");
+        }
+    }
+}
+
+#[test]
 fn 索引エントリが破損していても残りを欠落なく返す() {
     let t = TestStore::new();
     t.write_many(&three_events());

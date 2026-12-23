@@ -19,6 +19,7 @@ const MIN_ADDED_HEADS: usize = 4;
 const PROBE_MIN_SOURCES: usize = 8;
 const REPLACED_SOURCES_PER_PROBED_SOURCE: usize = 4;
 const PROBED_ENTRIES_PER_SOURCE: usize = 2;
+const PROBED_ENTRIES_PER_UNIT: usize = 2;
 const PROBE_FIRST_JUDGEMENT_DIVISOR: usize = 8;
 const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("malformed index entry");
 
@@ -328,6 +329,11 @@ impl Probe {
             .saturating_mul(PROBED_ENTRIES_PER_SOURCE)
     }
 
+    fn count_candidate(&mut self) -> usize {
+        self.examined += 1;
+        usize::from(self.examined.is_multiple_of(PROBED_ENTRIES_PER_UNIT))
+    }
+
     fn pass_group(&mut self, first: Tail) {
         let started_at = self.passed.map(|passed| passed.started_at);
         self.passed = Some(Passed {
@@ -448,7 +454,7 @@ impl Scan {
         while self.end.is_none() && meter.left > 0 {
             if let Some(slot) = self.pending.pop_front() {
                 if let Some(probe) = &mut self.probe {
-                    probe.examined += 1;
+                    meter.spend(probe.count_candidate());
                 }
                 if self.examine(ctx, slot, meter, sink)?.is_break() {
                     return Ok(ControlFlow::Break(()));
@@ -678,6 +684,7 @@ impl Scan {
         let Some(&Reverse(first)) = self.heads.peek() else {
             return Ok(false);
         };
+        let is_probing = self.probe.is_some();
         if let Some(probe) = &mut self.probe {
             probe.pass_group(first.tail);
         }
@@ -686,7 +693,9 @@ impl Scan {
         while let Some(&Reverse(head)) = self.heads.peek()
             && head.tail.order() == first.tail.order()
         {
-            meter.spend(1);
+            if !is_probing {
+                meter.spend(1);
+            }
             let next =
                 match self.read_head(ctx, cursors, head.source, Some(head.tail), &mut damaged) {
                     Ok(next) => next,
@@ -710,6 +719,9 @@ impl Scan {
 
         if self.pending.len() > 1 {
             self.sort_pending_by_id(ctx, meter);
+        }
+        if is_probing && damaged {
+            meter.spend(1);
         }
         match failure {
             Some(error) => Err(error),
@@ -740,7 +752,10 @@ impl Scan {
         meter: &mut Meter,
         sink: &mut impl FnMut(Option<&Record<'_>>) -> ControlFlow<()>,
     ) -> Result<ControlFlow<()>> {
-        meter.spend(1);
+        let is_probing = self.probe.is_some();
+        if !is_probing {
+            meter.spend(1);
+        }
         if ctx.is_removed(slot)? {
             return Ok(ControlFlow::Continue(()));
         }
@@ -749,11 +764,18 @@ impl Scan {
             return Ok(sink(None));
         }
 
-        let Some(rec) = ctx.read_record(slot)? else {
+        let record = ctx.read_record(slot);
+        if is_probing && record.is_err() {
+            meter.spend(1);
+        }
+        let Some(rec) = record? else {
             return Ok(ControlFlow::Continue(()));
         };
-        if self.probe.is_some() && !self.lists_author_of(&rec) {
-            return Ok(ControlFlow::Continue(()));
+        if is_probing {
+            if !self.lists_author_of(&rec) {
+                return Ok(ControlFlow::Continue(()));
+            }
+            meter.spend(1);
         }
         meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
         if rec.is_expired(ctx.now) || !rec.matches(&self.filter)? {

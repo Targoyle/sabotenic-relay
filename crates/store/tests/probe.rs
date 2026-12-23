@@ -88,6 +88,11 @@ fn effort(events: &[Event], filter: Filter) -> u64 {
     effort_at(&t, events, &[filter], NOW)
 }
 
+fn cost_of_probing(examined: u64, by_followed: u64) -> u64 {
+    let opened = 1;
+    opened + examined / 2 + by_followed
+}
+
 fn ranges_opened(filter: &Filter) -> usize {
     let t = TestStore::new();
     let mut query = Query::new(vec![filter.clone()], NOW);
@@ -168,34 +173,33 @@ fn 先行走査の有無で事前計算の範囲数は変わらず件数集計�
 #[test]
 fn 件数の上限に達すれば著者ごとの範囲を開かずに完了する() {
     let events = timeline((1..=60).map(|n| (n, if n % 2 == 0 { 3 } else { STRANGER })));
-    let examined = 5;
+    let expected = cost_of_probing(5, 3);
     let latest_3 = limit(followed(1..=20, &[KIND]), 3);
-    assert_eq!(effort(&events, latest_3.clone()), 1 + 2 * examined);
-    assert_eq!(effort(&events, since(latest_3, 10)), 1 + 2 * examined);
+    assert_eq!(effort(&events, latest_3.clone()), expected);
+    assert_eq!(effort(&events, since(latest_3, 10)), expected);
 
     let before_31 = Filter {
         until: Some(30),
         ..limit(followed(1..=20, &[KIND]), 3)
     };
-    assert_eq!(effort(&events, before_31), 1 + 2 * examined);
+    assert_eq!(effort(&events, before_31), expected);
 }
 
 #[test]
 fn 期間内の候補を読み切れば著者ごとの範囲を開かずに完了する() {
     let events = timeline((1..=60).map(|n| (n, if n % 3 == 0 { 3 } else { STRANGER })));
-    let examined = 6;
     let last_6 = since(followed(1..=20, &[KIND]), 55);
-    assert_eq!(effort(&events, last_6.clone()), 1 + 2 * examined);
-    assert_eq!(effort(&events, limit(last_6, 100)), 1 + 2 * examined);
+    assert_eq!(effort(&events, last_6.clone()), cost_of_probing(6, 2));
+    assert_eq!(effort(&events, limit(last_6, 100)), cost_of_probing(6, 2));
     let nobody = since(followed(21..=40, &[KIND]), 55);
-    assert_eq!(effort(&events, nobody), 1 + 2 * examined);
+    assert_eq!(effort(&events, nobody), cost_of_probing(6, 0));
 }
 
 #[test]
 fn 上限件数ちょうどで候補が尽きれば従来の方法に切り替えない() {
     let events = timeline((1..=16).map(|n| (n * 10, n as u8)));
     let all = since(followed(1..=8, &[KIND]), 10);
-    assert_eq!(effort(&events, all), 1 + 2 * 16);
+    assert_eq!(effort(&events, all), cost_of_probing(16, 8));
 }
 
 #[test]
@@ -211,10 +215,12 @@ fn 見込みがあっても上限件数に達したら従来の方法で続き�
     let found_by_probe = newest_first[..examined]
         .iter()
         .filter(|ev| found.contains(&ev.id));
-    let found_later = found.len() - found_by_probe.count();
-    assert!(found_later > 20 && found.len() > found_later);
-    let expected = 1 + 2 * examined + 8 + 2 * found_later;
-    assert_eq!(effort(&events, filter.clone()), expected as u64);
+    let found_by_probe = found_by_probe.count();
+    let found_later = found.len() - found_by_probe;
+    assert!(found_later > 20 && found_by_probe > 0);
+    let probing = cost_of_probing(examined as u64, found_by_probe as u64);
+    let expected = probing + 8 + 2 * found_later as u64;
+    assert_eq!(effort(&events, filter.clone()), expected);
 
     for most in 1..=found.len() as u64 {
         effort(&events, limit(filter.clone(), most));
@@ -230,7 +236,7 @@ fn 見込みが無いフィルターは範囲数の_8_分の_1_を調べた時�
     let nobody = || followed(sources + 1..=sources * 2, &[KIND]);
     let sources = u64::from(sources);
     let by_switching =
-        |examined: u64, found_later: u64| 1 + 2 * examined + sources + 2 * found_later;
+        |examined, found_later: u64| cost_of_probing(examined, 0) + sources + 2 * found_later;
 
     let first = sources / 8;
     assert_eq!(
@@ -254,22 +260,49 @@ fn 最初の区切りまでに一致が無くても残り件数が少なけれ�
     let author = |created_at| if created_at <= 52 { 3 } else { STRANGER };
     let events = timeline((1..=60).map(|created_at| (created_at, author(created_at))));
     let latest_3 = limit(followed(1..=40, &[KIND]), 3);
-    assert_eq!(effort(&events, latest_3), 1 + 2 * 11);
+    assert_eq!(effort(&events, latest_3), cost_of_probing(11, 3));
 }
 
 #[test]
 fn 件数の見込みがあれば最初の区切りの後も先行走査を続けて完了する() {
     let events = timeline((1..=60).map(|n| (n, if n % 2 == 0 { 3 } else { STRANGER })));
     let latest_15 = limit(followed(1..=20, &[KIND]), 15);
-    assert_eq!(effort(&events, latest_15), 1 + 2 * 29);
+    assert_eq!(effort(&events, latest_15), cost_of_probing(29, 15));
 }
 
 #[test]
 fn 期間の見込みがあれば最初の区切りの後も先行走査を続けて読み切る() {
     let events = timeline((1..=60).map(|n| (n, STRANGER)));
     let last_35 = since(followed(1..=20, &[KIND]), 26);
-    assert_eq!(effort(&events, last_35.clone()), 1 + 2 * 35);
-    assert_eq!(effort(&events, limit(last_35, 5)), 1 + 2 * 35);
+    assert_eq!(effort(&events, last_35.clone()), cost_of_probing(35, 0));
+    assert_eq!(effort(&events, limit(last_35, 5)), cost_of_probing(35, 0));
+}
+
+#[test]
+fn 先行走査の候補は_2_件で_1_を計上し一覧にある著者の候補は_1_件ごとに_1_を加算する() {
+    for candidates in 0..=9 {
+        let recent = since(followed(1..=20, &[KIND]), 1);
+        let by = |author| timeline((1..=candidates).map(|n| (n, author)));
+        assert_eq!(effort(&by(STRANGER), recent.clone()), 1 + candidates / 2);
+        assert_eq!(effort(&by(3), recent), 1 + candidates / 2 + candidates);
+    }
+}
+
+#[test]
+fn 先行走査が計上なしで進むのは_1_件までで_budget_が_1_でも_1_ステップに_2_件で止まる() {
+    let t = TestStore::new();
+    t.write_many(&timeline((1..=10).map(|n| (n, STRANGER))));
+    let mut query = Query::new(vec![since(followed(1..=20, &[KIND]), 1)], NOW);
+    let to_open = 1;
+    let to_examine = 10 / 2;
+    for step in 1..=to_open + to_examine {
+        let progress = t.store.query_step(&mut query, 1, |_| unreachable!());
+        assert_eq!(progress.unwrap(), Progress::More);
+        assert_eq!(query.effort(), step);
+    }
+    let progress = t.store.query_step(&mut query, 1, |_| unreachable!());
+    assert_eq!(progress.unwrap(), Progress::Done);
+    assert_eq!(query.effort(), to_open + to_examine);
 }
 
 #[test]
@@ -328,10 +361,15 @@ fn 切り替えの境界に同じ時刻と同じ_id_先頭のイベントがあ�
         let examined = 8.max(before as usize + 1 + same_order);
         let mut newest_first: Vec<&Event> = events.iter().collect();
         newest_first.sort_by_key(|ev| order(ev));
-        let later = newest_first[examined..].iter();
-        let found_later = later.filter(|ev| filter.matches(**ev)).count();
-        let expected = 1 + 2 * examined + same_order + 8 + 2 * found_later;
-        assert_eq!(effort(&events, filter.clone()), expected as u64);
+        let (probed, later) = newest_first.split_at(examined);
+        let found = |events: &[&Event]| {
+            let matching = events.iter().filter(|ev| filter.matches(**ev));
+            matching.count() as u64
+        };
+        let to_sort = same_order as u64;
+        let probing = cost_of_probing(examined as u64, found(probed)) + to_sort;
+        let expected = probing + 8 + 2 * found(later);
+        assert_eq!(effort(&events, filter.clone()), expected);
         for most in 1..=16 {
             effort(&events, limit(filter.clone(), most));
         }
@@ -414,12 +452,13 @@ fn 先行走査では一覧に無い著者のタグの照合コストを計上�
         tags: tag_filter(b'd', &["x"]).tags,
         ..since(followed(1..=20, &[KIND]), 41)
     };
-    assert_eq!(effort(&events, light.clone()), 1 + 2 * 20);
+    let probing = cost_of_probing(20, 2);
+    assert_eq!(effort(&events, light.clone()), probing);
 
     let with_tags = |ev: &Event| with_many_tags(ev.clone(), TAGS);
     let events: Vec<Event> = events.iter().map(with_tags).collect();
     let comparisons_per_match = (TAGS as u64 + 2) / 16;
-    let expected = 1 + 2 * 20 + 2 * comparisons_per_match;
+    let expected = probing + 2 * comparisons_per_match;
     assert_eq!(effort(&events, light), expected);
 }
 
@@ -480,7 +519,8 @@ fn 切り替えの直前に返したイベントを同じ_id_で保存し直し�
     });
     assert_eq!(step.unwrap(), Progress::More);
     assert_eq!(got, [last_probed.id]);
-    assert_eq!(query.effort(), 1 + 2 * EXAMINED);
+    let probing = cost_of_probing(EXAMINED, 1);
+    assert_eq!(query.effort(), probing);
 
     let newer = event(51, 1, REPLACEABLE_KIND, 850, &[]);
     assert_eq!(t.write(&newer), Replaced);
@@ -498,7 +538,7 @@ fn 切り替えの直前に返したイベントを同じ_id_で保存し直し�
         step.unwrap();
     }
     assert!(
-        query.effort() > 1 + 2 * EXAMINED + 8,
+        query.effort() > probing + 8,
         "従来の方法に切り替わっていない"
     );
     assert_eq!(got, [last_probed.id, older.id]);
