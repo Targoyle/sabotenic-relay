@@ -1,6 +1,7 @@
 use sabotenic_proto::{ClientMessage, MessageErrorKind, VerifyError};
 
 use crate::access_log::EventResult;
+use crate::load::OverLimit;
 use crate::management::{CallRefusal, ChangeResult};
 use crate::quota::StorageRefusal;
 use crate::refused_events::EventRefusal;
@@ -119,6 +120,7 @@ labels! {
         ContentTooLong => "content_too_long",
         DataUrl => "data_url",
         Expired => "expired",
+        NotForThisRelay => "not_for_this_relay",
         Malformed => "malformed",
         IdMismatch => "id_mismatch",
         InvalidPubkey => "invalid_pubkey",
@@ -130,6 +132,8 @@ labels! {
         StorageScarce => "storage_scarce",
         Superseded => "superseded",
         Deleted => "deleted",
+        Vanished => "vanished",
+        VanishLimit => "vanish_limit",
         StorageFull => "storage_full",
     }
 
@@ -159,6 +163,7 @@ labels! {
         TooManySubscriptions => "too_many_subscriptions",
         ConnectionTooHeavy => "connection_too_heavy",
         SourceTooHeavy => "source_too_heavy",
+        SourceMemoryFull => "source_memory_full",
         SubscriptionMemoryFull => "subscription_memory_full",
         TooMuchWork => "too_much_work",
         TooManyHeldEvents => "too_many_held_events",
@@ -271,6 +276,24 @@ impl From<MessageErrorKind> for SyncRefusalReason {
     }
 }
 
+impl From<OverLimit> for ClosedReason {
+    fn from(over: OverLimit) -> Self {
+        match over {
+            OverLimit::Values => Self::SourceTooHeavy,
+            OverLimit::Bytes => Self::SourceMemoryFull,
+        }
+    }
+}
+
+impl From<OverLimit> for SyncRefusalReason {
+    fn from(over: OverLimit) -> Self {
+        match over {
+            OverLimit::Values => Self::SourceTooHeavy,
+            OverLimit::Bytes => Self::SourceMemoryFull,
+        }
+    }
+}
+
 impl From<ChangeResult> for ManagementResult {
     fn from(result: ChangeResult) -> Self {
         match result {
@@ -324,6 +347,7 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::ContentTooLong { .. } => Self::ContentTooLong,
             EventRefusal::DataUrl => Self::DataUrl,
             EventRefusal::Expired => Self::Expired,
+            EventRefusal::NotForThisRelay => Self::NotForThisRelay,
         }
     }
 }

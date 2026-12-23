@@ -113,6 +113,7 @@ thread_counts! {
         syncs_ended: 1,
         refused_syncs: SyncRefusalReason::COUNT,
         management_calls: ManagementResult::COUNT,
+        omitted_access_log_lines: 1,
         writes_requested: 1,
         writes_decided: 1,
         query_nanos: 1,

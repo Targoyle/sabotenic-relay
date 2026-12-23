@@ -350,6 +350,7 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
         assert!(!value.to_ascii_lowercase().contains("secret"), "{value}");
     }
     let expected = [
+        ("sabotenic_access_log_omitted_lines_total", Kind::Counter),
         ("sabotenic_authentications_failed_total", Kind::Counter),
         ("sabotenic_authentications_total", Kind::Counter),
         ("sabotenic_commit_events_total", Kind::Counter),

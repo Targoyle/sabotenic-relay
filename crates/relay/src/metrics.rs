@@ -227,6 +227,10 @@ pub fn count_management_call(result: ManagementResult) {
     here(|counts| counts.management_calls.add(result as usize, 1));
 }
 
+pub fn count_omitted_access_log_line() {
+    here(|counts| counts.omitted_access_log_lines.add(0, 1));
+}
+
 pub fn note_subscription_index_bytes(bytes: usize) {
     here(|counts| counts.subscription_index_bytes.set(0, bytes as u64));
 }

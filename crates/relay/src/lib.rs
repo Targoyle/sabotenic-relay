@@ -49,6 +49,7 @@ mod sync_memory;
 mod test_support;
 #[cfg(unix)]
 mod unix_socket;
+mod vanish_request;
 mod version;
 mod worker;
 mod writer;

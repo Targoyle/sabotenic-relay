@@ -19,6 +19,7 @@ pub fn prometheus_text(snapshot: &Snapshot) -> String {
     page.messages(snapshot);
     page.syncs(snapshot);
     page.management(snapshot);
+    page.access_log(snapshot);
     page.latencies(snapshot);
     page.queues_and_memory(snapshot);
     page.database(snapshot);
@@ -203,6 +204,15 @@ impl Page {
             "Calls of the management API, by result.",
             "result",
             &snapshot.totals.management_calls,
+        );
+    }
+
+    fn access_log(&mut self, snapshot: &Snapshot) {
+        let [omitted] = snapshot.totals.omitted_access_log_lines;
+        self.counter(
+            "access_log_omitted_lines_total",
+            "Access log lines omitted because their source wrote too many lines.",
+            omitted,
         );
     }
 

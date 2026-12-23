@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use sabotenic_proto::{Event, Id, RelayMessage};
-use sabotenic_store::WriteOutcome;
+use sabotenic_store::{WriteItem, WriteOutcome};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::client_address::Source;
@@ -137,7 +137,18 @@ pub enum Submitter {
 pub struct IncomingEvent {
     pub submitter: Submitter,
     pub live: LiveEvent,
+    pub asks_to_vanish: bool,
     pub budget: OwnedSemaphorePermit,
+}
+
+impl IncomingEvent {
+    pub fn to_write(&self) -> WriteItem<'_> {
+        let LiveEvent { event, body } = &self.live;
+        match self.asks_to_vanish {
+            true => WriteItem::vanish_request(event, body.json()),
+            false => WriteItem::event(event, body.json()),
+        }
+    }
 }
 
 #[derive(Debug)]

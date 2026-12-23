@@ -273,6 +273,58 @@ fn 非常に長い検索語でも漏れなく一致する() {
     assert_eq!(found_everywhere(&long[3..], &docs), [30, 10]);
 }
 
+fn chars_between(first: char, last: char, count: usize) -> String {
+    let mut rng = Rng(1);
+    let span = last as usize - first as usize + 1;
+    (0..count)
+        .filter_map(|_| char::from_u32(first as u32 + rng.below(span) as u32))
+        .collect()
+}
+
+fn registered_grams(text: &str) -> usize {
+    let docs = docs_of(&[text]);
+    let bytes = segment_of(&docs);
+    Segment::open(&bytes).unwrap().gram_count() as usize
+}
+
+#[test]
+fn 文書_1_件から登録する語の数は_文字の種類が多い長文でも上限に収まる() {
+    let most = MAX_GRAMS_PER_DOCUMENT;
+    for (first, last) in [('一', '鿿'), ('가', '힣'), ('à', 'ɏ'), ('а', 'я')] {
+        let grams = registered_grams(&chars_between(first, last, 40_000));
+        assert!((most * 9 / 10..=most).contains(&grams), "{first}: {grams}");
+    }
+}
+
+#[test]
+fn 語の種類が上限より少なければ_長文でも末尾まで登録する() {
+    let repeated = "同じ文を繰り返す長文 with a few words. ".repeat(5000);
+    let text = format!("{repeated}終端");
+    assert!(repeated.len() > 200_000);
+    assert_eq!(found_everywhere("終端", &docs_of(&[&text])), [10]);
+}
+
+#[test]
+fn 語の種類が上限を超える文書は_先頭からの範囲だけが検索に一致する() {
+    let kanji = chars_between('一', '鿿', 40_000);
+    let docs = docs_of(&[&format!("せんとう {kanji} まつび"), "まつび"]);
+    let memory = memory_of(&docs);
+    let find = |search: &str| {
+        let query = Query::parse(search);
+        let sources = [Source::Memory(&memory)];
+        confirmed(&query, &docs, &candidates(&query, &sources, UNLIMITED))
+    };
+    let part = |start: usize| kanji.chars().skip(start).take(8).collect::<String>();
+    assert_eq!(find("せんとう"), [10]);
+    assert_eq!(find(&part(0)), [10]);
+    assert_eq!(find(&part(5000)), [10]);
+    assert!(find(&part(30_000)).is_empty());
+    assert_eq!(find("まつび"), [20]);
+    assert!(find("せんとう まつび").is_empty());
+    let last = Query::parse("まつび");
+    assert_eq!(searched_one_by_one(&last, &docs), [20, 10]);
+}
+
 #[test]
 fn id_の境界値を扱える() {
     let docs: Vec<Doc> = [0, 1, u64::MAX - 1, u64::MAX]

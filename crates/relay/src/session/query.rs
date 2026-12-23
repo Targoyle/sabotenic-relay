@@ -1,18 +1,20 @@
+use std::sync::Arc;
+
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, Request, RequestKind, SubscriptionId};
 use sabotenic_store::Completeness;
-use sabotenic_subs::estimate_memory;
 use tokio::time::Instant;
 
 use super::{Phase, Session, TOO_MANY_REQUESTS};
 use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::flow::EventBody;
+use crate::load::{Load, OverLimit};
 use crate::memory::MemoryShare;
 use crate::metrics::{self, ClosedReason, OngoingRegistration};
 use crate::policy::{self, Weight};
 use crate::query::{
-    CountQuery, QueryJob, Reading, Slice, SliceEnd, StoredQuery, Work, eose_hints, memory_estimate,
+    CountQuery, QueryJob, Reading, RequestLoad, Slice, SliceEnd, StoredQuery, Work, eose_hints,
 };
 use crate::rate::WaitMillis;
 use crate::search::SearchQuery;
@@ -32,18 +34,18 @@ pub(super) struct Subscription {
     id: SubscriptionId,
     serial: u64,
     event_prefix: Box<[u8]>,
-    weight: Weight,
+    load: RequestLoad,
     received_at: Instant,
     held_until_eose: Option<Vec<Bytes>>,
     is_superseded: bool,
 }
 
 impl Subscription {
-    fn load(&self) -> usize {
+    fn load(&self) -> Load {
         match self.held_until_eose {
-            _ if self.is_superseded => 0,
-            Some(_) => self.weight.while_running(),
-            None => self.weight.after_running(),
+            _ if self.is_superseded => Load::default(),
+            Some(_) => self.load.while_running,
+            None => self.load.after_running,
         }
     }
 }
@@ -54,6 +56,7 @@ struct AdmittedReq {
     filters: Vec<Filter>,
     searches: Vec<Filter>,
     weight: Weight,
+    load: RequestLoad,
     received_at: Instant,
     slot: usize,
     superseded_slot: Option<usize>,
@@ -71,6 +74,7 @@ impl Session {
         let received_at = Instant::now();
         self.note_request(worker, RequestKind::Req, &request);
         let Request { id, mut filters } = request;
+        policy::clamp_limits(&self.limits, &mut filters);
         let registers_at_once = Worker::registers_at_once(&filters);
         let mut superseded_slot = self.slot_of(id.as_str());
         if let Some(slot) = superseded_slot {
@@ -82,11 +86,13 @@ impl Session {
             }
         }
         let weight = Weight::of_req(&filters);
+        let index = worker.search().map(Arc::as_ref);
+        let load = RequestLoad::of_req(&filters, weight, &self.viewer, index);
         let is_admitted = if filters.iter().any(policy::searches_only_new_events) {
             self.refuse_unsupported(&id, SEARCH_FOR_NEW_EVENTS);
             false
         } else {
-            self.admits(worker, &id, &filters, weight)
+            self.admits(worker, &id, &filters, weight, load)
         };
         if !is_admitted {
             if let Some(slot) = superseded_slot {
@@ -94,9 +100,6 @@ impl Session {
             }
             return;
         }
-        policy::clamp_limits(&self.limits, &mut filters);
-        let needed_memory =
-            memory_estimate(&filters, weight).saturating_add(estimate_memory(&filters));
         let searches = filters
             .extract_if(.., |filter| filter.search.is_some())
             .collect();
@@ -105,6 +108,7 @@ impl Session {
             filters,
             searches,
             weight,
+            load,
             received_at,
             slot: self.free_slot(),
             superseded_slot,
@@ -117,7 +121,9 @@ impl Session {
         } else {
             self.registering = Some(Registering {
                 req,
-                _reserved_memory: worker.subscription_memory().share_of(needed_memory),
+                _reserved_memory: worker
+                    .subscription_memory()
+                    .share_of(load.while_running.bytes),
                 _counted: OngoingRegistration::begin(),
             });
         }
@@ -148,6 +154,7 @@ impl Session {
             mut filters,
             searches,
             weight,
+            load,
             received_at,
             slot,
             superseded_slot,
@@ -181,7 +188,7 @@ impl Session {
             id,
             serial,
             event_prefix,
-            weight,
+            load,
             received_at,
             held_until_eose: Some(Vec::new()),
             is_superseded: false,
@@ -213,7 +220,8 @@ impl Session {
             return self.refuse_unsupported(&request.id, reason);
         }
         let weight = Weight::of_count(&request.filters);
-        if !self.admits(worker, &request.id, &request.filters, weight) {
+        let load = RequestLoad::of_count(&request.filters, weight, &self.viewer);
+        if !self.admits(worker, &request.id, &request.filters, weight, load) {
             return;
         }
         let Request { id, filters } = request;
@@ -290,6 +298,7 @@ impl Session {
         id: &SubscriptionId,
         filters: &[Filter],
         weight: Weight,
+        load: RequestLoad,
     ) -> bool {
         if !self.is_within_rate_or_closed(id) {
             return false;
@@ -317,8 +326,8 @@ impl Session {
                 })
             })
             .or_else(|| {
-                self.count_unless_source_is_over_limit(weight)
-                    .map(|message| (ClosedReason::SourceTooHeavy, message))
+                self.count_unless_source_is_over_limit(load.while_running)
+                    .map(|(over, message)| (over.into(), message))
             });
         if let Some((reason, message)) = &refusal {
             self.reply_closed(id, *reason, message);
@@ -353,7 +362,7 @@ impl Session {
         weight: Weight,
     ) -> Option<(ClosedReason, String)> {
         let max_load = self.limits.max_filter_values_per_connection;
-        (self.load.used() + weight.while_running() > max_load).then(|| {
+        (self.load.used().values + weight.while_running() > max_load).then(|| {
             let message = format!(
                 "error: open subscriptions have too many filter values or author and kind pairs (at most {max_load})"
             );
@@ -361,13 +370,23 @@ impl Session {
         })
     }
 
-    pub(super) fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
-        let max_load = self.limits.max_filter_values_per_ip;
-        (!self.load.try_add(weight.while_running())).then(|| {
-            format!(
-                "error: open subscriptions from your address have too many filter values or author and kind pairs (at most {max_load})"
-            )
-        })
+    pub(super) fn count_unless_source_is_over_limit(
+        &mut self,
+        load: Load,
+    ) -> Option<(OverLimit, String)> {
+        let over = self.load.try_add(load).err()?;
+        let max = self.limits.max_load_per_source();
+        let message = match over {
+            OverLimit::Values => format!(
+                "error: open subscriptions from your address have too many filter values or author and kind pairs (at most {})",
+                max.values
+            ),
+            OverLimit::Bytes => format!(
+                "error: open subscriptions and queries from your address need too much memory (at most {} bytes)",
+                max.bytes
+            ),
+        };
+        Some((over, message))
     }
 
     fn key(&self, slot: usize) -> SubKey {
@@ -509,7 +528,7 @@ impl Session {
                     }
                 }
                 self.pending_counts -= 1;
-                self.load.give_back(count.weight.while_running());
+                self.load.give_back(count.load.while_running);
             }
             Work::Sync(_) => self.on_sync_slice(job, frames, end),
         }

@@ -160,6 +160,7 @@ impl Config {
         let counts_the_proxy_as_everyone = self.cannot_tell_clients_apart()
             && (limits.max_connections_per_ip != 0
                 || limits.max_filter_values_per_ip != 0
+                || limits.max_subscription_memory_percent_per_ip != 0
                 || limits.write_cost_per_sec_per_ip != 0
                 || limits.max_stored_mib_per_day_per_ip != 0);
         let counts_the_proxy_as_everyone = counts_the_proxy_as_everyone.then_some(
@@ -268,6 +269,7 @@ mod tests {
         let unlimited = [
             "max_connections_per_ip = 0\n",
             "max_filter_values_per_ip = 0\n",
+            "max_subscription_memory_percent_per_ip = 0\n",
             "write_cost_per_sec_per_ip = 0\nwrite_cost_burst_per_ip = 0\n",
             "max_stored_mib_per_day_per_ip = 0\n",
         ];

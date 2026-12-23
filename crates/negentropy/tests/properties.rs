@@ -93,7 +93,9 @@ fn crowded_pool() -> impl Strategy<Value = Vec<Item>> {
     let byte = || prop_oneof![Just(0u8), Just(1), Just(0xff)];
     let id = (byte(), byte(), any::<u8>(), byte(), byte()).prop_map(
         |(first, second, middle, time, more_time)| {
+            let seed = u64::from_be_bytes([0, 0, 0, first, second, middle, time, more_time]);
             let mut id = [0; 32];
+            id[17..30].copy_from_slice(&scattered_id(seed)[..13]);
             (id[0], id[1], id[16], id[30], id[31]) = (first, second, middle, time, more_time);
             id
         },

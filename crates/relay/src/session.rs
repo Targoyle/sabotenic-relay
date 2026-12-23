@@ -44,7 +44,16 @@ pub enum Phase {
 #[derive(Debug)]
 pub enum Submission {
     Write(LiveEvent, StorageCharge),
+    Vanish(LiveEvent, StorageCharge),
     Broadcast(LiveEvent),
+}
+
+impl Submission {
+    pub fn live_event(&self) -> &LiveEvent {
+        match self {
+            Self::Write(live, _) | Self::Vanish(live, _) | Self::Broadcast(live) => live,
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -260,8 +260,9 @@ mod tests {
     use std::net::IpAddr;
 
     use sabotenic_negentropy::{Client, Id};
-    use sabotenic_proto::Filter;
     use sabotenic_proto::signing::SigningKey;
+    use sabotenic_proto::{Filter, KIND_VANISH};
+    use sabotenic_store::{WriteItem, WriteOutcome};
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role};
     use serde_json::{Value, json};
 
@@ -368,6 +369,24 @@ mod tests {
             assert!(reply[2].as_str().unwrap().starts_with("invalid: "));
             assert_eq!(job.refused_for(), Some(SyncRefusalReason::Malformed));
         }
+    }
+
+    #[test]
+    fn 消去の途中のイベントを集合に含めない() {
+        let (store, _dir, ids) = store_with(1..=30);
+        let ask = SigningKey::from_seed(1).sign_event(20, KIND_VANISH, vec![], "");
+        let mut json = Vec::new();
+        ask.write_json(&mut json);
+        let written = store.write_batch([WriteItem::vanish_request(&ask, &json)], NOW, 1);
+        assert_eq!(written.unwrap().outcomes, [WriteOutcome::Stored]);
+        assert_eq!(store.stats().unwrap().vanishing, 1);
+
+        let own = nothing();
+        let (reply, _) = run(&store, &mut job(&rules(|_| {}), first_message(&own)), 100);
+        let needed = needed(&own, &reply);
+        assert_eq!(needed.len(), 11);
+        assert!(needed.contains(&ask.id));
+        assert_eq!(needed.intersection(&ids).count(), 10);
     }
 
     #[test]
