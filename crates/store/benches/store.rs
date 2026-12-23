@@ -32,6 +32,7 @@ const FOLLOWED_AUTHORS: u64 = 500;
 const FOLLOWED_AUTHORS_WITH_EVENTS: u64 = 5;
 const SPARSE_AUTHORS_WITH_EVENTS: u64 = 60;
 const FIRST_DISCUSSED_NOTE: u64 = 100;
+const REPEATS_TO_TIME_SLICES: usize = 50;
 
 fn split_mix(seed: u64) -> u64 {
     let mut x = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -332,26 +333,56 @@ fn all_events(c: &mut Criterion, store: &Store) {
     group.finish();
 }
 
+fn next_slice(store: &Store, query: &mut Query, budget: usize, slice_bytes: usize) -> usize {
+    let (mut events, mut bytes) = (0, 0);
+    let step = store.query_step(query, budget, |rec| {
+        events += 1;
+        bytes += black_box(rec.json()).len();
+        if bytes < slice_bytes {
+            ControlFlow::Continue(())
+        } else {
+            ControlFlow::Break(())
+        }
+    });
+    step.unwrap();
+    events
+}
+
 #[inline(never)]
-fn run_in_slices(store: &Store, filter: &Filter, budget: usize, slice_bytes: usize) -> [usize; 2] {
-    let mut query = Query::new(vec![filter.clone()], NOW);
-    let (mut events, mut slices) = (0, 0);
-    let mut progress = Progress::More;
-    while progress == Progress::More {
-        let mut bytes = 0;
-        let step = store.query_step(&mut query, budget, |rec| {
-            events += 1;
-            bytes += black_box(rec.json()).len();
-            if bytes < slice_bytes {
-                ControlFlow::Continue(())
-            } else {
-                ControlFlow::Break(())
-            }
-        });
-        progress = step.unwrap();
-        slices += 1;
+fn run_in_slices(store: &Store, filters: &[Filter], budget: usize, slice_bytes: usize) -> usize {
+    let mut query = Query::new(filters.to_vec(), NOW);
+    let mut events = 0;
+    while !query.is_done() {
+        events += next_slice(store, &mut query, budget, slice_bytes);
     }
-    [events, slices]
+    events
+}
+
+fn shortest_time_of_slices(
+    store: &Store,
+    filters: &[Filter],
+    budget: usize,
+    slice_bytes: usize,
+) -> Vec<Duration> {
+    let mut shortest = Vec::new();
+    let is_test = std::env::args().any(|arg| arg == "--test");
+    let repeats = if is_test { 1 } else { REPEATS_TO_TIME_SLICES };
+    for _ in 0..repeats {
+        let mut query = Query::new(filters.to_vec(), NOW);
+        for slice in 0.. {
+            if query.is_done() {
+                break;
+            }
+            let start = Instant::now();
+            black_box(next_slice(store, &mut query, budget, slice_bytes));
+            let elapsed = start.elapsed();
+            match shortest.get_mut(slice) {
+                Some(time) => *time = elapsed.min(*time),
+                None => shortest.push(elapsed),
+            }
+        }
+    }
+    shortest
 }
 
 fn sliced_queries(c: &mut Criterion, store: &Store) {
@@ -407,16 +438,19 @@ fn sliced_queries(c: &mut Criterion, store: &Store) {
             },
         ),
     ];
+    let wide = ("ten_wide_filters", vec![wide_filter(); WIDE_FILTERS]);
+    let queries = queries.map(|(name, filter)| (name, vec![filter]));
     let mut group = c.benchmark_group("sliced");
-    for (name, filter) in &queries {
+    for (name, filters) in queries.iter().chain([&wide]) {
         for (limits, budget, slice_bytes) in [
             ("whole", usize::MAX, usize::MAX),
             ("slices", QUERY_BUDGET, SLICE_BYTES),
         ] {
-            let [events, slices] = run_in_slices(store, filter, budget, slice_bytes);
-            println!("{name}/{limits}: {events} 件、{slices} スライス");
+            let events = run_in_slices(store, filters, budget, slice_bytes);
+            let times = shortest_time_of_slices(store, filters, budget, slice_bytes);
+            println!("{name}/{limits}: {events} 件、スライスごとの時間 {times:?}");
             group.bench_function(BenchmarkId::new(*name, limits), |b| {
-                b.iter(|| run_in_slices(store, black_box(filter), budget, slice_bytes));
+                b.iter(|| run_in_slices(store, black_box(filters), budget, slice_bytes));
             });
         }
     }
@@ -477,15 +511,16 @@ fn count_for(store: &Store, filter: &Filter, viewer: &Viewer) -> u64 {
     count.total()
 }
 
+fn wide_filter() -> Filter {
+    Filter {
+        authors: Some((0..WIDE_AUTHORS).map(pubkey).collect()),
+        kinds: Some((0..WIDE_KINDS).collect()),
+        ..Default::default()
+    }
+}
+
 fn wide_filters(c: &mut Criterion, store: &Store) {
-    let filters = vec![
-        Filter {
-            authors: Some((0..WIDE_AUTHORS).map(pubkey).collect()),
-            kinds: Some((0..WIDE_KINDS).collect()),
-            ..Default::default()
-        };
-        WIDE_FILTERS
-    ];
+    let filters = vec![wide_filter(); WIDE_FILTERS];
     let step = |query: &mut Query, budget| {
         let step = store.query_step(query, budget, |rec| {
             black_box(rec.json());
