@@ -55,6 +55,24 @@ fn run_with_input(folder: &Path, args: &[&str], input: &[u8]) -> Output {
     child.wait_with_output().unwrap()
 }
 
+fn closed_pipe() -> Stdio {
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    writer.into()
+}
+
+#[cfg(target_os = "linux")]
+fn full_device() -> Stdio {
+    let device = std::fs::File::options().write(true).open("/dev/full");
+    device.unwrap().into()
+}
+
+const UNWRITABLE: &[fn() -> Stdio] = &[
+    closed_pipe,
+    #[cfg(target_os = "linux")]
+    full_device,
+];
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8(bytes.to_vec()).unwrap()
 }
@@ -197,6 +215,52 @@ fn 不正な行と破損したレコードは_終了コード_3_で報告する(
     assert_eq!(code(&exported), 3, "{exported:?}");
     assert_eq!(exported.stdout, json_lines([&events[0], &events[2]]));
     assert!(text(&exported.stderr).contains("left out 1 damaged records"));
+}
+
+#[test]
+fn 標準出力に書けなければ_終了コード_1_で報告する() {
+    let dir = folder_with_settings();
+    let lines = json_lines(&[note(1, now(), "x")]);
+    std::fs::write(dir.path().join("in.jsonl"), lines).unwrap();
+    for unwritable in UNWRITABLE {
+        for args in [
+            &["import", "--input", "in.jsonl"][..],
+            &["check-database"],
+            &["database-stats"],
+            &["export"],
+            &["export", "--help"],
+        ] {
+            let output = command(dir.path(), args)
+                .stdout(unwritable())
+                .output()
+                .unwrap();
+            assert_eq!(code(&output), 1, "{args:?}: {output:?}");
+            let reason = text(&output.stderr);
+            assert!(reason.starts_with("cannot write the output: "), "{reason}");
+        }
+    }
+    let output = succeeded(run(dir.path(), &["export"]));
+    assert_eq!(output.stdout.iter().filter(|&&b| b == b'\n').count(), 1);
+}
+
+#[test]
+fn 標準エラーに書けなくても_最後まで処理する() {
+    for unwritable in UNWRITABLE {
+        let dir = folder_with_settings();
+        let events = [note(1, now(), "x")];
+        let input = [b"broken\n".to_vec(), json_lines(&events)].concat();
+        std::fs::write(dir.path().join("in.jsonl"), input).unwrap();
+        let without_diagnostics = |args: &[&str]| {
+            let mut command = command(dir.path(), args);
+            command.stderr(unwritable()).output().unwrap()
+        };
+        let imported = without_diagnostics(&["import", "--input", "in.jsonl"]);
+        assert_eq!(code(&imported), 3, "{imported:?}");
+        assert!(text(&imported.stdout).starts_with("stored: 1\n"));
+        let exported = succeeded(without_diagnostics(&["export"]));
+        assert_eq!(exported.stdout, json_lines(&events));
+        assert_eq!(code(&without_diagnostics(&["export", "--unknown"])), 2);
+    }
 }
 
 fn break_record_header(data_file: &Path, event: &Event) {
@@ -386,9 +450,11 @@ mod while_running {
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader};
     use std::net::TcpStream;
-    use std::process::Child;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Child, ExitStatus};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
 
     use serde_json::Value;
 
@@ -405,6 +471,25 @@ mod while_running {
 
     fn hex_ids(events: &[Event]) -> Vec<String> {
         events.iter().map(hex_id).collect()
+    }
+
+    fn terminate(process: &Child) {
+        let id = process.id().to_string();
+        let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
+        assert!(sent.success());
+    }
+
+    fn ended_in_time(process: &mut Child) -> Option<ExitStatus> {
+        let started = Instant::now();
+        while started.elapsed() < PATIENCE {
+            if let Some(status) = process.try_wait().unwrap() {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        process.kill().unwrap();
+        process.wait().unwrap();
+        None
     }
 
     struct RunningRelay {
@@ -439,9 +524,7 @@ mod while_running {
         }
 
         fn stop(mut self) {
-            let id = self.process.id().to_string();
-            let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
-            assert!(sent.success());
+            terminate(&self.process);
             assert!(self.process.wait().unwrap().success());
         }
     }
@@ -526,6 +609,27 @@ mod while_running {
         succeeded(run_with_input(dir.path(), &["import"], &input));
         let output = succeeded(run(dir.path(), &["export"]));
         assert_eq!(ids(&output.stdout), hex_ids(&events));
+    }
+
+    #[test]
+    fn 標準出力の読み手が止まっていても_終了シグナルで書き出しを終了する() {
+        const SIGTERM: i32 = 15;
+        let dir = folder_with_settings();
+        let larger_than_pipe: Vec<Event> = (0..400)
+            .map(|n| note(1, now() - n, "x".repeat(1000)))
+            .collect();
+        let input = json_lines(&larger_than_pipe);
+        succeeded(run_with_input(dir.path(), &["import"], &input));
+        let mut export = command(dir.path(), &["export"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stalled = BufReader::new(export.stdout.take().unwrap());
+        stalled.read_line(&mut String::new()).unwrap();
+        terminate(&export);
+        let status = ended_in_time(&mut export);
+        assert_eq!(status.and_then(|status| status.signal()), Some(SIGTERM));
     }
 
     #[test]

@@ -4,6 +4,7 @@ mod save;
 #[cfg(test)]
 mod tests;
 
+use std::fmt::Write;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -16,7 +17,7 @@ use self::pipeline::Pipeline;
 use self::save::Saver;
 use super::arguments::{Arguments, UsageError};
 use super::lines::Lines;
-use super::{CommandError, Finding, load_config, open_for_writing};
+use super::{CommandError, Finding, load_config, open_for_writing, print, print_diagnostic};
 use crate::clock::unix_now;
 use crate::config::Config;
 use crate::moderation::ModerationError;
@@ -81,20 +82,26 @@ pub struct Tally {
 }
 
 impl Tally {
-    fn print(&self) {
-        println!("stored: {}", self.stored);
-        println!("already stored: {}", self.already_stored);
-        println!("older than a stored version: {}", self.superseded);
-        println!("deleted by a deletion request: {}", self.deleted);
-        println!("erased by a request to vanish: {}", self.vanished);
-        println!("expired: {}", self.expired);
-        println!("ephemeral: {}", self.ephemeral);
-        println!("refused by limits: {}", self.refused_by_limits);
-        println!(
-            "requests to vanish that could not be applied: {}",
-            self.vanish_requests_over_limit
-        );
-        println!("invalid lines: {}", self.invalid);
+    fn report(&self) -> String {
+        let mut text = String::new();
+        for (name, count) in [
+            ("stored", self.stored),
+            ("already stored", self.already_stored),
+            ("older than a stored version", self.superseded),
+            ("deleted by a deletion request", self.deleted),
+            ("erased by a request to vanish", self.vanished),
+            ("expired", self.expired),
+            ("ephemeral", self.ephemeral),
+            ("refused by limits", self.refused_by_limits),
+            (
+                "requests to vanish that could not be applied",
+                self.vanish_requests_over_limit,
+            ),
+            ("invalid lines", self.invalid),
+        ] {
+            let _ = writeln!(text, "{name}: {count}");
+        }
+        text
     }
 
     fn finding(&self) -> Finding {
@@ -145,10 +152,11 @@ pub fn run(args: &mut Arguments) -> Result<Finding, CommandError> {
     };
     let mut tally = Tally::default();
     let result = import.run(&store, input, &mut tally, |line, reason| {
-        eprintln!("line {line}: {reason}");
+        print_diagnostic(format_args!("line {line}: {reason}"));
     });
-    tally.print();
+    let printed = print(&tally.report());
     result?;
+    printed?;
     Ok(tally.finding())
 }
 
