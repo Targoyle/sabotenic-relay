@@ -123,13 +123,15 @@ impl Store {
 
     pub fn count_step(&self, count: &mut Count, budget: usize) -> Result<Progress> {
         let Count { engine, total, hll } = count;
-        let purpose = match hll {
-            Some(_) => Purpose::CountWithPubkeys,
-            None => Purpose::Count,
+        let Some(hll) = hll else {
+            return engine.step(self, budget, Purpose::Count, |_| {
+                *total += 1;
+                ControlFlow::Continue(())
+            });
         };
-        engine.step(self, budget, purpose, |rec| {
+        engine.step(self, budget, Purpose::CountWithPubkeys, |rec| {
             *total += 1;
-            if let (Some(hll), Some(rec)) = (hll.as_deref_mut(), rec) {
+            if let Some(rec) = rec {
                 hll.add(rec.pubkey());
             }
             ControlFlow::Continue(())
