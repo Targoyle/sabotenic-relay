@@ -130,7 +130,7 @@ uv run python -m tools.refrelay --port 0
 
 - ID は、本文どおりの形式か、残りの制御文字を `\u00xx` と書いた形式の、どちらかで計算した値が一致すれば受け付ける（`docs/architecture.md` の「イベント ID の計算仕様」）。U+007F はどちらの形式でもそのまま入れるため、`\u007f` と書いて計算した ID は拒否する。
 - 検証順序は、形式、ID、署名、保護タグ（`["-"]`）、期限、削除、保存しない kind、重複、置き換えである。設計は署名検証より先に重複を調べるため、署名だけが壊れた再送への応答はリレー本体と異なってよい。
-- 空のタグ `[]` は受け付ける。本文の「タグは 1 つ以上の文字列の配列」という定義には合致しない。
+- 要素の無いタグ `[]` は拒否する。本文は「タグは 1 つ以上の文字列の配列」と定義している。
 - 本文が範囲を決めていない kind（45 から 999、40000 以上）は通常の kind として保存する。
 - 古いバージョンが届いたら `OK` の true と `duplicate:` を返して捨てる。本文の true は受け付けを示すため、リレー本体はこれに合わせなくてよい。テストはこの `OK` の値を見ない。
 - 削除済みイベントの再送は `OK` の false と `blocked:` で拒否する。
@@ -258,7 +258,8 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_broken_event_with_readable_id_gets_ok_false` | 01 | MUST | `EVENT` には `OK` を返す。`id` が 64 文字の小文字 16 進数として読めれば、項目の欠落や型エラーがあっても `OK` の false で拒否する。`NOTICE` は通さない。 |
 | `test_broken_event_without_readable_id_is_refused` | 01 | 決まらない | `id` が無いか読めないイベントは `OK` の false か `NOTICE` で拒否する。 |
 | `test_extra_fields_are_dropped` | 01 | 決まらない | NIP-01 に無い項目は受け付けたうえで残さない（`docs/architecture.md` の「データ保存（ストレージ）」）。 |
-| `test_empty_tag_array_gets_a_reply` | 01 | MUST | `EVENT` には `OK` を返す。空のタグを受け付けるかは問わない。 |
+| `test_empty_tag_array_gets_a_reply` | 01 | MUST | `EVENT` には `OK` を返す。要素の無いタグを受け付けるかは問わない。 |
+| `test_empty_tag_array_is_rejected` | 01 | 決まらない | タグは 1 つ以上の文字列の配列と定義されるが、`[]` の拒否までは書かれていない（`docs/interop.md` の「要素の無いタグ」）。 |
 | `test_rejected_event_is_not_delivered` | 01 | 定義 | 受け付けなかったイベントは、保存も配信もしない。 |
 
 ### `tools/conformance/test_kinds.py`

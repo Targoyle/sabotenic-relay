@@ -72,6 +72,8 @@ pub enum EventError {
     DuplicateField(EventField),
     #[error("event has an invalid `{0}`")]
     InvalidField(EventField),
+    #[error("event has a tag without elements")]
+    EmptyTag,
     #[error("event has more than {max} tags")]
     TooManyTags { max: usize },
     #[error("event has a tag with more than {max} elements")]
@@ -349,6 +351,9 @@ impl<'de> Visitor<'de> for TagSeed<'_> {
                     .fail(EventError::TooManyTotalTagElements { max: max_total }));
             }
             tag.push(element);
+        }
+        if tag.is_empty() {
+            return Err(self.state.error.fail(EventError::EmptyTag));
         }
         Ok(tag)
     }

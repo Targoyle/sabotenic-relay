@@ -78,7 +78,7 @@ fn 二種類のシリアライズ形式() {
         kind: 30023,
         tags: vec![
             vec!["d".into(), "a\"b".into()],
-            vec![],
+            vec![String::new()],
             vec!["x".into(), "\u{1}".into(), String::new()],
         ],
         content: "\n\"\\\r\t\u{8}\u{c} \u{0}\u{1f}\u{7f}/🌵".into(),
@@ -89,7 +89,7 @@ fn 二種類のシリアライズ形式() {
     assert_eq!(
         String::from_utf8(preimage(&event)).unwrap(),
         format!(
-            "[0,\"{pubkey}\",1700000000,30023,[[\"d\",\"a\\\"b\"],[],[\"x\",\"\u{1}\",\"\"]],\
+            "[0,\"{pubkey}\",1700000000,30023,[[\"d\",\"a\\\"b\"],[\"\"],[\"x\",\"\u{1}\",\"\"]],\
              \"\\n\\\"\\\\\\r\\t\\b\\f \u{0}\u{1f}\u{7f}/🌵\"]"
         )
     );
@@ -98,7 +98,7 @@ fn 二種類のシリアライズ形式() {
         json,
         format!(
             "{{\"id\":\"{id}\",\"pubkey\":\"{pubkey}\",\"created_at\":1700000000,\"kind\":30023,\
-             \"tags\":[[\"d\",\"a\\\"b\"],[],[\"x\",\"\\u0001\",\"\"]],\
+             \"tags\":[[\"d\",\"a\\\"b\"],[\"\"],[\"x\",\"\\u0001\",\"\"]],\
              \"content\":\"\\n\\\"\\\\\\r\\t\\b\\f \\u0000\\u001f\u{7f}/🌵\",\"sig\":\"{sig}\"}}"
         )
     );
@@ -124,7 +124,6 @@ fn 追記は既存の内容を保持する() {
 fn 空のタグと空の本文() {
     for (tags, expected) in [
         ("[]", vec![]),
-        ("[[]]", vec![vec![]]),
         (
             r#"[[""],["a"]]"#,
             vec![vec![String::new()], vec!["a".to_owned()]],
@@ -368,12 +367,27 @@ fn 構文エラー() {
 }
 
 #[test]
+fn 要素の無いタグは_位置によらず拒否する() {
+    for tags in [
+        "[[]]",
+        "[[ ]]",
+        r#"[[],["a"]]"#,
+        r#"[["a"],[]]"#,
+        r#"[["a"],[],["b"]]"#,
+    ] {
+        let error = parse(&with(EventField::Tags, Some(tags))).unwrap_err();
+        assert_eq!(error, EventError::EmptyTag, "{tags}");
+        assert_eq!(error.to_string(), "event has a tag without elements");
+    }
+}
+
+#[test]
 fn サイズ上限() {
-    let json = with(EventField::Tags, Some(r#"[["a","b","c"],["d"],[]]"#));
+    let json = with(EventField::Tags, Some(r#"[["a","b"],["c"],["d"]]"#));
     let limits = EventLimits {
         max_bytes: json.len(),
         max_tags: 3,
-        max_tag_elements: 3,
+        max_tag_elements: 2,
         max_total_tag_elements: 4,
     };
     let parse = |limits: EventLimits| Event::from_json(json.as_bytes(), &limits).map(drop);
@@ -395,10 +409,10 @@ fn サイズ上限() {
     );
     assert_eq!(
         parse(EventLimits {
-            max_tag_elements: 2,
+            max_tag_elements: 1,
             ..limits.clone()
         }),
-        Err(EventError::TooManyTagElements { max: 2 })
+        Err(EventError::TooManyTagElements { max: 1 })
     );
     let error = parse(EventLimits {
         max_total_tag_elements: 3,

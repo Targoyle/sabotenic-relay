@@ -46,7 +46,7 @@ prop_compose! {
         pubkey in any::<[u8; 32]>(),
         created_at in prop_oneof![any::<u64>(), 0..2_000_000_000u64],
         kind in any::<u16>(),
-        tags in vec(vec(text(12), 0..5), 0..6),
+        tags in vec(vec(text(12), 1..5), 0..6),
         content in text(80),
         sig in (any::<[u8; 32]>(), any::<[u8; 32]>()),
     ) -> Event {
@@ -207,12 +207,16 @@ fn reference_parse(json: &[u8]) -> Option<Event> {
     }
     let value: Value = serde_json::from_slice(json).ok()?;
     let value = value.as_object()?;
+    let tags: Vec<Vec<String>> = serde_json::from_value(value.get("tags")?.clone()).ok()?;
+    if tags.iter().any(Vec::is_empty) {
+        return None;
+    }
     Some(Event {
         id: bytes(value.get("id")?)?,
         pubkey: bytes(value.get("pubkey")?)?,
         created_at: value.get("created_at")?.as_u64()?,
         kind: value.get("kind")?.as_u64()?.try_into().ok()?,
-        tags: serde_json::from_value(value.get("tags")?.clone()).ok()?,
+        tags,
         content: value.get("content")?.as_str()?.to_owned(),
         sig: bytes(value.get("sig")?)?,
     })
