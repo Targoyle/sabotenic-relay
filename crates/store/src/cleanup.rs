@@ -1,18 +1,52 @@
+use std::ops::Bound;
+
 use sabotenic_proto::{EventView, Pubkey};
 
 use crate::ban::BanErasure;
-use crate::keys::{Index, IndexEntry, Slot, index_entries, parse_expiration_key};
+use crate::keys::{
+    Index, IndexEntry, Prefix, Slot, Tail, index_entries, parse_expiration_key, tag_key,
+};
+use crate::query::Progress;
 use crate::record::Record;
 use crate::store::Store;
-use crate::vanish::Erasure;
-use crate::write::Writer;
+use crate::vanish::{Erasure, is_being_erased};
+use crate::write::{Writer, read_record};
 use crate::{Result, StoreError};
+
+const ENTRIES_READ_PER_DISCARD: usize = 4;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cleaned {
     pub removed: u64,
     pub damaged: u64,
     pub has_backlog: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    Kept,
+    Removed,
+    RemovedForGood,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagSweep {
+    tag: (u8, Vec<u8>),
+    passed: Option<Vec<u8>>,
+}
+
+impl TagSweep {
+    pub fn new(name: u8, value: &[u8]) -> Self {
+        Self {
+            tag: (name, value.to_vec()),
+            passed: None,
+        }
+    }
+}
+
+struct Tagged {
+    unwanted: Vec<(Slot, Fate)>,
+    passed: Option<Vec<u8>>,
 }
 
 impl Store {
@@ -25,6 +59,68 @@ impl Store {
                 result => return result,
             }
         }
+    }
+
+    pub fn discard_tagged(
+        &self,
+        sweep: &mut TagSweep,
+        most: usize,
+        fate_of: impl Fn(&Record<'_>) -> Fate,
+    ) -> Result<Progress> {
+        let mut most = most.max(1);
+        loop {
+            match self.try_discard_tagged(sweep, most, &fate_of) {
+                Err(StoreError::MapFull) if most > 1 => most /= 2,
+                result => return result,
+            }
+        }
+    }
+
+    fn try_discard_tagged(
+        &self,
+        sweep: &mut TagSweep,
+        most: usize,
+        fate_of: impl Fn(&Record<'_>) -> Fate,
+    ) -> Result<Progress> {
+        let mut writer = Writer::begin(self)?;
+        let found = writer.find_tagged(sweep, most, fate_of)?;
+        for (slot, fate) in &found.unwanted {
+            if *fate == Fate::RemovedForGood {
+                writer.refuse_from_now_on(*slot)?;
+            }
+            writer.discard(*slot)?;
+        }
+        writer.commit()?;
+        Ok(match found.passed {
+            Some(passed) => {
+                sweep.passed = Some(passed);
+                Progress::More
+            }
+            None => Progress::Done,
+        })
+    }
+
+    pub fn forget_ledger(&self, topic: (u8, &[u8]), most: usize) -> Result<Progress> {
+        let most = most.max(1);
+        let mut writer = Writer::begin(self)?;
+        let ledger = writer.dbs.ledger;
+        let topic = tag_key(topic.0, topic.1);
+        let mut keys: Vec<Vec<u8>> = ledger
+            .prefix_iter(&writer.txn, &topic)?
+            .take(most.saturating_add(1))
+            .map(|entry| Ok(entry?.0.to_vec()))
+            .collect::<Result<_>>()?;
+        let progress = match keys.len() > most {
+            true => Progress::More,
+            false => Progress::Done,
+        };
+        keys.truncate(most);
+        for key in &keys {
+            ledger.delete(&mut writer.txn, key)?;
+        }
+        writer.changed |= !keys.is_empty();
+        writer.commit()?;
+        Ok(progress)
     }
 
     fn try_clean_up(&self, now: u64, budget: usize) -> Result<Cleaned> {
@@ -61,6 +157,60 @@ impl Writer<'_> {
         };
         let by_id = IndexEntry::by_id(rec.id(), slot);
         self.remove_entry(&by_id)
+    }
+
+    fn find_tagged(
+        &self,
+        sweep: &TagSweep,
+        most: usize,
+        fate_of: impl Fn(&Record<'_>) -> Fate,
+    ) -> Result<Tagged> {
+        let (name, value) = (sweep.tag.0, sweep.tag.1.as_slice());
+        let prefix = Prefix::tag(&tag_key(name, value));
+        let most_read = most.saturating_mul(ENTRIES_READ_PER_DISCARD);
+        let start = sweep.passed.as_deref().unwrap_or(prefix.as_slice());
+        let range = (Bound::Excluded(start), Bound::Unbounded);
+        let mut unwanted = Vec::new();
+        let mut read = 0;
+        for entry in self.dbs.index(Index::Tag).range(&self.txn, &range)? {
+            let (key, _) = entry?;
+            if !key.starts_with(prefix.as_slice()) {
+                break;
+            }
+            let slot = Tail::parse(key, prefix.len())
+                .ok_or(StoreError::Corrupt("malformed index entry"))?
+                .slot;
+            let fate = self.fate_in_sweep(slot, (name, value), &fate_of)?;
+            if fate != Fate::Kept {
+                unwanted.push((slot, fate));
+            }
+            read += 1;
+            if unwanted.len() >= most || read >= most_read {
+                let passed = Some(key.to_vec());
+                return Ok(Tagged { unwanted, passed });
+            }
+        }
+        Ok(Tagged {
+            unwanted,
+            passed: None,
+        })
+    }
+
+    fn fate_in_sweep(
+        &self,
+        slot: Slot,
+        wanted: (u8, &[u8]),
+        fate_of: impl Fn(&Record<'_>) -> Fate,
+    ) -> Result<Fate> {
+        if self.dbs.is_removed(&self.txn, slot)? {
+            return Ok(Fate::Kept);
+        }
+        let record = read_record(&self.dbs, &self.txn, slot)?;
+        let has_tag = record.indexed_tags().any(|tag| tag == wanted);
+        if !has_tag || is_being_erased(&self.dbs, &self.txn, &record, slot)? {
+            return Ok(Fate::Kept);
+        }
+        Ok(fate_of(&record))
     }
 
     pub(crate) fn clean(&mut self, now: u64, budget: usize) -> Result<Cleaned> {

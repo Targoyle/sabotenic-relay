@@ -68,6 +68,7 @@ NIP-11 のリクエストには、ブラウザーと同様に `Origin` ヘッダ
 
 | ファイル        | 対象   | 内容                                                                              |
 | --------------- | ------ | --------------------------------------------------------------------------------- |
+| `nip29.py`      | NIP-29 | グループ宛てのイベント（`h` タグ付き）の作成と、状態イベントのメンバーの読み取り |
 | `nip42.py`      | NIP-42 | kind 22242 の作成と検証、理由文の `auth-required:` と `restricted:` の判別         |
 | `nip43.py`      | NIP-43 | 参加と離脱の申請の作成、リレーの公開鍵（`self`）との照合、メンバー一覧とロールの読み取り |
 | `hll.py`        | NIP-45 | `hll` の復元、結合、推定。フィルターからの `offset` の計算と、公開鍵からのレジスターの計算 |
@@ -265,7 +266,7 @@ NIP-43 のテストは、作った招待コード、ロール、メンバーを�
 - 定義：本文がその語を使わずに動作や形式を定義している。marker では `DEFINITION`。
 - 決まらない：本文から決まらない。本文の例に出てくるだけのものを含む。
 
-NIP-42、62、77 のテストでは、対象リレーが推奨される動作（SHOULD）をしなくても失敗とせず、xfail として報告する。
+NIP-29、42、62、77 のテストでは、対象リレーが推奨される動作（SHOULD）をしなくても失敗とせず、xfail として報告する。
 理由は `-rx` を付けると表示される。
 
 テストを追加したら、この表にも追加する。
@@ -488,6 +489,27 @@ NIP-11 の `supported_nips` に 50 が無いリレーではすべてスキップ
 | `test_count_with_search_is_closed` | 45、50 | 決まらない | `COUNT` と `search` の組み合わせは拒否する。拒否時に `CLOSED` を使うのは MUST。 |
 | `test_bad_search_is_closed` | 50 | 決まらない | 文字列でない `search` と長すぎる `search` は `CLOSED` で拒否する。 |
 
+### `tools/conformance/test_nip29.py`
+
+NIP-11 の `supported_nips` に 29 が無いリレーと、誰でもグループを作成できる設定ではないリレーでは、すべてスキップする。
+どちらの利用者も、challenge が届けば認証してから操作する。
+状態のイベント（39000 番台）はまとめて遅れて発行されることを許し、最大 5 秒待つ。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_state_is_signed_by_the_relay_and_kept_as_one` | 29 | MUST | 39000 番台は NIP-11 の `self` の鍵だけで作り、グループごとに 1 件だけにする。 |
+| `test_state_signed_by_others_is_refused` | 29 | SHOULD | ほかの人が署名した 39000 番台を受け付けない。`OK` の値ではなく、保存されないことを調べる。 |
+| `test_only_members_can_write_to_a_restricted_group` | 29 | 定義 | `restricted` のグループに書き込めるのはメンバーだけである。`closed` でなければ参加の申請を受け付ける。 |
+| `test_joining_twice_is_a_duplicate` | 29 | MUST | メンバーの参加申請は `duplicate:` で拒否する。 |
+| `test_latest_put_or_remove_tells_the_membership` | 29 | 定義 | 9000 と 9001 のうち新しいものが、メンバーかどうかを表す。39002 とも一致する。 |
+| `test_closed_group_admits_only_those_with_an_invite` | 29 | 定義 | `closed` のグループは、招待コードの無い申請を受け付けない。9009 のコードを付ければ受け付ける。 |
+| `test_messages_of_a_private_group_are_only_for_members` | 29 | 定義 | `private` のグループのイベントを読めるのはメンバーだけである。購読への配信も、参加と除外に従う。 |
+| `test_metadata_of_a_hidden_group_is_only_for_members` | 29 | SHOULD | `hidden` のグループの公開情報を、メンバー以外に返さない。 |
+| `test_moderation_by_others_is_refused` | 29 | SHOULD | 権限の無い人の管理操作を拒否する。 |
+| `test_deleted_message_is_gone` | 29 | 定義 | 9005 で指定したイベントを返さない。 |
+| `test_unknown_references_and_late_messages_are_refused` | 29 | SHOULD | リレーに無いイベントへの `previous` と、何日も前の時刻のイベントを拒否する。 |
+| `test_parent_must_exist_and_have_no_cycle` | 29 | MUST | 存在しない親と循環を拒否する。親の 39000 は子を `child` で示し、子が欠けた 9002 は拒否する。 |
+
 ### `tools/conformance/test_nip62.py`
 
 NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップする。
@@ -514,7 +536,7 @@ NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップ
 | --- | --- | --- | --- |
 | `test_finish_is_sent_only_with_every_match` | 67 | 定義 | `finish` は一致する保存済みイベントをすべて送ったこと、`more` は送っていないものがあることを表す。省略は許す。 |
 | `test_finish_is_sent_when_matches_are_fewer_than_limit` | 67 | 決まらない | 一致が `limit` より少なければ `finish` を付ける。本文はヒントを付けることを MAY としている。 |
-| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。閲覧を制限するリレーは、読めないイベントを含み得る範囲で `more` を付けないことがあるため、`kinds` で kind 1 だけに絞る。 |
+| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。閲覧を制限するリレーは、読めないイベントを含み得る範囲で `more` を付けないことがあるため、`kinds` で kind 1 だけに絞る。NIP-29 に対応するリレーでは、kind 1 の範囲にも読めないイベントがあり得るため、スキップする。 |
 | `test_capped_limit_is_not_finished` | 67 | 定義 | 要求した `limit` をリレーの上限で切り詰めたときに `finish` を付けない。`until` でさかのぼり、`finish` までに全件が届くことも調べる。NIP-11 の `max_limit` が無いか 1,000 を超えるリレーではスキップする。 |
 | `test_limit_zero_is_not_finished_while_events_are_stored` | 67 | 定義 | `limit: 0` では一致する保存済みイベントを送らないので、`finish` を付けない。 |
 | `test_hint_does_not_stop_delivery` | 01、67 | 定義 | ヒントは保存済みイベントだけを対象とし、新しいイベントの配信に影響しない。 |

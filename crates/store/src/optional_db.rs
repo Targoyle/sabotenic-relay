@@ -42,6 +42,16 @@ impl OptionalDb {
         Ok(entries.into_iter().flatten())
     }
 
+    pub(crate) fn prefix_iter<'t>(
+        self,
+        txn: &'t RoTxn<'_>,
+        prefix: &[u8],
+    ) -> Result<impl Iterator<Item = heed::Result<Entry<'t>>>> {
+        let db = self.db;
+        let entries = db.map(|db| db.prefix_iter(txn, prefix)).transpose()?;
+        Ok(entries.into_iter().flatten())
+    }
+
     pub(crate) fn len(self, txn: &RoTxn<'_>) -> Result<u64> {
         match self.db {
             Some(db) => Ok(db.len(txn)?),

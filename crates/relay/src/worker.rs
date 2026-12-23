@@ -23,6 +23,7 @@ use crate::flow::{
     Submitter, WorkerIndex, WriterTask,
 };
 use crate::free_space::FreeSpace;
+use crate::groups::LiveGroups;
 use crate::handshake::HandshakeRules;
 use crate::job_queue::JobSender;
 use crate::listen::ConnectionSource;
@@ -57,6 +58,7 @@ pub struct Shared {
     pub limits: Arc<Limits>,
     pub message_limits: MessageLimits,
     pub read_rules: ReadRules,
+    pub groups: Option<Arc<LiveGroups>>,
     pub rules: HandshakeRules,
     pub store: Store,
     pub search: Option<Arc<SearchIndex>>,
@@ -260,6 +262,10 @@ impl Worker {
         &self.shared.config.auth
     }
 
+    pub fn groups(&self) -> Option<&LiveGroups> {
+        self.shared.groups.as_deref()
+    }
+
     pub fn read_rules(&self) -> &ReadRules {
         &self.shared.read_rules
     }
@@ -452,7 +458,7 @@ impl Worker {
     fn deliver_one(&self, live: &LiveEvent, matched: &mut Vec<SubKey>) {
         matched.clear();
         self.subs.borrow_mut().find_matches(&live.event, matched);
-        let is_restricted = self.read_rules().readers_of(live.event.kind).is_some();
+        let is_restricted = self.read_rules().may_restrict(&live.event);
         let can_read =
             |conn: &Conn| !is_restricted || conn.session.borrow().viewer().can_read(&live.event);
         let conns = self.conns.borrow();
@@ -749,6 +755,7 @@ mod tests {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
             read_rules: read_rules(&config.nips),
+            groups: None,
             rules: HandshakeRules::new(
                 &config,
                 Arc::new(Moderation::open(&config, None).unwrap()),

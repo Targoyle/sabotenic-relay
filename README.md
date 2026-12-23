@@ -76,6 +76,7 @@ cargo run --release -p sabotenic-relay -- --config config/relay.local.toml
 | 11 | リレーの情報 | 常に有効 | | |
 | 13 | Proof of Work の要求 | 無効 | `nips.nip13` | `limits.min_pow_difficulty` |
 | 17、59 | gift wrap（ダイレクトメッセージなど）の閲覧を署名者と宛先に制限 | 無効 | `nips.nip59` | `nips.nip42` |
+| 29 | リレーが管理するグループ（メンバー、権限、閲覧の制限、サブグループ） | 無効 | `nips.nip29` | `nips.nip42`、`server.public_url`、`server.secret_key_file`、グループを作成できる人（`management.admins` または `groups.creators`） |
 | 37 | 下書きの閲覧を署名者に制限 | 無効 | `nips.nip37` | `nips.nip42` |
 | 40 | イベントの期限 | 有効 | `nips.nip40` | |
 | 42 | クライアントの認証 | 無効 | `nips.nip42` | `server.public_url` |

@@ -3,6 +3,8 @@ use std::sync::{Mutex, PoisonError};
 
 use tokio::time::Instant;
 
+use crate::groups::GroupRefusal;
+use crate::metrics::RefusalReason;
 use crate::repeated::RepeatedReports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -48,6 +50,14 @@ pub enum EventRefusal {
     Expired,
     #[error("invalid: no relay tag of the request to vanish names this relay or ALL_RELAYS")]
     NotForThisRelay,
+    #[error("{0}")]
+    Group(GroupRefusal),
+    #[error(
+        "auth-required: this group does not exist, or only authenticated authors can write to it"
+    )]
+    GroupNotAuthenticated,
+    #[error("restricted: this group does not exist, or only authenticated authors can write to it")]
+    GroupNotTheAuthor,
 }
 
 impl EventRefusal {
@@ -72,13 +82,19 @@ impl EventRefusal {
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
             Self::NotForThisRelay => "not_for_this_relay",
+            Self::Group(refusal) => RefusalReason::from(*refusal).name(),
+            Self::GroupNotAuthenticated => "group_auth_required",
+            Self::GroupNotTheAuthor => "group_not_the_author",
         }
     }
 
     pub fn asks_for_authentication(&self) -> bool {
         matches!(
             self,
-            Self::AuthRequired | Self::AuthorNotAuthenticated | Self::AppDataNotAuthenticated
+            Self::AuthRequired
+                | Self::AuthorNotAuthenticated
+                | Self::AppDataNotAuthenticated
+                | Self::GroupNotAuthenticated
         )
     }
 }

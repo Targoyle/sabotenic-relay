@@ -1,3 +1,4 @@
+use heed::RoTxn;
 use sabotenic_proto::{EventView, Id, Pubkey};
 
 use crate::Result;
@@ -5,7 +6,7 @@ use crate::cleanup::EraseStep;
 use crate::keys::{Index, Prefix, Slot, TAIL_LEN, Tail, short};
 use crate::record::Record;
 use crate::scan::{Examined, Found, Scan};
-use crate::store::Store;
+use crate::store::{Dbs, Store};
 use crate::write::Writer;
 
 const COST_PER_TARGET: usize = 2;
@@ -66,14 +67,8 @@ impl Writer<'_> {
         Ok(is_erasable.then_some((slot, *rec.pubkey())))
     }
 
-    fn ban_erasure(&self, pubkey: &Pubkey) -> Result<Option<BanErasure>> {
-        let value = self.dbs.erasing_banned.get(&self.txn, pubkey)?;
-        Ok(value.and_then(BanErasure::parse))
-    }
-
     pub(crate) fn is_erased_by_ban(&self, author: &Pubkey, slot: Slot) -> Result<bool> {
-        let erasure = self.ban_erasure(author)?;
-        Ok(erasure.is_some_and(|erasure| erasure.covers(slot)))
+        is_erased_by_ban(&self.dbs, &self.txn, author, slot)
     }
 
     fn save_ban_erasure(&mut self, pubkey: &Pubkey, erasure: &BanErasure) -> Result<()> {
@@ -118,6 +113,17 @@ impl Writer<'_> {
             },
         )
     }
+}
+
+pub(crate) fn is_erased_by_ban(
+    dbs: &Dbs,
+    txn: &RoTxn<'_>,
+    author: &Pubkey,
+    slot: Slot,
+) -> Result<bool> {
+    let value = dbs.erasing_banned.get(txn, author)?;
+    let erasure = value.and_then(BanErasure::parse);
+    Ok(erasure.is_some_and(|erasure| erasure.covers(slot)))
 }
 
 impl BanErasure {

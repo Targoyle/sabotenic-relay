@@ -32,7 +32,7 @@ const DEFAULT_MAX_VANISH_MARKS: u64 = 100_000;
 const DEFAULT_MAX_VANISHED_WRAPS: u64 = 1_000_000;
 
 const MAX_DATABASES: u32 = 32;
-const NAMED_DATABASES: usize = 16;
+const NAMED_DATABASES: usize = 17;
 
 const _: () = assert!(
     NAMED_DATABASES <= MAX_DATABASES as usize,
@@ -62,6 +62,7 @@ pub struct StoreOptions {
     pub read_ahead: bool,
     pub apply_deletion_requests: bool,
     pub apply_expirations: bool,
+    pub kinds_kept_by_authors_requests: &'static [u16],
 }
 
 impl StoreOptions {
@@ -78,6 +79,7 @@ impl StoreOptions {
             read_ahead: true,
             apply_deletion_requests: true,
             apply_expirations: true,
+            kinds_kept_by_authors_requests: &[],
         }
     }
 }
@@ -105,6 +107,7 @@ pub(crate) type Reading<'s> = (Option<Arc<ErasingKeys>>, RoTxn<'s, WithoutTls>);
 pub(crate) struct Rules {
     pub(crate) apply_deletion_requests: bool,
     pub(crate) apply_expirations: bool,
+    pub(crate) kinds_kept_by_authors_requests: &'static [u16],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -142,6 +145,7 @@ pub(crate) struct Dbs {
     pub(crate) vanishing: OptionalDb,
     pub(crate) vanished_wraps: OptionalDb,
     pub(crate) erasing_banned: OptionalDb,
+    pub(crate) ledger: OptionalDb,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -165,6 +169,7 @@ impl Dbs {
             vanishing: open_if_any("vanishing")?,
             vanished_wraps: open_if_any("vanished_wraps")?,
             erasing_banned: open_if_any("erasing_banned")?,
+            ledger: open_if_any("ledger")?,
             by_id: open("by_id")?,
             by_time: open("by_time")?,
             by_author: open("by_author")?,
@@ -208,6 +213,7 @@ impl Dbs {
             ("vanishing", self.vanishing.db()),
             ("vanished_wraps", self.vanished_wraps.db()),
             ("erasing_banned", self.erasing_banned.db()),
+            ("ledger", self.ledger.db()),
             ("by_id", Some(self.by_id)),
             ("by_time", Some(self.by_time)),
             ("by_author", Some(self.by_author)),
@@ -289,6 +295,7 @@ impl Store {
                     open_db(opener, txn, "vanishing")?,
                     open_db(opener, txn, "vanished_wraps")?,
                     open_db(opener, txn, "erasing_banned")?,
+                    open_db(opener, txn, "ledger")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -310,6 +317,7 @@ impl Store {
                 vanishing,
                 vanished_wraps,
                 erasing_banned,
+                ledger,
                 by_id,
                 by_time,
                 by_author,
@@ -329,6 +337,7 @@ impl Store {
             vanishing: OptionalDb::new("vanishing", Some(vanishing)),
             vanished_wraps: OptionalDb::new("vanished_wraps", Some(vanished_wraps)),
             erasing_banned: OptionalDb::new("erasing_banned", Some(erasing_banned)),
+            ledger: OptionalDb::new("ledger", Some(ledger)),
             by_id,
             by_time,
             by_author,
@@ -359,6 +368,7 @@ impl Store {
         let rules = Rules {
             apply_deletion_requests: options.apply_deletion_requests,
             apply_expirations: options.apply_expirations,
+            kinds_kept_by_authors_requests: options.kinds_kept_by_authors_requests,
         };
         Ok(Self {
             env,

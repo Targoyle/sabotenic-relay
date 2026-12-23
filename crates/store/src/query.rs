@@ -588,7 +588,7 @@ impl Cursor<'_> {
 impl Scan {
     fn new(mut filter: Filter, viewer: &Viewer, purpose: Purpose, is_first: bool) -> Self {
         sort_values(&mut filter);
-        let is_restricted = viewer.may_be_denied_in(Range::of(&filter));
+        let is_restricted = viewer.must_be_asked_in(Range::of(&filter));
         let without_probe = Plan::new(&filter);
         let returns_events = purpose == Purpose::Return;
         let probing = if returns_events {

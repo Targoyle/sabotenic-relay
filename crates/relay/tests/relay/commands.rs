@@ -44,7 +44,7 @@ pub fn run(folder: &Path, args: &[&str]) -> Output {
     command(folder, args).output().unwrap()
 }
 
-fn run_with_input(folder: &Path, args: &[&str], input: &[u8]) -> Output {
+pub fn run_with_input(folder: &Path, args: &[&str], input: &[u8]) -> Output {
     let mut child = command(folder, args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

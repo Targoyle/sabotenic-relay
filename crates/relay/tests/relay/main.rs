@@ -7,6 +7,7 @@ mod countries;
 #[cfg(unix)]
 mod erasure;
 mod flow_control;
+mod groups;
 mod hostile_input;
 mod icon;
 mod lifecycle;

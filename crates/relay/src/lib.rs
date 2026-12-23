@@ -17,6 +17,7 @@ mod erasure;
 mod fair_queue;
 mod flow;
 mod free_space;
+mod groups;
 mod handshake;
 mod icon;
 mod info;

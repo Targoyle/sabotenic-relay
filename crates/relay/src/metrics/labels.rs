@@ -1,6 +1,7 @@
 use sabotenic_proto::{ClientMessage, MessageErrorKind, VerifyError};
 
 use crate::access_log::EventResult;
+use crate::groups::GroupRefusal;
 use crate::load::OverLimit;
 use crate::management::{CallRefusal, ChangeResult};
 use crate::membership::MalformedRequest;
@@ -126,6 +127,42 @@ labels! {
         DataUrl => "data_url",
         Expired => "expired",
         NotForThisRelay => "not_for_this_relay",
+        GroupMissingTag => "group_missing_tag",
+        GroupRepeatedTag => "group_repeated_tag",
+        GroupMalformedTag => "group_malformed_tag",
+        GroupLongTag => "group_long_tag",
+        GroupInvalidId => "group_invalid_id",
+        GroupUnknown => "group_unknown",
+        GroupEventTooOld => "group_event_too_old",
+        GroupEventBeforeGroup => "group_event_before_group",
+        GroupEventBeforeDelete => "group_event_before_delete",
+        GroupExpiringModeration => "group_expiring_moderation",
+        GroupUnknownPrevious => "group_unknown_previous",
+        GroupStateEvent => "group_state_event",
+        GroupUnsupportedAction => "group_unsupported_action",
+        GroupLivekit => "group_livekit",
+        GroupLimit => "group_limit",
+        GroupMembersOnly => "group_members_only",
+        GroupUnsupportedKind => "group_unsupported_kind",
+        GroupNotAllowed => "group_not_allowed",
+        GroupCreationRefused => "group_creation_refused",
+        GroupExists => "group_exists",
+        GroupBeingRemoved => "group_being_removed",
+        GroupNotAMember => "group_not_a_member",
+        GroupAlreadyMember => "group_already_member",
+        GroupTooFast => "group_too_fast",
+        GroupClosed => "group_closed",
+        GroupLastAdmin => "group_last_admin",
+        GroupUnknownTarget => "group_unknown_target",
+        GroupModerationTarget => "group_moderation_target",
+        GroupInviteExists => "group_invite_exists",
+        GroupRepeatedPin => "group_repeated_pin",
+        GroupUnknownParent => "group_unknown_parent",
+        GroupNotAdminOfParent => "group_not_admin_of_parent",
+        GroupCycle => "group_cycle",
+        GroupWrongChildren => "group_wrong_children",
+        GroupAuthRequired => "group_auth_required",
+        GroupNotTheAuthor => "group_not_the_author",
         Malformed => "malformed",
         IdMismatch => "id_mismatch",
         InvalidPubkey => "invalid_pubkey",
@@ -375,6 +412,9 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::DataUrl => Self::DataUrl,
             EventRefusal::Expired => Self::Expired,
             EventRefusal::NotForThisRelay => Self::NotForThisRelay,
+            EventRefusal::Group(refusal) => (*refusal).into(),
+            EventRefusal::GroupNotAuthenticated => Self::GroupAuthRequired,
+            EventRefusal::GroupNotTheAuthor => Self::GroupNotTheAuthor,
         }
     }
 }
@@ -385,6 +425,47 @@ impl From<MalformedRequest> for RefusalReason {
             MalformedRequest::WrongTime { .. } => Self::MembershipWrongTime,
             MalformedRequest::NoClaim => Self::MembershipNoClaim,
             MalformedRequest::NotProtected => Self::MembershipNotProtected,
+        }
+    }
+}
+
+impl From<GroupRefusal> for RefusalReason {
+    fn from(refusal: GroupRefusal) -> Self {
+        match refusal {
+            GroupRefusal::MissingTag { .. } => Self::GroupMissingTag,
+            GroupRefusal::RepeatedTag { .. } => Self::GroupRepeatedTag,
+            GroupRefusal::MalformedTag { .. } => Self::GroupMalformedTag,
+            GroupRefusal::LongTag { .. } => Self::GroupLongTag,
+            GroupRefusal::InvalidGroupId { .. } => Self::GroupInvalidId,
+            GroupRefusal::UnknownGroup => Self::GroupUnknown,
+            GroupRefusal::TooOld => Self::GroupEventTooOld,
+            GroupRefusal::OlderThanGroup => Self::GroupEventBeforeGroup,
+            GroupRefusal::OlderThanDeletion => Self::GroupEventBeforeDelete,
+            GroupRefusal::Expiring => Self::GroupExpiringModeration,
+            GroupRefusal::UnknownPrevious => Self::GroupUnknownPrevious,
+            GroupRefusal::StateEvent => Self::GroupStateEvent,
+            GroupRefusal::UnsupportedModeration => Self::GroupUnsupportedAction,
+            GroupRefusal::LiveKit => Self::GroupLivekit,
+            GroupRefusal::TooMany { .. } => Self::GroupLimit,
+            GroupRefusal::MembersOnly => Self::GroupMembersOnly,
+            GroupRefusal::UnsupportedKind => Self::GroupUnsupportedKind,
+            GroupRefusal::NotAllowed => Self::GroupNotAllowed,
+            GroupRefusal::CreationNotAllowed => Self::GroupCreationRefused,
+            GroupRefusal::GroupExists => Self::GroupExists,
+            GroupRefusal::GroupBeingRemoved => Self::GroupBeingRemoved,
+            GroupRefusal::NotAMember => Self::GroupNotAMember,
+            GroupRefusal::AlreadyMember => Self::GroupAlreadyMember,
+            GroupRefusal::TooFast => Self::GroupTooFast,
+            GroupRefusal::Closed => Self::GroupClosed,
+            GroupRefusal::LastAdmin => Self::GroupLastAdmin,
+            GroupRefusal::UnknownTarget => Self::GroupUnknownTarget,
+            GroupRefusal::ModerationTarget => Self::GroupModerationTarget,
+            GroupRefusal::InviteExists => Self::GroupInviteExists,
+            GroupRefusal::RepeatedPin => Self::GroupRepeatedPin,
+            GroupRefusal::UnknownParent => Self::GroupUnknownParent,
+            GroupRefusal::NotAdminOfParent => Self::GroupNotAdminOfParent,
+            GroupRefusal::Cycle => Self::GroupCycle,
+            GroupRefusal::WrongChildren => Self::GroupWrongChildren,
         }
     }
 }

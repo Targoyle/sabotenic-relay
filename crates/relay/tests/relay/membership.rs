@@ -107,7 +107,7 @@ fn wait_for_members(relay: &TestRelay, expected: &Value) {
     );
 }
 
-fn stop_in_time(mut relay: TestRelay, situation: &str) -> TestRelay {
+pub fn stop_in_time(mut relay: TestRelay, situation: &str) -> TestRelay {
     let (done, stopped) = mpsc::channel();
     std::thread::spawn(move || {
         relay.stop();
