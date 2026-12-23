@@ -116,6 +116,23 @@ fn 作成時刻が古いイベントを拒否し_0_なら拒否しない() {
 }
 
 #[test]
+fn グループの作成より前の時刻のイベントは_kind_を問わず拒否する() {
+    let mut simulation = Simulation::with_groups(&[TECH]);
+    let join = KIND_JOIN_REQUEST;
+    for (author, kind) in [(ALICE, 1), (ALICE, 9), (ALICE, 5), (ALICE, 30_000)]
+        .into_iter()
+        .chain([(ALICE, 20_001), (ALICE, KIND_UPDATE_PINS), (BOB, join)])
+    {
+        let mut event = simulation.event(author, kind, vec![tag(&["h", TECH])]);
+        event.created_at = NOW - 1;
+        let refused = simulation.submit(event.clone());
+        assert_eq!(refused, Err(GroupRefusal::OlderThanGroup), "{kind}");
+        event.created_at = NOW;
+        simulation.submit(event).unwrap();
+    }
+}
+
+#[test]
 fn 参照する直前のイベントが_リレーに無ければ拒否する() {
     let mut simulation = Simulation::with_groups(&[TECH]);
     let prefix = |id: &Id| hex::encode(&id[..4]);

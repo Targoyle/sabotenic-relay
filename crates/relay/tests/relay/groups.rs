@@ -528,6 +528,65 @@ fn 削除したグループの古い管理イベントを_ほかの人が再送�
 }
 
 #[test]
+fn 作り直したグループに_以前の投稿を再送しても_受け付けない() {
+    for max_event_age_secs in [3600, 0] {
+        let relay = start(|config| {
+            support_groups(config);
+            config.groups.max_event_age_secs = max_event_age_secs;
+        });
+        let mut operator = Person::join(&relay, OPERATOR);
+        operator.found(TECH, &["private"]);
+        operator.add(TECH, MEMBER);
+        let mut member = Person::join(&relay, MEMBER);
+        let post = member.send(1, TECH, &[]);
+        operator.send(9008, TECH, &[]);
+        wait_until("同じ ID で作り直せる", || {
+            operator.client.publish(&event(OPERATOR, 9007, TECH, &[])).0
+        });
+        let mut outsider = Person::join(&relay, OUTSIDER);
+        for client in [&mut outsider.client, &mut member.client] {
+            let (accepted, reason) = client.publish(&post);
+            assert!(!accepted);
+            assert_eq!(reason, "invalid: the event is older than the group");
+        }
+        assert!(outsider.sees(json!({"kinds": [1]})).is_empty());
+    }
+}
+
+#[test]
+fn 値の無い_h_タグを先に置いても_グループの判定を避けられない() {
+    let relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["restricted", "private"]);
+    let live = json!({"kinds": [1, 5, 9000, 20_001, 30_000], "#h": [TECH]});
+    let mut reader = Person::join(&relay, OPERATOR);
+    reader.client.query("live", live);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    let author = pubkey(OUTSIDER);
+    let sign = |kind: u16, groups: &[&[&str]]| {
+        let others: [&[&str]; 2] = [&["p", &author], &["d", "x"]];
+        let tags = groups.iter().chain(&others);
+        let tags = tags.map(|tag| tag.iter().map(|value| (*value).to_owned()).collect());
+        SigningKey::from_seed(OUTSIDER).sign_event(now(), kind, tags.collect(), "forged")
+    };
+    let repeated = "invalid: the event has more than one h tag";
+    let missing = "invalid: the event has no h tag with a value";
+    for kind in [1, 5, 9000, 20_001, 30_000] {
+        for (groups, expected) in [
+            (&[&["h"][..], &["h", TECH]][..], repeated),
+            (&[&["h", ""], &["h", TECH]], repeated),
+            (&[&["h", TECH], &["h"]], repeated),
+            (&[&["h"]], missing),
+        ] {
+            let (accepted, reason) = outsider.client.publish(&sign(kind, groups));
+            assert_eq!((accepted, reason.as_str()), (false, expected), "{kind}");
+        }
+    }
+    let post = operator.send(1, TECH, &[]);
+    assert_eq!(reader.client.recv()[2]["id"], hex_id(&post));
+}
+
+#[test]
 fn 非公開のグループが残っていれば_無効にしたままでは起動せず_明示すれば起動する() {
     let mut relay = start(support_groups);
     let mut operator = Person::join(&relay, OPERATOR);

@@ -703,7 +703,7 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind、`author_is_the_relay` はリレー自身の公開鍵のイベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
-  `group_` で始まる理由は、グループ（NIP-29）の規則による拒否である。`group_missing_tag`、`group_repeated_tag`、`group_malformed_tag`、`group_long_tag`、`group_invalid_id`、`group_unknown`、`group_event_too_old`、`group_event_before_group`、`group_event_before_delete`、`group_expiring_moderation`、`group_unknown_previous`、`group_state_event`、`group_unsupported_moderation`、`group_livekit`、`group_limit`、`group_members_only`、`group_unsupported_kind`、`group_not_allowed`、`group_creation_not_allowed`、`group_exists`、`group_being_removed`、`group_not_a_member`、`group_already_member`、`group_too_fast`、`group_closed`、`group_last_admin`、`group_unknown_target`、`group_moderation_target`、`group_invite_exists`、`group_repeated_pin`、`group_unknown_parent`、`group_not_admin_of_parent`、`group_cycle`、`group_wrong_children`、`group_auth_required`、`group_not_the_author` がある。
+  `group_` で始まる理由は、グループ（NIP-29）の規則による拒否である。`group_missing_tag`、`group_repeated_tag`、`group_malformed_tag`、`group_long_tag`、`group_invalid_id`、`group_unknown`、`group_event_too_old`、`group_event_before_group`、`group_event_before_delete`、`group_expiring_moderation`、`group_unknown_previous`、`group_state_event`、`group_unsupported_action`、`group_livekit`、`group_limit`、`group_members_only`、`group_unsupported_kind`、`group_not_allowed`、`group_creation_refused`、`group_exists`、`group_being_removed`、`group_not_a_member`、`group_already_member`、`group_too_fast`、`group_closed`、`group_last_admin`、`group_unknown_target`、`group_moderation_target`、`group_invite_exists`、`group_repeated_pin`、`group_unknown_parent`、`group_not_admin_of_parent`、`group_cycle`、`group_wrong_children`、`group_auth_required`、`group_not_the_author` がある。
   このうちログに出力するのは、保存する前に接続側で判定できた分だけである。書き込み時の判定による拒否は、アクセスログと計測値に記録する。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
 
@@ -759,6 +759,9 @@ NIP-11 文書への記載内容は次のとおり（`info.restricted_writes` が
 - `groups.creators` に `"members"` は指定できない。メンバー管理（NIP-43）の一覧との連携には対応していない。
 
 有効な間は、NIP-11 の文書に `"nip29": {"subgroups": true}` を載せる。
+
+グループの作成より前の時刻のイベントは、kind を問わず受け付けない。
+別のリレーからグループを移すときは、作成のイベント（9007）の時刻を、移す投稿より前にする。`groups.max_event_age_secs` の制限も受けるため、古い投稿を移す間は 0 にする。
 
 無効に戻すと、非公開のグループの投稿と、隠したグループの状態イベントも、制限なしで返す。
 そのため、非公開か、隠したグループが残っているデータベースでは、無効にすると起動しない。制限なしで返してよい場合だけ、`groups.expose_when_disabled` を true にする。
