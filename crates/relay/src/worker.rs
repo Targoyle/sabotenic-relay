@@ -6,7 +6,7 @@ use std::task::Waker;
 use std::time::Duration;
 
 use sabotenic_proto::{Filter, MessageLimits};
-use sabotenic_store::Store;
+use sabotenic_store::{ReadRules, Store, Viewer};
 use sabotenic_subs::{SubIndex, count_values};
 use sabotenic_ws::CloseCode;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
@@ -50,6 +50,7 @@ pub struct Shared {
     pub config: Config,
     pub limits: Arc<Limits>,
     pub message_limits: MessageLimits,
+    pub read_rules: ReadRules,
     pub rules: HandshakeRules,
     pub store: Store,
     pub search: Option<Arc<SearchIndex>>,
@@ -247,6 +248,10 @@ impl Worker {
         &self.shared.config.auth
     }
 
+    pub fn read_rules(&self) -> &ReadRules {
+        &self.shared.read_rules
+    }
+
     pub fn message_limits(&self) -> &MessageLimits {
         &self.shared.message_limits
     }
@@ -344,6 +349,7 @@ impl Worker {
             self.send_memory(),
             source_load,
             quota,
+            Viewer::new(self.read_rules().clone(), &[]),
         );
         session.challenge_if_unsent(self);
         let conn = Rc::new(Conn {
@@ -428,9 +434,12 @@ impl Worker {
     fn deliver_one(&self, live: &LiveEvent, matched: &mut Vec<SubKey>) {
         matched.clear();
         self.subs.borrow_mut().find_matches(&live.event, matched);
+        let is_restricted = self.read_rules().readers_of(live.event.kind).is_some();
+        let can_read =
+            |conn: &Conn| !is_restricted || conn.session.borrow().viewer().can_read(&live.event);
         let conns = self.conns.borrow();
         for key in matched.iter() {
-            if let Some(conn) = conns.get(&key.conn) {
+            if let Some(conn) = conns.get(&key.conn).filter(|conn| can_read(conn)) {
                 self.push_to(conn, |session| session.deliver(self, key.slot, &live.body));
             }
         }
@@ -654,11 +663,14 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::clock::unix_now;
+    use crate::config::PublicUrl;
     use crate::connection::serve;
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
     use crate::policy;
     use crate::query::{Slice, SliceEnd, SliceLimits, run_slice};
+    use crate::read_rules::read_rules;
     use crate::stream::Stream;
     use crate::test_support::{TemporaryDir, country, country_database, temporary_dir};
 
@@ -667,6 +679,7 @@ mod tests {
     const SOCKET_BUFFER_BYTES: usize = 8 * 1024;
     const LARGE: usize = 100_000;
     const MASK: [u8; 4] = [1, 2, 3, 4];
+    const PUBLIC_URL: &str = "wss://relay.example/";
 
     struct Stage {
         worker: Rc<Worker>,
@@ -693,6 +706,7 @@ mod tests {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
+            read_rules: read_rules(&config.nips),
             rules: HandshakeRules::new(
                 &config,
                 Arc::new(Moderation::open(&config).unwrap()),
@@ -758,9 +772,18 @@ mod tests {
         }
 
         async fn finish_next_query(&mut self) {
+            let job = self.next_query().await;
+            self.finish_query(job);
+        }
+
+        async fn next_query(&mut self) -> QueryJob {
             let job = timeout(PATIENCE, self.queries.recv()).await.unwrap();
+            job.unwrap()
+        }
+
+        fn finish_query(&self, job: QueryJob) {
             let slice = Slice {
-                job: job.unwrap(),
+                job,
                 frames: Bytes::new(),
                 end: SliceEnd::Done,
                 completeness: Completeness::Unknown,
@@ -920,6 +943,26 @@ mod tests {
             let message = self.next_text().await;
             assert_eq!(message[0], "EVENT");
             assert_eq!(message[2]["id"], hex::encode(&event.id));
+        }
+
+        async fn authenticate(&mut self, seed: u64) {
+            let challenge = self.next_text().await;
+            assert_eq!(challenge[0], "AUTH");
+            let tags = [
+                vec!["relay".to_owned(), PUBLIC_URL.to_owned()],
+                vec![
+                    "challenge".to_owned(),
+                    challenge[1].as_str().unwrap().to_owned(),
+                ],
+            ];
+            let answer =
+                SigningKey::from_seed(seed).sign_event(unix_now(), 22242, tags.to_vec(), "");
+            let mut json = Vec::new();
+            answer.write_json(&mut json);
+            let event: Value = serde_json::from_slice(&json).unwrap();
+            self.send(&json!(["AUTH", event])).await;
+            let ok = self.next_text().await;
+            assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(true)), "{ok}");
         }
 
         async fn expect_pings(&mut self, mut count: usize) {
@@ -1924,6 +1967,59 @@ mod tests {
             std::fs::write(&path, loopback_in("JP")).unwrap();
             assert!(database.load_again_if_updated().unwrap());
             Peer::join(&stage).await;
+        });
+    }
+
+    #[test]
+    fn 読めないイベントは_eose_までの保留にも加えない() {
+        const RECIPIENT: u64 = 2;
+        run(async {
+            let mut stage = stage(|config| {
+                config.nips.nip42 = true;
+                config.nips.nip59 = true;
+                config.server.public_url =
+                    Some(PublicUrl::try_from(PUBLIC_URL.to_owned()).unwrap());
+            });
+            stage.serve_inbox_in_background();
+            let mut anonymous = Peer::join(&stage).await;
+            assert_eq!(anonymous.next_text().await[0], "AUTH");
+            let mut recipient = Peer::join(&stage).await;
+            recipient.authenticate(RECIPIENT).await;
+            let mut other = Peer::join(&stage).await;
+            other.authenticate(RECIPIENT + 1).await;
+
+            let address = hex::encode(&SigningKey::from_seed(RECIPIENT).pubkey());
+            let to_recipient = vec![vec!["p".to_owned(), address.clone()]];
+            let wrap = |created_at, kind| {
+                SigningKey::from_seed(9).sign_event(created_at, kind, to_recipient.clone(), "")
+            };
+            let held = [wrap(1, 1059), wrap(2, 21059), wrap(3, 1)];
+            for (peer, can_read) in [
+                (&mut anonymous, false),
+                (&mut recipient, true),
+                (&mut other, false),
+            ] {
+                let eose = match can_read {
+                    true => json!(["EOSE", "s"]),
+                    false => json!(["EOSE", "s", ["auth"]]),
+                };
+                peer.send(&json!(["REQ", "s", {"#p": [address]}])).await;
+                let query = stage.next_query().await;
+                for event in &held {
+                    stage.hand_out(event.clone());
+                }
+                stage.finish_query(query);
+                assert_eq!(peer.next_text().await, eose);
+                let after_eose = wrap(4, 1059);
+                stage.hand_out(after_eose.clone());
+                let last = wrap(5, 1);
+                stage.hand_out(last.clone());
+                let received = held.iter().chain([&after_eose, &last]);
+                for event in received.filter(|event| can_read || event.kind == 1) {
+                    peer.expect_event(event).await;
+                }
+                peer.send(&json!(["CLOSE", "s"])).await;
+            }
         });
     }
 }

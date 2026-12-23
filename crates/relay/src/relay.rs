@@ -23,6 +23,7 @@ use crate::memory::MemoryTotal;
 use crate::moderation::{Moderation, ModerationError};
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
+use crate::read_rules::read_rules;
 use crate::refused_events::RefusedEvents;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
 use crate::worker::{Seat, Shared, run_worker};
@@ -113,6 +114,7 @@ impl Relay {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
+            read_rules: read_rules(&config.nips),
             rules: HandshakeRules::new(&config, moderation, countries, icon),
             store: store.clone(),
             search,

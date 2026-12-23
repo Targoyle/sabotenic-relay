@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sabotenic_proto::{
     ClientMessage, ClientMessageError, ErrorReply, Event, RelayMessage, SubscriptionId,
 };
+use sabotenic_store::Viewer;
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
@@ -60,6 +61,7 @@ pub struct Session {
     receipts_expected: usize,
     received: Received,
     authentication: Authentication,
+    viewer: Viewer,
     event_rate: ClientRate,
     req_rate: ClientRate,
     quota: Quota,
@@ -74,6 +76,7 @@ impl Session {
         send_memory: &MemoryTotal,
         source_load: SourceLoad,
         quota: Quota,
+        viewer: Viewer,
     ) -> Self {
         let now = Instant::now();
         let event_rate = RateLimit {
@@ -100,6 +103,7 @@ impl Session {
             receipts_expected: 0,
             received: Received::default(),
             authentication: Authentication::default(),
+            viewer,
             event_rate: ClientRate::of_events(event_rate, quota.clone(), now),
             req_rate: ClientRate::of_requests(req_rate, quota.clone(), now),
             quota,
@@ -113,6 +117,10 @@ impl Session {
 
     pub fn received(&self) -> Received {
         self.received
+    }
+
+    pub fn viewer(&self) -> &Viewer {
+        &self.viewer
     }
 
     pub fn outbox(&self) -> &Outbox {

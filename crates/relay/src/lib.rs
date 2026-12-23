@@ -31,6 +31,7 @@ mod proof_of_work;
 mod query;
 mod quota;
 mod rate;
+mod read_rules;
 mod refused_events;
 mod relay;
 mod repeated;

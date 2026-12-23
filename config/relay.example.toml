@@ -9,26 +9,37 @@
 # NIP-01（基本プロトコル）と NIP-11（リレー情報）は、リレーとして動作するために必要なので、常に有効とし、キーを設けない。
 # 無効にしたときの動作の詳細は crates/relay/README.md の「NIP ごとの有効・無効」を参照。
 
+# 暗号化ダイレクトメッセージ（kind 4）の閲覧の制限。true の場合は、署名者と `p` タグの宛先だけに返す。nip42 も true にする。
+# false の場合は、kind 4 も通常のイベントとして誰にでも返す。本文は暗号化されているが、誰が誰に送ったかは見える。
+nip04 = false
 # 削除依頼（kind 5）。false の場合は、削除依頼を通常のイベントとして保存し、削除を適用しない。
 nip09 = true
 # Proof of Work の要求。true の場合は limits.min_pow_difficulty を 1 以上にする。片方だけを設定するとエラーになる。
 nip13 = false
+# 下書き（kind 31234）とその履歴（kind 1234）の閲覧の制限。true の場合は、署名者だけに返す。nip42 も true にする。
+nip37 = false
 # イベントの期限（`expiration` タグ）。false の場合はタグを無視して保存し、期限で消さない。
 nip40 = true
 # クライアントの認証（`AUTH`）。true の場合は server.public_url が必須になる。接続直後に challenge を送り、公開鍵の持ち主かどうかを署名で確認する。
-# false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip70 と [auth] で決まる。
+# false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip04、nip37、nip59、nip70、nip78 と [auth] で決まる。
 nip42 = false
 # 件数の問い合わせ（`COUNT`）。false の場合は CLOSED で拒否する。
 nip45 = true
 # 全文検索（フィルターの `search`）。false の場合は `search` を含むリクエストを CLOSED で拒否する。
 # 有効にして初回起動すると保存済みイベントからインデックスを構築する。詳細は [search] で設定する。
 nip50 = false
-# `EOSE` のヒント。保存済みイベントをすべて送ったか（"finish"）、まだ残っているか（"more"）を `EOSE` の 3 番目の要素で伝える。
+# gift wrap（kind 1059 と 21059）の閲覧の制限。NIP-17 のダイレクトメッセージもこの形式で送られる。
+# true の場合は、`p` タグの宛先と署名者だけに返し、supported_nips に 17 と 59 を載せる。nip42 も true にする。
+nip59 = false
+# `EOSE` のヒント。保存済みイベントをすべて送ったか（"finish"）、まだ残っているか（"more"）、認証すればほかにも返せる可能性があるか（"auth"）を `EOSE` の 3 番目の要素で伝える。
 # false の場合は付けない。
 nip67 = true
 # 保護されたイベント（`["-"]` タグ）。nip42 も true の場合だけ、認証済みの本人からの投稿を受け付ける。
 # nip42 が false の場合と、ここが false の場合は、誰からの投稿でも拒否する。
 nip70 = true
+# アプリのデータ（kind 78 と 30078）の閲覧の制限。true の場合は、署名者だけに返し、認証していない接続からの投稿を拒否する。nip42 も true にする。
+# アプリの開発者が、利用者全員に設定を配る用途でこれらの kind を使う場合もある。true にすると、そのデータは署名者以外から読めなくなる。
+nip78 = false
 # 管理 API（リレーの URL への HTTP の POST）と、その認証に使う NIP-98。supported_nips には 86 と 98 を載せる。
 # 有効にする場合は server.public_url、management.admins、management.state_file も設定する。1 つでも欠けるとエラーになる。
 nip86 = false
