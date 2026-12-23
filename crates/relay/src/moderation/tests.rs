@@ -73,7 +73,7 @@ fn 何も変更していない間は_設定した_kind_だけで判定する() {
     assert_eq!(moderation.refuse(&[1, 7], &note), None);
     let refused = Some(EventRefusal::KindNotAllowed);
     assert_eq!(moderation.refuse(&[7], &note), refused);
-    assert!(!moderation.judges_events.load(Ordering::Acquire));
+    assert!(!moderation.rules.judges_events.load(Ordering::Acquire));
 }
 
 #[test]
