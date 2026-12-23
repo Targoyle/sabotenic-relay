@@ -1,6 +1,6 @@
 [package]
 name = "sabotenic-geoip"
-description = "MMDB 形式のデータベースから、アドレスの国を引く。入出力を持たない"
+description = "MMDB 形式のデータベースから IP アドレスの国を判定する。入出力を持たない"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,7 +15,7 @@ workspace = true
 bench = false
 
 [features]
-# 小さなデータベースを組み立てる補助。テストと計測が使う。リレー本体では有効にしない。
+# 小さなデータベースを組み立てるテスト補助。テストとベンチマークでのみ使用し、リレー本体では有効にしない。
 compose = []
 
 [dependencies]
@@ -24,7 +24,7 @@ thiserror.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
-# 自分自身を dev-dependencies に入れて、テストと計測でだけ `compose` を有効にする。
+# 自分自身を dev-dependencies に追加し、テストとベンチマークでのみ `compose` を有効にする。
 sabotenic-geoip = { path = ".", features = ["compose"] }
 
 [[bench]]

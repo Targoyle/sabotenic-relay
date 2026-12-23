@@ -31,20 +31,22 @@ struct Client {
 impl Client {
     fn connect(relay: &Relay) -> Self {
         let ListenAddress::Tcp(address) = relay.local_addr() else {
-            panic!("ポートで待ち受けている");
+            panic!("TCP ポートで待ち受けているはず");
         };
-        let stream = TcpStream::connect(address).expect("つながる");
+        let stream = TcpStream::connect(address).expect("接続できる");
         stream.set_nodelay(true).expect("設定できる");
-        let (socket, _) = tungstenite::client("ws://relay.example/", stream).expect("つながる");
+        let (socket, _) = tungstenite::client("ws://relay.example/", stream).expect("接続できる");
         Self { socket }
     }
 
     fn send(&mut self, message: String) {
-        self.socket.send(Message::text(message)).expect("送れる");
+        self.socket
+            .send(Message::text(message))
+            .expect("送信できる");
     }
 
     fn recv(&mut self) -> Message {
-        self.socket.read().expect("受け取れる")
+        self.socket.read().expect("受信できる")
     }
 
     fn count_found(&mut self, filter: &Value) -> usize {
@@ -89,7 +91,7 @@ fn config(dir: &Path) -> Config {
 
 fn now() -> u64 {
     let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH);
-    since_epoch.expect("時計が正しい").as_secs()
+    since_epoch.expect("システム時刻が取得できる").as_secs()
 }
 
 fn is_marked(n: u64, docs: u64) -> bool {
@@ -98,7 +100,7 @@ fn is_marked(n: u64, docs: u64) -> bool {
 
 fn fill(dir: &Path, corpus: &Corpus, docs: u64) -> usize {
     let config = Config::default();
-    let store = Store::open(dir, &StoreOptions::new(config.map_size())).expect("開ける");
+    let store = Store::open(dir, &StoreOptions::new(config.map_size())).expect("ストアを開ける");
     let keys: Vec<SigningKey> = (0..AUTHORS).map(SigningKey::from_seed).collect();
     let start = now() - docs - 1_000;
     let mut content_bytes = 0;
@@ -121,7 +123,9 @@ fn fill(dir: &Path, corpus: &Corpus, docs: u64) -> usize {
             })
             .collect();
         let items = events.iter().map(|(event, json)| (event, &json[..]));
-        let written = store.write_batch(items, now(), usize::MAX).expect("書ける");
+        let written = store
+            .write_batch(items, now(), usize::MAX)
+            .expect("バッチ書き込みできる");
         assert_eq!(written.outcomes.len(), events.len());
     }
     content_bytes
@@ -129,7 +133,7 @@ fn fill(dir: &Path, corpus: &Corpus, docs: u64) -> usize {
 
 fn start(dir: &Path, docs: u64) -> (Relay, Client, Duration) {
     let started = Instant::now();
-    let relay = Relay::start(config(dir)).expect("起動できる");
+    let relay = Relay::start(config(dir)).expect("リレーを起動できる");
     let mut client = Client::connect(&relay);
     let marks = (0..docs).filter(|n| is_marked(*n, docs)).count();
     let marked = json!({"search": MARK});
@@ -140,11 +144,11 @@ fn start(dir: &Path, docs: u64) -> (Relay, Client, Duration) {
 }
 
 fn segments(dir: &Path) -> (usize, u64) {
-    let entries = std::fs::read_dir(dir.join("search")).expect("読める");
+    let entries = std::fs::read_dir(dir.join("search")).expect("ディレクトリを読める");
     let sizes: Vec<u64> = entries
-        .map(|entry| entry.expect("読める"))
+        .map(|entry| entry.expect("エントリを読める"))
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "segment"))
-        .map(|entry| entry.metadata().expect("読める").len())
+        .map(|entry| entry.metadata().expect("メタデータを読める").len())
         .collect();
     (sizes.len(), sizes.iter().sum())
 }
@@ -201,7 +205,8 @@ fn measure_time_until_found(client: &mut Client) {
 
 fn main() {
     for docs in wanted_docs() {
-        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("作れる");
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .expect("一時ディレクトリを作成できる");
         let corpus = Corpus::new(SEED);
         let content_bytes = fill(dir.path(), &corpus, docs);
         println!(
@@ -212,16 +217,16 @@ fn main() {
         let (relay, mut client, time) = start(dir.path(), docs);
         let (count, bytes) = segments(dir.path());
         println!(
-            "作り終えるまで {:.2} 秒（毎秒 {:.0} 件）、区分 {count} 個、{:.1} MiB",
+            "インデックス作成完了まで {:.2} 秒（毎秒 {:.0} 件）、セグメント {count} 個、{:.1} MiB",
             time.as_secs_f64(),
             docs as f64 / time.as_secs_f64(),
             bytes as f64 / MIB as f64
         );
         drop(client);
-        relay.stop().expect("止まる");
+        relay.stop().expect("リレーを停止できる");
         let (relay, again, time) = start(dir.path(), docs);
         client = again;
-        println!("起動し直して検索できるまで {:.1} ms", in_millis(time));
+        println!("再起動後に検索可能になるまで {:.1} ms", in_millis(time));
 
         println!("{:<28} {:>9} {:>9} {:>9}", "ms", "p50", "p99", "最長");
         measure_query(
@@ -238,6 +243,6 @@ fn main() {
         let unmatched = json!({"search": "の", "until": IMPOSSIBLE_UNTIL});
         measure_query(&mut client, "候補がすべて条件に合わない", &unmatched);
         measure_time_until_found(&mut client);
-        relay.stop().expect("止まる");
+        relay.stop().expect("リレーを停止できる");
     }
 }

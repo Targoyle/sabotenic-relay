@@ -118,7 +118,7 @@ proptest! {
     })]
 
     #[test]
-    fn 前もって数えた範囲の数は_実際に開く数と一致する(all in vec(filters(), 8)) {
+    fn 事前計算した範囲数は実際に開く数と一致する(all in vec(filters(), 8)) {
         let empty = TestStore::new();
         for filters in all {
             let opened = finish_query(&empty.store, filters.clone(), usize::MAX);
@@ -130,7 +130,7 @@ proptest! {
 }
 
 #[test]
-fn 手間の累計は区切りごとに_budget_と見合い_区切り方で変わらない() {
+fn 累計コストはステップごとに_budget_と見合い分割方法に依存しない() {
     let t = TestStore::new();
     let events: Vec<Event> = (1..=RECORDS)
         .map(|n| with_many_tags(event(n, n % 3, 1, u64::from(n), &[&["d", "x"]]), TAGS))
@@ -159,15 +159,15 @@ fn 手間の累計は区切りごとに_budget_と見合い_区切り方で変�
         assert!(at_once > Query::sources_needed(&filters) as u64);
         for budget in [1, 7, 100, 512] {
             let in_steps = finish_query(&t.store, filters.clone(), budget);
-            assert_eq!(in_steps, at_once, "区切り {budget}");
+            assert_eq!(in_steps, at_once, "ステップ上限 {budget}");
             let in_steps = finish_count(&t.store, filters.clone(), budget);
-            assert_eq!(in_steps, counted_at_once, "区切り {budget}");
+            assert_eq!(in_steps, counted_at_once, "ステップ上限 {budget}");
         }
     }
 }
 
 #[test]
-fn コールバックで区切っても_手間の累計は増え続ける() {
+fn コールバックで中断しても累計コストは単調増加する() {
     let t = TestStore::new();
     for n in 1..=5u8 {
         t.write(&event(n, 1, 1, 100, &[]));

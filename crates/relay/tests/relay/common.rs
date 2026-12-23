@@ -42,7 +42,7 @@ impl TestRelay {
     pub fn address(&self) -> SocketAddr {
         match self.listen_address() {
             ListenAddress::Tcp(address) => *address,
-            other => panic!("ポートで待ち受けているはず: {other}"),
+            other => panic!("TCP ポートで待ち受けているはず: {other}"),
         }
     }
 
@@ -78,7 +78,7 @@ impl TestRelay {
 
     pub fn connect(&self) -> Client {
         self.try_connect_with(&[])
-            .unwrap_or_else(|status| panic!("つながらない（{status}）"))
+            .unwrap_or_else(|status| panic!("接続できない（{status}）"))
     }
 
     pub fn http(&self, request: &str) -> String {
@@ -247,7 +247,10 @@ pub fn author(event: &Event) -> String {
 pub fn wait_until(what: &str, mut is_true: impl FnMut() -> bool) {
     let deadline = Instant::now() + PATIENCE;
     while !is_true() {
-        assert!(Instant::now() < deadline, "時間内に成り立たない: {what}");
+        assert!(
+            Instant::now() < deadline,
+            "制限時間内に条件を満たさない: {what}"
+        );
         std::thread::sleep(Duration::from_millis(10));
     }
 }

@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn 信用する前段のヘッダーだけを読む() {
+    fn 信頼するリバースプロキシのヘッダーのみを読む() {
         let lines = [("X-Real-IP", "192.0.2.7")];
         assert_eq!(resolve("x-real-ip", PROXY, &lines).unwrap(), "192.0.2.7");
         assert_eq!(
@@ -186,7 +186,7 @@ mod tests {
     }
 
     #[test]
-    fn ヘッダーが無ければ断る() {
+    fn ヘッダーが無ければ拒否する() {
         assert_eq!(
             resolve("x-real-ip", PROXY, &[]),
             Err(ClientAddressError::Missing)
@@ -194,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn 重なったヘッダーは断る() {
+    fn 重複したヘッダーは拒否する() {
         let lines = [("X-Real-IP", "192.0.2.7"), ("x-real-ip", "192.0.2.8")];
         assert_eq!(
             resolve("x-real-ip", PROXY, &lines),
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn アドレスとして読めない値は断る() {
+    fn アドレスとして不正な値は拒否する() {
         for value in ["", "unknown", "192.0.2.7,", "192.0.2.256", "relay.example"] {
             assert_eq!(
                 resolve("x-real-ip", PROXY, &[("X-Real-IP", value)]),

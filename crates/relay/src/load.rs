@@ -74,7 +74,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 接続元の合計が上限を超える分は受けず_受けなかった分は数えない() {
+    fn 接続元の合計上限を超える分は拒否し計上しない() {
         let source = SourceLoad::with_limit(10);
         let mut first = ConnectionLoad::new(source.clone());
         let mut second = ConnectionLoad::new(source.clone());
@@ -90,7 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn 二重に戻しても_捨てても_ほかの接続の分は減らない() {
+    fn 二重返却やドロップをしても他接続の使用量は減らない() {
         let source = SourceLoad::with_limit(10);
         let mut staying = ConnectionLoad::new(source.clone());
         assert!(staying.try_add(3));

@@ -334,14 +334,14 @@ fn parse_with(bytes: &[u8], limits: &MessageLimits) {
 
 proptest! {
     #[test]
-    fn イベントは_json_にして読むと元に戻る(event in event()) {
+    fn イベントは_json_エンコードとデコードで元に戻る(event in event()) {
         let json = write(&event);
         prop_assert_eq!(&Event::from_json(&json, &EventLimits::default()), &Ok(event.clone()));
         prop_assert_eq!(reference_parse(&json), Some(event));
     }
 
     #[test]
-    fn 保護の印は_どの位置にあっても_後ろに何が続いても見つける(
+    fn 保護タグはどの位置にあっても後続要素によらず検出する(
         mut event in event(),
         at in any::<prop::sample::Index>(),
         rest in vec(text(12), 0..5),
@@ -360,7 +360,7 @@ proptest! {
     }
 
     #[test]
-    fn タグの要素の総数がちょうど上限のイベントだけを通す(event in event()) {
+    fn タグ要素の総数が上限ちょうどのときだけ通す(event in event()) {
         let total: usize = event.tags.iter().map(Vec::len).sum();
         let parse = |max_total_tag_elements| {
             let limits = EventLimits { max_total_tag_elements, ..EventLimits::default() };
@@ -373,7 +373,7 @@ proptest! {
     }
 
     #[test]
-    fn 書いた_json_は_serde_json_の書いたものと同じ(event in event()) {
+    fn シリアライズした_json_は_serde_json_の出力と一致する(event in event()) {
         let expected = format!(
             r#"{{"id":{},"pubkey":{},"created_at":{},"kind":{},"tags":{},"content":{},"sig":{}}}"#,
             json!(hex::encode(&event.id)),
@@ -388,14 +388,14 @@ proptest! {
     }
 
     #[test]
-    fn id_の計算の形は参照実装と一致する(event in event()) {
+    fn id_計算用シリアライズ形式は参照実装と一致する(event in event()) {
         let mut out = Vec::new();
         event.write_id_preimage(&mut out);
         prop_assert_eq!(out, reference_preimage(&event, VerbatimControls));
     }
 
     #[test]
-    fn id_の照合はどの経路でも二つの形だけを受け付ける(
+    fn id_照合はどの経路でも二種類の形式のみを受け付ける(
         mut event in event(),
         before in vec(any::<u8>(), 0..8),
         other in any::<[u8; 32]>(),
@@ -448,7 +448,7 @@ proptest! {
     }
 
     #[test]
-    fn フィルターは_json_にして読むと元に戻る(filter in filter()) {
+    fn フィルターは_json_エンコードとデコードで元に戻る(filter in filter()) {
         let json = filter_value(&filter).to_string();
         let mut parsed = Filter::from_json(json.as_bytes(), &FilterLimits::default()).unwrap();
         parsed.tags.sort_by_key(|tag| tag.name);
@@ -491,7 +491,7 @@ proptest! {
     }
 
     #[test]
-    fn クライアントのメッセージは_json_にして読むと元に戻る(
+    fn クライアントメッセージは_json_エンコードとデコードで元に戻る(
         event in event(),
         filters in vec(filter(), 1..4),
         id in text(16).prop_filter("空ではない", |id| !id.is_empty()),
@@ -524,7 +524,7 @@ proptest! {
     }
 
     #[test]
-    fn リレーのメッセージは正しい_json_になる(
+    fn リレーメッセージは有効な_json_になる(
         event in event(),
         sub in text(16),
         message in text(40),
@@ -562,12 +562,12 @@ proptest! {
     }
 
     #[test]
-    fn 任意のバイト列で_panic_しない(bytes in vec(any::<u8>(), 0..200)) {
+    fn 任意のバイト列でパニックしない(bytes in vec(any::<u8>(), 0..200)) {
         parse_everything(&bytes);
     }
 
     #[test]
-    fn 一部が壊れた_json_で_panic_せず参照実装と同じ判断をする(
+    fn 一部が破損した_json_でパニックせず参照実装と同じ判定をする(
         event in event(),
         filter in filter(),
         edits in edits(),

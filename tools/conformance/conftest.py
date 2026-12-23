@@ -17,7 +17,8 @@ def relay_url(request: pytest.FixtureRequest) -> Iterator[str]:
         return
     if not is_loopback_url(url) and not request.config.getoption("--allow-remote"):
         pytest.exit(
-            "相手がループバックではない。書き込んでよいリレーなら --allow-remote を付ける。",
+            "接続先がループバックではありません。"
+            "書き込みを許可するリレーであれば --allow-remote を指定してください。",
             returncode=4,
         )
     yield url

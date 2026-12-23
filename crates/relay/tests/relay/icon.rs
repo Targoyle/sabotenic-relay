@@ -96,7 +96,7 @@ fn アイコンにも_接続元と国の確認と_接続元ごとの上限を当
     assert_eq!(status("X-Real-IP: 192.0.2.1\r\nX-Country: JP\r\n"), "200");
     let _connected = relay
         .try_connect_with(&[("X-Real-IP", "192.0.2.2"), ("X-Country", "JP")])
-        .unwrap_or_else(|status| panic!("つながらない（{status}）"));
+        .unwrap_or_else(|status| panic!("接続できない（{status}）"));
     assert_eq!(status("X-Real-IP: 192.0.2.2\r\nX-Country: JP\r\n"), "429");
 }
 
@@ -130,7 +130,7 @@ fn 使えないアイコンのファイルでは_起動しない() {
 }
 
 #[test]
-fn 使えないアイコンのファイルは_確認だけのときも起動するときも_設定の誤りとして終わる() {
+fn 不正なアイコンファイルは設定検証時も起動時も設定エラーとして終了する() {
     let (dir, path) = icon_file(b"GIF89a");
     let settings = "[storage]\npath = \"relay.toml\"\n[web]\nicon = \"relay.png\"\n";
     std::fs::write(dir.path().join("relay.toml"), settings).unwrap();

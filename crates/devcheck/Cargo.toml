@@ -1,6 +1,6 @@
 [package]
 name = "sabotenic-devcheck"
-description = "リポジトリの決まりを確認するテスト。配布物には入らない"
+description = "リポジトリ規約を検査するテスト。リリース成果物には含まれない"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

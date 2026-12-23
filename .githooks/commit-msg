@@ -11,7 +11,7 @@ tr -d '\r' < "$list" | grep -v -e '^[[:space:]]*$' -e '^#' > "$pat"
 
 if grep -v '^#' "$1" | grep -i -n -F -f "$pat" >&2; then
     echo >&2
-    echo "commit-msg: 公開してはいけない文字列が含まれている（denylist.local.txt）。" >&2
+    echo "commit-msg: 公開してはいけない文字列が含まれています（denylist.local.txt）。" >&2
     exit 1
 fi
 exit 0

@@ -56,7 +56,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 付けた印だけが付いている() {
+    fn 設定したマークのみが有効になっている() {
         let mut marks = Marks::default();
         marks.make_room_for(200);
         for id in [0, 63, 64, 200] {

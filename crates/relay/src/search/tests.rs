@@ -242,7 +242,7 @@ fn search_for(text: &str) -> Filter {
 }
 
 #[test]
-fn 書き出しと併合と作り直しを繰り返しても_総当たりで調べた結果と一致する() {
+fn 書き出しとマージと再構築を繰り返しても総当たり結果と一致する() {
     for seed in 1..=4 {
         let mut random = Random(seed);
         let mut stage = Stage::new(IndexerOptions {
@@ -329,7 +329,7 @@ fn 書き出す前の分も_書き出したあとの分も_続けて見つかる
 }
 
 #[test]
-fn 問い合わせの途中で_区分が書き出され_併合されても_重複も抜けも無い() {
+fn クエリ途中でセグメントが書き出し_マージされても重複も欠落も無い() {
     let mut stage = Stage::new(IndexerOptions {
         serials_per_segment: 10,
         ..small_segments()
@@ -385,7 +385,7 @@ fn 止めている間に届いた分を_次に開いたときに続きから足�
 }
 
 #[test]
-fn 壊れた区分だけを捨てて_その範囲を作り直す() {
+fn 破損セグメントのみを破棄し_該当範囲を再構築する() {
     let mut stage = Stage::new(IndexerOptions {
         serials_per_segment: 2,
         ..small_segments()
@@ -420,7 +420,7 @@ fn 壊れた区分だけを捨てて_その範囲を作り直す() {
 }
 
 #[test]
-fn 使っている途中で壊れていると分かった区分は_除いてから作り直す() {
+fn 利用中に破損が判明したセグメントは除外してから再構築する() {
     let mut stage = Stage::new(IndexerOptions {
         serials_per_segment: 2,
         ..small_segments()
@@ -443,7 +443,7 @@ fn 使っている途中で壊れていると分かった区分は_除いてか�
 }
 
 #[test]
-fn 保存の番号より先まである区分と_併合の済んだ区分の材料は_開くときに片付ける() {
+fn ストア末尾より先のセグメントとマージ済みの元セグメントはオープン時に削除する() {
     let mut stage = Stage::new(IndexerOptions {
         serials_per_segment: 4,
         ..small_segments()
@@ -465,7 +465,7 @@ fn 保存の番号より先まである区分と_併合の済んだ区分の材�
 }
 
 #[test]
-fn 書き出せない間もメモリの中の索引で答え_大きさの上限を超えない() {
+fn 書き出し不能時もメモリインデックスで応答し_サイズ上限を超えない() {
     let mut stage = Stage::new(IndexerOptions {
         serials_per_segment: 2,
         ..small_segments()
@@ -489,7 +489,7 @@ fn 書き出せない間もメモリの中の索引で答え_大きさの上限�
 }
 
 #[test]
-fn 併合では_消したイベントを取り除く() {
+fn マージ時に削除済みイベントを取り除く() {
     let mut stage = Stage::new(IndexerOptions {
         serials_per_segment: 1,
         ..small_segments()

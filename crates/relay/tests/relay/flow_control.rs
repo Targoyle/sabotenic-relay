@@ -105,7 +105,7 @@ fn 上限の何倍も読み残した接続だけを_猶予を待たずに切る(
 }
 
 #[test]
-fn 書き込みの枠が小さくても_全員が_ok_を受け取る() {
+fn 書き込みバッファ枠が小さくても全員が_ok_を受け取る() {
     let relay = TestRelay::start(|config| {
         config.storage.write_queue_bytes = config.limits.max_message_bytes;
         config.storage.map_size_mib = 64;

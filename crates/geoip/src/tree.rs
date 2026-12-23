@@ -108,7 +108,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 仕様のとおりに_3_通りの大きさのノードを読む() {
+    fn 仕様どおりに_3_通りのサイズのノードを読む() {
         for (record_size, nodes, records) in [
             (
                 RecordSize::Bits24,
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn 仕様の例のとおりに_レコードの値の意味を決める() {
+    fn 仕様の例どおりにレコード値の意味を解釈する() {
         let tree = Tree {
             nodes: &[],
             node_count: 1000,

@@ -4,7 +4,7 @@ from urllib.parse import urlsplit
 
 UNIX_SOCKET_UNSUPPORTED = (
     "この環境では Unix ドメインソケットに接続できない"
-    "（asyncio.open_unix_connection が無い。Windows など）"
+    "（asyncio.open_unix_connection が未実装。Windows など）"
 )
 
 

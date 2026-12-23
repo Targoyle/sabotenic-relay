@@ -87,7 +87,7 @@ fn encode_plan_until_limit(
     let (first, payload) = match &plan.message {
         Owned::Text(text) => (OpCode::Text, text.as_bytes()),
         Owned::Binary(data) => (OpCode::Binary, data.as_slice()),
-        _ => unreachable!("データのメッセージだけを作っている"),
+        _ => unreachable!("データメッセージのみ生成している"),
     };
     let mut start = 0;
     let ends = plan.cuts.iter().map(|cut| payload.len() * cut / 1000);
@@ -97,7 +97,7 @@ fn encode_plan_until_limit(
             let (opcode, data) = match control {
                 Owned::Ping(data) => (OpCode::Ping, data),
                 Owned::Pong(data) => (OpCode::Pong, data),
-                _ => unreachable!("ping と pong だけを作っている"),
+                _ => unreachable!("ping と pong のみ生成している"),
             };
             FrameHeader {
                 mask,

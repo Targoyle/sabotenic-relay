@@ -539,7 +539,7 @@ async def test_filling_fails_when_nothing_is_accepted(tmp_path):
 
     path = tmp_path / "dataset.json"
     async with _scripted_relay(refuse) as url:
-        with pytest.raises(SetupError, match="1 件も受け付けられなかった"):
+        with pytest.raises(SetupError, match="イベントが 1 件も受理されなかった"):
             await run(_fill(url, path, events=10))
     assert not path.exists()
 
@@ -597,13 +597,13 @@ def test_command_line_fills_and_then_queries(tmp_path):
 @pytest.mark.parametrize(
     ("arguments", "explanation"),
     [
-        (["--fill"], "--dataset が要る"),
-        (["--queries", "mix"], "--dataset が要る"),
-        (["--fill", "--queries", "mix", "--dataset", "d.json"], "一緒に使えない"),
-        (["--with-publish"], "--queries と使う"),
-        (["--dataset", "d.json"], "--fill か --queries と使う"),
-        (["--queries", "search", "--dataset", "d.json"], "知らない問い合わせの種類"),
-        (["--created-at-spread", "-1"], "0 以上にする"),
+        (["--fill"], "--dataset の指定が必要"),
+        (["--queries", "mix"], "--dataset の指定が必要"),
+        (["--fill", "--queries", "mix", "--dataset", "d.json"], "同時には指定できない"),
+        (["--with-publish"], "--queries と併用する必要がある"),
+        (["--dataset", "d.json"], "--fill または --queries と併用する必要がある"),
+        (["--queries", "search", "--dataset", "d.json"], "未知のクエリ種別"),
+        (["--created-at-spread", "-1"], "0 以上の整数を指定する"),
     ],
 )
 def test_command_line_refuses_arguments_that_do_not_fit(arguments, explanation):
@@ -622,7 +622,7 @@ def test_command_line_fails_without_the_dataset_file(tmp_path):
     missing = str(tmp_path / "missing.json")
     result = _cli("--url", "ws://127.0.0.1:1", "--queries", "mix", "--dataset", missing)
     assert result.returncode == 1, result.stderr
-    assert "埋めた条件を読めない" in result.stderr
+    assert "データセット定義の読み込みに失敗した" in result.stderr
 
 
 def test_queries_of_generated_datasets_match_their_events():

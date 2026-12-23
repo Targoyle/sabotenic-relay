@@ -19,7 +19,7 @@ fn can_reach_the_log(path_in_crates: &Path) -> bool {
 }
 
 #[test]
-fn テスト以外のコードに_英語でない文字列が無い() {
+fn テスト以外のコードに非_ascii_文字列が無い() {
     let crates = repository_root().join("crates");
     let mut checked = 0;
     let mut offenders = Vec::new();
@@ -37,16 +37,16 @@ fn テスト以外のコードに_英語でない文字列が無い() {
         );
     }
 
-    assert!(checked > 0, "調べるファイルが 1 つも見つからない");
+    assert!(checked > 0, "検査対象のファイルが 1 つも見つからない");
     assert!(
         offenders.is_empty(),
-        "ASCII でない文字を含む文字列が残っている（ログと誤りの文言は英語で書く）:\n{}",
+        "非 ASCII 文字を含む文字列が残っている（ログとエラー文言は英語で書く）:\n{}",
         offenders.join("\n")
     );
 }
 
 #[test]
-fn 調べる対象は_テストと計測とこのクレート以外の_rust_のファイル() {
+fn 検査対象はテストとベンチマークとこのクレート以外の_rust_ファイル() {
     for path in [
         "relay/src/main.rs",
         "relay/src/search/query.rs",
@@ -68,7 +68,7 @@ fn 調べる対象は_テストと計測とこのクレート以外の_rust_の�
 }
 
 #[test]
-fn 文字列の始まる行を見つける() {
+fn 文字列リテラルの開始行を検出する() {
     for (source, lines) in [
         ("fn f() {\n    info!(%error, \"誤り\");\n}\n", vec![2]),
         ("const A: &str = \"\\\n一\n二\";\nf(\"三\");\n", vec![1, 4]),
@@ -81,7 +81,7 @@ fn 文字列の始まる行を見つける() {
 }
 
 #[test]
-fn 文字_名前_コメントは文字列ではない() {
+fn 文字リテラルと識別子とコメントは文字列として扱わない() {
     for source in [
         "let c = 'あ'; let d = '\"'; f(\"a\"); let e = 'い';\n",
         "fn 名前<'a>() { r#type(\"a\"); }\n",
@@ -92,7 +92,7 @@ fn 文字_名前_コメントは文字列ではない() {
 }
 
 #[test]
-fn テストのときだけのコードは_その終わりまで飛ばす() {
+fn cfg_test_ブロックは末尾までスキップする() {
     for (source, lines) in [
         (
             "#[cfg(test)]\nmod tests {\n    fn f() { g(\"あ\"); }\n}\n",
@@ -125,7 +125,7 @@ fn テストのときだけのコードは_その終わりまで飛ばす() {
 }
 
 #[test]
-fn テストのとき以外にも使うコードは飛ばさない() {
+fn cfg_test_以外のコードはスキップしない() {
     for source in [
         "#[cfg(not(test))]\nfn f() { g(\"あ\"); }\n",
         "#[cfg(unix)]\nfn f() { g(\"あ\"); }\n",

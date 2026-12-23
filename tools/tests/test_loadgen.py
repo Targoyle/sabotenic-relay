@@ -32,7 +32,7 @@ from ..nostr.net import unix_sockets_supported
 from ..refrelay.spawn import ROOT, spawn_refrelay
 
 NEEDS_UNIX_SOCKETS = pytest.mark.skipif(
-    not unix_sockets_supported(), reason="Unix ドメインソケットが使えない"
+    not unix_sockets_supported(), reason="Unix ドメインソケットを利用できない"
 )
 
 
@@ -221,7 +221,7 @@ def _closed_port_url():
 
 
 async def test_failure_to_connect_in_a_child_stops_every_child():
-    with pytest.raises(SetupError, match="子プロセス .* が失敗した: 接続できない"):
+    with pytest.raises(SetupError, match="子プロセス .* の処理に失敗した: 接続に失敗した"):
         await run(_small(_closed_port_url(), processes=3))
     assert multiprocessing.active_children() == []
 
@@ -301,7 +301,7 @@ def test_unix_socket_is_refused_where_unsupported(monkeypatch):
         open_websocket("ws://localhost/", "relay.sock")
 
 
-@pytest.mark.skipif(unix_sockets_supported(), reason="Unix ドメインソケットが使える")
+@pytest.mark.skipif(unix_sockets_supported(), reason="Unix ドメインソケットを利用できる")
 def test_command_line_explains_that_unix_sockets_are_unavailable():
     result = _cli("--url", "ws://localhost/", "--unix-socket", "relay.sock")
     assert result.returncode == 2

@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn 日付が変わると次のファイルに移り_起動し直すと同じ日のファイルに足す() {
+    fn 日付変更で次のファイルへ切り替え_再起動時は同日ファイルに追記する() {
         let first = bench_in(temporary_dir(), 0);
         for (time, count) in [(LAST_MOMENT, 1), (LAST_MOMENT + 1, 2), (LAST_MOMENT + 2, 3)] {
             first.lines.send(line(time, count)).unwrap();
@@ -306,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn 行が来なくても_時計の日付が変わればファイルを移り_古い日のファイルを消す() {
+    fn 行が届かなくても時計の日付変更でファイルを切り替え_古いファイルを削除する() {
         let dir = temporary_dir();
         let old = dir.path().join("access-2026-12-20.jsonl");
         let kept = dir.path().join("access-2026-12-21.jsonl");
@@ -333,7 +333,7 @@ mod tests {
     }
 
     #[test]
-    fn 決めた量がたまるか_決めた時間がたつまで書かない() {
+    fn 規定量に達するか規定時間が経過するまで書き出さない() {
         let mut bench = bench_in(temporary_dir(), 0);
         let now = Instant::now();
         assert!(!bench.recorder.is_time_to_write(now + WRITE_EVERY * 10));
@@ -352,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn 止めなくても_少し待てば書かれる() {
+    fn 停止しなくても待機後に書き出される() {
         let bench = bench_in(temporary_dir(), 0);
         let running = std::thread::spawn(move || bench.recorder.run());
         bench.lines.send(line(LAST_MOMENT, 5)).unwrap();
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn 書けない間は決めた量までためて_超えた分を数え_書けるようになったら続ける() {
+    fn 書き込み失敗中は上限まで保持して超過分を計上し_復旧後に記録を続ける() {
         let mut bench = bench_in(temporary_dir(), 0);
         let path = bench.dir.path().join("access-2026-12-23.jsonl");
         bench.recorder.file = Some(File::open(&path).unwrap());
@@ -393,7 +393,7 @@ mod tests {
     }
 
     #[test]
-    fn 書けないまま日付が変わったら_書けなかった行を数える() {
+    fn 書き込み失敗のまま日付が変わったら_書けなかった行を破棄件数として計上する() {
         let mut bench = bench_in(temporary_dir(), 0);
         let path = bench.dir.path().join("access-2026-12-23.jsonl");
         bench.recorder.file = Some(File::open(&path).unwrap());
@@ -430,7 +430,7 @@ mod tests {
     }
 
     #[test]
-    fn 途中まで書けたら_書けた長さを伝える() {
+    fn 部分書き込み時は書き込めたバイト数を返す() {
         let mut file = Stingy {
             taken: Vec::new(),
             room: 7,

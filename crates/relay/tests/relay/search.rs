@@ -68,7 +68,7 @@ fn 有効にすると_nip_11_に載せ_保存したイベントを検索でき�
 }
 
 #[test]
-fn 無効なら_search_を含む要求を断る() {
+fn 無効なら_search_を含む要求を拒否する() {
     let relay = TestRelay::start(|_| {});
     let mut client = relay.connect();
     client.publish_accepted(&note(1, now(), "サボテン"));
@@ -252,7 +252,7 @@ fn 知らない拡張は無視して_残りの語で探す() {
 }
 
 #[test]
-fn 件数の要求と_長すぎる検索と_文字列でない検索を断る() {
+fn count_要求と長すぎる検索と非文字列検索を拒否する() {
     let relay = TestRelay::start(|config| {
         with_search(config);
         config.search.max_query_bytes = 9;
@@ -282,7 +282,7 @@ fn 件数の要求と_長すぎる検索と_文字列でない検索を断る() 
 }
 
 #[test]
-fn 確認する候補の数の上限では終わりを返し_手間の上限では閉じる() {
+fn 候補数上限では_eose_を返し_コスト上限では_closed_で閉じる() {
     let mut relay = TestRelay::start(|config| {
         with_search(config);
         config.search.max_candidates = 3;
@@ -302,7 +302,7 @@ fn 確認する候補の数の上限では終わりを返し_手間の上限で�
     relay.restart();
     let mut client = relay.connect();
     wait_until(
-        "索引に候補があれば、手間の上限で閉じる",
+        "インデックスに候補があればコスト上限で閉じる",
         || {
             client.send(json!(["REQ", "s", cats]));
             let last = client.recv();
@@ -325,7 +325,7 @@ fn segment_files(relay: &TestRelay) -> Vec<PathBuf> {
 }
 
 #[test]
-fn あとから有効にしても_再起動しても_区分が壊れても_検索できる() {
+fn 後から有効化しても再起動してもセグメント破損後も検索できる() {
     let mut relay = TestRelay::start(|_| {});
     let mut client = relay.connect();
     publish_notes(&mut client, &["サボテン 1", "バラ 2"]);
@@ -341,7 +341,7 @@ fn あとから有効にしても_再起動しても_区分が壊れても_検�
     relay.restart();
     let mut client = relay.connect();
     wait_until_found(&mut client, &cactus, &["サボテン 3", "サボテン 1"]);
-    wait_until("区分が 2 つ書き出される", || {
+    wait_until("セグメントが 2 つ書き出される", || {
         segment_files(&relay).len() == 2
     });
     relay.stop();
@@ -364,7 +364,7 @@ fn あとから有効にしても_再起動しても_区分が壊れても_検�
 }
 
 #[test]
-fn 索引のフォルダが使えなければ起動しない() {
+fn 検索インデックスのディレクトリが使えなければ起動しない() {
     let dir = temporary_dir();
     let mut config = small_config(dir.path());
     with_search(&mut config);

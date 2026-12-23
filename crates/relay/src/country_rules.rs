@@ -225,7 +225,7 @@ mod tests {
     }
 
     #[test]
-    fn 前段のヘッダーだけで決める() {
+    fn リバースプロキシのヘッダーだけで判定する() {
         for unknown_country in [UnknownCountry::Deny, UnknownCountry::Allow] {
             let rules = by_header(unknown_country);
             for country in ["JP", "jp"] {
@@ -266,7 +266,7 @@ mod tests {
     }
 
     #[test]
-    fn 信用しない相手が付けたヘッダーは_読まずに_分からないものとする() {
+    fn 信頼しない相手が付与したヘッダーは無視して不明扱いとする() {
         for country in ["JP", "US"] {
             assert_eq!(
                 check(
@@ -332,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn 両方あれば_どちらも受け入れる国と答えたときだけ受ける() {
+    fn 両方設定時はどちらも許可対象国と判定した場合のみ受理する() {
         let (strict, _dir) = with_database(HEADER, UnknownCountry::Deny);
         let (lenient, _dir) = with_database(HEADER, UnknownCountry::Allow);
         let elsewhere_by_header = Err(CountryRefusal::HeaderSaysElsewhere);
@@ -364,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn 分かった国は_断ったときも伝え_両方で分かればデータベースのものを使う() {
+    fn 判定した国は拒否時にも返し_両方から得られればデータベース側を採用する() {
         let (rules, _dir) = with_database(HEADER, UnknownCountry::Allow);
         for (address, in_header, expected) in [
             (IN_JAPAN, "JP", Some("JP")),
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn 断った数を_理由ごとに数える() {
+    fn 拒否件数を理由ごとに集計する() {
         let rules = by_header(UnknownCountry::Deny);
         let source = IN_JAPAN.parse::<IpAddr>().unwrap().into();
         for _ in 0..5 {

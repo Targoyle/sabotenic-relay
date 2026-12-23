@@ -12,8 +12,8 @@ tr -d '\r' < "$list" | grep -v -e '^[[:space:]]*$' -e '^#' > "$pat"
 if { git diff --cached --no-color -U0 | grep '^+'; git diff --cached --name-only; } \
     | grep -i -n -F -f "$pat" >&2; then
     echo >&2
-    echo "pre-commit: 公開してはいけない文字列が含まれている（denylist.local.txt）。" >&2
-    echo "pre-commit: 該当の内容は、名前に .local. を含むファイルへ移すこと。" >&2
+    echo "pre-commit: 公開してはいけない文字列が含まれています（denylist.local.txt）。" >&2
+    echo "pre-commit: 該当の内容はファイル名に .local. を含むファイルへ移動してください。" >&2
     exit 1
 fi
 exit 0

@@ -33,7 +33,7 @@ fn comment_finder(path: &Path) -> Option<fn(&str) -> Vec<usize>> {
 }
 
 #[test]
-fn コードとスクリプトにコメントが無い() {
+fn ソースコードとスクリプトにコメントが無い() {
     let root = repository_root();
     let mut checked = 0;
     let mut offenders = Vec::new();
@@ -52,7 +52,7 @@ fn コードとスクリプトにコメントが無い() {
         offenders.extend(lines.into_iter().map(|line| format!("{shown}:{line}")));
     }
 
-    assert!(checked > 0, "調べるファイルが 1 つも見つからない");
+    assert!(checked > 0, "検査対象のファイルが 1 つも見つからない");
     assert!(
         offenders.is_empty(),
         "コメントが残っている（AGENTS.md のルール）:\n{}",
@@ -61,7 +61,7 @@ fn コードとスクリプトにコメントが無い() {
 }
 
 #[test]
-fn rust_のコメントを見つける() {
+fn rust_のコメントを検出する() {
     assert_eq!(rust_comment_lines("let a = 1; // x\nlet b = 2;\n"), [1]);
     assert_eq!(rust_comment_lines("fn f() {}\n/// 説明\nfn g() {}\n"), [2]);
     assert_eq!(rust_comment_lines("//! 先頭\n"), [1]);
@@ -73,7 +73,7 @@ fn rust_のコメントを見つける() {
 }
 
 #[test]
-fn rust_の文字列や文字の中はコメントではない() {
+fn rust_の文字列や文字リテラルの中はコメントとして扱わない() {
     let clean = [
         "let url = \"https://example.invalid/a\";\n",
         "let s = \"a \\\" // b\";\n",
@@ -94,7 +94,7 @@ fn rust_の文字列や文字の中はコメントではない() {
 }
 
 #[test]
-fn rust_の文字列のあとのコメントは見つける() {
+fn rust_の文字列の後ろのコメントを検出する() {
     assert_eq!(rust_comment_lines("let s = \"a\"; // b\n"), [1]);
     assert_eq!(rust_comment_lines("let s = r#\"a\"#; // b\n"), [1]);
     assert_eq!(rust_comment_lines("let s = \"a\nb\"; // c\n"), [2]);
@@ -103,7 +103,7 @@ fn rust_の文字列のあとのコメントは見つける() {
 }
 
 #[test]
-fn シェルのコメントを見つける() {
+fn シェルのコメントを検出する() {
     assert_eq!(shell_comment_lines("#!/bin/sh\n# 説明\necho a\n"), [2]);
     assert_eq!(shell_comment_lines("#!/bin/sh\necho a # b\n"), [2]);
     assert_eq!(shell_comment_lines("# 先頭\n"), [1]);
@@ -111,7 +111,7 @@ fn シェルのコメントを見つける() {
 }
 
 #[test]
-fn シェルの引用の中や語の途中はコメントではない() {
+fn シェルの引用内や語の途中はコメントとして扱わない() {
     let clean = [
         "#!/bin/sh\necho a\n",
         "grep -v -e '^#' file\n",
@@ -127,7 +127,7 @@ fn シェルの引用の中や語の途中はコメントではない() {
 }
 
 #[test]
-fn 調べる対象は_拡張子で決まる() {
+fn 検査対象は拡張子で判定する() {
     for name in [
         "a.rs",
         "a.html",
@@ -144,7 +144,7 @@ fn 調べる対象は_拡張子で決まる() {
 }
 
 #[test]
-fn javascript_のコメントを見つける() {
+fn javascript_のコメントを検出する() {
     for (source, lines) in [
         ("let a = 1; // x\nlet b;\n", vec![1]),
         ("a /* x\n */ b\n/** y */\n", vec![1, 3]),
@@ -163,7 +163,7 @@ fn javascript_のコメントを見つける() {
 }
 
 #[test]
-fn javascript_の文字列_テンプレート_正規表現の中はコメントではない() {
+fn javascript_の文字列やテンプレートや正規表現の中はコメントとして扱わない() {
     for source in [
         "let url = \"https://example.invalid/a\";\n",
         "let url = 'https://example.invalid/*';\n",
@@ -182,7 +182,7 @@ fn javascript_の文字列_テンプレート_正規表現の中はコメント�
 }
 
 #[test]
-fn css_のコメントだけを見つける() {
+fn css_のコメントのみを検出する() {
     for (source, lines) in [
         ("a { color: red; } /* x\n */\nb {} /**/\n", vec![1, 3]),
         ("a::before { content: \"/*\"; } /* x */\n", vec![1]),
@@ -200,7 +200,7 @@ fn css_のコメントだけを見つける() {
 }
 
 #[test]
-fn html_のコメントを_スクリプトとスタイルの中も含めて見つける() {
+fn html_のコメントをスクリプトとスタイル内も含めて検出する() {
     for (source, lines) in [
         ("<!doctype html>\n<!-- a\n b -->\n<p>c</p>\n", vec![2]),
         ("<!-->\n<!-- a -->\n", vec![1, 2]),
@@ -221,7 +221,7 @@ fn html_のコメントを_スクリプトとスタイルの中も含めて見�
 }
 
 #[test]
-fn html_の属性_本文_文字列の中はコメントではない() {
+fn html_の属性や本文や文字列の中はコメントとして扱わない() {
     for source in [
         "<!DOCTYPE html>\n<a href=\"https://example.invalid/\" title='<!-- a -->'>// b /* c */</a>\n",
         "<p>1 < 2 && 3 > 2</p>\n",

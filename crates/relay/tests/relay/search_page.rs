@@ -72,7 +72,7 @@ fn ブラウザーで開くと_検索のページを_中身に合う制限と一
 }
 
 #[test]
-fn 検索のページを返すリレーでも_同じ_url_で_リレーの情報とイベントを返す() {
+fn 検索ページを返すリレーでも同一_url_で_nip_11_とイベントを返す() {
     let relay = TestRelay::start(|config| config.web.search_page = true);
     let response = relay
         .http("GET / HTTP/1.1\r\nHost: relay.example\r\nAccept: application/nostr+json\r\n\r\n");
@@ -84,7 +84,7 @@ fn 検索のページを返すリレーでも_同じ_url_で_リレーの情報�
 
     let mut client = relay
         .try_connect_with(&[("Accept", "text/html")])
-        .unwrap_or_else(|status| panic!("つながらない（{status}）"));
+        .unwrap_or_else(|status| panic!("接続できない（{status}）"));
     client.publish_accepted(&note(1, now(), "x"));
     assert_eq!(client.query("s", json!({"kinds": [1]})).len(), 1);
 }

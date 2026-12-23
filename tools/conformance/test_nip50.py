@@ -23,7 +23,7 @@ POLL_INTERVAL = 0.05
 @pytest.fixture(autouse=True)
 def _relay_supports_search(relay_url):
     if 50 not in fetch_relay_info(relay_url).get("supported_nips", []):
-        pytest.skip("相手のリレーは NIP-50 に対応していない")
+        pytest.skip("対象リレーは NIP-50 に対応していない")
 
 
 def _note(key, content, offset=0, kind=1, tags=()):
@@ -36,7 +36,7 @@ async def _wait_until_indexed(client, *events):
     for event in events:
         condition = {"search": event["content"], "ids": [event["id"]]}
         while ids(await query_once(client, condition)) != [event["id"]]:
-            assert time.monotonic() < deadline, f"検索で見つからない: {event}"
+            assert time.monotonic() < deadline, f"検索結果に見つからない: {event}"
             await asyncio.sleep(POLL_INTERVAL)
 
 

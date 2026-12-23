@@ -104,7 +104,7 @@ mod tests {
     }
 
     #[test]
-    fn indexed_tags_は英字1文字で値を持つタグだけを返す() {
+    fn indexed_tags_は英字1文字で値を持つタグのみを返す() {
         let ev = event(&[
             &["e", "aa", "wss://example.invalid"],
             &["p"],
@@ -133,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn expiration_は数値だけを読む() {
+    fn expiration_は数値のみを解釈する() {
         assert_eq!(
             event(&[&["expiration", "1700000100"]]).expiration(),
             Some(1_700_000_100)
@@ -155,7 +155,7 @@ mod tests {
     }
 
     #[test]
-    fn is_protected_は最初の要素が印のタグを_要素の数によらず見つける() {
+    fn is_protected_は先頭要素が保護タグのタグを要素数によらず検出する() {
         for tags in [
             &[&["-"][..]][..],
             &[&["-", ""]],

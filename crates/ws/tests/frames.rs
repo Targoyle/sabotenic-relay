@@ -291,21 +291,21 @@ fn every_protocol_violation_is_reported() {
             1002,
         ),
         (
-            "始まりの無い続き",
+            "先頭フレームの無い継続フレーム",
             SERVER,
             frame(OpCode::Continuation, true, b"a"),
             E::UnexpectedContinuation,
             1002,
         ),
         (
-            "途中で始まる text",
+            "継続フレーム待ちで始まる text",
             SERVER,
             [&start[..], &frame(OpCode::Text, true, b"b")].concat(),
             E::ExpectedContinuation,
             1002,
         ),
         (
-            "途中で始まる binary",
+            "継続フレーム待ちで始まる binary",
             SERVER,
             [&start[..], &frame(OpCode::Binary, false, b"b")].concat(),
             E::ExpectedContinuation,
@@ -486,7 +486,7 @@ fn whole_messages_are_borrowed_from_the_input() {
     let mut decoder = Decoder::new(SERVER);
     let mut input = bytes.as_mut_slice();
     let Ok(Some(Message::Text(text))) = decoder.decode(&mut input) else {
-        panic!("text が出てくるはず");
+        panic!("text メッセージを期待した");
     };
     assert!(range.contains(&text.as_ptr()));
     assert_eq!(decoder.heap_bytes(), 0);
@@ -609,7 +609,7 @@ fn an_unfinished_message_is_released_when_close_is_returned() {
         let mut rest = close[split_at..].to_vec();
         let mut input = rest.as_mut_slice();
         let Ok(Some(Message::Close(Some(received)))) = decoder.decode(&mut input) else {
-            panic!("close が出てくるはず");
+            panic!("close メッセージを期待した");
         };
         assert_eq!(received.reason, reason);
         assert!(decoder.heap_bytes() <= held_for_close);

@@ -151,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn 検索を有効にしたときだけ_対応していると示す() {
+    fn 検索有効時のみ_nip_50_対応と示す() {
         let mut config = Config::default();
         config.search.enabled = true;
         assert_eq!(

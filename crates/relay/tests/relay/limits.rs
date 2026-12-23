@@ -16,7 +16,7 @@ use crate::common::{
 const POLICY_VIOLATION: u16 = 1008;
 
 #[test]
-fn 頻度の上限を超えた投稿と購読を断る() {
+fn レート制限を超過した投稿と購読を拒否する() {
     let relay = TestRelay::start(|config| {
         config.limits.event_rate_per_sec = 1;
         config.limits.event_burst = 2;
@@ -93,7 +93,7 @@ fn フィルターの値の総数は_接続元ごとにも上限があり_接続
     let connect = |address: &str| {
         relay
             .try_connect_with(&[("X-Real-IP", address)])
-            .unwrap_or_else(|status| panic!("つながらない（{status}）"))
+            .unwrap_or_else(|status| panic!("接続できない（{status}）"))
     };
     let values = |count: u16| json!({"kinds": (0..count).collect::<Vec<_>>(), "limit": 0});
     let mut staying = connect("192.0.2.1");
@@ -133,7 +133,7 @@ fn author_kind_pairs(authors: usize, kinds: u16) -> Value {
 }
 
 #[test]
-fn 値が少なくても_著者と_kind_の組が多すぎる要求は断る() {
+fn 値数が少なくても著者と_kind_の組み合わせが多すぎる要求は拒否する() {
     let relay = TestRelay::start(|config| {
         config.limits.max_filter_values_per_request = 4000;
     });
@@ -165,7 +165,7 @@ fn 著者が多く_kind_が少ないフィルターを_10_個並べた購読は_
 }
 
 #[test]
-fn ほとんど一致しない問い合わせは_手間の上限で終わらせ_ふつうの問い合わせは最後まで答える() {
+fn ほとんど一致しないクエリはコスト上限で打ち切り_通常のクエリは最後まで応答する() {
     const EVENTS: u64 = 600;
     let relay = TestRelay::start(|config| {
         config.storage.query_budget = 100;
@@ -246,7 +246,7 @@ fn 購読の索引のメモリに上限があり_購読を終えれば空く() {
 }
 
 #[test]
-fn 容量が足りなくなったら保存を断り_削除の依頼は受け_消えた分だけまた保存できる() {
+fn 容量不足時は保存を拒否し_削除依頼は受理し_クリーンアップ後に再保存できる() {
     let relay = TestRelay::start(|config| {
         config.storage.map_size_mib = 4;
         config.storage.write_budget = 32;
@@ -275,15 +275,18 @@ fn 容量が足りなくなったら保存を断り_削除の依頼は受け_消
     }
     assert!(client.query("s", json!({"kinds": [1]})).is_empty());
     let mut attempt = 0;
-    wait_until("片付いた分だけ保存できる", || {
-        attempt += 1;
-        let event = note(1, base - attempt, "y".repeat(50_000));
-        client.publish(&event).0
-    });
+    wait_until(
+        "クリーンアップされた分だけ保存できる",
+        || {
+            attempt += 1;
+            let event = note(1, base - attempt, "y".repeat(50_000));
+            client.publish(&event).0
+        },
+    );
 }
 
 #[test]
-fn 全体の接続の数に上限があり_超えたら_503_で断り_閉じれば空く() {
+fn 全体の接続数に上限があり_超過時は_503_で拒否し_切断後に空く() {
     let relay = TestRelay::start(|config| {
         config.limits.max_connections = 2;
         config.limits.max_connections_per_ip = 0;
@@ -294,7 +297,7 @@ fn 全体の接続の数に上限があり_超えたら_503_で断り_閉じれ�
 }
 
 #[test]
-fn 接続元ごとの接続の数に上限があり_超えたら_429_で断り_閉じれば空く() {
+fn 接続元ごとの接続数に上限があり_超過時は_429_で拒否し_切断後に空く() {
     let relay = TestRelay::start(|config| {
         config.limits.max_connections = 100;
         config.limits.max_connections_per_ip = 2;
@@ -318,13 +321,13 @@ fn assert_refused_until_closed(relay: &TestRelay, open: Client, status: u16) {
         assert!(response.contains(&header), "{response}");
     }
     drop(open);
-    wait_until("閉じた接続の枠が空く", || {
+    wait_until("閉じた接続のスロットが空く", || {
         relay.try_connect_with(&[]).is_ok()
     });
 }
 
 #[test]
-fn 前段が付けたヘッダーの接続元で数える() {
+fn リバースプロキシが付与したヘッダーの接続元で集計する() {
     let relay = TestRelay::start(|config| {
         config.server.client_ip_header = "x-real-ip".to_owned();
         config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
@@ -355,7 +358,7 @@ fn アップグレードを済ませない接続を時間で切る() {
 }
 
 #[test]
-fn ping_に答える接続は残し_答えない接続は閉じる() {
+fn ping_に応答する接続は維持し_応答しない接続は閉じる() {
     let relay = TestRelay::start(|config| {
         config.limits.ping_interval_secs = 1;
         config.limits.idle_timeout_secs = 3;

@@ -99,7 +99,7 @@ fn read_everything(bytes: &[u8], addresses: &[IpAddr]) -> bool {
 
 proptest! {
     #[test]
-    fn 組み立てたデータベースで引いた国は_元の対応表と一致する(
+    fn 構築したデータベースで引いた国は元の対応表と一致する(
         record_size in record_size(),
         has_aliases in any::<bool>(),
         networks in vec(prop_oneof![ipv4_network(), ipv6_network()], 0..40),
@@ -121,7 +121,7 @@ proptest! {
     }
 
     #[test]
-    fn ipv4_だけの木でも_元の対応表と一致する(
+    fn ipv4_のみの木でも元の対応表と一致する(
         record_size in record_size(),
         networks in vec(ipv4_network(), 0..40),
         others in vec(ipv4(), 0..40),
@@ -139,7 +139,7 @@ proptest! {
     }
 
     #[test]
-    fn 任意のバイト列を開いても止まらない(
+    fn 任意のバイト列を開いてもパニックしない(
         bytes in vec(any::<u8>(), 0..600),
         has_marker in any::<bool>(),
         metadata in vec(any::<u8>(), 0..100),
@@ -154,7 +154,7 @@ proptest! {
     }
 
     #[test]
-    fn 正しいメタデータの前に何があっても止まらない(
+    fn 有効なメタデータの前に任意のバイトがあってもパニックしない(
         record_size in record_size(),
         networks in vec(prop_oneof![ipv4_network(), ipv6_network()], 1..6),
         noise in vec(any::<u8>(), 1..600),
@@ -178,7 +178,7 @@ proptest! {
     }
 
     #[test]
-    fn 正しいデータベースの一部を書き換えたり切り詰めたりしても止まらない(
+    fn 有効なデータベースの一部を書き換えたり切り詰めたりしてもパニックしない(
         record_size in record_size(),
         networks in vec(prop_oneof![ipv4_network(), ipv6_network()], 1..20),
         changes in vec((any::<prop::sample::Index>(), any::<u8>()), 1..8),

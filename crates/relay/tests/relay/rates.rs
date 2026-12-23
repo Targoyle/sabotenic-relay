@@ -28,7 +28,7 @@ fn send_all(client: &mut Client, messages: &[Message]) {
 }
 
 #[test]
-fn auth_と読めないメッセージも_req_の頻度で数え_超えたら_notice_で断る() {
+fn auth_と不正メッセージも_req_レートで計上し_超過時は_notice_で拒否する() {
     let unreadable = [
         Message::text(auth_message()),
         Message::text("x"),
@@ -55,7 +55,7 @@ fn auth_と読めないメッセージも_req_の頻度で数え_超えたら_no
 }
 
 #[test]
-fn close_は数えず_頻度で断った読めない_req_は前の購読を終わらせない() {
+fn close_は計上せず_レート制限で拒否した不正_req_は既存購読を終了させない() {
     let relay = slow_refill();
     let mut client = relay.connect();
     client.query("s", json!({"kinds": [1], "limit": 0}));

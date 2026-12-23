@@ -376,7 +376,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 末尾は新しい順になり_同じ時刻なら_id_の順になる() {
+    fn 末尾キーは新しい順になり同一時刻なら_id_の順になる() {
         let tail = |created_at, id: u8, serial| {
             Tail::new(created_at, &[id; 32], Slot::new(serial, false)).to_bytes()
         };
@@ -391,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn 末尾は読み戻せる() {
+    fn 末尾キーをデコードできる() {
         let tail = Tail::new(1_700_000_000, &[0xab; 32], Slot::new(42, true));
         let prefix = Prefix::author_kind(&[3; 32], 30023);
         let key = prefix.key(tail);
@@ -402,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn 本体を指す値は通し番号と期限の印を持つ() {
+    fn 本体への参照値は通し番号と期限マーカーを持つ() {
         let slot = Slot::new(7, true);
         assert!(slot.expires());
         assert_eq!(slot.serial_key(), 7u64.to_be_bytes());
@@ -412,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn アドレスは置き換えの対象になる_kind_だけにある() {
+    fn アドレスキーは置換対象_kind_のみに存在する() {
         let pk = [1; 32];
         assert_eq!(address_key(1, &pk, ""), None);
         assert_eq!(address_key(5, &pk, ""), None);
@@ -427,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn 削除の印は読み戻せて_種類ごとにキーが分かれる() {
+    fn 削除マーカーをデコードでき種別ごとにキーが分かれる() {
         let mark = Mark {
             has_removed: true,
             requested_at: 1_700_000_000,

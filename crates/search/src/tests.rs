@@ -68,7 +68,7 @@ fn candidates(query: &Query, sources: &[Source<'_>], limits: Limits) -> Vec<u64>
 fn confirmed(query: &Query, docs: &[Doc], candidates: &[u64]) -> Vec<u64> {
     let text_of = |id: &u64| {
         let at = docs.binary_search_by_key(id, |(id, _)| *id);
-        &docs[at.expect("候補は、足した文書のどれか")].1
+        &docs[at.expect("候補は追加済み文書のいずれか")].1
     };
     (candidates.iter().copied())
         .filter(|id| query.matches(text_of(id)))
@@ -103,7 +103,7 @@ fn found_everywhere(search: &str, docs: &[Doc]) -> Vec<u64> {
 }
 
 #[test]
-fn 公開の型はスレッドの間で共有できる() {
+fn 公開型はスレッド間で共有できる() {
     fn is_shareable<T: Send + Sync>() {}
     is_shareable::<MemoryIndex>();
     is_shareable::<Segment<'_>>();
@@ -117,7 +117,7 @@ fn normalized(raw: &str) -> String {
 }
 
 #[test]
-fn 書き方の違いを正規化でそろえる() {
+fn 表記ゆれを正規化で統一する() {
     for (raw, expected) in [
         ("Nostr NOSTR nostr", "nostr nostr nostr"),
         ("ＮＯＳＴＲ　１２３", "nostr 123"),
@@ -139,7 +139,7 @@ fn 書き方の違いを正規化でそろえる() {
 }
 
 #[test]
-fn どの文字も_2_回正規化した結果が_1_回と同じになる() {
+fn どの文字も二回正規化しても一回と同じ結果になる() {
     let mut twice = NormalizedText::default();
     for c in '\0'..=char::MAX {
         let once = normalized(c.encode_utf8(&mut [0; 4]));
@@ -149,7 +149,7 @@ fn どの文字も_2_回正規化した結果が_1_回と同じになる() {
 }
 
 #[test]
-fn 検索語と拡張を分ける() {
+fn 検索語と拡張フィルタを分離する() {
     let query = Query::parse(
         " 東京　Ｎｏｓｔｒ language:ja  東京 include:spam https://example.com/A 12:30 ",
     );
@@ -164,7 +164,7 @@ fn 検索語と拡張を分ける() {
 }
 
 #[test]
-fn 拡張に見えて拡張ではない語() {
+fn 拡張フィルタに見えるが検索語として扱う語() {
     for word in [
         ":smile",
         "注意:これ",
@@ -186,7 +186,7 @@ fn 拡張に見えて拡張ではない語() {
 }
 
 #[test]
-fn 例の文書を検索できる() {
+fn サンプル文書を検索できる() {
     let docs = docs_of(&[
         "東京都の天気は晴れ、猫がいる",
         "京都と東の海を歩いた",
@@ -232,14 +232,14 @@ fn 例の文書を検索できる() {
 }
 
 #[test]
-fn 語の無い問い合わせはすべての文書を返す() {
+fn 検索語の無いクエリはすべての文書を返す() {
     let docs = docs_of(&["猫", "", "犬"]);
     assert_eq!(found_everywhere("", &docs), [30, 20, 10]);
     assert_eq!(found_everywhere("language:ja", &docs), [30, 20, 10]);
 }
 
 #[test]
-fn 索引に無い語を含めば候補は無い() {
+fn 索引に存在しない語を含めば候補は空() {
     let docs = docs_of(&["東京の猫", "京都の犬"]);
     let memory = memory_of(&docs);
     for search in ["東京 魚", "zzz", "京東"] {
@@ -250,7 +250,7 @@ fn 索引に無い語を含めば候補は無い() {
 }
 
 #[test]
-fn 一つの語として索引にある検索語では_候補が一致する文書だけになる() {
+fn 単一語として索引にある検索語は一致する文書のみが候補になる() {
     let docs = many_docs(1, 500);
     let memory = memory_of(&docs);
     for search in [
@@ -264,7 +264,7 @@ fn 一つの語として索引にある検索語では_候補が一致する文�
 }
 
 #[test]
-fn とても長い検索語でも取りこぼさない() {
+fn 非常に長い検索語でも漏れなく一致する() {
     let long: String = (0..3000)
         .map(|n| char::from_u32(0x4E00 + n * 7 % 5000).unwrap())
         .collect();
@@ -274,7 +274,7 @@ fn とても長い検索語でも取りこぼさない() {
 }
 
 #[test]
-fn 番号の端の値を扱える() {
+fn id_の境界値を扱える() {
     let docs: Vec<Doc> = [0, 1, u64::MAX - 1, u64::MAX]
         .map(|id| (id, NormalizedText::new("猫")))
         .to_vec();
@@ -296,7 +296,7 @@ fn 番号の端の値を扱える() {
 }
 
 #[test]
-fn 新しくない番号は足せない() {
+fn 昇順でない_id_は追加できない() {
     let mut index = memory_of(&docs_of(&["猫", "犬"]));
     let text = NormalizedText::new("鳥");
     let expected = |id| Err(AddError::NotNewer { id, last: 20 });
@@ -322,7 +322,7 @@ fn 空の索引を扱える() {
 }
 
 #[test]
-fn 番号の範囲が重なる区分は断る() {
+fn id_範囲が重複するセグメントを拒否する() {
     let docs = docs_of(&["猫", "犬", "鳥"]);
     let (all, last) = (segment_of(&docs), segment_of(&docs[2..]));
     let opened = [&all, &last].map(|bytes| Segment::open(bytes).unwrap());
@@ -336,14 +336,14 @@ fn 番号の範囲が重なる区分は断る() {
 }
 
 #[test]
-fn 併合で文書をすべて取り除くと空の区分になる() {
+fn マージで全文書を除外すると空のセグメントになる() {
     let docs = docs_of(&["猫", "犬"]);
     let merged = merge(&[&segment_of(&docs)], 1, |_| false);
     assert_eq!(merged, MemoryIndex::new().to_segment());
 }
 
 #[test]
-fn 併合の結果はまとめて作った区分と同じバイト列になる() {
+fn マージ結果は一括生成したセグメントと同一のバイト列になる() {
     let docs = many_docs(7, 1000);
     let parts: Vec<Vec<u8>> = docs.chunks(170).map(segment_of).collect();
     let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
@@ -359,7 +359,7 @@ fn 併合の結果はまとめて作った区分と同じバイト列になる()
 }
 
 #[test]
-fn 併合の途中で書き出しを受け取れば_手元に残る量は小さい() {
+fn マージ途中で出力をフラッシュすればメモリ残留量は小さい() {
     let docs = many_docs(11, 20_000);
     let parts: Vec<Vec<u8>> = docs.chunks(5000).map(segment_of).collect();
     let opened: Vec<Segment<'_>> = parts.iter().map(|b| Segment::open(b).unwrap()).collect();
@@ -377,7 +377,7 @@ fn 併合の途中で書き出しを受け取れば_手元に残る量は小さ�
 }
 
 #[test]
-fn 形式や決まりの違う区分を開かない() {
+fn 形式や仕様が異なるセグメントを開かない() {
     let bytes = segment_of(&docs_of(&["猫"]));
     let changed = |at: usize| {
         let mut bytes = bytes.clone();
@@ -392,7 +392,7 @@ fn 形式や決まりの違う区分を開かない() {
 }
 
 #[test]
-fn 壊れた区分を_番号で見分けて除けば続けられる() {
+fn 破損したセグメントを番号で特定して除外すれば継続できる() {
     let docs = many_docs(3, 600);
     let parts = [0..200, 200..400, 400..600].map(|range| segment_of(&docs[range]));
     let mut broken = parts[1].clone();
@@ -430,7 +430,7 @@ fn 壊れた区分を_番号で見分けて除けば続けられる() {
 }
 
 #[test]
-fn ありふれた語でも_1_回の手間は上限のとおりに止まる() {
+fn 頻出語でも一回の処理コストは上限で停止する() {
     let docs: Vec<Doc> = (0..30_000u64)
         .map(|n| {
             let text = match n % 300 {
@@ -478,7 +478,7 @@ fn ありふれた語でも_1_回の手間は上限のとおりに止まる() {
 }
 
 #[test]
-fn 呼び出しの間に区分の構成が変わっても続けられる() {
+fn 呼び出し間でセグメント構成が変わっても継続できる() {
     let docs = many_docs(5, 900);
     let query = Query::parse("あ");
     let memory = memory_of(&docs[600..]);
@@ -513,7 +513,7 @@ fn 呼び出しの間に区分の構成が変わっても続けられる() {
 }
 
 #[test]
-fn 大きい番号の列でもメモリの中の索引を途中から読める() {
+fn 長いid列でもメモリ索引を途中から走査できる() {
     let docs: Vec<Doc> = (0..60_000u64)
         .map(|n| {
             let is_rare = n % 97 == 3 || n % 10_007 < 3;
@@ -687,7 +687,7 @@ proptest! {
     #![proptest_config(config())]
 
     #[test]
-    fn 正規化を_2_回しても変わらない(raw in prop_oneof![text(), ".{0,30}"]) {
+    fn 正規化を二回適用しても冪等である(raw in prop_oneof![text(), ".{0,30}"]) {
         let once = normalized(&raw);
         prop_assert_eq!(normalized(&once), once);
     }
@@ -745,7 +745,7 @@ proptest! {
     }
 
     #[test]
-    fn 任意のバイト列を読んでも_panic_しない(
+    fn 任意のバイト列を読んでもパニックしない(
         mut bytes in vec(any::<u8>(), 0..600),
         has_header in any::<bool>(),
     ) {
@@ -759,7 +759,7 @@ proptest! {
     }
 
     #[test]
-    fn 一部を壊した区分を読んでも_panic_しない(
+    fn 一部が破損したセグメントを読んでもパニックしない(
         docs in docs(400),
         changes in vec((any::<Index>(), any::<u8>()), 1..8),
         footer_changes in vec((0..56usize, any::<u8>()), 0..2),
@@ -793,7 +793,7 @@ proptest! {
     }
 
     #[test]
-    fn 番号の列を符号化して元に戻せる(
+    fn id列をエンコードとデコードで復元できる(
         gaps in prop_oneof![
             vec(1..4u32, 1..=BLOCK_LEN),
             vec(prop_oneof![9 => 1..50u32, 1 => 1..20_000_000u32], 1..=BLOCK_LEN),
@@ -818,7 +818,7 @@ proptest! {
     }
 
     #[test]
-    fn 可変長とビット単位の整数を元に戻せる(
+    fn 可変長整数とビット単位の整数をエンコードとデコードで復元できる(
         values in vec(any::<u64>(), 0..20),
         width in 0..=64u32,
     ) {
@@ -843,7 +843,7 @@ proptest! {
     }
 
     #[test]
-    fn 検査の値は_分けて渡しても同じで_1_か所の違いを見つける(
+    fn チェックサムは分割入力でも同一で_1_箇所の差異を検出する(
         mut bytes in vec(any::<u8>(), 1..200),
         cuts in vec(any::<Index>(), 0..5),
         changed in any::<Index>(),

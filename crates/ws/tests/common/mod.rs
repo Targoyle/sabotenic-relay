@@ -39,14 +39,14 @@ pub fn feed(
             Ok(Some(message)) => messages.push(message.into()),
             Ok(None) => break Ok(()),
             Err(error) => {
-                assert_eq!(decoder.heap_bytes(), 0, "エラーのときは、その場で解放する");
+                assert_eq!(decoder.heap_bytes(), 0, "エラー時は即座にメモリを解放する");
                 break Err(error);
             }
         }
     };
     assert!(
         input.is_empty(),
-        "メッセージ以外を返したなら、読み切っている"
+        "メッセージ以外を返したときは入力を読み切っている"
     );
     result
 }

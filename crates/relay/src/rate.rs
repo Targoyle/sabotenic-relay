@@ -64,7 +64,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn まとめて許す件数を使い切ると_時間がたつまで断る() {
+    fn バースト上限を使い切ると時間経過まで拒否する() {
         let start = Instant::now();
         let limit = RateLimit {
             per_sec: 10,
@@ -81,7 +81,7 @@ mod tests {
     }
 
     #[test]
-    fn 長く休んでも_まとめて許す件数より増えない() {
+    fn 長時間アイドルでもバースト上限を超えない() {
         let start = Instant::now();
         let limit = RateLimit {
             per_sec: 10,
@@ -96,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn 細かい間隔で断られ続けても_たまる速さは変わらない() {
+    fn 短い間隔で拒否され続けても補充速度は変わらない() {
         let start = Instant::now();
         let limit = RateLimit {
             per_sec: 1,
@@ -112,14 +112,14 @@ mod tests {
     }
 
     #[test]
-    fn 断るときに返す時間だけ待てば_次は通る() {
+    fn 拒否時に返る待機時間だけ待てば次は通過する() {
         let start = Instant::now();
         for (per_sec, after) in [(1, 0), (3, 0), (7, 250), (10_000, 0)] {
             let mut bucket = TokenBucket::new(RateLimit { per_sec, burst: 1 }, start);
             assert_eq!(bucket.take(start), Ok(()));
             let now = start + Duration::from_micros(after);
             let Err(WaitMillis(wait)) = bucket.take(now) else {
-                panic!("断るはず");
+                panic!("拒否するはず");
             };
             assert!(wait > 0);
             let almost = now + Duration::from_millis(wait - 1);

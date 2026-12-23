@@ -329,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn 要約の合うものだけを渡す() {
+    fn 要約ビットが一致するもののみ返す() {
         let mut compared = Compared::default();
         for n in 0..100 {
             compared.push(n);
@@ -341,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn 取り除くと末尾が移り_メモリも減る() {
+    fn 削除すると末尾要素が移動しメモリも減少する() {
         let mut compared = Compared::default();
         (0..1000).for_each(|n| compared.push(n));
         let peak = compared.heap_bytes;
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn 区切りをまたぐ長い列でも_同じように入れて取り除ける() {
+    fn チャンク境界をまたぐ長い列でも同様に挿入と削除ができる() {
         const LONG: usize = RUN * 3 + 1;
         let mut compared = Compared::default();
         for n in 0..LONG as u32 {

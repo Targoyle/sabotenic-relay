@@ -323,7 +323,7 @@ fn repeat(name: &str, mut has_more_after_step: impl FnMut() -> bool) {
         }
     }
     println!(
-        "heavy/{name}: {} 回、合計 {:?}、最長 {:?}",
+        "heavy/{name}: {} ステップ、合計 {:?}、最長 {:?}",
         steps.len(),
         steps.iter().sum::<Duration>(),
         steps.iter().max().unwrap()

@@ -15,7 +15,7 @@ fn limit(filter: Filter, limit: u64) -> Filter {
 }
 
 #[test]
-fn 新しい順で_同じ時刻なら_id_の昇順に返す() {
+fn 新しい順かつ同一時刻なら_id_昇順で返す() {
     let t = TestStore::new();
     let mut same_head = event(3, 1, 1, 200, &[]);
     same_head.id[15] = 1;
@@ -36,17 +36,17 @@ fn 新しい順で_同じ時刻なら_id_の昇順に返す() {
     let expected: Vec<_> = expected.iter().map(|ev| ev.id).collect();
     for budget in [1, 2, 3, 100] {
         let got = query_ids(&t.store, vec![Filter::default()], NOW, budget);
-        assert_eq!(got, expected, "区切り {budget}");
+        assert_eq!(got, expected, "ステップ上限 {budget}");
         for n in 0..=expected.len() {
             let filter = limit(Filter::default(), n as u64);
             let got = query_ids(&t.store, vec![filter], NOW, budget);
-            assert_eq!(got, expected[..n], "区切り {budget}、limit {n}");
+            assert_eq!(got, expected[..n], "ステップ上限 {budget}、limit {n}");
         }
     }
 }
 
 #[test]
-fn 期間は両端を含み_時刻の端の値も扱える() {
+fn 期間は両端を含み時刻の境界値も扱える() {
     let t = TestStore::new();
     let times = [0, 1, 100, 101, u64::MAX - 1, u64::MAX];
     for (n, &created_at) in times.iter().enumerate() {
@@ -69,7 +69,7 @@ fn 期間は両端を含み_時刻の端の値も扱える() {
 }
 
 #[test]
-fn タグの値は全体が一致したときだけ返す() {
+fn タグ値は完全一致した場合のみ返す() {
     let t = TestStore::new();
     let long = "x".repeat(511);
     let longer = "x".repeat(512);
@@ -95,7 +95,7 @@ fn タグの値は全体が一致したときだけ返す() {
 }
 
 #[test]
-fn 複数の値に一致するイベントは_1_回だけ返す() {
+fn 複数の値に一致するイベントは重複せず返す() {
     let t = TestStore::new();
     t.write(&event(
         1,
@@ -114,7 +114,7 @@ fn 複数の値に一致するイベントは_1_回だけ返す() {
 }
 
 #[test]
-fn 複数のフィルターに一致するイベントは_1_回だけ返す() {
+fn 複数のフィルターに一致するイベントは重複せず返す() {
     let t = TestStore::new();
     for n in 1..=6u8 {
         t.write(&event(n, n % 2, 1, u64::from(n), &[]));
@@ -138,7 +138,7 @@ fn 複数のフィルターに一致するイベントは_1_回だけ返す() {
 }
 
 #[test]
-fn 後ろのフィルターが空でも_前のフィルターを最後まで調べる() {
+fn 後続フィルターが空でも先行フィルターを最後まで走査する() {
     let t = TestStore::new();
     t.write_many(&[event(1, 1, 1, 1, &[]), event(2, 1, 1, 2, &[])]);
     let empty = Filter {
@@ -150,7 +150,7 @@ fn 後ろのフィルターが空でも_前のフィルターを最後まで調�
 }
 
 #[test]
-fn 結果が無いと分かる問い合わせは_作った時点で終わっている() {
+fn 結果が空と確定するクエリは生成時点で完了している() {
     let nothing = [
         limit(Filter::default(), 0),
         Filter {
@@ -178,14 +178,14 @@ fn 結果が無いと分かる問い合わせは_作った時点で終わって�
     assert_eq!(
         Count::sources_needed(&nothing),
         1,
-        "件数では limit を見ない"
+        "件数カウントでは limit を無視する"
     );
     let with_result = [&nothing[..], &[Filter::default()]].concat();
     assert!(!Query::new(with_result, NOW).is_done());
 }
 
 #[test]
-fn 途中でやめても_続きから進められる() {
+fn 途中で中断しても続きから再開できる() {
     let t = TestStore::new();
     for n in 1..=5u8 {
         t.write(&event(n, 1, 1, 100, &[]));
@@ -204,7 +204,7 @@ fn 途中でやめても_続きから進められる() {
 }
 
 #[test]
-fn 渡した_json_がそのまま返る() {
+fn 入力した_json_がそのまま返る() {
     let t = TestStore::new();
     let ev = event(1, 1, 1, 100, &[&["t", "x"]]);
     for (n, len) in [(1u8, 0usize), (2, 10), (3, 5_000), (4, 300_000)] {
@@ -232,7 +232,7 @@ fn 渡した_json_がそのまま返る() {
 }
 
 #[test]
-fn 区切りの間に書き換えられても壊れない() {
+fn ステップ間で更新されても整合性が保たれる() {
     let t = TestStore::new();
     for n in 1..=20u8 {
         t.write(&event(n, 1, 1, u64::from(n) * 10, &[&["t", "x"]]));
@@ -261,7 +261,7 @@ fn 区切りの間に書き換えられても壊れない() {
     let mut sorted = got.clone();
     sorted.sort_unstable_by(|a, b| b.cmp(a));
     sorted.dedup();
-    assert_eq!(got, sorted, "順が乱れたか、2 回返した");
+    assert_eq!(got, sorted, "順序が乱れたか重複返却した");
     for n in (1..=20).filter(|n| n % 3 != 0 || *n > 17) {
         assert!(got.contains(&n), "{n} が無い");
     }
@@ -269,7 +269,7 @@ fn 区切りの間に書き換えられても壊れない() {
 }
 
 #[test]
-fn 件数は_limit_を見ず_区切っても変わらない() {
+fn 件数カウントは_limit_を無視しステップ分割しても変わらない() {
     let t = TestStore::new();
     for n in 1..=10u8 {
         let expiration = if n <= 3 { "1001" } else { "9999" };
@@ -316,7 +316,7 @@ fn 件数は_limit_を見ず_区切っても変わらない() {
 }
 
 #[test]
-fn 閉じて開き直しても内容が残る() {
+fn 再オープンしてもデータが保持される() {
     let dir = temp_dir();
     let events = [
         event(1, 1, 1, 100, &[&["t", "x"]]),
@@ -369,7 +369,7 @@ fn 統計() {
 }
 
 #[test]
-fn 複数のスレッドから同時に使える() {
+fn 複数スレッドから同時に利用できる() {
     fn assert_shared<T: Clone + Send + Sync + 'static>(_: &T) {}
     fn assert_send<T: Send + 'static>(_: &T) {}
     let t = TestStore::new();
@@ -383,7 +383,7 @@ fn 複数のスレッドから同時に使える() {
                 let mut last = 0;
                 while last < 200 {
                     let got = query_ids(&store, vec![Filter::default()], NOW, 16).len();
-                    assert!(got >= last, "見えていたイベントが減った");
+                    assert!(got >= last, "可視だったイベントが減少した");
                     last = got;
                 }
             })
@@ -446,6 +446,6 @@ fn 公開鍵の先頭_16_バイトが同じでも別の著者として扱う() {
     assert_eq!(
         counted.unwrap(),
         2,
-        "索引だけで数える件数は、公開鍵の先頭 16 バイトで決まる"
+        "索引のみで数える件数は公開鍵の先頭 16 バイトで判定する"
     );
 }

@@ -222,7 +222,7 @@ async def open_relay(config: Config) -> ClientConnection:
             proxy=None,
         )
     except (OSError, TimeoutError, WebSocketException) as error:
-        raise SetupError(f"接続できない: {error}") from error
+        raise SetupError(f"接続に失敗した: {error}") from error
 
 
 async def _subscribe(websocket: ClientConnection, filters: dict[str, dict[str, Any]]) -> None:
@@ -235,7 +235,7 @@ async def _subscribe(websocket: ClientConnection, filters: dict[str, dict[str, A
             if message[0] == "EOSE":
                 waiting.discard(message[1])
             elif message[0] in ("CLOSED", "NOTICE"):
-                raise SetupError(f"購読できない: {message}")
+                raise SetupError(f"購読リクエストに失敗した: {message}")
 
 
 async def _read_subscriber(

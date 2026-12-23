@@ -12,7 +12,7 @@ fn serials(snapshot: &Snapshot<'_>, range: Range<u64>) -> Vec<u64> {
 }
 
 #[test]
-fn 保存した順に番号が付き_その順にたどれる() {
+fn 保存順に通し番号が付きその順で走査できる() {
     let t = TestStore::new();
     assert_eq!(t.store.snapshot().unwrap().next_serial().unwrap(), 1);
     t.write_many(&[event(1, 1, 1, 300, &[]), event(2, 1, 1, 100, &[])]);
@@ -37,7 +37,7 @@ fn 保存した順に番号が付き_その順にたどれる() {
 }
 
 #[test]
-fn 作ったあとの書き込みは見えない() {
+fn スナップショット作成後の書き込みは見えない() {
     let t = TestStore::new();
     t.write(&event(1, 1, 1, 1, &[]));
     let before = t.store.snapshot().unwrap();
@@ -51,7 +51,7 @@ fn 作ったあとの書き込みは見えない() {
 }
 
 #[test]
-fn 消すと決めたイベントは_消し終える前から見えない() {
+fn 削除対象イベントはクリーンアップ完了前から見えない() {
     let t = TestStore::new();
     let many_tags = with_many_tags(event(1, 1, 1, 1, &[]), 300);
     let with_expiration = event(2, 1, 1, 2, &[&["expiration", "5000"]]);
@@ -76,7 +76,7 @@ fn 消すと決めたイベントは_消し終える前から見えない() {
 }
 
 #[test]
-fn 期限切れは_時刻を渡して呼び出す側が見分ける() {
+fn 期限切れは呼び出し側が時刻を渡して判定する() {
     let t = TestStore::new();
     t.write(&event(1, 1, 1, 1, &[&["expiration", "5000"]]));
     let snapshot = t.store.snapshot().unwrap();
@@ -86,7 +86,7 @@ fn 期限切れは_時刻を渡して呼び出す側が見分ける() {
 }
 
 #[test]
-fn 壊れた記録は_番号をたどる邪魔をせず_読むときにエラーになる() {
+fn 破損レコードは番号走査を妨げず読み出し時にエラーになる() {
     let t = TestStore::new();
     t.write_many(&[event(1, 1, 1, 1, &[]), event(2, 1, 1, 2, &[])]);
     let t = t.edit(|dir| put_raw(dir, "events", &1u64.to_be_bytes(), b"broken"));
@@ -97,7 +97,7 @@ fn 壊れた記録は_番号をたどる邪魔をせず_読むときにエラー
 }
 
 #[test]
-fn 問い合わせがすでに返したイベントを見分ける() {
+fn クエリが返却済みのイベントを判別する() {
     let t = TestStore::new();
     let events: Vec<_> = (1..=4u8)
         .map(|n| event(n, n % 2, 1, u64::from(n), &[]))

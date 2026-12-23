@@ -213,7 +213,7 @@ mod tests {
     }
 
     #[test]
-    fn 書き終えて名前を変えたものだけが_区分として見える() {
+    fn 書き込み完了後にリネームしたものだけがセグメントとして見える() {
         let dir = temporary_dir();
         let folder = Folder::open(dir.path(), &[1]).unwrap();
         let mut file = folder.create_segment(&(1..5)).unwrap();
@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn 開くときに_書きかけを片付け_知らないファイルには触らない() {
+    fn オープン時に書きかけファイルを削除し_管理外のファイルには触れない() {
         let dir = temporary_dir();
         let folder = Folder::open(dir.path(), &[1]).unwrap();
         write(&folder, 1..5, b"kept");
@@ -253,7 +253,7 @@ mod tests {
     }
 
     #[test]
-    fn 対象の_kind_が変わったか_記録が読めなければ_区分をすべて捨てる() {
+    fn 対象_kind_の変更や設定ファイル読取不能時はセグメントをすべて破棄する() {
         let dir = temporary_dir();
         let segments_after = |kinds: &[u16]| {
             let folder = Folder::open(dir.path(), kinds).unwrap();
@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn 同じフォルダを_2_つ同時には開けない() {
+    fn 同一ディレクトリを_2_つ同時には開けない() {
         let dir = temporary_dir();
         let first = Folder::open(dir.path(), &[1]).unwrap();
         assert!(matches!(

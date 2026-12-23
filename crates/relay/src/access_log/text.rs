@@ -67,7 +67,7 @@ mod tests {
     }
 
     #[test]
-    fn 長い値は_文字の境目で_256_バイトまでに切る() {
+    fn 長い値は文字境界で_256_バイト以内に切り詰める() {
         let most = "x".repeat(MAX_BYTES);
         assert_eq!(shortened(most.as_bytes()), most);
         assert_eq!(shortened(format!("{most}y").as_bytes()), most);
@@ -82,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn utf_8_でないバイトは置き換える() {
+    fn 不正な_utf_8_バイトは置換文字に置き換える() {
         assert_eq!(
             shortened(b"a\xffb\xe3\x81c\xe3"),
             "a\u{fffd}b\u{fffd}c\u{fffd}"
@@ -91,7 +91,7 @@ mod tests {
     }
 
     #[test]
-    fn 引用符と制御文字と_行を分ける文字をエスケープする() {
+    fn 引用符_制御文字_行区切り文字をエスケープする() {
         for (text, expected) in [
             ("a\"b\\c", r#""a\"b\\c""#),
             ("a\nb\r\tc", r#""a\nb\r\tc""#),

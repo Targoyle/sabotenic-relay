@@ -432,7 +432,7 @@ mod tests {
     }
 
     #[test]
-    fn 行の種類ごとに_決めた項目だけを書く() {
+    fn 行種別ごとに所定の項目のみを記録する() {
         let visit = Visit {
             source: source(),
             country: Some(country("JP")),
@@ -498,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn 書き込みの結果は_保存したか_すでにあったか_断ったかを区別する() {
+    fn 書き込み結果は保存済み_重複_拒否を区別する() {
         let decided = |outcome| EventResult::from(WriteResult::Decided(outcome));
         for (result, name, reason) in [
             (decided(WriteOutcome::Stored), "stored", None),
@@ -525,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn 問い合わせは_記録する設定のときだけ記録する() {
+    fn クエリは記録設定が有効な場合のみ記録する() {
         let (mut log, recorder, _dir) = open_at_noon(1);
         log.records_queries = false;
         log.query(client(), QueryVerb::Req, "sub", Some(1));
@@ -534,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn queue_がいっぱいなら捨てて_捨てた数を後で書く() {
+    fn キューが満杯なら破棄し_破棄件数を後で記録する() {
         let (log, recorder, dir) = open_at_noon(3);
         for _ in 0..10 {
             log.event(client(), &event(), EventResult::Stored);
@@ -555,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn フォルダを作れなければ開けない() {
+    fn ディレクトリを作成できなければ開けない() {
         let dir = temporary_dir();
         let occupied = dir.path().join("occupied");
         std::fs::write(&occupied, "").unwrap();
@@ -565,7 +565,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn どんなバイト列でも_1_行の正しい_json_になり_項目がそろう(
+        fn 任意のバイト列でも_1_行の有効な_json_になり項目数がそろう(
             ua in prop::collection::vec(any::<u8>(), 0..600),
             origin in prop::collection::vec(any::<u8>(), 0..600),
             path in any::<String>(),

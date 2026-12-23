@@ -42,5 +42,5 @@ def request_relay_info(relay_url: str, timeout: float = 5.0) -> HttpResponse:
 def fetch_relay_info(relay_url: str, timeout: float = 5.0) -> dict[str, Any]:
     response = request_relay_info(relay_url, timeout)
     if response.status != 200:
-        raise RuntimeError(f"NIP-11 の応答が {response.status}")
+        raise RuntimeError(f"NIP-11 の HTTP ステータスが異常: {response.status}")
     return json.loads(response.body)

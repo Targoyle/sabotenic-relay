@@ -19,7 +19,7 @@ fn first_candidates(query: &Query, sources: &[Source<'_>], found: &mut Vec<u64>)
         };
         let remains = search
             .advance(sources, limits, found)
-            .expect("壊れていない");
+            .expect("セグメントが破損していない");
         if !remains || found.len() == WANTED {
             return;
         }
@@ -35,7 +35,7 @@ fn queries(c: &mut Criterion) {
             .map(|n| memory_of(&corpus, n * part..(n + 1) * part).to_segment())
             .collect();
         let split: Vec<Source<'_>> = (parts.iter())
-            .map(|bytes| Source::Segment(Segment::open(bytes).expect("作ったばかりの区分")))
+            .map(|bytes| Source::Segment(Segment::open(bytes).expect("生成直後のセグメント")))
             .chain([Source::Memory(&last)])
             .collect();
         let mut found = Vec::new();
@@ -52,7 +52,7 @@ fn queries(c: &mut Criterion) {
         parts.push(last.to_segment());
         let merged = merge_all(&parts, usize::MAX);
         let whole = [Source::Segment(
-            Segment::open(&merged).expect("作ったばかりの区分"),
+            Segment::open(&merged).expect("生成直後のセグメント"),
         )];
         let mut group = c.benchmark_group(format!("first_{WANTED}/{docs}/one_segment"));
         for (name, search) in QUERIES {

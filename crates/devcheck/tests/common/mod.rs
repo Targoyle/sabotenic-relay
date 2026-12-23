@@ -21,7 +21,7 @@ pub fn repository_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()
-        .expect("リポジトリの直下を開ける")
+        .expect("リポジトリルートを開ける")
 }
 
 pub fn files_under(dir: &Path) -> Vec<PathBuf> {
@@ -32,8 +32,8 @@ pub fn files_under(dir: &Path) -> Vec<PathBuf> {
 
 fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .expect("フォルダを読める")
-        .map(|entry| entry.expect("項目を読める").path())
+        .expect("ディレクトリを読める")
+        .map(|entry| entry.expect("ディレクトリエントリを読める").path())
         .collect();
     entries.sort();
     for path in entries {

@@ -55,7 +55,7 @@ mod tests {
     }
 
     #[test]
-    fn 本体には_base64_の_2_通りの文字と_詰め物を使える() {
+    fn 本体には_base64_の_2_種類の文字セットとパディングを使える() {
         let payload = "AZaz09+/-_".repeat(6);
         assert!(contains_base64_data_url(&format!(
             "data:;base64,{payload}zz=="
@@ -82,7 +82,7 @@ mod tests {
     }
 
     #[test]
-    fn 始まりと印の間は_空白を挟まない_128_バイトまで() {
+    fn スキームと区切りの間は空白を含まない_128_バイトまで() {
         let found = |between: &str| {
             contains_base64_data_url(&format!("data:{between};base64,{}", "A".repeat(64)))
         };
@@ -100,7 +100,7 @@ mod tests {
     }
 
     #[test]
-    fn 片方の印だけや_ただの長い英数字は_data_url_とみなさない() {
+    fn 片方の区切りだけや単なる長い英数字は_data_url_とみなさない() {
         let long = "lnbc1".repeat(1000);
         for text in [
             "",

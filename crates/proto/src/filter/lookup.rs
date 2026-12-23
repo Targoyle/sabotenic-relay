@@ -165,7 +165,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn タグの条件は_境目の前後のどの値の数でも素朴な照合と一致する(
+        fn タグ条件は境界前後のどの値数でも素朴な照合と一致する(
             pool in vec(value(), 2 * FEW_TAG_VALUES),
             conditions in vec((prop::char::range('a', 'c'), 0..FEW_TAG_VALUES), 1..=FEW_CONDITIONS + 2),
             tags in vec((prop::char::range('a', 'c'), value()), 0..12),
@@ -196,7 +196,7 @@ mod tests {
         }
 
         #[test]
-        fn 一つの値の照合は_境目の前後のどの値の数でも素朴な照合と一致する(
+        fn 単一値の照合は境界前後のどの値数でも素朴な照合と一致する(
             pool in vec(0..100u16, 2 * FEW_VALUES),
             wanted in 0..100u16,
             sort in any::<bool>(),

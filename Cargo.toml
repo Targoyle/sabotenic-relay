@@ -9,8 +9,8 @@ rust-version = "1.96"
 license = "MIT"
 publish = false
 
-# クレートは、ここにあるものを `名前.workspace = true` で使う。
-# ここに無いものを足すときは、まずそのクレートの Cargo.toml に書き、複数のクレートで使うようになったらここへ移す。
+# クレートはここに定義された依存を `名前.workspace = true` で参照する。
+# ここに無い依存を追加するときは、まず該当クレートの Cargo.toml に書き、複数クレートで使用する時点でここへ移す。
 [workspace.dependencies]
 sabotenic-geoip = { path = "crates/geoip" }
 sabotenic-proto = { path = "crates/proto" }
@@ -24,13 +24,13 @@ secp256k1 = "0.33"
 sha1 = "0.11"
 sha2 = "0.11"
 
-# 直列化
+# シリアライズ
 base64 = "0.23"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"
 
-# 保存
+# ストレージ
 heed = "0.23"
 
 # 入出力
@@ -44,7 +44,7 @@ thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = "0.3"
 
-# テストと計測
+# テストとベンチマーク
 criterion = "0.8"
 proptest = "1"
 tempfile = "3"
@@ -55,7 +55,7 @@ unsafe_op_in_unsafe_fn = "deny"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
-# 依存クレートは開発ビルドでも最適化する。署名の検証やハッシュを使うテストが遅くならないようにするため。
+# 依存クレートは開発ビルドでも最適化する。署名検証やハッシュを使うテストの実行速度を維持するため。
 [profile.dev.package."*"]
 opt-level = 2
 
@@ -63,9 +63,9 @@ opt-level = 2
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-# panic したらプロセスごと止め、外の仕組みに再起動させる。壊れた状態で動き続けない。
+# panic 時はプロセスごと停止し、外部の仕組みで再起動させる。壊れた状態のまま動作し続けない。
 panic = "abort"
-# プロファイラが行番号を引けるようにする。
+# プロファイラが行番号を参照できるようにする。
 debug = "line-tables-only"
 
 [profile.bench]

@@ -100,7 +100,7 @@ fn 要求と接続と投稿を_接続元と一緒に記録する() {
 
     let mut client = relay
         .try_connect_with(&[("Origin", "https://client.example"), ("User-Agent", "app")])
-        .unwrap_or_else(|status| panic!("つながらない（{status}）"));
+        .unwrap_or_else(|status| panic!("接続できない（{status}）"));
     client.publish_accepted(&stored);
     assert!(client.publish(&stored).0);
     assert!(client.publish(&ephemeral).0);
@@ -203,7 +203,7 @@ fn 要求と接続と投稿を_接続元と一緒に記録する() {
 }
 
 #[test]
-fn 問い合わせは_設定したときだけ_中身を除いて記録する() {
+fn クエリは設定有効時のみ内容を除いて記録する() {
     let relay = start(|config| config.access_log.queries = true);
     let mut client = relay.connect();
     client.query("line\nbreak", json!({"#t": [SECRET]}));
@@ -235,7 +235,7 @@ fn 問い合わせは_設定したときだけ_中身を除いて記録する() 
 }
 
 #[test]
-fn 信頼するプロキシの後ろでは_ヘッダーのアドレスと国を記録する() {
+fn 信頼するリバースプロキシ配下ではヘッダーのアドレスと国を記録する() {
     let relay = start(|config| {
         behind_proxy(config);
         config.access.allowed_countries = vec![CountryCode::from_letters(b"JP").unwrap()];
@@ -269,7 +269,7 @@ fn 信頼するプロキシの後ろでは_ヘッダーのアドレスと国を�
 }
 
 #[test]
-fn 頻度の上限と_要求を読む前に断った接続と_止めたときに開いていた接続を記録する() {
+fn レート制限と読取前に拒否した接続と停止時の接続を記録する() {
     let relay = start(|config| {
         config.limits.max_connections_per_ip = 1;
         config.limits.event_rate_per_sec = 1;
@@ -301,7 +301,7 @@ fn 頻度の上限と_要求を読む前に断った接続と_止めたときに
 }
 
 #[test]
-fn 起動し直しても_前の記録に足す() {
+fn 再起動しても既存ログに追記する() {
     let mut relay = start(|_| {});
     relay.connect();
     relay.restart();
@@ -312,7 +312,7 @@ fn 起動し直しても_前の記録に足す() {
 }
 
 #[test]
-fn 無効ならフォルダを作らず_有効でフォルダを作れなければ起動しない() {
+fn 無効ならディレクトリを作らず_有効時に作成できなければ起動しない() {
     let mut relay = start(|config| config.access_log.enabled = false);
     relay.connect();
     relay.stop();

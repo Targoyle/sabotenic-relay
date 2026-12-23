@@ -1,4 +1,4 @@
-# 改行コードを LF にそろえる。Windows と Linux の両方で作業するため。
+# Windows と Linux の両方で作業するため、改行コードを LF に統一する。
 * text=auto eol=lf
 
 *.mdb binary

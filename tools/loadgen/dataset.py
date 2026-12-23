@@ -37,23 +37,25 @@ class Dataset:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text + "\n", encoding="utf-8", newline="\n")
         except OSError as error:
-            raise SetupError(f"埋めた条件を書けない: {error}") from error
+            raise SetupError(f"データセット定義の書き込みに失敗した: {error}") from error
 
     @classmethod
     def load(cls, path: Path) -> "Dataset":
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
-            raise SetupError(f"埋めた条件を読めない: {error}") from error
+            raise SetupError(f"データセット定義の読み込みに失敗した: {error}") from error
         if not isinstance(raw, dict) or raw.get("format") != FORMAT:
-            raise SetupError(f"埋めた条件の形が違う: {path}")
+            raise SetupError(f"データセット定義の形式が不正: {path}")
         try:
             values = {field.name: raw[field.name] for field in fields(cls)}
             values["kinds"] = tuple(values["kinds"])
         except (KeyError, TypeError) as error:
-            raise SetupError(f"埋めた条件の項目が足りないか、型が違う: {path}") from error
+            raise SetupError(
+                f"データセット定義の必須項目が欠落しているか型が不正: {path}"
+            ) from error
         if not _is_valid(values):
-            raise SetupError(f"埋めた条件の値が範囲の外: {path}")
+            raise SetupError(f"データセット定義の値が有効範囲外: {path}")
         return cls(**values)
 
 

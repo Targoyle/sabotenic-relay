@@ -69,7 +69,7 @@ fn sample() -> Sample {
 
 fn lookup(c: &mut Criterion) {
     let sample = sample();
-    println!("データベースの大きさ: {} バイト", sample.bytes.len());
+    println!("データベースサイズ: {} バイト", sample.bytes.len());
     let database = CountryDatabase::open(sample.bytes.as_slice()).unwrap();
     let mut group = c.benchmark_group("lookup");
     for (name, addresses) in [

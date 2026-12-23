@@ -11,7 +11,7 @@ const QUERY_BUDGET: usize = 512;
 const MAX_REPLY_BYTES: usize = 64 * 1024;
 
 #[test]
-fn readme_の例のとおりに使える() -> Result<(), sabotenic_store::StoreError> {
+fn readme_の使用例どおりに動作する() -> Result<(), sabotenic_store::StoreError> {
     let dir = temp_dir();
     let store = Store::open(dir.path(), &options())?;
 

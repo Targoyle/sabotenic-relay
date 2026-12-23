@@ -774,7 +774,7 @@ mod tests {
     }
 
     #[test]
-    fn 絞り込める順に索引を選び_残る条件があるかを見分ける() {
+    fn 絞り込み順で索引を選び残余条件の有無を判定する() {
         let mut filter = Filter {
             ids: Some(vec![[1; 32], [1; 32]]),
             authors: Some(vec![[2; 32], [3; 32], [2; 32]]),
@@ -808,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn 著者と_kind_の組が多すぎるときは著者だけで引く() {
+    fn 著者と_kind_の組が上限超過のときは著者索引のみで引く() {
         let filter = Filter {
             authors: Some((0..100u8).map(|i| [i; 32]).collect()),
             kinds: Some((0..100).collect()),
@@ -818,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn タグは値の数が少ない条件を選ぶ() {
+    fn タグ条件は値数が少ない条件を優先する() {
         let pick = |tags: Vec<TagFilter>| {
             let filter = Filter {
                 tags,

@@ -1,6 +1,6 @@
 [package]
 name = "sabotenic-proto"
-description = "Nostr のプロトコルの型と処理。入出力を持たない"
+description = "Nostr プロトコルの型と処理。入出力を持たない"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -15,13 +15,13 @@ workspace = true
 bench = false
 
 [features]
-# 秘密鍵から署名つきのイベントを作る補助。テストと計測が使う。リレー本体では有効にしない。
+# 秘密鍵から署名付きイベントを生成する補助。テストとベンチマークでのみ使用し、リレー本体では有効にしない。
 signing = []
 
 [dependencies]
 secp256k1.workspace = true
 serde.workspace = true
-# `raw_value`：読めなかった整数の項目を、文字のまま読み直して、範囲の外の数を文法の誤りと区別するため。
+# `raw_value`：パースに失敗した整数項目を文字列のまま再読み込みし、範囲外の値を構文エラーと区別するため。
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 thiserror.workspace = true
@@ -29,7 +29,7 @@ thiserror.workspace = true
 [dev-dependencies]
 criterion.workspace = true
 proptest.workspace = true
-# 自分自身を dev-dependencies に入れて、テストと計測でだけ `signing` を有効にする。
+# 自分自身を dev-dependencies に追加し、テストとベンチマークでのみ `signing` を有効にする。
 sabotenic-proto = { path = ".", features = ["signing"] }
 
 [[bench]]

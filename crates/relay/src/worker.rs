@@ -729,7 +729,10 @@ mod tests {
         async fn until(&self, what: &str, mut is_true: impl FnMut(&Self) -> bool) {
             let deadline = Instant::now() + PATIENCE;
             while !is_true(self) {
-                assert!(Instant::now() < deadline, "時間内に成り立たない: {what}");
+                assert!(
+                    Instant::now() < deadline,
+                    "制限時間内に条件を満たさない: {what}"
+                );
                 sleep(Duration::from_millis(5)).await;
             }
         }
@@ -831,7 +834,7 @@ mod tests {
                     return seen;
                 }
                 let read = timeout(PATIENCE, self.stream.read_buf(&mut self.unread));
-                match read.await.expect("時間内に何か届くはず") {
+                match read.await.expect("制限時間内に受信するはず") {
                     Ok(0) | Err(_) => return Seen::Closed,
                     Ok(_) => {}
                 }
@@ -843,7 +846,7 @@ mod tests {
                 match self.next().await {
                     Seen::Text(text) => return text,
                     Seen::Ping => {}
-                    Seen::Closed => panic!("切れないはず"),
+                    Seen::Closed => panic!("切断されないはず"),
                 }
             }
         }
@@ -942,7 +945,7 @@ mod tests {
     }
 
     #[test]
-    fn 受信箱の処理は_積んだ量か件数がたまるたびに接続へ順番を譲る() {
+    fn インボックス処理は規定量または件数ごとに接続タスクへ譲る() {
         for (content_len, most_events) in [(LARGE, 3), (10, STEPS_PER_TURN)] {
             run(async {
                 let mut stage = stage(|_| {});
@@ -995,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn 遅い回線で受け取り続けている接続は_ping_に答えられなくても無通信とみなさない() {
+    fn 遅い回線で受信を続ける接続は_ping_に応答できなくても無通信とみなさない() {
         run(async {
             let mut stage = stage(|config| {
                 config.limits.ping_interval_secs = 1;
@@ -1018,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn イベントの枠が埋まっていても_配信と_ping_が届き_空けば書き込みへ進む() {
+    fn イベントバッファ枠が満杯でも配信と_ping_が届き_空き次第書き込みへ進む() {
         run(async {
             let mut stage = stage(|config| {
                 config.storage.write_queue_bytes = 1024;
@@ -1062,7 +1065,7 @@ mod tests {
     }
 
     #[test]
-    fn 問い合わせの_queue_が埋まっていても_配信と_ping_が届き_空けば問い合わせへ進む() {
+    fn クエリキューが満杯でも配信と_ping_が届き_空き次第クエリ実行へ進む() {
         run(async {
             let mut stage = stage(|config| {
                 config.limits.ping_interval_secs = 1;
@@ -1091,7 +1094,7 @@ mod tests {
     }
 
     #[test]
-    fn 枠を待機中に相手が切れても_受け取ったイベントは捨てない() {
+    fn バッファ枠の待機中に切断されても受信済みイベントは破棄しない() {
         run(async {
             let mut stage = stage(|config| {
                 config.storage.write_queue_bytes = 1024;
@@ -1119,15 +1122,16 @@ mod tests {
             let mut listener = listener;
             listener.expect_event(&ephemeral).await;
             stage
-                .until("切れた接続が片付く", |stage| {
-                    stage.conn(sender_id).is_none()
-                })
+                .until(
+                    "切断された接続がクリーンアップされる",
+                    |stage| stage.conn(sender_id).is_none(),
+                )
                 .await;
         });
     }
 
     #[test]
-    fn 実行中の_req_は_たどる範囲の数で接続の枠を使い_終われば値の数だけになる() {
+    fn 実行中の_req_は走査範囲数で接続制限枠を消費し_完了後は値数のみになる() {
         run(async {
             let mut stage = stage(|config| {
                 config.limits.max_filter_values_per_connection = 10_000;
@@ -1153,7 +1157,7 @@ mod tests {
     }
 
     #[test]
-    fn 接続元の枠は_ワーカーをまたいで合計し_どの終わり方でも全部戻る() {
+    fn 接続元クォータはワーカー横断で合算し_どの終了経路でも全量返却する() {
         run(async {
             let mut stage = stage(|config| {
                 config.limits.max_filter_values_per_connection = 10_000;
@@ -1240,7 +1244,9 @@ mod tests {
                     .try_send(Inbox::Slice(Box::new(late)))
                     .unwrap();
                 stage
-                    .until("接続が片付く", |stage| stage.conn(id).is_none())
+                    .until("接続がクリーンアップされる", |stage| {
+                        stage.conn(id).is_none()
+                    })
                     .await;
                 assert_eq!(load.used(), 2, "{ending}");
             }
@@ -1250,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn 購読のメモリの上限は_一つのワーカーに偏っても使え_超えたら別のワーカーでも断る() {
+    fn 購読メモリ上限は単一ワーカーに偏っても利用可能で_超過時は別ワーカーでも拒否する() {
         run(async {
             let stage = stage(|config| {
                 config.server.workers = 2;
@@ -1305,7 +1311,7 @@ mod tests {
     }
 
     #[test]
-    fn 購読が外れたら_索引の置き場が縮む前でも_空いた分だけ新しい購読を受ける() {
+    fn 購読解除後はインデックス格納領域の縮小前でも解放分だけ新規購読を受理する() {
         run(async {
             let stage = stage(|config| {
                 config.limits.max_subscription_memory_mib = 1;
@@ -1348,7 +1354,7 @@ mod tests {
     }
 
     #[test]
-    fn 値の多い接続が切れたら_ほかの操作が無くても_索引の片付けを終えて置き場を返す() {
+    fn 多数の値を持つ接続が切断されたら他操作無しでも遅延解放を終えて格納領域を返却する() {
         run(async {
             let stage = stage(|config| {
                 config.limits.max_filter_values_per_connection = 100_000;
@@ -1372,7 +1378,7 @@ mod tests {
 
             drop(peer);
             stage
-                .until("索引の片付けが終わる", |stage| {
+                .until("インデックスの遅延解放が完了する", |stage| {
                     let mut subs = stage.worker.subs.borrow_mut();
                     subs.is_empty() && !subs.tidy(0)
                 })
@@ -1388,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn 待っている_count_も購読のメモリに数え_上限を超えたら断り_終われば戻る() {
+    fn 待機中の_count_も購読メモリに計上し_上限超過時は拒否し_完了後に返却する() {
         run(async {
             let mut stage = stage(|config| {
                 config.limits.max_subscription_memory_mib = 1;

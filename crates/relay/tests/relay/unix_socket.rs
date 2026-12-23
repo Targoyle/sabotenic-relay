@@ -47,7 +47,7 @@ impl SocketRelay {
 
     fn connect(&self) -> Client<UnixStream> {
         self.try_connect_with(&[])
-            .unwrap_or_else(|status| panic!("つながらない（{status}）"))
+            .unwrap_or_else(|status| panic!("接続できない（{status}）"))
     }
 }
 
@@ -64,7 +64,7 @@ fn dial(path: &Path) -> UnixStream {
 }
 
 #[test]
-fn unix_ドメインソケットで_投稿と購読と情報を受け_終われば_1001_で閉じてファイルを消す() {
+fn unix_ドメインソケットで投稿_購読_nip_11_を受理し_終了時は_1001_で閉じてファイルを削除する() {
     let mut relay = SocketRelay::start(|_| {});
     assert_eq!(
         relay.relay.listen_address().to_string(),
@@ -120,7 +120,7 @@ fn 待ち受けているリレーがあれば起動せず_先のリレーはそ�
 }
 
 #[test]
-fn 残っていた古いソケットは消して起動し_ソケットでないファイルは消さずに断る() {
+fn 残留ソケットは削除して起動し_非ソケットファイルは削除せず拒否する() {
     let abandoned = SocketRelay::start(|config| {
         let ListenAddress::Unix(path) = &config.server.listen else {
             panic!("Unix ドメインソケットのはず");
@@ -140,7 +140,7 @@ fn 残っていた古いソケットは消して起動し_ソケットでない�
 }
 
 #[test]
-fn ヘッダーの接続元で数え_決まらない要求は断る() {
+fn ヘッダーの接続元で集計し_特定できない要求は拒否する() {
     let relay = SocketRelay::start(|config| {
         config.server.client_ip_header = "x-real-ip".to_owned();
         config.limits.max_connections_per_ip = 1;
@@ -152,13 +152,13 @@ fn ヘッダーの接続元で数え_決まらない要求は断る() {
     assert_eq!(connect("unknown").err(), Some(400));
     assert_eq!(relay.try_connect_with(&[]).err(), Some(400));
     drop(first);
-    wait_until("閉じた接続の枠が空く", || {
+    wait_until("閉じた接続のスロットが空く", || {
         connect("192.0.2.1").is_ok()
     });
 }
 
 #[test]
-fn ヘッダーを設定しなければ全員を_1_つの接続元として数え_要求を読まずに_429_で断る() {
+fn ヘッダー未設定時は全員を同一接続元として集計し_読取前に_429_で拒否する() {
     let relay = SocketRelay::start(|config| {
         config.limits.max_connections_per_ip = 2;
     });
@@ -166,7 +166,7 @@ fn ヘッダーを設定しなければ全員を_1_つの接続元として数�
 }
 
 #[test]
-fn 全体の接続の数の上限を超えたら_503_で断る() {
+fn 全体の接続数上限を超過したら_503_で拒否する() {
     let relay = SocketRelay::start(|config| {
         config.limits.max_connections = 2;
     });
@@ -185,13 +185,13 @@ fn assert_refuses_the_third_connection(relay: &SocketRelay, status: u16) {
         "{response}"
     );
     drop(first);
-    wait_until("閉じた接続の枠が空く", || {
+    wait_until("閉じた接続のスロットが空く", || {
         relay.try_connect_with(&[]).is_ok()
     });
 }
 
 #[test]
-fn 一斉につないでも_すべての接続を受ける() {
+fn 一斉接続しても全接続を受理する() {
     const CONNECTIONS: usize = 400;
     let relay = SocketRelay::start(|config| {
         config.limits.max_connections_per_ip = 0;
@@ -234,7 +234,7 @@ write_budget = 128
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        wait_until("つながる", || UnixStream::connect(&path).is_ok());
+        wait_until("接続できる", || UnixStream::connect(&path).is_ok());
         Process(process)
     };
 

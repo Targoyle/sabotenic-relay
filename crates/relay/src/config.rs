@@ -858,14 +858,14 @@ mod tests {
     const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
 
     #[test]
-    fn 見本のファイルは既定値と一致する() {
-        let example = Config::from_toml(EXAMPLE).expect("見本のファイルを読める");
+    fn 設定サンプルファイルは既定値と一致する() {
+        let example = Config::from_toml(EXAMPLE).expect("設定サンプルファイルを読める");
         assert_eq!(example, Config::default());
     }
 
     #[test]
-    fn 見本のファイルは全部の項目を並べている() {
-        let table: toml::Table = EXAMPLE.parse().expect("見本のファイルを読める");
+    fn 設定サンプルファイルは全項目を網羅している() {
+        let table: toml::Table = EXAMPLE.parse().expect("設定サンプルファイルを読める");
         let count = |name: &str| table[name].as_table().map_or(0, |t| t.len());
         assert_eq!(count("server"), 6);
         assert_eq!(count("access"), 4);
@@ -887,12 +887,12 @@ mod tests {
     }
 
     #[test]
-    fn 既定値は確認を通る() {
+    fn 既定値は検証を通過する() {
         Config::default().validate().expect("既定値は正しい");
     }
 
     #[test]
-    fn 知らない項目はエラーになる() {
+    fn 未知の項目はエラーになる() {
         assert!(matches!(
             Config::from_toml("[server]\nlistn = \"127.0.0.1:1\"\n"),
             Err(ConfigError::Parse(_))
@@ -1059,7 +1059,7 @@ mod tests {
     }
 
     #[test]
-    fn 前段の後ろで全員が同じ接続元になりうる設定に注意する() {
+    fn リバースプロキシ配下で全員が同一接続元になり得る設定に警告を出す() {
         let warned = |text: &str| {
             let config = Config::from_toml(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
             !config.warnings().is_empty()
@@ -1079,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn 国のコードは_大文字_2_文字だけを受ける() {
+    fn 国コードは大文字_2_文字のみ受理する() {
         let read = |countries: &str| {
             Config::from_toml(&format!(
                 "[access]\ngeoip_database = \"country.mmdb\"\nallowed_countries = {countries}\n"
@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn 国による制限が効かない設定に注意する() {
+    fn 国別制限が機能しない設定に警告を出す() {
         let warnings = |text: &str| {
             let config = Config::from_toml(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
             config.warnings()
@@ -1135,7 +1135,7 @@ mod tests {
     }
 
     #[test]
-    fn アクセスログに前段のアドレスだけが残る設定に注意する() {
+    fn アクセスログにリバースプロキシのアドレスのみ残る設定に警告を出す() {
         let warns = |server: &str| {
             let text = format!("{server}[access_log]\nenabled = true\ndir = \"log\"\n");
             let config = Config::from_toml(&text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
@@ -1176,7 +1176,7 @@ mod tests {
     }
 
     #[test]
-    fn ソケットのアクセス権は_持ち主が使える_3_桁の_8_進数だけを受ける() {
+    fn ソケット権限は所有者がアクセス可能な_3_桁の_8_進数のみ受理する() {
         let parse = |text: &str| SocketMode::try_from(text.to_owned()).map(SocketMode::bits);
         assert_eq!(parse("660"), Ok(0o660));
         assert_eq!(parse("600"), Ok(0o600));
@@ -1192,7 +1192,7 @@ mod tests {
 
     #[cfg(not(unix))]
     #[test]
-    fn unix_ドメインソケットは_使えない_os_では設定の誤りになる() {
+    fn unix_ドメインソケットは非対応_os_では設定エラーになる() {
         let error = Config::from_toml("[server]\nlisten = \"unix:relay.sock\"\n").unwrap_err();
         assert!(matches!(error, ConfigError::Invalid(_)));
         assert!(error.to_string().contains("Unix-like systems"), "{error}");
@@ -1200,7 +1200,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unix_ドメインソケットでは_信用する前段のアドレスが要らず_ヘッダーが空なら注意する() {
+    fn unix_ドメインソケットでは信頼するリバースプロキシのアドレスを不要とし_ヘッダー未設定時に警告を出す()
+     {
         let read = |more: &str| {
             Config::from_toml(&format!("[server]\nlisten = \"unix:relay.sock\"\n{more}"))
         };
@@ -1225,7 +1226,7 @@ mod tests {
     }
 
     #[test]
-    fn 検索の索引の場所は_空ならデータベースのフォルダの中になる() {
+    fn 検索インデックスの保存先が空ならデータディレクトリ配下になる() {
         let mut config = Config::default();
         config.storage.path = PathBuf::from("data/other");
         assert_eq!(config.search_path(), Path::new("data/other/search"));

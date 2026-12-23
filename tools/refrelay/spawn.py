@@ -19,7 +19,7 @@ def spawn_refrelay() -> Iterator[str]:
     try:
         line = process.stdout.readline().strip()
         if not line.isdigit():
-            raise RuntimeError(f"参照用のリレーが起動しなかった（出力: {line!r}）")
+            raise RuntimeError(f"参照実装リレーの起動に失敗した（出力: {line!r}）")
         yield f"ws://127.0.0.1:{line}"
     finally:
         process.terminate()

@@ -17,7 +17,7 @@ write_budget = 128
 "#;
 
 #[test]
-fn 設定の注意を出して起動し_sigterm_で正常に終わり_既定のログには接続のことを出さない() {
+fn 設定警告を出して起動し_sigterm_で正常終了し_既定ログに接続情報を出さない() {
     let dir = temporary_dir();
     std::fs::write(dir.path().join("relay.toml"), SETTINGS).unwrap();
     let mut relay = Command::new(env!("CARGO_BIN_EXE_sabotenic-relay"))

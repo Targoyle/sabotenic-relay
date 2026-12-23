@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn 読めないもの_大きすぎるもの_png_でないものは_場所と理由を付けて断る() {
+    fn 読取不能_サイズ超過_非_png_はパスと理由付きで拒否する() {
         let dir = temporary_dir();
         let path = dir.path().join("icon.png");
         let failure_of = |bytes: &[u8]| {

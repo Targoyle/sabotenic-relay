@@ -100,7 +100,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 区画をまたいでも_入れた順に引け_末尾の区画から捨てられる() {
+    fn チャンクをまたいでも挿入順に参照でき末尾チャンクから解放される() {
         let mut items = Segmented::new();
         for n in 0..SEGMENT * 3 + 1 {
             assert_eq!(items.len(), n);

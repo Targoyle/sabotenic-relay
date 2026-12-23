@@ -65,7 +65,7 @@ fn 保存しない_kind_は全部のワーカーの購読へ配り_保存しな�
 }
 
 #[test]
-fn 重複は署名を検証せずに受け_保存済みの_id_を名乗る別の内容は断る() {
+fn 重複は署名検証せず受理し_保存済み_id_と異なる内容は拒否する() {
     let relay = TestRelay::start(|_| {});
     let event = note(1, now(), "本物");
     let mut client = relay.connect();
@@ -88,7 +88,7 @@ fn 重複は署名を検証せずに受け_保存済みの_id_を名乗る別の
 }
 
 #[test]
-fn 決めた難しさに足りないイベントは_保存しない_kind_も署名を見る前に断り_id_の誤りは先に断る() {
+fn 目標難易度未満のイベントはエフェメラルも署名検証前に拒否し_id_エラーを優先して拒否する() {
     const DIFFICULTY: u32 = 8;
     let relay = TestRelay::start(|config| config.limits.min_pow_difficulty = DIFFICULTY);
     let mut client = relay.connect();
@@ -127,7 +127,7 @@ fn 決めた難しさに足りないイベントは_保存しない_kind_も署�
 }
 
 #[test]
-fn 古いバージョンは_ok_の_false_で断る() {
+fn 古いバージョンは_ok_の_false_で拒否する() {
     let relay = TestRelay::start(|_| {});
     let key = SigningKey::from_seed(1);
     let mut client = relay.connect();
@@ -151,7 +151,7 @@ fn 件数を返し_購読は作らない() {
 }
 
 #[test]
-fn 断った_req_は同じ_id_の購読を終わらせ_断った_count_は終わらせない() {
+fn 拒否した_req_は同_id_の購読を終了させ_拒否した_count_は終了させない() {
     let relay = TestRelay::start(|_| {});
     let mut client = relay.connect();
     client.query("a", json!({"kinds": [1]}));
@@ -176,7 +176,7 @@ fn 断った_req_は同じ_id_の購読を終わらせ_断った_count_は終わ
 }
 
 #[test]
-fn 不正な購読_id_の要求にも_closed_で答える() {
+fn 不正な購読_id_の要求にも_closed_で応答する() {
     let relay = TestRelay::start(|config| config.limits.max_subid_length = 8);
     let mut client = relay.connect();
     for id in ["", "123456789", &"長".repeat(100)] {
@@ -190,7 +190,7 @@ fn 不正な購読_id_の要求にも_closed_で答える() {
 }
 
 #[test]
-fn 読めないメッセージに_notice_で答え_接続は続く() {
+fn 読めないメッセージに_notice_で応答し_接続は維持する() {
     let relay = TestRelay::start(|_| {});
     let mut client = relay.connect();
     for garbage in ["", "x", "{}", "[]", r#"["WHAT"]"#] {
@@ -203,7 +203,7 @@ fn 読めないメッセージに_notice_で答え_接続は続く() {
 }
 
 #[test]
-fn 一度に届いた大量のメッセージに順番どおり答える() {
+fn 一度に届いた大量のメッセージに順番どおり応答する() {
     let relay = TestRelay::start(|_| {});
     let mut client = relay.connect();
     let events: Vec<_> = (0..300).map(|i| note(1, now(), format!("{i}"))).collect();
@@ -235,7 +235,7 @@ fn 一度に届いた大量のメッセージに順番どおり答える() {
 }
 
 #[test]
-fn 削除されたイベントは_もう一度届いても断る() {
+fn 削除済みイベントは再送されても拒否する() {
     let relay = TestRelay::start(|_| {});
     let key = SigningKey::from_seed(1);
     let event = note(1, now() - 5, "消す");
@@ -248,7 +248,7 @@ fn 削除されたイベントは_もう一度届いても断る() {
 }
 
 #[test]
-fn 認証には対応していないと答える() {
+fn 認証には未対応と応答する() {
     let relay = TestRelay::start(|_| {});
     let event = SigningKey::from_seed(1).sign_event(now(), 22242, vec![], "");
     let mut client = relay.connect();

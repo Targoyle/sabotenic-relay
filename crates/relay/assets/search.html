@@ -160,7 +160,7 @@ button {
 <p id="relay-description" class="note" hidden></p>
 </header>
 <main>
-<noscript><p class="note">このページで投稿を検索するには、JavaScript を有効にしてください。</p></noscript>
+<noscript><p class="note">このページで投稿を閲覧・検索するには、JavaScript を有効にしてください。</p></noscript>
 <div id="app" hidden>
 <form id="search" class="search" role="search">
 <label for="query">投稿を検索</label>
@@ -168,7 +168,7 @@ button {
 <button type="submit">検索</button>
 </form>
 <p id="connection" class="note" role="status"></p>
-<h2 id="heading">新しい投稿</h2>
+<h2 id="heading">最新の投稿</h2>
 <p id="summary" class="note" role="status"></p>
 <ol id="posts" class="posts" aria-labelledby="heading"></ol>
 <p id="ending" class="note" role="status"></p>
@@ -456,7 +456,7 @@ button {
       handlers.onStoredEnd();
     } else if (type === "CLOSED") {
       subscriptions.delete(id);
-      handlers.onRefused(cleanText(payload, MAX_REASON_CHARS) || "書かれていません");
+      handlers.onRefused(cleanText(payload, MAX_REASON_CHARS) || "記載なし");
     }
   }
 
@@ -516,13 +516,13 @@ button {
     moreButton.hidden = !canLoadOlder && !view.isRefused;
     moreButton.setAttribute("aria-disabled", String(view.isLoading));
     moreButton.textContent = view.isLoading
-      ? "読み込んでいます…"
+      ? "読み込み中…"
       : view.isRefused
         ? "もう一度試す"
         : "さらに読み込む";
     if (isFeed && !view.isLoading && !view.isRefused && !canLoadOlder && view.posts.size > 0) {
       byId("ending").textContent = isFull
-        ? `表示できるのは ${MAX_POSTS} 件までです。`
+        ? `表示できるのは最大 ${MAX_POSTS} 件までです。`
         : "これより古い投稿はありません。";
     }
   }
@@ -532,7 +532,7 @@ button {
       view.query !== "" && supportedNips !== null && !supportedNips.includes(SEARCH_NIP);
     view.isLoading = false;
     view.isRefused = !lacksSearch;
-    const hint = lacksSearch ? "このリレーは、検索に対応していません。" : "";
+    const hint = lacksSearch ? "このリレーは検索に対応していません。" : "";
     byId("summary").textContent = `${message}${hint}\n理由：${reason}`;
     refreshControls();
   }
@@ -561,7 +561,7 @@ button {
           showStoredPosts(stored);
         },
         onRefused(reason) {
-          showRefusal("リレーが、投稿の送信を止めました。", reason);
+          showRefusal("投稿の配信がリレーにより中断されました。", reason);
         },
       },
     );
@@ -578,7 +578,7 @@ button {
     dropOldestOverLimit();
     view.isLoading = false;
     byId("ending").textContent = "";
-    byId("summary").textContent = view.posts.size === 0 ? "投稿は、まだありません。" : "";
+    byId("summary").textContent = view.posts.size === 0 ? "まだ投稿はありません。" : "";
     refreshControls();
     requestNames();
   }
@@ -634,7 +634,7 @@ button {
         },
         onRefused(reason) {
           view.isLoading = false;
-          byId("ending").textContent = `リレーが、古い投稿の読み込みを断りました。\n理由：${reason}`;
+          byId("ending").textContent = `古い投稿の読み込みがリレーに拒否されました。\n理由：${reason}`;
           refreshControls();
         },
       },
@@ -644,7 +644,7 @@ button {
   function startSearch() {
     clearPosts();
     view.isLoading = true;
-    byId("summary").textContent = "検索しています…";
+    byId("summary").textContent = "検索中…";
     const id = subscribe(
       { kinds: [1], search: view.query, limit: SEARCH_LIMIT },
       {
@@ -665,7 +665,7 @@ button {
         },
         onRefused(reason) {
           view.isSearched = true;
-          showRefusal("リレーが、検索を断りました。", reason);
+          showRefusal("検索リクエストがリレーに拒否されました。", reason);
         },
       },
     );
@@ -677,7 +677,7 @@ button {
     }
     return count < SEARCH_LIMIT
       ? `${count} 件の投稿が見つかりました。`
-      : `${count} 件を表示しています。ほかにもあるときは、検索語を足して絞り込んでください。`;
+      : `上限の ${count} 件を表示しています。さらに絞り込むには検索語を追加してください。`;
   }
 
   function readQuery(value) {
@@ -695,8 +695,8 @@ button {
     view = newView(query);
     clearPosts();
     queryInput.value = query;
-    byId("heading").textContent = query === "" ? "新しい投稿" : `「${query}」の検索結果`;
-    byId("summary").textContent = "読み込んでいます…";
+    byId("heading").textContent = query === "" ? "最新の投稿" : `「${query}」の検索結果`;
+    byId("summary").textContent = "読み込み中…";
     byId("ending").textContent = "";
     showTitle();
     refreshControls();
@@ -749,7 +749,7 @@ button {
   function retryLater() {
     const longest = Math.min(LAST_RETRY_MS, FIRST_RETRY_MS * 2 ** failures);
     failures = Math.min(failures + 1, 10);
-    byId("connection").textContent = "リレーにつながっていません。自動でつなぎ直します。";
+    byId("connection").textContent = "リレーに接続されていません。自動で再接続します。";
     retryTimer = setTimeout(() => {
       retryTimer = 0;
       if (!document.hidden) {

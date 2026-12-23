@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn 期限を過ぎたイベントを断る() {
+    fn 期限切れのイベントを拒否する() {
         let refused = |at: u64| {
             let tags = vec![vec!["expiration".to_owned(), at.to_string()]];
             refuse_event(&Limits::default(), &event_at(NOW, tags), NOW).is_some()
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn 許可する_kind_を決めたら_一覧に無い_kind_を断る() {
+    fn 許可する_kind_を指定時は一覧外の_kind_を拒否する() {
         let refusal = |allowed_kinds: &[u16], kind: u16| {
             let limits = Limits {
                 allowed_kinds: allowed_kinds.to_vec(),
@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn 保護されたイベントを断り_kind_の確認を先にする() {
+    fn 保護されたイベントを拒否し_kind_検証を先に行う() {
         let protected = event_at(NOW, vec![vec!["-".to_owned()]]);
         let refusal = |allowed_kinds: &[u16]| {
             let limits = Limits {
@@ -220,7 +220,7 @@ mod tests {
     }
 
     #[test]
-    fn 本文の長さを_文字の数で比較し_上限を超えたら断る() {
+    fn 本文長を文字数で比較し_上限超過時は拒否する() {
         const MAX: usize = 4;
         let limits = Limits {
             max_content_length: MAX,
@@ -233,7 +233,7 @@ mod tests {
                     characters,
                     max_characters: MAX,
                 } => characters,
-                other => panic!("長さで断るはず: {other:?}"),
+                other => panic!("本文長で拒否するはず: {other:?}"),
             })
         };
         for content in ["", "abcd", "日本語だ", "🌵🌵🌵🌵", "👨‍👩", "e\u{301}e\u{301}"]
@@ -260,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn 本文の長さは_kind_ごとの値を優先し_リポストも同じ決まりで数える() {
+    fn 本文長は_kind_別設定を優先し_リポストも同じルールで数える() {
         let limits = Limits {
             max_content_length: 10,
             max_content_length_by_kind: [(1, 5), (6, 20), (30023, 0)].into(),
@@ -279,7 +279,7 @@ mod tests {
     }
 
     #[test]
-    fn data_url_は_本文とタグのどの要素にあっても_設定したときだけ断る() {
+    fn data_url_は本文とタグのいずれかにあれば設定有効時のみ拒否する() {
         let limits = Limits {
             refuse_data_urls: true,
             ..Limits::default()
@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn 設定より長い購読_id_を断る() {
+    fn 上限より長い購読_id_を拒否する() {
         let limits = Limits {
             max_subid_length: 3,
             ..Limits::default()

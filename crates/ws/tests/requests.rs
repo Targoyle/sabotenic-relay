@@ -31,7 +31,7 @@ fn head_with_host(request_line: &str, headers: &[(&str, &str)]) -> Vec<u8> {
 fn parse(bytes: &[u8]) -> Request<'_> {
     parse_request(bytes, DEFAULT_MAX_HEAD_BYTES)
         .unwrap()
-        .expect("先頭が終わりまであるはず")
+        .expect("リクエストヘッダーが終端まで揃っているはず")
 }
 
 fn upgrade(request_line: &str, headers: &[(&str, &str)]) -> Result<Option<Upgrade>, UpgradeError> {

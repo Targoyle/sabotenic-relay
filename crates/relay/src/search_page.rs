@@ -94,7 +94,7 @@ mod tests {
     }
 
     #[test]
-    fn ページは_外の資源も_許可されない書き方も使わない() {
+    fn ページは_外部リソースも_許可されない書き方も使わない() {
         let page = PAGE.to_ascii_lowercase();
         for unwanted in [
             " src=",

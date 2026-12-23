@@ -337,7 +337,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 十六進数の値は半分の大きさで持ち_元の値とだけ等しい() {
+    fn 十六進数の値は半分のサイズで保持し元の値とのみ一致する() {
         let hex = "00ff1234567890abcdef00ff1234567890abcdef00ff1234567890abcdef0a9f";
         let key = OwnedKey::new(Key::Tag(b'e', hex.as_bytes()));
         assert!(matches!(key, OwnedKey::HexTag(b'e', _)));
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn 値は長さによらず元の値とだけ等しく_短ければ確保をしない() {
+    fn 値は長さによらず元の値とのみ一致し短ければヒープ確保しない() {
         for len in [0, 1, 36, 37, 38, 255, 256, 5000] {
             let value = vec![b'x'; len];
             let key = OwnedKey::new(Key::Tag(b't', &value));
@@ -385,7 +385,7 @@ mod tests {
     }
 
     #[test]
-    fn 種類が違えば別の語になる() {
+    fn 種別が異なれば別の語になる() {
         let mut terms = Terms::new(SecretSeeded::new());
         let bytes = [7; 32];
         let keys = [
@@ -420,7 +420,7 @@ mod tests {
     }
 
     #[test]
-    fn 語の大きさは_64_バイト() {
+    fn 語のサイズは_64_バイト() {
         assert_eq!(size_of::<Term>(), 64);
     }
 }

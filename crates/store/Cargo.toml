@@ -1,6 +1,6 @@
 [package]
 name = "sabotenic-store"
-description = "イベントの保存と問い合わせ（LMDB）"
+description = "イベントの保存とクエリ（LMDB）"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

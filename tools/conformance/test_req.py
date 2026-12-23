@@ -294,7 +294,7 @@ async def test_events_arriving_during_query_follow_eose(relay_url, key):
             message = await _next_of_query(reader, "s")
         assert message[0] == "EOSE", message
         mixed = set(before_eose) & set(ids(late))
-        assert not mixed, f"問い合わせの最中に届いたイベントが EOSE の前に混ざった: {len(mixed)} 件"
+        assert not mixed, f"クエリ実行中に受信したイベントが EOSE より前に混入した: {len(mixed)} 件"
         assert len(before_eose) <= QUERY_LIMIT
         waiting = set(ids(late))
         while waiting:

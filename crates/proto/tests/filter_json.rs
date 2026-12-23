@@ -16,7 +16,7 @@ fn tag(name: u8, values: &[&str]) -> TagFilter {
 }
 
 #[test]
-fn すべての項目を読む() {
+fn すべての項目をデコードする() {
     let (a, b) = ("aa".repeat(32), "bb".repeat(32));
     let json = format!(
         r##"{{"ids":["{a}"],"authors":["{b}","{a}"],"kinds":[7,1],"since":1,"until":2,"limit":3,"#e":["{b}","{a}"],"#P":["あ",""]}}"##
@@ -38,7 +38,7 @@ fn すべての項目を読む() {
 }
 
 #[test]
-fn 空の配列は条件なしにならない() {
+fn 空の配列は条件未指定として扱われない() {
     for json in [
         r#"{"ids":[]}"#,
         r#"{"authors":[]}"#,
@@ -50,7 +50,7 @@ fn 空の配列は条件なしにならない() {
 }
 
 #[test]
-fn 重複を除く() {
+fn 重複を除去する() {
     let a = "aa".repeat(32);
     let json = format!(r##"{{"ids":["{a}","{a}"],"kinds":[1,2,1],"#t":["x","y","x"]}}"##);
     let filter = filter(&json);
@@ -60,7 +60,7 @@ fn 重複を除く() {
 }
 
 #[test]
-fn 知らない条件は黙って読み飛ばさずに断る() {
+fn 未知の条件をスキップせず拒否する() {
     for unknown in [
         r##""#emoji":["x"]"##,
         r##""#":1"##,
@@ -159,7 +159,7 @@ fn 項目の型と範囲() {
 }
 
 #[test]
-fn 整数の項目と文法の両方が誤っていれば先にある方を報告する() {
+fn 整数項目と構文の両方にエラーがあれば先頭側を報告する() {
     use FilterError::{InvalidField, InvalidJson};
     for (json, error) in [
         ("{\"since\":1e400", InvalidField(FilterField::Since)),
@@ -174,7 +174,7 @@ fn 整数の項目と文法の両方が誤っていれば先にある方を報�
 }
 
 #[test]
-fn e_と_p_の値は_64_文字の小文字の_16_進数だけ() {
+fn e_と_p_の値は_64_文字の小文字16進数のみ許可する() {
     let good = "ab".repeat(32);
     let bad = [
         String::new(),
@@ -210,7 +210,7 @@ fn e_と_p_の値は_64_文字の小文字の_16_進数だけ() {
 }
 
 #[test]
-fn 同じ項目が二回あれば断る() {
+fn 重複した項目を拒否する() {
     for (key, value, field) in [
         ("ids", "[]", FilterField::Ids),
         ("authors", "[]", FilterField::Authors),
@@ -229,7 +229,7 @@ fn 同じ項目が二回あれば断る() {
 }
 
 #[test]
-fn 要素の数の上限() {
+fn 要素数の上限() {
     let limits = FilterLimits {
         max_values: 2,
         ..FilterLimits::default()
@@ -248,7 +248,7 @@ fn 要素の数の上限() {
 }
 
 #[test]
-fn 検索の文字列は_長さの上限を決めたときだけ_そのまま読む() {
+fn 検索文字列は長さ上限を指定したときのみそのまま読む() {
     let limits = FilterLimits {
         max_search_bytes: Some(9),
         ..FilterLimits::default()
@@ -287,7 +287,7 @@ fn 検索の文字列は_長さの上限を決めたときだけ_そのまま読
 }
 
 #[test]
-fn 検索の文字列は_一致の判定にも値の数にも影響しない() {
+fn 検索文字列は一致判定にも値数にも影響しない() {
     let event = Event {
         id: [1; 32],
         pubkey: [2; 32],
@@ -308,7 +308,7 @@ fn 検索の文字列は_一致の判定にも値の数にも影響しない() {
 }
 
 #[test]
-fn 文法の誤り() {
+fn 構文エラー() {
     for json in [
         "",
         "{",
@@ -330,7 +330,7 @@ fn 文法の誤り() {
 }
 
 #[test]
-fn 値の総数は重複を除いたあとの数() {
+fn 値の総数は重複除去後の件数() {
     let (a, b) = ("aa".repeat(32), "bb".repeat(32));
     let json = format!(
         r##"{{"ids":["{a}"],"authors":["{a}","{b}","{a}"],"kinds":[1,2,3,3],"#e":["{a}"],"#t":["x","y"],"since":1,"until":2,"limit":3}}"##
@@ -341,7 +341,7 @@ fn 値の総数は重複を除いたあとの数() {
 }
 
 #[test]
-fn 深い入れ子で_スタックを使い切らない() {
+fn 深いネストでスタックオーバーフローしない() {
     let depth = 1_000_000;
     let deep = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
     assert_eq!(parse(&deep), Err(FilterError::NotAnObject));
@@ -367,7 +367,7 @@ fn 深い入れ子で_スタックを使い切らない() {
 }
 
 #[test]
-fn 値の多い_ids_と_authors_と_kinds_は順序によらず照合する() {
+fn 要素数の多い_ids_と_authors_と_kinds_は順序によらず照合する() {
     let event = |n: u8| Event {
         id: [n; 32],
         pubkey: [n; 32],

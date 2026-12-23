@@ -20,7 +20,7 @@ fn information(relay: &TestRelay) -> Value {
 }
 
 #[test]
-fn 保護されたイベントは_保存しない_kind_も断り_保存も配信もしない() {
+fn 保護イベントはエフェメラルも拒否し_保存も配信もしない() {
     let relay = TestRelay::start(|_| {});
     assert_eq!(
         information(&relay)["supported_nips"],
@@ -51,7 +51,7 @@ fn 保護されたイベントは_保存しない_kind_も断り_保存も配信
 }
 
 #[test]
-fn 許可した_kind_だけを受け_問い合わせと保存済みのイベントは変えない() {
+fn 許可した_kind_のみ受理し_クエリと保存済みイベントには影響しない() {
     let mut relay = TestRelay::start(|_| {});
     assert_eq!(
         information(&relay)["limitation"]["restricted_writes"],
@@ -87,7 +87,7 @@ fn 許可した_kind_だけを受け_問い合わせと保存済みのイベン�
 }
 
 #[test]
-fn 長い本文と_data_url_を断り_問い合わせと保存済みのイベントは変えない() {
+fn 長い本文と_data_url_を拒否し_クエリと保存済みイベントには影響しない() {
     const TOO_LONG: &str = "invalid: event content is longer than 100 characters";
     const HAS_DATA_URL: &str = "blocked: this relay does not accept events with base64 data URLs";
     let mut relay = TestRelay::start(|_| {});

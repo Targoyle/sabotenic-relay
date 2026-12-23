@@ -48,7 +48,7 @@ fn decode_vec(text: &str) -> Vec<u8> {
 }
 
 #[test]
-fn 検証の結果が仕様と一致する() {
+fn 検証結果が仕様と一致する() {
     assert_eq!(VECTORS.len(), 19);
     for (i, &(_, pubkey, _, message, sig, valid)) in VECTORS.iter().enumerate() {
         let result = verify_schnorr(&decode_vec(message), &decode(pubkey), &decode(sig));

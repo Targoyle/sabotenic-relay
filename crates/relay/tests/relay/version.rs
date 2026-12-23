@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::common::TestRelay;
 
 #[test]
-fn リレーの情報のバージョンは_コマンドが表示するものと同じ() {
+fn nip_11_のバージョンはコマンド表示値と同じ() {
     let relay = TestRelay::start(|config| {
         config.info.software = "https://relay.example/software".to_owned();
     });

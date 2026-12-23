@@ -20,7 +20,7 @@ sabotenic-ws.workspace = true
 
 base64.workspace = true
 bytes.workspace = true
-# 検索の索引の区分を、ヒープに読み込まず、ページキャッシュに任せて読む。
+# 検索インデックスのセグメントをヒープに読み込まず、ページキャッシュに任せて読む。
 memmap2 = "0.9.12"
 serde.workspace = true
 serde_json.workspace = true
@@ -34,7 +34,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# ワーカーをコアに固定し（thread）、ファイル記述子の上限を引き上げる（process）。unsafe を書かずに呼べる。
+# ワーカーのコア固定（thread）とファイル記述子上限の引き上げ（process）。unsafe なしで呼び出せる。
 rustix = { version = "1", features = ["process", "thread"] }
 
 [dev-dependencies]
@@ -42,10 +42,10 @@ sabotenic-geoip = { workspace = true, features = ["compose"] }
 sabotenic-proto = { workspace = true, features = ["signing"] }
 proptest.workspace = true
 tempfile.workspace = true
-# 結合のテストで、クライアントとして使う。
+# 結合テストでクライアントとして使用する。
 tungstenite = "0.30"
 
-# リレーを通した検索の時間と、索引を作る速さ。
+# リレーを通した検索のレイテンシとインデックス構築速度のベンチマーク。
 [[bench]]
 name = "search"
 harness = false

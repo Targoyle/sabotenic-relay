@@ -51,12 +51,12 @@ def parse_weights(text: str) -> tuple[tuple[str, float], ...]:
     for part in text.split(","):
         name, separator, value = part.partition("=")
         if name not in QUERY_TYPES:
-            raise ValueError(f"知らない問い合わせの種類: {name!r}")
+            raise ValueError(f"未知のクエリ種別: {name!r}")
         if name in weights:
-            raise ValueError(f"問い合わせの種類が重なっている: {name}")
+            raise ValueError(f"クエリ種別が重複している: {name}")
         weight = float(value) if separator else 1.0
         if not 0 < weight < math.inf:
-            raise ValueError(f"割合は 0 より大きい数にする: {part}")
+            raise ValueError(f"重みは 0 より大きい有限の数値を指定する: {part}")
         weights[name] = weight
     return tuple(weights.items())
 

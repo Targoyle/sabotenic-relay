@@ -97,11 +97,11 @@ class RelayClient:
         while True:
             remaining = deadline - loop.time()
             if remaining <= 0:
-                raise TimeoutError("応答が時間内に来なかった")
+                raise TimeoutError("応答がタイムアウトした")
             data = await asyncio.wait_for(self._websocket.recv(), remaining)
             message = json.loads(data)
             if not isinstance(message, list) or not message:
-                raise ProtocolError(f"配列でないメッセージ: {data[:200]!r}")
+                raise ProtocolError(f"メッセージが配列形式ではない: {data[:200]!r}")
             if predicate is None or predicate(message):
                 return message
             self._pending.append(message)
@@ -117,7 +117,7 @@ class RelayClient:
         await self.send(["EVENT", event])
         message = await self.recv(lambda m: is_for(m, event["id"], "OK"), timeout)
         if len(message) < 4 or not isinstance(message[2], bool) or not isinstance(message[3], str):
-            raise ProtocolError(f"OK の形が違う: {message}")
+            raise ProtocolError(f"OK メッセージの形式が不正: {message}")
         return Ok(message[2], message[3], message)
 
     async def req(
@@ -147,7 +147,7 @@ class RelayClient:
             event = await self.next_event(subscription_id, quiet)
         except TimeoutError:
             return
-        raise AssertionError(f"届かないはずのイベントが届いた: {event}")
+        raise AssertionError(f"受信されないはずのイベントを受信した: {event}")
 
     async def close_subscription(self, subscription_id: str) -> None:
         await self.send(["CLOSE", subscription_id])

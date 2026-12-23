@@ -69,7 +69,7 @@ mod tests {
     }
 
     #[test]
-    fn 仕様の例のイベントは_自分で決めた目標の難しさまで通る() {
+    fn 仕様例のイベントは自身が宣言した目標難易度まで通過する() {
         let id = id("000006d8c378af1779d2feebc7603a125d99eca0ccf1085959b307f64e5dd358");
         let event = mined(id, &["nonce", "776797", "20"]);
         assert_eq!(leading_zero_bits(&id), 21);
@@ -86,7 +86,7 @@ mod tests {
     }
 
     #[test]
-    fn 目標の難しさが無いか読めなければ_id_だけで決める() {
+    fn 目標難易度が無いか不正な場合は_id_のみで判定する() {
         let id = id(&format!("00{}", "f".repeat(62)));
         for nonce_tag in [
             vec!["nonce", "1"],

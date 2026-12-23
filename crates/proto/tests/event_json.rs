@@ -56,7 +56,7 @@ const FIELDS: [EventField; 7] = [
 ];
 
 #[test]
-fn 公開されているイベントを検証できる() {
+fn 既知の公開イベントを検証できる() {
     let event = parse(KNOWN).unwrap();
     assert_eq!(event.kind, 4);
     assert_eq!(event.created_at, 1_640_839_235);
@@ -70,7 +70,7 @@ fn 公開されているイベントを検証できる() {
 }
 
 #[test]
-fn 二つの直列化の形() {
+fn 二種類のシリアライズ形式() {
     let event = Event {
         id: [0x01; 32],
         pubkey: [0xab; 32],
@@ -106,7 +106,7 @@ fn 二つの直列化の形() {
 }
 
 #[test]
-fn 書き足しは前の中身を残す() {
+fn 追記は既存の内容を保持する() {
     let event = parse(KNOWN).unwrap();
     let mut out = b"abc".to_vec();
     event.write_json(&mut out);
@@ -140,7 +140,7 @@ fn 空のタグと空の本文() {
 }
 
 #[test]
-fn 文字列のエスケープを読む() {
+fn 文字列のエスケープをデコードする() {
     for (json, expected) in [
         (r#""\n\"\\\/\r\t\b\f""#, "\n\"\\/\r\t\u{8}\u{c}"),
         (r#""\u0000\u001f\u3042""#, "\u{0}\u{1f}あ"),
@@ -153,7 +153,7 @@ fn 文字列のエスケープを読む() {
 }
 
 #[test]
-fn 壊れた文字列は_json_の誤りになる() {
+fn 不正な文字列は_json_エラーになる() {
     for json in [
         r#""\ud83c""#,
         r#""\udf35""#,
@@ -174,7 +174,7 @@ fn 壊れた文字列は_json_の誤りになる() {
 }
 
 #[test]
-fn 壊れた_utf8_は受け付けない() {
+fn 不正な_utf8_を拒否する() {
     let json = with(EventField::Content, Some("\"?\""));
     for bad in [
         &b"\xff"[..],
@@ -198,7 +198,7 @@ fn 壊れた_utf8_は受け付けない() {
 }
 
 #[test]
-fn 未知のキーは読み飛ばす() {
+fn 未知のキーはスキップする() {
     let json = valid();
     let base = parse(&json).unwrap();
     for extra in [
@@ -315,7 +315,7 @@ fn 項目の型と範囲() {
 }
 
 #[test]
-fn 整数の項目と文法の両方が誤っていれば先にある方を報告する() {
+fn 整数項目と構文の両方にエラーがあれば先頭側を報告する() {
     use EventError::{InvalidField, InvalidJson};
     for (json, error) in [
         ("{\"kind\":1e400", InvalidField(EventField::Kind)),
@@ -338,7 +338,7 @@ fn 整数の項目と文法の両方が誤っていれば先にある方を報�
 }
 
 #[test]
-fn 文法の誤り() {
+fn 構文エラー() {
     let json = valid();
     for bad in [
         String::new(),
@@ -368,7 +368,7 @@ fn 文法の誤り() {
 }
 
 #[test]
-fn 大きさの上限() {
+fn サイズ上限() {
     let json = with(EventField::Tags, Some(r#"[["a","b","c"],["d"],[]]"#));
     let limits = EventLimits {
         max_bytes: json.len(),
@@ -427,7 +427,7 @@ fn 大きさの上限() {
 }
 
 #[test]
-fn 短い要素を詰め込んだイベントを_要素の総数の既定の上限で断る() {
+fn 短い要素を多数含むイベントを要素総数の既定上限で拒否する() {
     let event_with = |tags: Vec<Vec<&str>>| {
         let tags = serde_json::to_string(&tags).unwrap();
         with(EventField::Tags, Some(&tags))
@@ -446,7 +446,7 @@ fn 短い要素を詰め込んだイベントを_要素の総数の既定の上�
 }
 
 #[test]
-fn 深い入れ子で_スタックを使い切らない() {
+fn 深いネストでスタックオーバーフローしない() {
     let limits = EventLimits {
         max_bytes: 10_000_000,
         ..EventLimits::default()
@@ -477,7 +477,7 @@ fn 深い入れ子で_スタックを使い切らない() {
 }
 
 #[test]
-fn 検証は_id_と署名を別々に見る() {
+fn 検証は_id_と署名を個別に判定する() {
     let key = SigningKey::from_seed(1);
     let good = key.sign_event(1, 1, vec![vec!["t".into(), "x".into()]], "hello");
     let mut scratch = b"dirty".to_vec();
@@ -517,7 +517,7 @@ fn 検証は_id_と署名を別々に見る() {
 }
 
 #[test]
-fn 検証に通ったときだけ_json_を書き足す() {
+fn 検証に成功したときのみ_json_を追記する() {
     let good = SigningKey::from_seed(1).sign_event(1, 1, vec![], "a\u{1}b");
     for verify in [
         Event::verify_and_write_json,
@@ -611,7 +611,7 @@ fn id_checks(event: &Event) -> [Result<(), VerifyError>; 4] {
 }
 
 #[test]
-fn id_は本文どおりの形と標準の_json_の形のどちらでも通る() {
+fn id_は入力そのままの形式と標準_json_形式の両方で通る() {
     let mut secret = [0; 32];
     secret[31] = 3;
     let key = SigningKey::from_bytes(secret).unwrap();
@@ -639,7 +639,7 @@ fn id_は本文どおりの形と標準の_json_の形のどちらでも通る()
 }
 
 #[test]
-fn 正規でない書き方で届いても検証に通る() {
+fn 非正規な表記の_json_でも検証に通る() {
     let key = SigningKey::from_seed(1);
     let event = key.sign_event(
         1_700_000_000,
@@ -662,7 +662,7 @@ fn 正規でない書き方で届いても検証に通る() {
 }
 
 #[test]
-fn エラーの文は入力を含まない() {
+fn エラーメッセージは入力文字列を含まない() {
     let secret = "SECRET-TEXT";
     let json = with(EventField::Kind, Some(&format!("\"{secret}\"")));
     let error = parse(&json).unwrap_err();
@@ -670,7 +670,7 @@ fn エラーの文は入力を含まない() {
 }
 
 #[test]
-fn 署名用の鍵は番号ごとに決まる() {
+fn 署名用鍵は番号ごとに一意に決まる() {
     let a = SigningKey::from_seed(7);
     assert_eq!(a.pubkey(), SigningKey::from_seed(7).pubkey());
     assert_ne!(a.pubkey(), SigningKey::from_seed(8).pubkey());

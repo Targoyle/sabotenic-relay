@@ -50,7 +50,7 @@ fn three_events() -> Vec<Event> {
 }
 
 #[test]
-fn スキーマのバージョンが違えば開かない() {
+fn スキーマバージョンが一致しなければ開けない() {
     let dir = temp_dir();
     drop(open(dir.path()));
     put_raw(dir.path(), "meta", b"schema", &999u32.to_be_bytes());
@@ -64,7 +64,7 @@ fn スキーマのバージョンが違えば開かない() {
 }
 
 #[test]
-fn 壊れた記録はエラーになり_次の呼び出しで飛ばせる() {
+fn 破損レコードはエラーになり次回呼び出しでスキップできる() {
     let t = TestStore::new();
     t.write_many(&three_events());
     let t = t.edit(|dir| put_raw(dir, "events", &2u64.to_be_bytes(), b"broken"));
@@ -91,7 +91,7 @@ fn 壊れた記録はエラーになり_次の呼び出しで飛ばせる() {
 }
 
 #[test]
-fn 索引の項目が壊れていても_残りを欠かさずに返す() {
+fn 索引エントリが破損していても残りを欠落なく返す() {
     let t = TestStore::new();
     t.write_many(&three_events());
     let short_key = [&(!2u64).to_be_bytes()[..], &[0; 3]].concat();
@@ -116,7 +116,7 @@ fn 索引の項目が壊れていても_残りを欠かさずに返す() {
     for budget in [1, 2, usize::MAX] {
         let (got, errors) = query_with_errors(&t.store, Filter::default(), budget);
         assert_eq!(got, [id(3), id(2), id(1)]);
-        assert_eq!(errors, 1, "範囲の外にある項目には当たらない");
+        assert_eq!(errors, 1, "範囲外のエントリにはアクセスしない");
         let counted = count_with_errors(&t.store, Filter::default(), budget);
         assert_eq!(counted, (3, 1));
         let counted = count_with_errors(&t.store, by_tag_and_kind.clone(), budget);
@@ -128,7 +128,7 @@ fn 索引の項目が壊れていても_残りを欠かさずに返す() {
 }
 
 #[test]
-fn 壊れた項目が先頭にあっても掃除は進む() {
+fn 破損エントリが先頭にあってもクリーンアップは進む() {
     let t = TestStore::new();
     let mut events = three_events();
     for ev in &mut events {
@@ -155,7 +155,7 @@ fn 壊れた項目が先頭にあっても掃除は進む() {
 }
 
 #[test]
-fn 消す予定だけがあって_id_の索引が残っていても_片付けられる() {
+fn 削除予約のみ残って_id_索引が残存していてもクリーンアップできる() {
     let t = TestStore::new();
     let events = three_events();
     t.write_many(&events);
@@ -174,7 +174,7 @@ fn 消す予定だけがあって_id_の索引が残っていても_片付けら
 }
 
 #[test]
-fn 壊れた削除の印に当たった_1_件だけが失敗する() {
+fn 破損した削除マーカーに該当する_1_件のみが失敗する() {
     let events = three_events();
     let key = [b"e".to_vec(), hash_key(&[b"e", &id(2), &[1; 32]])].concat();
     for broken in [&b""[..], &[0; 8], &[9; 25]] {
@@ -190,13 +190,17 @@ fn 壊れた削除の印に当たった_1_件だけが失敗する() {
         assert_eq!(t.all(), [id(3), id(1)]);
 
         t.write(&request_for(9, 1, &events[1..2]));
-        assert_eq!(t.write(&events[1]), Deleted, "依頼が届けば印は直る");
+        assert_eq!(
+            t.write(&events[1]),
+            Deleted,
+            "削除依頼を再適用すれば削除マーカーが修復される"
+        );
         t.verify();
     }
 }
 
 #[test]
-fn アドレスのキーが衝突しても_他人のイベントは置き換えも削除もできない() {
+fn アドレスキーが衝突しても他人のイベントを置換も削除もできない() {
     let t = TestStore::new();
     let mine = event(1, 1, 30023, 100, &[&["d", "x"]]);
     let other_kind = event(2, 2, 30024, 100, &[&["d", "x"]]);
@@ -231,7 +235,7 @@ fn アドレスのキーが衝突しても_他人のイベントは置き換え�
 }
 
 #[test]
-fn 削除の印のキーが衝突しても_他人のイベントは断らない() {
+fn 削除マーカーのキーが衝突しても他人のイベントを拒否しない() {
     let mark_by_another = [&[0][..], &200u64.to_be_bytes(), &[2; 16]].concat();
     let ev = event(1, 1, 30023, 100, &[&["d", "x"]]);
     let address = hash_key(&[b"a", &30023u16.to_be_bytes(), &[1; 32], b"x"]);
@@ -264,13 +268,13 @@ fn 削除の印のキーが衝突しても_他人のイベントは断らない(
     let t = t.edit(|dir| {
         let marks = read_raw(dir, "deleted");
         let kept = marks.iter().filter(|(_, mark)| *mark == mark_by_another);
-        assert_eq!(kept.count(), 2, "先にある印を書き換えない");
+        assert_eq!(kept.count(), 2, "既存の削除マーカーを上書きしない");
     });
     assert_eq!(t.entries("deleted"), 3);
 }
 
 #[test]
-fn 最後のイベントを消して開き直しても_通し番号を使い回さない() {
+fn 末尾のイベントを削除して再オープンしても通し番号を再利用しない() {
     let t = TestStore::new();
     t.write_many(&[
         event(1, 1, 1, 1, &[]),

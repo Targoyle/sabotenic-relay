@@ -32,7 +32,7 @@ def open_relay(url: str):
 async def publish_accepted(client: RelayClient, *events: dict[str, Any]) -> None:
     for event in events:
         ok = await client.publish(event)
-        assert ok.accepted, f"受け付けられなかった: {ok.message!r} {event}"
+        assert ok.accepted, f"イベントが受理されなかった: {ok.message!r} {event}"
 
 
 async def publish_in_batches(
@@ -48,7 +48,7 @@ async def publish_in_batches(
 
 async def _expect_ok_true(client: RelayClient, event_id: str) -> None:
     reply = await client.recv(lambda m: is_for(m, event_id, "OK"))
-    assert reply[2] is True, f"受け付けられなかった: {reply}"
+    assert reply[2] is True, f"イベントが受理されなかった: {reply}"
 
 
 async def query_once(client: RelayClient, *filters: dict[str, Any]) -> list[dict[str, Any]]:
@@ -72,7 +72,7 @@ async def reply_to_broken_event(client: RelayClient, event_id: Any) -> Message:
     try:
         return await client.recv(lambda m: is_for(m, event_id, "OK"))
     except TimeoutError:
-        raise AssertionError("id が読めるイベントに OK が返らない") from None
+        raise AssertionError("ID を解析できるイベントに対して OK が返らない") from None
 
 
 def is_refusal(message: Message, event_id: Any) -> bool:
@@ -90,6 +90,6 @@ async def assert_connection_usable(client: RelayClient) -> None:
 
 
 def assert_reason_prefix(ok: Ok, *prefixes: str) -> None:
-    assert REASON_WITH_PREFIX.fullmatch(ok.message), f"理由文の形が違う: {ok.message!r}"
+    assert REASON_WITH_PREFIX.fullmatch(ok.message), f"理由メッセージの形式が不正: {ok.message!r}"
     if prefixes:
         assert ok.message.split(":", 1)[0] in prefixes, ok.message

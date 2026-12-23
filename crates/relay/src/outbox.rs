@@ -280,7 +280,7 @@ mod tests {
     }
 
     #[test]
-    fn 応答と配信と問い合わせの結果を分けて数える() {
+    fn 応答と配信とクエリ結果を分けて集計する() {
         let mut outbox = empty();
         outbox.push_own_bytes(b"abc");
         outbox.push_shared_text(b"[1,", &Bytes::from_static(b"2]"));
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn 空になったら場所を返す() {
+    fn 空になったら確保したバッファ領域を解放する() {
         let mut outbox = empty();
         for _ in 0..1000 {
             outbox.push_shared_text(b"prefix", &Bytes::from_static(b"body"));
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn 共有の本文は写さない() {
+    fn 共有の本文はコピーしない() {
         let body = Bytes::from(vec![b'x'; 1000]);
         let mut outbox = empty();
         outbox.push_shared_text(b"[", &body);

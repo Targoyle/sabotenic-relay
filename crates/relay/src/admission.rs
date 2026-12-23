@@ -140,7 +140,7 @@ mod tests {
     }
 
     #[test]
-    fn 同じ接続元の接続は_購読の量の枠を共有し_みな閉じれば数え直す() {
+    fn 同一接続元の接続は購読コストのクォータを共有し_全切断後にリセットする() {
         let admission = admission(100, 0);
         let load_from = |address: &str| {
             let mut permit = admission.enter().unwrap();
@@ -165,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn 全体の上限を超えると断り_減れば受ける() {
+    fn 全体の上限を超えると拒否し_減少後に受理する() {
         let admission = admission(2, 0);
         let first = admission.enter().unwrap();
         let _second = admission.enter().unwrap();
@@ -175,7 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn 接続元ごとの上限を超えると断り_減れば受ける() {
+    fn 接続元ごとの上限を超えると拒否し_減少後に受理する() {
         let admission = admission(100, 2);
         let mut permits: Vec<_> = (0..3).map(|_| admission.enter().unwrap()).collect();
         let accepted: Vec<bool> = permits
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn ipv4_を写した_ipv6_は_ipv4_として数える() {
+    fn ipv4_射影_ipv6_は_ipv4_として集計する() {
         let key = |text| SourceKey::from(ip(text));
         assert_eq!(key("::ffff:192.0.2.1"), key("192.0.2.1"));
         assert_ne!(key("::ffff:192.0.2.1"), key("::ffff:192.0.2.2"));

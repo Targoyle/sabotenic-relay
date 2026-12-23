@@ -84,7 +84,7 @@ fn 捨てるだけでもスレッドが止まる() {
 }
 
 #[test]
-fn 直下のパスで情報と_websocket_の両方を受け_ほかのパスは断る() {
+fn ルートパスで_nip_11_と_websocket_を受理し_他パスは拒否する() {
     let relay = TestRelay::start(|config| config.info.description = "検査用".to_owned());
     let request = |line: &str, accept: &str| {
         relay.http(&format!(
@@ -257,7 +257,7 @@ max_filter_values_per_ip = 0
     }
 
     #[test]
-    fn ファイル記述子が足りなければ必要な数を警告し_足りていれば接続の上限まで受けて_503_で断る() {
+    fn ファイル記述子が不足していれば必要数を警告し_足りていれば上限まで受理して_503_で拒否する() {
         let short = LimitedRelay::start(TOO_FEW_FOR_ALL_CONNECTIONS, 64);
         let [warning] = short.warnings.as_slice() else {
             panic!("警告は 1 件のはず: {:#?}", short.warnings);

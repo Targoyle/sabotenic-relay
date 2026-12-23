@@ -113,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn 残す日数より古い日のファイルだけを消し_形の合わない名前には触らない() {
+    fn 保持日数より古いファイルのみを削除し_形式外のファイル名には触れない() {
         const TODAY: &str = "2026-03-02";
         let kept = [
             "access-2026-03-03.jsonl",
@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn 途中で切れた行があれば_行を終わらせてから続きを足す() {
+    fn 末尾に未完了行があれば改行で閉じてから追記する() {
         let dir = temporary_dir();
         let files = DayFiles::in_folder(&dir.path().join("a/b"), 0).unwrap();
         let today = day("2026-12-23");
@@ -180,7 +180,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn ファイルとフォルダは_ほかの利用者が読めないように作る() {
+    fn ファイルとディレクトリは他ユーザーが読めない権限で作成する() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = temporary_dir();

@@ -120,7 +120,7 @@ fn authors(authors: &[u8]) -> Filter {
 }
 
 #[test]
-fn readme_の使い方の例() {
+fn readme_の使用例() {
     let mut index: SubIndex<(u32, u32)> = SubIndex::new();
     index.insert((1, 0), &[kinds(&[1])]);
     let mut matched = Vec::new();
@@ -162,7 +162,7 @@ fn 項目ごとに一致する() {
 }
 
 #[test]
-fn 載せた項目のほかの条件も確認する() {
+fn 登録項目の他の条件も検査する() {
     let mut index = SubIndex::new();
     let mut base = Filter {
         ids: Some(vec![[1; 32]]),
@@ -207,7 +207,7 @@ fn 載せた項目のほかの条件も確認する() {
 }
 
 #[test]
-fn 同じキーの登録は置き換えになる() {
+fn 同一キーの登録は置換になる() {
     let mut index = SubIndex::new();
     let new = |values| Inserted {
         values,
@@ -231,7 +231,7 @@ fn 同じキーの登録は置き換えになる() {
 }
 
 #[test]
-fn 取り除くと一致しなくなり_メモリも返す() {
+fn 削除すると一致しなくなりメモリも解放される() {
     let mut index = SubIndex::new();
     index.insert(1, &[authors(&[2])]);
     index.insert(2, &[authors(&[2]), kinds(&[1])]);
@@ -248,7 +248,7 @@ fn 取り除くと一致しなくなり_メモリも返す() {
 }
 
 #[test]
-fn 決して一致しないフィルターは載せない() {
+fn 一致不可能なフィルターは登録しない() {
     let mut index = SubIndex::new();
     let never = [
         authors(&[]),
@@ -282,7 +282,7 @@ fn 決して一致しないフィルターは載せない() {
 }
 
 #[test]
-fn 一つの購読の中で何度一致してもキーは一回だけ() {
+fn 同一購読内で複数一致してもキーは一度のみ返す() {
     let mut index = SubIndex::new();
     let p = |values: &[&str]| Filter {
         tags: vec![tag(b'p', values)],
@@ -307,7 +307,7 @@ fn 一つの購読の中で何度一致してもキーは一回だけ() {
 }
 
 #[test]
-fn 結果は_out_の末尾に足す() {
+fn 結果は_out_の末尾に追加する() {
     let mut index = SubIndex::new();
     index.insert(5, &[Filter::default()]);
     let mut out = vec![9];
@@ -350,7 +350,7 @@ fn 同じフィルターを持つ多数の購読() {
 }
 
 #[test]
-fn 空いた場所を使い直すので_入れ替えを続けてもメモリは増えない() {
+fn 空きスロットを再利用するため入れ替えを続けてもメモリは増加しない() {
     let mut index = SubIndex::new();
     let filters = |n: u32| {
         [Filter {
@@ -375,7 +375,7 @@ fn 空いた場所を使い直すので_入れ替えを続けてもメモリは�
 }
 
 #[test]
-fn 値の数は載せる前に数えた数と同じで_一致しないフィルターは数えない() {
+fn 値数は登録前のカウントと一致し一致不可能なフィルターは計上しない() {
     let mut filter = Filter {
         ids: Some(vec![[1; 32]; 2]),
         authors: Some(vec![[1; 32]; 3]),
@@ -411,7 +411,7 @@ fn numbered_event(numbers: impl Iterator<Item = usize>) -> Event {
 }
 
 #[test]
-fn 値が五千個ずつのフィルターとイベントでも_値どうしの総当たりをしない() {
+fn 値が五千個ずつのフィルターとイベントでも値どうしを総当たりしない() {
     const VALUES: usize = 5000;
     const FILTERS: usize = 20;
     let mut index = SubIndex::new();
@@ -439,7 +439,7 @@ fn 値が五千個ずつのフィルターとイベントでも_値どうしの�
 }
 
 #[test]
-fn 片方の値が少なければ_多いほうを数え上げない() {
+fn 片側の値数が少なければ多い側を走査しない() {
     const VALUES: usize = 5000;
     let mut index = SubIndex::new();
     index.insert(
@@ -623,7 +623,7 @@ const REMOVAL_ORDERS: [RemovalOrder; 4] = [
 ];
 
 #[test]
-fn どの順に外しても_メモリは残った値に見合う量に戻る() {
+fn どの順で削除してもメモリは残存値に見合う量に戻る() {
     const SUBS: usize = 601;
     for (shape, filters_for) in SHAPES {
         for (order, removed_at) in REMOVAL_ORDERS {
@@ -665,7 +665,7 @@ fn どの順に外しても_メモリは残った値に見合う量に戻る() {
 }
 
 #[test]
-fn 長い値が空き場所を隠していても_外したあとのメモリは残った値に見合う() {
+fn 長い値が空きスロットを塞いでいても削除後のメモリは残存値に見合う() {
     const SHORT: usize = 20_000;
     const KEPT: usize = 1000;
     const LONG: usize = 200;
@@ -699,7 +699,7 @@ fn 長い値が空き場所を隠していても_外したあとのメモリは�
 }
 
 #[test]
-fn 大量に入れて少しだけ残しても_正しく動き_メモリも戻る() {
+fn 大量登録後に少数のみ残しても正しく動作しメモリも戻る() {
     const SUBS: usize = 20_000;
     let is_kept = |n: &usize| n.is_multiple_of(1000);
     let mut index = SubIndex::new();
@@ -754,7 +754,7 @@ fn 大量に入れて少しだけ残しても_正しく動き_メモリも戻る
 }
 
 #[test]
-fn 詰め直しの途中で置き換えても_購読は一つのまま() {
+fn コンパクション途中で置換しても購読は単一のまま() {
     const SUBS: usize = 3000;
     let mut index = SubIndex::new();
     for n in 0..SUBS {
@@ -777,7 +777,7 @@ fn 詰め直しの途中で置き換えても_購読は一つのまま() {
 }
 
 #[test]
-fn 使用中の量で受け入れを止めても_確保する量はその上限の三倍に収まる() {
+fn 使用中メモリ量で受け入れを制限しても確保量は上限の三倍に収まる() {
     const LIMIT: usize = 8 << 20;
     for (shape, filters_for) in SHAPES {
         for (tidy_steps, most) in [(0, 3 * LIMIT), (1000, 3 * LIMIT / 2)] {
@@ -809,7 +809,7 @@ fn has_room_after_tidying(index: &mut SubIndex<usize>, limit: usize, steps: usiz
 }
 
 #[test]
-fn 片付け待ちが多くても_使用中の量で受け入れを止めれば_確保する量は上限の三倍に収まる() {
+fn クリーンアップ待ちが多くても使用中メモリ量で制限すれば確保量は上限の三倍に収まる() {
     const LIMIT: usize = 8 << 20;
     let shared_values = |author: u8| {
         vec![Filter {
@@ -851,7 +851,7 @@ fn 片付け待ちが多くても_使用中の量で受け入れを止めれば_
 }
 
 #[test]
-fn 上限まで入れた購読をすべて外したあと_片付けを進めながら_同じ購読を同じ数だけ入れ直せる() {
+fn 上限まで登録した購読を全削除した後クリーンアップを進めながら同数再登録できる() {
     const LIMIT: usize = 1 << 20;
     const STEPS: usize = 500;
     type Insert = fn(&mut SubIndex<usize>, usize, &[Filter]);
@@ -913,7 +913,7 @@ fn event_for_all(subs: usize) -> Event {
 }
 
 #[test]
-fn 大きい購読を外すと_片付けが終わる前から一致せず_片付けが終われば使用中の量も戻る() {
+fn 大きい購読を削除するとクリーンアップ完了前から一致せず完了後に使用中メモリ量も戻る() {
     const SUBS: usize = 8;
     let mut index = index_of_large_subs(SUBS - 1);
     let before = index.memory_in_use();
@@ -948,7 +948,7 @@ fn 大きい購読を外すと_片付けが終わる前から一致せず_片付
 }
 
 #[test]
-fn 大きい購読を移している途中でも_照合_解除_置き換えが正しい() {
+fn 大きい購読の移行途中でも照合と解除と置換が正しい() {
     const SUBS: usize = 40;
     let mut index = index_of_large_subs(SUBS);
     for key in (0..SUBS).filter(|key| key % 4 != 0) {
@@ -986,7 +986,7 @@ fn 大きい購読を移している途中でも_照合_解除_置き換えが�
 }
 
 #[test]
-fn 少しずつ登録する購読は_終わるまで無いものとして扱い_終わると置き換わる() {
+fn 段階的に登録する購読は完了まで未登録として扱い完了時に置換される() {
     let mut index = index_of_large_subs(2);
     let ev = event_for_all(3);
     let new = distinct_large_values(2);
@@ -1027,7 +1027,7 @@ fn 少しずつ登録する購読は_終わるまで無いものとして扱い_
 }
 
 #[test]
-fn 少しずつ登録する途中で詰め直しが始まっても_やり直して登録できる() {
+fn 段階的登録の途中でコンパクションが始まってもやり直して登録できる() {
     const SUBS: usize = 40;
     let mut index = index_of_large_subs(SUBS);
     let new = distinct_large_values(SUBS);
@@ -1052,7 +1052,7 @@ fn 少しずつ登録する途中で詰め直しが始まっても_やり直し�
 }
 
 #[test]
-fn 途中でフィルターを変えて少しずつ登録しても_壊れない() {
+fn 途中でフィルターを変更して段階的登録しても整合性が保たれる() {
     let mut index = SubIndex::new();
     let variants = [
         distinct_large_values(0),
@@ -1078,7 +1078,7 @@ fn 途中でフィルターを変えて少しずつ登録しても_壊れない(
 }
 
 #[test]
-fn 一回の操作で写す量は_索引の大きさによらない() {
+fn 一回の操作でコピーする量は索引サイズに依存しない() {
     const SUBS: usize = 150_000;
     const MOST: usize = 20_000;
     let shared = kinds(&[1]);
@@ -1159,7 +1159,7 @@ impl EventView for PackedRecord {
 }
 
 #[test]
-fn 保存の記録のような別の形のイベントでも同じ答えになる() {
+fn 別形式のイベント表現でも同じ一致結果になる() {
     let hex = "ab".repeat(32);
     let ev = with_tags(&[("p", &hex), ("t", ""), ("title", "x"), ("e", "z")]);
     let record = PackedRecord::new(&ev);
@@ -1436,7 +1436,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(2000))]
 
     #[test]
-    fn 総当たりと同じ答えになり_手間もメモリも値の総数に見合う(
+    fn 総当たりと同じ結果になり処理コストもメモリも値総数に見合う(
         ops in ops(12, 5, 60),
         pace in pace(),
     ) {
@@ -1444,7 +1444,7 @@ proptest! {
     }
 
     #[test]
-    fn ハッシュ値が何度も一致しても総当たりと同じ答えになる(
+    fn ハッシュ衝突が頻発しても総当たりと同じ結果になる(
         ops in ops(12, 5, 60),
         pace in pace(),
     ) {
@@ -1456,7 +1456,7 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
     #[test]
-    fn 購読と値が多くても総当たりと同じ答えになる(
+    fn 購読と値が多数でも総当たりと同じ結果になる(
         ops in ops(200, 25, 400),
         pace in pace(),
     ) {

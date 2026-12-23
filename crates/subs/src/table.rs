@@ -135,7 +135,7 @@ mod tests {
     }
 
     #[test]
-    fn 表を分けている途中でも_すべての番号を引ける() {
+    fn テーブル分割の途中でもすべての番号を引ける() {
         const IDS: u32 = ENTRIES_PER_SHARD as u32 * 9;
         let mut table = IdTable::default();
         assert_eq!(table.find(0, |_| true), None);

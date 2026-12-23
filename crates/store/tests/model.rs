@@ -371,7 +371,7 @@ proptest! {
             let mut efforts = HashSet::new();
             for budget in [1, budget, usize::MAX] {
                 let got = query_ids(&t.store, filters.clone(), now, budget);
-                prop_assert_eq!(&got, &expected, "区切り {}、{:?}", budget, &filters);
+                prop_assert_eq!(&got, &expected, "ステップ上限 {}、{:?}", budget, &filters);
 
                 let mut count = Count::new(filters.clone(), now);
                 while t.store.count_step(&mut count, budget).unwrap() == Progress::More {}
@@ -380,7 +380,7 @@ proptest! {
                     prop_assert_eq!(count.total(), model.count(&filters, now));
                 }
             }
-            prop_assert_eq!(efforts.len(), 1, "区切り方で手間が変わった");
+            prop_assert_eq!(efforts.len(), 1, "分割方法によって累計コストが変わった");
         }
 
         clean_all(&t.store, 2_000, 3);
@@ -396,7 +396,7 @@ proptest! {
     #![proptest_config(config(256))]
 
     #[test]
-    fn 途中で書き換えても壊れない(
+    fn 走査中に更新しても整合性が保たれる(
         events in events(),
         initial in vec(any::<Index>(), 1..40),
         between in vec((vec(any::<Index>(), 0..4), 0..20usize), 1..30),
@@ -431,7 +431,7 @@ proptest! {
         }
 
         let ids: HashSet<Id> = got.iter().map(|ev| ev.id).collect();
-        prop_assert_eq!(ids.len(), got.len(), "同じイベントを 2 回返した");
+        prop_assert_eq!(ids.len(), got.len(), "同一イベントを重複返却した");
         for ev in &got {
             prop_assert!(filters.iter().any(|f| f.matches(ev)));
         }
@@ -449,7 +449,7 @@ proptest! {
                 filter.matches(ev) && filter.limit.is_none_or(|n| (earlier.count() as u64) < n)
             };
             if filters.iter().any(is_within) {
-                prop_assert!(ids.contains(&ev.id), "残り続けたイベントが無い");
+                prop_assert!(ids.contains(&ev.id), "削除されなかったイベントが欠落している");
             }
         }
         if count_is_exact(&filters) {

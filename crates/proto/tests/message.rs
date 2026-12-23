@@ -52,7 +52,7 @@ fn write(message: RelayMessage<'_>) -> String {
 }
 
 #[test]
-fn 読めないメッセージでも_種類の名前は分かる() {
+fn 不正なメッセージでも種別名を取得できる() {
     for (message, label) in [
         ("[\"EVENT\",{}]", Some("EVENT")),
         (" [ \"REQ\"", Some("REQ")),
@@ -66,7 +66,7 @@ fn 読めないメッセージでも_種類の名前は分かる() {
 }
 
 #[test]
-fn event_と_auth_を読む() {
+fn event_と_auth_をデコードする() {
     let event = event();
     let json = json(&event);
     for message in [
@@ -82,7 +82,7 @@ fn event_と_auth_を読む() {
 }
 
 #[test]
-fn req_と_count_と_close_を読む() {
+fn req_と_count_と_close_をデコードする() {
     let request = Request {
         id: sub("s1"),
         filters: vec![
@@ -133,7 +133,7 @@ fn 購読_id_の長さ() {
 }
 
 #[test]
-fn 購読_id_が文字列なら不正でも_closed_で返す() {
+fn 購読_id_が文字列であれば不正値でも_closed_を返す() {
     for ng in ["", &"a".repeat(65), &"あ".repeat(65), &"a".repeat(100_000)] {
         for (label, request) in REQUEST_LABELS {
             for rest in ["", ",{}", ",1", ",{\"limit\":-1}"] {
@@ -159,7 +159,7 @@ fn 購読_id_が文字列なら不正でも_closed_で返す() {
 }
 
 #[test]
-fn 相手が分からなければ_notice() {
+fn 対象メッセージが特定できなければ_notice_を返す() {
     use MessageErrorKind::*;
     for (message, kind) in [
         ("", InvalidShape),
@@ -197,7 +197,7 @@ fn 相手が分からなければ_notice() {
 }
 
 #[test]
-fn event_が壊れていても_id_が読めれば_ok_で返す() {
+fn event_が不正でも_id_を読めれば_ok_を返す() {
     let good = event();
     let id = good.id;
     let json = json(&good);
@@ -247,7 +247,7 @@ fn event_が壊れていても_id_が読めれば_ok_で返す() {
 }
 
 #[test]
-fn req_と_count_が壊れていても購読_id_が読めれば_closed_で返す() {
+fn req_と_count_が不正でも購読_id_を読めれば_closed_を返す() {
     use MessageErrorKind::{InvalidJson, MissingElement};
     let filter = MessageErrorKind::Filter;
     for (label, request) in REQUEST_LABELS {
@@ -290,7 +290,7 @@ fn req_と_count_が壊れていても購読_id_が読めれば_closed_で返す
 }
 
 #[test]
-fn id_が二回あるイベントには最初の_id_で返す() {
+fn id_が重複するイベントは先頭の_id_を返す() {
     let (first, second) = ("ab".repeat(32), "cd".repeat(32));
     assert_eq!(
         error(&format!(
@@ -304,7 +304,7 @@ fn id_が二回あるイベントには最初の_id_で返す() {
 }
 
 #[test]
-fn 深い入れ子で_スタックを使い切らない() {
+fn 深いネストでスタックオーバーフローしない() {
     let limits = MessageLimits {
         max_bytes: 10_000_000,
         event: EventLimits {
@@ -354,7 +354,7 @@ fn 深い入れ子で_スタックを使い切らない() {
 }
 
 #[test]
-fn 値の総数を数えて上限を当てはめる() {
+fn 値の総数をカウントして上限を適用する() {
     let limits = MessageLimits {
         max_total_values: 5,
         ..MessageLimits::default()
@@ -434,7 +434,7 @@ fn 上限() {
 }
 
 #[test]
-fn 壊れた_utf8_は受け付けず大きさを先に見る() {
+fn 不正な_utf8_を拒否しつつサイズ制限を先に検査する() {
     let bytes = b"[\"CLOSE\",\"\xff\"]";
     let parse = |max_bytes| {
         let limits = MessageLimits {
@@ -586,7 +586,7 @@ fn リレーからのメッセージ() {
 }
 
 #[test]
-fn event_は分けて組み立てても同じ() {
+fn event_は分割して組み立てても同じ結果になる() {
     let json = json(&event());
     for subscription_id in ["s1", "a\"b\\", "\0\n\u{1f}\u{7f}", "あ🌵", "],["] {
         let mut parts = Vec::new();

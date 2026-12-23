@@ -37,7 +37,7 @@ fn behind_proxy(config: &mut Config) {
 }
 
 #[test]
-fn ヘッダーとデータベースの両方が受け入れる国と答えた接続だけを受ける() {
+fn ヘッダーとデータベースの両方が許可対象国と判定した接続のみ受理する() {
     let (_dir, path) = database_file();
     let relay = TestRelay::start(|config| {
         behind_proxy(config);
@@ -76,7 +76,7 @@ fn ヘッダーとデータベースの両方が受け入れる国と答えた�
 }
 
 #[test]
-fn 国で断った接続は_接続元ごとの数に残らない() {
+fn 国別制限で拒否した接続は接続元カウントに残らない() {
     let relay = TestRelay::start(|config| {
         behind_proxy(config);
         config.access.country_header = "x-country".to_owned();
@@ -87,7 +87,7 @@ fn 国で断った接続は_接続元ごとの数に残らない() {
     for _ in 0..5 {
         assert_eq!(connect("US").err(), Some(403));
     }
-    let _accepted = connect("JP").unwrap_or_else(|status| panic!("つながらない（{status}）"));
+    let _accepted = connect("JP").unwrap_or_else(|status| panic!("接続できない（{status}）"));
     assert_eq!(connect("US").err(), Some(403));
     assert_eq!(connect("JP").err(), Some(429));
 }

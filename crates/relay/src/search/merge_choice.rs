@@ -75,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn 同じくらいの大きさの区分が_決めた数だけ続いたら_まとめる() {
+    fn 同規模のセグメントが規定数連続したらマージする() {
         assert_eq!(choose_merge(&[], MIB), None);
         assert_eq!(choose_merge(&in_a_row([MIB; 7]), MIB), None);
         assert_eq!(choose_merge(&in_a_row([MIB; 8]), MIB), Some(0..8));
@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn 小さい区分が間にあっても_大きいほうが決めた数になれば一緒にまとめる() {
+    fn 小さいセグメントが挟まっても大きいセグメントが規定数に達すれば一緒にマージする() {
         let sizes = [5 * MIB, 1, 5 * MIB, 5 * MIB, 5 * MIB, 1, 1];
         let sizes = [&sizes[..], &[5 * MIB; 3]].concat();
         assert_eq!(choose_merge(&in_a_row(sizes.clone()), MIB), None);
@@ -94,7 +94,7 @@ mod tests {
     }
 
     #[test]
-    fn 番号の範囲に隙間があれば_またいでまとめない() {
+    fn シリアル番号範囲に隙間があればまたいでマージしない() {
         let mut pieces = in_a_row([MIB; 12]);
         pieces.remove(5);
         assert_eq!(choose_merge(&pieces, MIB), None);
@@ -104,14 +104,14 @@ mod tests {
     }
 
     #[test]
-    fn まとめた結果が大きくなりすぎる組は選ばない() {
+    fn マージ後のサイズが上限超過となる組は選ばない() {
         assert_eq!(choose_merge(&in_a_row([128 * MIB; 8]), MIB), Some(0..8));
         assert_eq!(choose_merge(&in_a_row([129 * MIB; 30]), MIB), None);
         assert_eq!(choose_merge(&in_a_row([u64::MAX; 30]), 0), None);
     }
 
     #[test]
-    fn 書き出しを続けても_区分の数と書き直す回数は対数で増える() {
+    fn 書き出しを続けてもセグメント数と書き換え量は対数的に増える() {
         let flushed = 1000;
         let mut pieces: Vec<Piece> = Vec::new();
         let mut rewritten = 0;

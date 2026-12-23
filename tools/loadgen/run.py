@@ -119,7 +119,7 @@ async def fill(config: Config) -> dict[str, Any]:
         parts = await fill_in_processes(config, spec, count, shards)
     total = merge_fill(parts)
     if not total.accepted:
-        raise SetupError(f"1 件も受け付けられなかった: {dict(total.rejected)}")
+        raise SetupError(f"イベントが 1 件も受理されなかった: {dict(total.rejected)}")
     Dataset(
         run_id=spec.run_id,
         authors=spec.authors,
@@ -140,11 +140,11 @@ async def run(config: Config) -> dict[str, Any]:
     total_of_queries = total_queries(config.query_rate, config.duration, config.query_count)
     no_queries = total_of_queries == 0 or (total_of_queries is None and not config.duration)
     if dataset is not None and no_queries:
-        raise SetupError("問い合わせの件数が 0。query-rate と duration を確認する")
+        raise SetupError("クエリ件数が 0 です。--query-rate と --duration を確認してください")
     spec = _spec_of_new_events(config, dataset) if config.publishing else None
     count = int(config.rate * config.duration) if config.rate else config.events
     if spec is not None and count < 1:
-        raise SetupError("送る件数が 0。rate と duration を確認する")
+        raise SetupError("送信件数が 0 です。--rate と --duration を確認してください")
     prepare_started = time.perf_counter()
     events = [] if spec is None else prepare(spec, count, _sign_processes(config))
     factory = (

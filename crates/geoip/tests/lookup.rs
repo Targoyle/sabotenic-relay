@@ -27,7 +27,7 @@ fn found<B: AsRef<[u8]>>(database: &CountryDatabase<B>, address: &str) -> String
 }
 
 #[test]
-fn ipv4_と_ipv6_の_いちばん狭い範囲の国を返す() {
+fn ipv4_と_ipv6_で最長一致する範囲の国を返す() {
     for record_size in RECORD_SIZES {
         let networks = [
             ("192.0.2.0", 24, "JP"),
@@ -59,7 +59,7 @@ fn ipv4_と_ipv6_の_いちばん狭い範囲の国を返す() {
 }
 
 #[test]
-fn ipv4_を写した_ipv6_は_木に写しが無くても_ipv4_として引く() {
+fn ipv4_射影_ipv6_は木に登録が無くても_ipv4_として引く() {
     let networks = [("192.0.2.0", 24, "JP"), ("2001:db8::", 32, "DE")];
     for record_size in RECORD_SIZES {
         let plain = with_networks(Composer::new(record_size), &networks);
@@ -74,7 +74,7 @@ fn ipv4_を写した_ipv6_は_木に写しが無くても_ipv4_として引く()
 }
 
 #[test]
-fn トンネルの_6to4_は_木に写しがあるときだけ_中の_ipv4_の国になる() {
+fn トンネルの_6to4_は木に登録があるときだけ内包する_ipv4_の国になる() {
     let networks = [("192.0.2.0", 24, "JP")];
     let plain = with_networks(Composer::new(RecordSize::Bits28), &networks);
     let inside = "2002:c000:0201::1";
@@ -86,7 +86,7 @@ fn トンネルの_6to4_は_木に写しがあるときだけ_中の_ipv4_の国
 }
 
 #[test]
-fn ipv4_だけの木では_ipv6_は載っていないものとする() {
+fn ipv4_のみの木では_ipv6_を未登録として扱う() {
     for record_size in RECORD_SIZES {
         let networks = [("192.0.2.0", 24, "JP"), ("128.0.0.0", 1, "US")];
         let composer = with_networks(Composer::new(record_size), &networks).ipv4_only();
@@ -101,7 +101,7 @@ fn ipv4_だけの木では_ipv6_は載っていないものとする() {
 }
 
 #[test]
-fn ipv4_の全体を_1_つの国にまとめた木も引ける() {
+fn ipv4_全体を単一の国に割り当てた木を引ける() {
     for (prefix, prefix_len) in [("0.0.0.0", 0), ("::", 0), ("::", 64)] {
         let composer = Composer::new(RecordSize::Bits24);
         let bytes = with_networks(composer, &[(prefix, prefix_len, "JP")]).compose();
@@ -126,7 +126,7 @@ fn 登録だけの国は使わない() {
 }
 
 #[test]
-fn 空のデータベースには何も載っていない() {
+fn 空のデータベースは何も返さない() {
     let database = CountryDatabase::open(Composer::new(RecordSize::Bits24).compose()).unwrap();
     assert_eq!(found(&database, "192.0.2.1"), "-");
     assert_eq!(found(&database, "2001:db8::1"), "-");
@@ -197,7 +197,7 @@ fn field_name(name: &str) -> Vec<u8> {
 const TO_DATA_AND_NOWHERE: &[u8] = &[0, 0, 17, 0, 0, 1];
 
 #[test]
-fn 手で並べたバイト列を読む() {
+fn 手組みのバイト列を読み込める() {
     let raw = Raw::ipv4(1, TO_DATA_AND_NOWHERE, JP);
     assert_eq!(raw.lookup("127.255.255.255"), Ok(Some(code("JP"))));
     assert_eq!(raw.lookup("128.0.0.0"), Ok(None));
@@ -205,7 +205,7 @@ fn 手で並べたバイト列を読む() {
 }
 
 #[test]
-fn 形の違うデータを断る() {
+fn 不正な形式のデータを拒否する() {
     let nested = |inner: &[u8]| [b"\xe1\x47country", inner].concat();
     for (data, expected) in [
         (nested(b"\xe1\x48iso_code\x42j1"), Ok(None)),
@@ -239,7 +239,7 @@ fn 形の違うデータを断る() {
 }
 
 #[test]
-fn 循環する木と_長すぎる木と_範囲の外を指す木を断る() {
+fn 循環や深さ超過や範囲外参照を含む木を拒否する() {
     let loops = Raw::ipv4(1, &[0, 0, 0, 0, 0, 0], JP);
     assert_eq!(loops.lookup("1.1.1.1"), Err(DatabaseError::TreeTooDeep));
 
@@ -268,7 +268,7 @@ fn 循環する木と_長すぎる木と_範囲の外を指す木を断る() {
 }
 
 #[test]
-fn 大きさを偽ったデータベースを開かない() {
+fn サイズが実態と合わないデータベースを拒否する() {
     for node_count in [2, 5, 100, u32::MAX] {
         let raw = Raw::ipv4(node_count, TO_DATA_AND_NOWHERE, JP);
         let error = raw.open().unwrap_err();
@@ -290,7 +290,7 @@ fn 大きさを偽ったデータベースを開かない() {
 }
 
 #[test]
-fn メタデータの誤りを断る() {
+fn メタデータのエラーを拒否する() {
     let good = Raw::ipv4(1, TO_DATA_AND_NOWHERE, JP).bytes();
     let changed = |from: &[u8], to: &[u8]| {
         let at = good
@@ -344,7 +344,7 @@ fn メタデータの誤りを断る() {
 }
 
 #[test]
-fn メタデータの印がデータの中にもあれば_最後のものを使う() {
+fn メタデータマーカーがデータ内にもあれば末尾のものを使う() {
     let data = [JP, b"\xab\xcd\xefMaxMind.com\xe0"].concat();
     let raw = Raw::ipv4(1, TO_DATA_AND_NOWHERE, &data);
     assert_eq!(raw.lookup("1.1.1.1"), Ok(Some(code("JP"))));

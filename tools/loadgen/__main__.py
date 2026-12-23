@@ -14,28 +14,28 @@ from .worker import FILTER_TYPES, Config, SetupError
 def _positive(text: str) -> int:
     value = int(text)
     if value < 1:
-        raise argparse.ArgumentTypeError("1 以上にする")
+        raise argparse.ArgumentTypeError("1 以上の整数を指定する")
     return value
 
 
 def _not_negative(text: str) -> float:
     value = float(text)
     if value < 0:
-        raise argparse.ArgumentTypeError("0 以上にする")
+        raise argparse.ArgumentTypeError("0 以上の値を指定する")
     return value
 
 
 def _not_negative_int(text: str) -> int:
     value = int(text)
     if value < 0:
-        raise argparse.ArgumentTypeError("0 以上にする")
+        raise argparse.ArgumentTypeError("0 以上の整数を指定する")
     return value
 
 
 def _kinds(text: str) -> tuple[int, ...]:
     kinds = tuple(int(part) for part in text.split(","))
     if not all(0 <= kind <= 65535 for kind in kinds):
-        raise argparse.ArgumentTypeError("kind は 0 から 65535")
+        raise argparse.ArgumentTypeError("kind は 0〜65535 の整数を指定する")
     return kinds
 
 
@@ -48,85 +48,123 @@ def _weights(text: str) -> tuple[tuple[str, float], ...]:
 
 def build_parser() -> argparse.ArgumentParser:
     defaults = Config(url="")
-    parser = argparse.ArgumentParser(prog="python -m tools.loadgen", description="負荷の生成")
+    parser = argparse.ArgumentParser(prog="python -m tools.loadgen", description="負荷生成ツール")
     add = parser.add_argument
-    add("--url", default=os.environ.get("RELAY_URL"), help="相手。省くと RELAY_URL")
-    add("--connections", type=int, default=defaults.connections, help="購読する接続の数")
-    add("--subscriptions", type=_positive, default=defaults.subscriptions, help="接続ごとの購読数")
-    add("--filter", choices=FILTER_TYPES, default=defaults.filter, help="フィルターの型")
-    add("--publishers", type=_positive, default=defaults.publishers, help="投稿する接続の数")
-    add("--rate", type=_not_negative, default=defaults.rate, help="毎秒の件数。0 は送れるだけ")
-    add("--duration", type=_not_negative, default=defaults.duration, help="送る秒数")
-    add("--events", type=_positive, default=defaults.events, help="rate が 0 か fill のときの件数")
-    add("--authors", type=_positive, default=defaults.authors, help="公開鍵の数")
-    add("--tags", type=_positive, default=defaults.tags, help="t タグの値の数")
-    add("--kinds", type=_kinds, default=defaults.kinds, help="kind（カンマ区切り）")
-    add("--content-bytes", type=_positive, default=defaults.content_bytes, help="content の長さ")
-    add("--in-flight", type=_positive, default=defaults.in_flight, help="OK を待てる件数")
+    add("--url", default=os.environ.get("RELAY_URL"), help="対象リレーの URL。省略時は RELAY_URL")
+    add("--connections", type=int, default=defaults.connections, help="購読用の接続数")
+    add(
+        "--subscriptions",
+        type=_positive,
+        default=defaults.subscriptions,
+        help="1 接続あたりの購読数",
+    )
+    add("--filter", choices=FILTER_TYPES, default=defaults.filter, help="フィルター種別")
+    add("--publishers", type=_positive, default=defaults.publishers, help="投稿用の接続数")
+    add(
+        "--rate",
+        type=_not_negative,
+        default=defaults.rate,
+        help="毎秒の送信件数（0 の場合は上限なし）",
+    )
+    add("--duration", type=_not_negative, default=defaults.duration, help="送信継続時間（秒）")
+    add(
+        "--events",
+        type=_positive,
+        default=defaults.events,
+        help="--rate 0 または --fill 指定時の送信件数",
+    )
+    add("--authors", type=_positive, default=defaults.authors, help="使用する公開鍵の数")
+    add("--tags", type=_positive, default=defaults.tags, help="t タグ値の種類数")
+    add("--kinds", type=_kinds, default=defaults.kinds, help="送信する kind（カンマ区切り）")
+    add(
+        "--content-bytes", type=_positive, default=defaults.content_bytes, help="content のバイト長"
+    )
+    add(
+        "--in-flight",
+        type=_positive,
+        default=defaults.in_flight,
+        help="同時に OK 応答待ちにできる件数",
+    )
     add("--drain-timeout", type=_not_negative, default=defaults.drain_timeout)
-    add("--sign-processes", type=int, default=0, help="署名のプロセス数。0 は CPU の数")
-    add("--compression", action="store_true", help="permessage-deflate を申し出る")
-    add("--processes", type=_positive, default=defaults.processes, help="負荷を分けるプロセスの数")
-    add("--unix-socket", help="Unix ドメインソケットのパス。--url はホスト名とパスに使う")
+    add("--sign-processes", type=int, default=0, help="署名用プロセス数（0 の場合は CPU コア数）")
+    add("--compression", action="store_true", help="permessage-deflate 圧縮をネゴシエートする")
+    add(
+        "--processes",
+        type=_positive,
+        default=defaults.processes,
+        help="負荷生成を分散するプロセス数",
+    )
+    add("--unix-socket", help="Unix ドメインソケットのパス（--url はホスト名とパスの指定に使用）")
     add(
         "--created-at-spread",
         type=_not_negative_int,
         default=defaults.created_at_spread,
-        help="created_at を、今から何秒前までに散らすか",
+        help="created_at を現在時刻から遡って分散させる範囲（秒）",
     )
-    add("--fill", action="store_true", help="保存するイベントを送る。全件をメモリに持たない")
-    add("--dataset", help="埋めた条件のファイル。--fill は書き、--queries は読む")
+    add(
+        "--fill",
+        action="store_true",
+        help="事前投入モードでイベントを送信する（全件をメモリに保持しない）",
+    )
+    add(
+        "--dataset",
+        help="データセット定義ファイルのパス（--fill で書き出し、--queries で読み込み）",
+    )
     add(
         "--queries",
         type=_weights,
-        help="問い合わせの負荷。mix か、種類[=割合] のカンマ区切り",
+        help="クエリ負荷の重み指定（mix または 種別[=重み] のカンマ区切り）",
     )
-    add("--with-publish", action="store_true", help="問い合わせと同時に、購読と投稿もする")
+    add("--with-publish", action="store_true", help="クエリ実行と同時に購読および投稿も行う")
     add(
         "--query-connections",
         type=_positive,
         default=defaults.query_connections,
-        help="問い合わせる接続の数",
+        help="クエリ用の接続数",
     )
     add(
         "--query-rate",
         type=_not_negative,
         default=defaults.query_rate,
-        help="全体で毎秒の REQ の数。0 は送れるだけ",
+        help="全体の毎秒 REQ 送信数（0 の場合は上限なし）",
     )
     add(
         "--query-in-flight",
         type=_positive,
         default=defaults.query_in_flight,
-        help="接続ごとに同時に開く REQ の数",
+        help="1 接続あたりの同時 REQ 数",
     )
     add(
         "--query-count",
         type=_not_negative_int,
         default=defaults.query_count,
-        help="問い合わせの件数。0 は duration で決める",
+        help="総クエリ件数（0 の場合は --duration で決定）",
     )
     add(
         "--query-sample",
         type=_not_negative_int,
         default=defaults.query_sample,
-        help="返ったイベントを何件に 1 件確認するか。0 は確認しない",
+        help="受信イベントを何件に 1 件検証するか（0 の場合は検証しない）",
     )
-    add("--query-seed", type=int, default=defaults.query_seed, help="問い合わせを作る種")
-    add("--output", type=Path, help="結果の JSON を書くファイル。省くと標準出力")
-    add("--allow-remote", action="store_true", help="ループバックでない相手への送信を許す")
+    add("--query-seed", type=int, default=defaults.query_seed, help="クエリ生成の乱数シード")
+    add("--output", type=Path, help="結果 JSON の出力先ファイル（省略時は標準出力）")
+    add(
+        "--allow-remote",
+        action="store_true",
+        help="ループバック以外の接続先リレーへの送信を許可する",
+    )
     return parser
 
 
 def _conflict(args: dict) -> str | None:
     if args["fill"] and args["queries"] is not None:
-        return "--fill と --queries は一緒に使えない"
+        return "--fill と --queries は同時には指定できない"
     if args["with_publish"] and args["queries"] is None:
-        return "--with-publish は --queries と使う"
+        return "--with-publish は --queries と併用する必要がある"
     if (args["fill"] or args["queries"] is not None) and not args["dataset"]:
-        return "--fill と --queries には --dataset が要る"
+        return "--fill と --queries には --dataset の指定が必要"
     if args["dataset"] and not args["fill"] and args["queries"] is None:
-        return "--dataset は --fill か --queries と使う"
+        return "--dataset は --fill または --queries と併用する必要がある"
     return None
 
 
@@ -135,15 +173,20 @@ def main() -> int:
     args = vars(parser.parse_args())
     output, allow_remote = args.pop("output"), args.pop("allow_remote")
     if not args["url"]:
-        parser.error("--url か RELAY_URL で相手を指定する")
+        parser.error("--url または RELAY_URL で対象リレーを指定する")
     conflict = _conflict(args)
     if conflict:
         parser.error(conflict)
     if args["unix_socket"] is not None:
         if not unix_sockets_supported():
-            parser.error(f"{UNIX_SOCKET_UNSUPPORTED}。--unix-socket を外して TCP でつなぐ")
+            parser.error(
+                f"{UNIX_SOCKET_UNSUPPORTED}。--unix-socket を外して TCP で接続してください"
+            )
     elif not is_loopback_url(args["url"]) and not allow_remote:
-        parser.error("相手がループバックではない。負荷をかけてよいリレーなら --allow-remote")
+        parser.error(
+            "接続先がループバックではありません。"
+            "負荷試験を許可するリレーであれば --allow-remote を指定してください"
+        )
     try:
         report = asyncio.run(run(Config(**args)))
     except SetupError as error:

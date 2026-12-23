@@ -17,7 +17,7 @@ fn 保存したイベントは_id_で見つかる() {
 }
 
 #[test]
-fn 同じ_id_は_2_回保存しない() {
+fn 同一_id_は重複保存しない() {
     let t = TestStore::new();
     let ev = event(1, 1, 1, 100, &[]);
     assert_eq!(t.write_many(&[ev.clone(), ev.clone()]), [Stored, Duplicate]);
@@ -27,7 +27,7 @@ fn 同じ_id_は_2_回保存しない() {
 }
 
 #[test]
-fn 保存しない_kind_は書かない() {
+fn 非保存対象の_kind_は書き込まない() {
     let t = TestStore::new();
     for (n, kind) in [(1, 20000), (2, 29999)] {
         let outcome = t.write(&event(n, 1, kind, 100, &[]));
@@ -40,7 +40,7 @@ fn 保存しない_kind_は書かない() {
 }
 
 #[test]
-fn 置き換えできる_kind_は新しいほうを残す() {
+fn 置換可能な_kind_は新しいイベントを保持する() {
     for kind in [0, 3, 10000, 19999] {
         let t = TestStore::new();
         assert_eq!(t.write(&event(1, 1, kind, 100, &[])), Stored);
@@ -54,7 +54,7 @@ fn 置き換えできる_kind_は新しいほうを残す() {
 }
 
 #[test]
-fn 時刻が同じなら_id_が小さいほうを残す() {
+fn 同一時刻なら_id_が小さいイベントを保持する() {
     for (kind, tags) in [(10002, &[][..]), (30023, &[&["d", "x"][..]][..])] {
         let t = TestStore::new();
         assert_eq!(t.write(&event(5, 1, kind, 100, tags)), Stored);
@@ -66,7 +66,7 @@ fn 時刻が同じなら_id_が小さいほうを残す() {
 }
 
 #[test]
-fn 置き換えは公開鍵と_kind_の組ごと() {
+fn 置換は公開鍵と_kind_の組ごとに行う() {
     let t = TestStore::new();
     let outcomes = t.write_many(&[
         event(1, 1, 10002, 100, &[]),
@@ -80,7 +80,7 @@ fn 置き換えは公開鍵と_kind_の組ごと() {
 }
 
 #[test]
-fn アドレスで指す_kind_は_d_の値ごとに残す() {
+fn アドレス可能_kind_は_d_タグ値ごとに保持する() {
     let t = TestStore::new();
     let long = "d".repeat(2_000);
     let longer = format!("{long}d");
@@ -102,7 +102,7 @@ fn アドレスで指す_kind_は_d_の値ごとに残す() {
 }
 
 #[test]
-fn 空の_d_と_d_が無いものは同じ組() {
+fn 空の_d_タグと_d_タグ無しは同じ組として扱う() {
     let t = TestStore::new();
     let outcomes = t.write_many(&[
         event(1, 1, 30023, 100, &[]),
@@ -120,7 +120,7 @@ fn 空の_d_と_d_が無いものは同じ組() {
 }
 
 #[test]
-fn 削除の依頼は本人のイベントだけを消す() {
+fn 削除依頼は同一著者のイベントのみ削除する() {
     let t = TestStore::new();
     t.write_many(&[event(1, 1, 1, 100, &[]), event(2, 2, 1, 101, &[])]);
     let request = event(
@@ -137,7 +137,7 @@ fn 削除の依頼は本人のイベントだけを消す() {
 }
 
 #[test]
-fn 削除の依頼のあとで届いたイベントを断る() {
+fn 削除依頼後に到着した対象イベントを拒否する() {
     let t = TestStore::new();
     let request = event(9, 1, 5, 50, &[&["e", &hex(&id(1))], &["e", &hex(&id(2))]]);
     let outcomes = t.write_many(&[request, event(1, 1, 1, 100, &[]), event(2, 2, 1, 100, &[])]);
@@ -146,7 +146,7 @@ fn 削除の依頼のあとで届いたイベントを断る() {
 }
 
 #[test]
-fn 削除の依頼は削除の依頼で消えない() {
+fn 削除依頼自体は別の削除依頼で消えない() {
     let t = TestStore::new();
     let outcomes = t.write_many(&[
         event(1, 1, 5, 100, &[&["e", &hex(&id(7))]]),
@@ -159,7 +159,7 @@ fn 削除の依頼は削除の依頼で消えない() {
 }
 
 #[test]
-fn アドレスで指した削除は依頼の時刻までに効く() {
+fn アドレス指定の削除は依頼時刻以前のイベントに有効() {
     let t = TestStore::new();
     let addr = |d: &str| format!("30023:{}:{d}", hex(&[1; 32]));
     t.write_many(&[
@@ -201,7 +201,7 @@ fn アドレスで指した削除は依頼の時刻までに効く() {
 }
 
 #[test]
-fn 置き換えできる_kind_もアドレスで消せる() {
+fn 置換可能な_kind_もアドレス指定で削除できる() {
     let t = TestStore::new();
     let pk = hex(&[1; 32]);
     t.write_many(&[
@@ -233,7 +233,7 @@ fn 置き換えできる_kind_もアドレスで消せる() {
 }
 
 #[test]
-fn 他人のアドレスを指した削除は効かない() {
+fn 他人のアドレスを指す削除依頼は無効() {
     let t = TestStore::new();
     t.write(&event(1, 1, 30023, 100, &[&["d", "x"]]));
     let addr = format!("30023:{}:x", hex(&[1; 32]));
@@ -243,7 +243,7 @@ fn 他人のアドレスを指した削除は効かない() {
 }
 
 #[test]
-fn 消した新しいものの代わりに古いものを受け付ける() {
+fn 新しいイベントを削除した後は古いイベントを受け付ける() {
     let t = TestStore::new();
     let outcomes = t.write_many(&[
         event(1, 1, 10002, 100, &[]),
@@ -257,14 +257,14 @@ fn 消した新しいものの代わりに古いものを受け付ける() {
 }
 
 #[test]
-fn 期限を過ぎたイベントを断る() {
+fn 期限切れイベントを拒否する() {
     let t = TestStore::new();
     let at = |n, expiration: u64| event(n, 1, 1, 100, &[&["expiration", &expiration.to_string()]]);
     assert_eq!(t.write_at(&at(1, 499), 500), Expired);
     assert_eq!(
         t.write_at(&at(2, 500), 500),
         Expired,
-        "ちょうどは過ぎたもの"
+        "期限時刻ちょうどは期限切れ扱い"
     );
     assert_eq!(t.write_at(&at(3, 501), 500), Stored);
     let ephemeral = event(4, 1, 20001, 100, &[&["expiration", "499"]]);
@@ -274,7 +274,7 @@ fn 期限を過ぎたイベントを断る() {
 }
 
 #[test]
-fn 期限を過ぎたイベントは返さず_掃除で消える() {
+fn 期限切れイベントは返却せず期限切れ削除で消える() {
     let t = TestStore::new();
     let mut events: Vec<_> = (1..=5u8)
         .map(|n| {
@@ -312,7 +312,7 @@ fn 期限を過ぎたイベントは返さず_掃除で消える() {
 }
 
 #[test]
-fn 期限を過ぎた古いものは_置き換えを妨げない() {
+fn 期限切れの古いイベントは置換を妨げない() {
     for sweep in [false, true] {
         let t = TestStore::new();
         let newer = event(1, 1, 10002, 200, &[&["expiration", "500"]]);
@@ -329,7 +329,7 @@ fn 期限を過ぎた古いものは_置き換えを妨げない() {
 }
 
 #[test]
-fn 依頼が期限で消えても_削除の効果は残る() {
+fn 削除依頼が期限切れで消えても削除効果は残る() {
     let t = TestStore::new();
     let request = event(
         9,
@@ -345,7 +345,7 @@ fn 依頼が期限で消えても_削除の効果は残る() {
 }
 
 #[test]
-fn 同じタグが重なっていても消せる() {
+fn 重複タグがあっても削除できる() {
     let t = TestStore::new();
     let ev = event(1, 1, 1, 100, &[&["t", "x"], &["t", "x"], &["T", "x"]]);
     t.write(&ev);

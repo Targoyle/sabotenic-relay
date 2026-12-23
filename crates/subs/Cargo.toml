@@ -1,6 +1,6 @@
 [package]
 name = "sabotenic-subs"
-description = "購読の索引。届いたイベントに一致する購読を引く。入出力を持たない"
+description = "購読インデックス。受信イベントに一致する購読を検索する。入出力を持たない"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,9 +11,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-# 表の実体。標準の HashMap の中身と同じもの（rust-lang が保守、MIT OR Apache-2.0）。
-# 直接使うのは、キーを表の外に置いて番号だけを入れる `HashTable` が標準に無いため。
-# 既定のハッシュ関数（foldhash）は使わないので、機能を外す。
+# ハッシュ表の実装。標準の HashMap と同じ実装（rust-lang 保守、MIT OR Apache-2.0）。
+# 直接依存するのは、キーを外部に置いて番号だけ格納する `HashTable` が標準ライブラリに無いため。
+# 既定のハッシュ関数（foldhash）は使わないため feature を無効にする。
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 sabotenic-proto.workspace = true
 

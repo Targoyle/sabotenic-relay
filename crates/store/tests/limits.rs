@@ -25,7 +25,7 @@ fn index_entries(t: &TestStore) -> u64 {
 }
 
 #[test]
-fn 書き込みは索引の項目の数で区切り_残りは次の呼び出しで書ける() {
+fn 書き込みは索引項目数でステップ分割し残りは次回呼び出しで書く() {
     let t = TestStore::new();
     let events = heavy_events(5, &[]);
     let json = b"{}".as_slice();
@@ -43,7 +43,7 @@ fn 書き込みは索引の項目の数で区切り_残りは次の呼び出し�
 }
 
 #[test]
-fn 多くのイベントを指す削除の依頼は_すぐに効き_少しずつ消える() {
+fn 多数イベント対象の削除依頼は即時反映され段階的にクリーンアップされる() {
     let t = TestStore::new();
     let mut events = heavy_events(12, &[&["d", "x"]]);
     assert_eq!(t.write_many(&events), [Stored; 12]);
@@ -71,7 +71,11 @@ fn 多くのイベントを指す削除の依頼は_すぐに効き_少しずつ
         };
         assert!(t.query(by_ids).is_empty());
         assert!(events.iter().all(|ev| !t.store.contains(&ev.id).unwrap()));
-        assert_eq!(t.entries("by_id"), 2, "消し終える前に ID では引けなくなる");
+        assert_eq!(
+            t.entries("by_id"),
+            2,
+            "クリーンアップ完了前に ID では引けなくなる"
+        );
         assert_eq!(t.store.stats().unwrap().events, 2);
         t.verify();
 
@@ -92,7 +96,7 @@ fn 多くのイベントを指す削除の依頼は_すぐに効き_少しずつ
 }
 
 #[test]
-fn 片付けの途中で閉じても_開き直して続きから進める() {
+fn クリーンアップ途中で閉じても再オープンして続きから進める() {
     let mut t = TestStore::new();
     let events = heavy_events(2, &[]);
     t.write_many(&events);
@@ -115,7 +119,7 @@ fn 片付けの途中で閉じても_開き直して続きから進める() {
 }
 
 #[test]
-fn 片付けを待つイベントと同じものを_もう一度保存できる() {
+fn クリーンアップ待ちのイベントと同一のものを再保存できる() {
     let t = TestStore::new();
     let first = with_many_tags(event(1, 1, 10002, 100, &[&["d", "x"]]), MANY_TAGS);
     let second = event(2, 1, 10002, 200, &[]);
@@ -147,7 +151,7 @@ fn 片付けを待つイベントと同じものを_もう一度保存できる(
 }
 
 #[test]
-fn 期限切れの掃除も索引の項目の数で区切る() {
+fn 期限切れ削除も索引項目数でステップ分割する() {
     let t = TestStore::new();
     let events = heavy_events(8, &[&["expiration", "1001"]]);
     t.write_many(&events);
@@ -159,7 +163,7 @@ fn 期限切れの掃除も索引の項目の数で区切る() {
         assert_eq!(
             t.store.count_all(vec![Filter::default()], now).unwrap(),
             0,
-            "掃除の途中でも見えない"
+            "期限切れ削除の途中でも参照されない"
         );
         let before = index_entries(&t);
         let cleaned = t.store.clean_up(now, 1_000).unwrap();
@@ -178,7 +182,7 @@ fn 期限切れの掃除も索引の項目の数で区切る() {
 }
 
 #[test]
-fn 書き込みで余った分は片付けに使う() {
+fn 書き込み処理の余剰コストをクリーンアップに充てる() {
     let t = TestStore::new();
     let json = b"{}".as_slice();
     let old = event(1, 1, 10002, 100, &[&["t", "x"]]);
@@ -198,7 +202,7 @@ fn 書き込みで余った分は片付けに使う() {
 }
 
 #[test]
-fn 何も書かない呼び出しも_片付けの残りを報告する() {
+fn 書き込みが無い呼び出しでもクリーンアップ残有無を報告する() {
     let t = TestStore::new();
     let nothing: [(&Event, &[u8]); 0] = [];
     let written = t.store.write_batch(nothing, NOW, BUDGET).unwrap();
@@ -237,7 +241,7 @@ fn unmatched_values(salt: u8) -> TagFilter {
 }
 
 #[test]
-fn 照合の手間が大きい問い合わせは_記録の数より細かく区切る() {
+fn 照合の処理コストが大きいクエリはレコード数より細かくステップ分割する() {
     const RECORDS: usize = 20;
     const TAGS: usize = 500;
     let t = TestStore::new();
@@ -282,7 +286,7 @@ fn 照合の手間が大きい問い合わせは_記録の数より細かく区�
 }
 
 #[test]
-fn 読み出すバイト数が大きい問い合わせは細かく区切る() {
+fn 読み出しバイト数が大きいクエリは細かくステップ分割する() {
     const JSON_LEN: usize = 100_000;
     let t = TestStore::new();
     let json = vec![b'x'; JSON_LEN];
@@ -349,7 +353,7 @@ fn fill(t: &TestStore, tags: usize, json_len: usize) -> Vec<Event> {
 }
 
 #[test]
-fn 残りが少なくなると新しい保存を断り_削除と掃除は続けられる() {
+fn 空き容量が少なくなると新規保存を拒否し削除とクリーンアップを継続する() {
     for (tags, json_len) in [(0, 100), (0, 50_000), (30, 500), (400, 10)] {
         let t = small_store(1024 * 1024);
         let stored = fill(&t, tags, json_len);
@@ -380,7 +384,7 @@ fn 残りが少なくなると新しい保存を断り_削除と掃除は続け�
 }
 
 #[test]
-fn 余地を_0_に設定しても_満杯のあとで掃除が進む() {
+fn 予約領域を_0_に設定しても満杯後にクリーンアップが進む() {
     for (tags, json_len) in [(0, 100), (0, 50_000), (30, 500), (400, 10)] {
         let t = small_store(0);
         let json = vec![b'x'; json_len];
@@ -418,7 +422,7 @@ fn 余地を_0_に設定しても_満杯のあとで掃除が進む() {
 }
 
 #[test]
-fn 大きなまとまりが満杯に当たっても_書ける分は書く() {
+fn 大きなバッチが満杯に達しても保存可能な分は書き込む() {
     let events: Vec<Event> = (0..1_500).map(|n| numbered(n, 1, 30)).collect();
     let stored = |budget| {
         let t = small_store(0);
@@ -438,7 +442,7 @@ fn 大きなまとまりが満杯に当たっても_書ける分は書く() {
 }
 
 #[test]
-fn 入りきらない_1_件は_ほかのイベントを巻き込まない() {
+fn 容量超過の_1_件は他のイベントの保存を妨げない() {
     for reserved_size in [0, 1024 * 1024] {
         let t = small_store(reserved_size);
         let huge = vec![b'x'; 8 * 1024 * 1024];
@@ -459,7 +463,7 @@ fn 入りきらない_1_件は_ほかのイベントを巻き込まない() {
 }
 
 #[test]
-fn まだ届いていないイベントへの削除の印は_上限の数までにする() {
+fn 未到着イベント向けの削除マーカーは上限数に制限する() {
     const LIMIT: u64 = 50;
     let t = TestStore::with(&StoreOptions {
         max_deletion_marks: LIMIT,
@@ -479,13 +483,13 @@ fn まだ届いていないイベントへの削除の印は_上限の数まで�
         hits as u64
     };
     assert_eq!(deleted(0..250), LIMIT);
-    assert!(deleted(0..50) < LIMIT, "古い印が入れ替わる");
-    assert!(deleted(200..250) > 0, "新しい印も入る");
+    assert!(deleted(0..50) < LIMIT, "古い削除マーカーが追い出される");
+    assert!(deleted(200..250) > 0, "新しい削除マーカーが記録される");
     t.verify();
 }
 
 #[test]
-fn 実際に消したイベントの印は_上限を超えても残る() {
+fn 実削除済みイベントの削除マーカーは上限を超えても保持される() {
     let t = TestStore::with(&StoreOptions {
         max_deletion_marks: 5,
         ..options()

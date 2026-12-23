@@ -65,7 +65,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 個数によらず元の列と同じ答えを返す() {
+    fn 個数によらず元の列と同じ結果を返す() {
         for n in [0u16, 1, 2, 10, 11, 12, 300] {
             let source: Vec<u16> = (0..n).rev().chain(0..n).map(|i| i * 7).collect();
             let kinds = Kinds::new(Some(&source));
@@ -79,14 +79,14 @@ mod tests {
     }
 
     #[test]
-    fn 要約はよく使う_kind_を散らす() {
+    fn 要約ビットは頻出_kind_を分散させる() {
         let common = [0u16, 1, 2, 3, 4, 5, 6, 7];
         let all = common.iter().fold(0, |all, &k| all | bit(k));
         assert_eq!(all.count_ones(), 8);
     }
 
     #[test]
-    fn 大きさは_24_バイト() {
+    fn サイズは_24_バイト() {
         assert_eq!(size_of::<Kinds>(), 24);
     }
 }

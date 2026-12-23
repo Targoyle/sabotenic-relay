@@ -34,7 +34,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 英字_2_文字だけを受け_大文字にそろえる() {
+    fn 英字_2_文字のみを受け付けて大文字に正規化する() {
         for text in ["JP", "jp", "Jp"] {
             let code = CountryCode::from_letters(text.as_bytes()).unwrap();
             assert_eq!(code.to_string(), "JP");

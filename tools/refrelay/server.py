@@ -29,7 +29,7 @@ MAX_QUEUED_MESSAGES_BEFORE_ABORT = 100_000
 
 RELAY_INFO = {
     "name": "sabotenic refrelay",
-    "description": "適合性の検査に使う参照用のリレー。メモリの中だけで動く。",
+    "description": "適合性テスト用の参照実装リレー（インメモリ動作）。",
     "supported_nips": [1, 9, 11, 40, 45, 70],
     "version": "0.1.0",
     "limitation": {
@@ -49,7 +49,7 @@ class Connection:
 
     def send(self, *message: Any) -> None:
         if self.outbox.qsize() >= MAX_QUEUED_MESSAGES_BEFORE_ABORT:
-            logger.warning("送るものがたまりすぎた接続を閉じる")
+            logger.warning("送信キューが上限を超過した接続を切断する")
             self.websocket.transport.abort()
             return
         self.outbox.put_nowait(to_json(list(message)))

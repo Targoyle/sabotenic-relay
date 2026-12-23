@@ -50,7 +50,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 往復で元に戻る() {
+    fn エンコードとデコードの往復で元に戻る() {
         let bytes: [u8; 256] = std::array::from_fn(|i| i as u8);
         let text = encode(&bytes);
         assert_eq!(decode::<256>(text.as_bytes()), Some(bytes));
@@ -60,7 +60,7 @@ mod tests {
     }
 
     #[test]
-    fn 長さが違えば読まない() {
+    fn 長さが不正ならデコードしない() {
         assert_eq!(decode::<2>(b"0102"), Some([1, 2]));
         assert_eq!(decode::<2>(b"010"), None);
         assert_eq!(decode::<2>(b"01020"), None);
@@ -70,7 +70,7 @@ mod tests {
     }
 
     #[test]
-    fn 小文字の数字以外はどの位置でも読まない() {
+    fn 小文字の16進文字以外はどの位置でもデコードしない() {
         for byte in 0..=255u8 {
             let ok = matches!(byte, b'0'..=b'9' | b'a'..=b'f');
             assert_eq!(decode::<1>(&[byte, b'0']).is_some(), ok, "{byte:#x}");

@@ -7,16 +7,16 @@ ASYNC_TEST_TIMEOUT_SECONDS = 30
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
-    group = parser.getgroup("sabotenic", "適合性の検査")
+    group = parser.getgroup("sabotenic", "適合性テスト")
     group.addoption(
         "--relay-url",
-        help="検査する相手（例：ws://127.0.0.1:7000）。省くと RELAY_URL、"
-        "それも無ければ参照用のリレーを起動する",
+        help="テスト対象リレーの URL（例: ws://127.0.0.1:7000）。省略時は RELAY_URL、"
+        "それも未設定なら参照実装リレーを起動する",
     )
     group.addoption(
         "--allow-remote",
         action="store_true",
-        help="ループバックでない相手への接続を許す（相手にイベントを書き込む）",
+        help="ループバック以外の接続先リレーへの接続を許可する（イベントが書き込まれる）",
     )
 
 

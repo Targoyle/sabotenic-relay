@@ -42,7 +42,7 @@ mod tests {
     const GRACE: Duration = Duration::from_secs(5);
 
     #[test]
-    fn 超えたままの状態が猶予続いたら見切りをつける() {
+    fn 上限超過が猶予期間続いたら切断対象にする() {
         let start = Instant::now();
         let mut watch = BacklogWatch::new(100, GRACE);
         assert!(!watch.is_hopeless(100, start));
@@ -54,7 +54,7 @@ mod tests {
     }
 
     #[test]
-    fn 一度でも下回れば_猶予を数え直す() {
+    fn 一度でも上限以下になれば猶予期間をリセットする() {
         let start = Instant::now();
         let mut watch = BacklogWatch::new(100, GRACE);
         assert!(!watch.is_hopeless(200, start));
@@ -66,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn 上限の何倍もたまったら_猶予を待たない() {
+    fn 上限の既定倍率を超過したら猶予を待たずに切断対象にする() {
         let mut watch = BacklogWatch::new(100, GRACE);
         let now = Instant::now();
         assert!(!watch.is_hopeless(100 * HOPELESS_MULTIPLE, now));

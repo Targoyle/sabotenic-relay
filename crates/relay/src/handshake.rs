@@ -348,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn 直下のパスだけがアップグレードを受ける() {
+    fn ルートパスのみアップグレードを受理する() {
         let request =
             |target: &str| format!("GET {target} HTTP/1.1\r\nHost: relay.example\r\n{UPGRADE}\r\n");
         let (answer, response) = exchange(&Config::default(), &request("/"));
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[test]
-    fn 答えと一緒に_接続元と国と要求の要点を伝える() {
+    fn 応答と一緒に接続元_国_リクエスト概要を返す() {
         let config = only_japan();
         let rules = rules(&config);
         let proxy = Source::from(IpAddr::from([127, 0, 0, 1]));
@@ -416,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn 途中までの要求には答えない() {
+    fn 未完了のリクエストには応答しない() {
         let whole = format!("GET / HTTP/1.1\r\nHost: relay.example\r\n{UPGRADE}\r\n");
         let (answer, response) = exchange(&Config::default(), &whole[..whole.len() - 1]);
         assert_eq!(answer, None);
@@ -424,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn 本文を持つアップグレードを断る() {
+    fn 本文を持つアップグレード要求を拒否する() {
         for header in ["Content-Length: 5", "Transfer-Encoding: chunked"] {
             let request =
                 format!("GET / HTTP/1.1\r\nHost: relay.example\r\n{UPGRADE}{header}\r\n\r\n");
@@ -436,7 +436,7 @@ mod tests {
     }
 
     #[test]
-    fn リレーの情報に_cors_のヘッダーを付ける() {
+    fn nip_11_応答に_cors_ヘッダーを付ける() {
         let request = "GET / HTTP/1.1\r\nHost: relay.example\r\n\
             Accept: application/nostr+json\r\n\r\n";
         let (answer, response) = exchange(&Config::default(), request);
@@ -453,7 +453,7 @@ mod tests {
     }
 
     #[test]
-    fn アップグレードでも情報でもない要求に答える() {
+    fn アップグレードでも_nip_11_でもないリクエストに応答する() {
         let status_of = |method: &str| {
             status(&format!(
                 "{method} / HTTP/1.1\r\nHost: relay.example\r\n\r\n"
@@ -467,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn アップグレードの誤りと読めない要求を断る応答にも_cors_のヘッダーを付ける() {
+    fn アップグレードエラーや不正リクエストの拒否応答にも_cors_ヘッダーを付ける() {
         let upgrade = |method: &str, version: &str, more: &str| {
             status(&format!(
                 "{method} / HTTP/1.1\r\nHost: relay.example\r\nUpgrade: websocket\r\n\
@@ -542,7 +542,7 @@ mod tests {
     }
 
     #[test]
-    fn 検索のページを有効にしても_ほかの要求への答えは変わらない() {
+    fn 検索ページを有効化しても他のリクエストへの応答は変わらない() {
         let config = with_search_page();
         for (line, more, expected) in [
             ("GET /", UPGRADE, "101"),
@@ -563,7 +563,7 @@ mod tests {
     }
 
     #[test]
-    fn head_には_検索のページの先頭だけを返す() {
+    fn head_には検索ページのヘッダーだけを返す() {
         let request = format!("GET / HTTP/1.1\r\nHost: relay.example\r\n{FROM_A_BROWSER}\r\n");
         let (_, response) = exchange(&with_search_page(), &request);
         let (head, body) = response.split_once("\r\n\r\n").unwrap();
@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[test]
-    fn アイコンの中身は_写さずに_起動時に読んだものを渡す() {
+    fn アイコン本文はコピーせずに起動時に読み込んだスライスを渡す() {
         let (config, _dir) = with_icon(Config::default());
         let rules = rules(&config);
         let ask = |method: &str| {
@@ -655,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn 要求を読む前に断る応答は_読んだあとに断る応答と同じ形にする() {
+    fn リクエスト読取前の拒否応答は読取後の拒否応答と同じ形式にする() {
         for (status, before_reading) in [(503, REFUSAL_WHEN_FULL), (429, REFUSAL_FOR_SOURCE)] {
             let mut after_reading = Vec::new();
             write_refusal(&mut after_reading, status, &[CLOSE]).unwrap();
@@ -664,7 +664,7 @@ mod tests {
     }
 
     #[test]
-    fn 接続元が決まらない要求と_上限を超えた接続元を断る() {
+    fn 接続元を特定できない要求と上限超過の接続元を拒否する() {
         let mut config = Config::default();
         config.server.client_ip_header = "x-real-ip".to_owned();
         config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
@@ -714,7 +714,7 @@ mod tests {
     }
 
     #[test]
-    fn 受け入れない国からの要求は_種類によらず_403_で断る() {
+    fn 許可対象外の国からの要求は種別によらず_403_で拒否する() {
         let (config, _dir) = with_icon(only_japan());
         let from = |country: &str, line: &str, more: &str| {
             let request = format!(
@@ -753,7 +753,7 @@ mod tests {
     }
 
     #[test]
-    fn 国による制限は_接続元を決めたあと_接続元ごとの数に入れる前に確認する() {
+    fn 国別制限は接続元特定後かつ接続元カウント前に検証する() {
         let (config, _dir) = with_icon(only_japan());
         let rules = rules(&config);
         for (path, more, status_when_accepted) in [("/", UPGRADE, "101"), (ICON_PATH, "", "200")] {

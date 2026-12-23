@@ -56,7 +56,7 @@ class PipeCoordinator:
             await asyncio.sleep(POLL_SECONDS)
         kind, value = self._pipe.recv()
         if kind != expected:
-            raise RuntimeError(f"親から {expected} でなく {kind} が届いた")
+            raise RuntimeError(f"親プロセスから {expected} ではなく {kind} を受信した")
         return value
 
 
@@ -120,7 +120,7 @@ class _Child:
         try:
             self.pipe.send((kind, value))
         except OSError as error:
-            raise SetupError(f"子プロセス {self.index} へ送れない: {error}") from error
+            raise SetupError(f"子プロセス {self.index} への送信に失敗した: {error}") from error
 
 
 async def _collect(children: list[_Child], expected: str) -> list[Any]:
@@ -134,9 +134,11 @@ async def _collect(children: list[_Child], expected: str) -> list[Any]:
                 continue
             kind, value = message
             if kind == "failed":
-                raise SetupError(f"子プロセス {child.index} が失敗した: {value}")
+                raise SetupError(f"子プロセス {child.index} の処理に失敗した: {value}")
             if kind != expected:
-                raise SetupError(f"子プロセス {child.index} から {expected} でなく {kind} が届いた")
+                raise SetupError(
+                    f"子プロセス {child.index} から {expected} ではなく {kind} を受信した"
+                )
             values[child.index] = value
         await asyncio.sleep(POLL_SECONDS)
     return [values[child.index] for child in children]

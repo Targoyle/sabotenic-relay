@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn ソケットでないファイルは消さずに断る() {
+    fn ソケット以外のファイルは削除せず拒否する() {
         let dir = directory();
         let file = dir.path().join("file");
         fs::write(&file, "大事な中身").unwrap();

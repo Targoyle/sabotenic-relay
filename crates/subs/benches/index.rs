@@ -46,7 +46,7 @@ fn matching(c: &mut Criterion) {
         let filters = population(n);
         let mut index = build(&filters);
         eprintln!(
-            "購読 {n}: 著者の延べ数 {}、索引のメモリの見積もり {:.1} MB",
+            "購読 {n}: 著者の延べ数 {}、索引メモリの見積もり {:.1} MB",
             (filters.iter())
                 .flat_map(|f| &f.authors)
                 .map(Vec::len)
@@ -100,7 +100,7 @@ fn matching(c: &mut Criterion) {
         let stream: Vec<Event> = (0..4096).map(|_| incoming(&mut rng)).collect();
         let total: usize = stream.iter().map(|ev| matched(&mut index, ev)).sum();
         eprintln!(
-            "  stream: 一致は平均 {:.0} 件",
+            "  stream: 平均一致数 {:.0} 件",
             total as f64 / stream.len() as f64
         );
         let mut next = stream.iter().cycle();

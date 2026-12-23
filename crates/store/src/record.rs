@@ -236,7 +236,7 @@ mod tests {
     }
 
     #[test]
-    fn 書いた内容を読み戻せる() {
+    fn シリアライズした内容をデコードできる() {
         let long = "x".repeat(255);
         let longer = "y".repeat(70_000);
         let ev = event(
@@ -265,7 +265,7 @@ mod tests {
     }
 
     #[test]
-    fn 期限の時刻ちょうどは過ぎたものとして扱う() {
+    fn 期限時刻ちょうどは期限切れとして扱う() {
         let ev = event(1, vec![strings(&["expiration", "100"])]);
         let bytes = encoded(&ev, b"");
         let rec = Record::parse(&bytes).unwrap();
@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn 途中で切れた記録はエラーになる() {
+    fn 途中で切れたレコードはエラーになる() {
         let ev = event(
             30023,
             vec![strings(&["d", "x"]), strings(&["expiration", "9"])],
@@ -288,7 +288,7 @@ mod tests {
     }
 
     #[test]
-    fn 知らないバージョンとフラグはエラーになる() {
+    fn 未知のバージョンとフラグはエラーになる() {
         let bytes = encoded(&event(1, vec![]), b"{}");
         for (at, value) in [(0, 0), (0, FORMAT + 1), (1, 0x80)] {
             let mut bad = bytes.clone();
@@ -298,7 +298,7 @@ mod tests {
     }
 
     #[test]
-    fn タグの部分が壊れていればエラーになる() {
+    fn タグ領域が破損していればエラーになる() {
         let mut bytes = encoded(&event(1, vec![strings(&["t", "abc"])]), b"{}");
         bytes[FIXED_LEN + 1] = 200;
         let rec = Record::parse(&bytes).unwrap();
@@ -317,7 +317,7 @@ mod tests {
 
     proptest! {
         #[test]
-        fn どんなバイト列を読んでも_panic_しない(
+        fn 任意のバイト列をデコードしてもパニックしない(
             mut bytes in proptest::collection::vec(any::<u8>(), 0..300),
             plausible in any::<bool>(),
         ) {

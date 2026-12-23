@@ -1,6 +1,6 @@
 [package]
 name = "sabotenic-search"
-description = "全文検索（NIP-50）の索引。文字の n-gram で候補を引く。入出力を持たない"
+description = "全文検索（NIP-50）のインデックス。文字 n-gram で候補を検索する。入出力を持たない"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,17 +21,17 @@ proptest.workspace = true
 # criterion の引数を、単体テストの実行ファイルに渡さないようにする。
 bench = false
 
-# 設計を決めるための比較（n の選び方、番号の列の圧縮、1 文字の語の引き方）。
+# 設計判断のための比較ベンチマーク（n の選択、ID 列の圧縮、1 文字語の検索方式）。
 [[bench]]
 name = "design"
 harness = false
 
-# 索引の大きさ、足す速さ、区分を作る時間、併合の時間、確認で一致しなかった割合。
+# インデックスサイズ、追加速度、セグメント生成時間、併合時間、確認時の不一致率。
 [[bench]]
 name = "size"
 harness = false
 
-# 問い合わせの時間。
+# クエリ実行時間。
 [[bench]]
 name = "query"
 harness = false

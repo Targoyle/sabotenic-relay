@@ -97,7 +97,7 @@ fn one_event_per_source(kinds: u16) -> TestStore {
 }
 
 #[test]
-fn 作るときと範囲を数えるときは_何も確保しない() {
+fn 生成時と範囲計算時はヒープ確保を行わない() {
     let filters = vec![authors_and_kinds(64), many_tag_values(), Filter::default()];
     let (needed, requested) = requested_by(|| Query::sources_needed(&filters));
     assert_eq!((needed, requested), (4_096 + 2_000 + 1, 0));
@@ -114,7 +114,7 @@ fn 作るときと範囲を数えるときは_何も確保しない() {
 }
 
 #[test]
-fn 区切りの間に持つメモリは_いま調べているフィルターの範囲の数で決まる() {
+fn ステップ間で保持するメモリは処理中フィルターの範囲数で決まる() {
     for kinds in [64, 33] {
         let t = one_event_per_source(kinds);
         let one_result = Filter {
@@ -150,13 +150,13 @@ fn 区切りの間に持つメモリは_いま調べているフィルターの�
         let returned = after.returned - before.returned;
         assert!(
             held + requested - returned <= BYTES_PER_QUERY,
-            "調べ終えたフィルターの範囲が残っている"
+            "処理済みフィルターの範囲が残っている"
         );
     }
 }
 
 #[test]
-fn タグの値の範囲は_キーの分だけ多く持つ() {
+fn タグ値の範囲はキー長分だけ多くメモリを持つ() {
     let t = TestStore::new();
     let filter = many_tag_values();
     let sources = Query::sources_needed(std::slice::from_ref(&filter));

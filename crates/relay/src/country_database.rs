@@ -198,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn 大きすぎるファイルは_読まずに断る() {
+    fn 上限超過のファイルは読まずに拒否する() {
         let dir = temporary_dir();
         let path = dir.path().join("country.mmdb");
         File::create(&path)
@@ -210,7 +210,7 @@ mod tests {
     }
 
     #[test]
-    fn 決めた間隔で更新を見に行き_止める合図ですぐに終わる() {
+    fn 指定間隔で更新を確認し_停止通知ですぐに終了する() {
         let dir = temporary_dir();
         let path = dir.path().join("country.mmdb");
         std::fs::write(&path, country_database(&[("192.0.2.0", 24, "JP")])).unwrap();

@@ -502,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn 書き込みと片付けの両方の時刻が来ていれば書き込みを先にし_待機中に片付けの時刻が来れば片付ける()
+    fn 書き込みとクリーンアップの時刻が重なれば書き込みを優先し_待機中にクリーンアップ時刻が来れば実行する()
      {
         let ms = Duration::from_millis;
         for (until_write, until_clean_up, expected) in [
@@ -518,7 +518,7 @@ mod tests {
     }
 
     #[test]
-    fn 最初の一件はすぐに書き_間隔の中で届いた分は_閉じたら待たずに_1_通にまとめる() {
+    fn 初回の_1_件は即時書き込み_待機中に届いた分は終了時にバッチコミットする() {
         let mut running = bench(8 * 1024 * 1024, 4096).start();
         let (second, third) = (note(2, "b".to_owned()), note(3, "c".to_owned()));
         running.send(&note(1, "a".to_owned()));
@@ -553,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn 一回に入れる上限まで集まったら_間隔を待たずに書く() {
+    fn バッチ上限件数に達したら間隔を待たずに書き込む() {
         let mut running = bench(8 * 1024 * 1024, 4096).start();
         let event = note(1, "a".to_owned());
         running.send(&event);
@@ -571,7 +571,7 @@ mod tests {
     }
 
     #[test]
-    fn 手間の上限で切り上げた残りは_間隔を待たずに続けて書く() {
+    fn コスト上限で切り上げた残りは間隔を待たずに続けて書き込む() {
         let bench = bench(8 * 1024 * 1024, 1);
         for created_at in 0..5 {
             bench.send(0, 1, note(created_at, "a".to_owned()));
@@ -584,7 +584,7 @@ mod tests {
     }
 
     #[test]
-    fn 依頼が間隔を待っている間も_片付けは進む() {
+    fn 書き込み待機中もクリーンアップは進行する() {
         let options = WriterOptions {
             clean_up_interval: Duration::from_millis(50),
             ..options(1)
@@ -644,7 +644,7 @@ mod tests {
     }
 
     #[test]
-    fn 入りきらない一件は_同じまとまりのほかのイベントを道連れにしない() {
+    fn 容量超過の_1_件は同一バッチの他イベントに影響しない() {
         let bench = bench(1024 * 1024, 4096);
         let huge = note(1, "x".repeat(4 * 1024 * 1024));
         let small = note(2, "small".to_owned());
@@ -665,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn 手間の上限で切り上げた残りも_順番どおりに書く() {
+    fn コスト上限で切り上げた残りも順序どおりに書き込む() {
         let bench = bench(8 * 1024 * 1024, 1);
         let events: Vec<_> = (0..10).map(|i| note(i, format!("{i}"))).collect();
         for event in &events {
@@ -685,7 +685,7 @@ mod tests {
     }
 
     #[test]
-    fn 多くのイベントを指す削除の依頼は_書き込みの合間に少しずつ片付く() {
+    fn 多数イベント対象の削除リクエストは書き込みの合間に段階的にクリーンアップされる() {
         let bench = bench(8 * 1024 * 1024, 16);
         let key = SigningKey::from_seed(7);
         let events: Vec<_> = (0..40).map(|i| note(i, format!("{i}"))).collect();

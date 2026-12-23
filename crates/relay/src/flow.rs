@@ -173,14 +173,14 @@ mod tests {
     }
 
     #[test]
-    fn 本文から保存する_json_と送る末尾を取り出す() {
+    fn 本文から保存用_json_と送信用末尾を取り出す() {
         let body = EventBody::from_json(b"{}".to_vec(), &MemoryTotal::default());
         assert_eq!(body.json(), b"{}");
         assert_eq!(body.end_of_message().as_ref(), b"{}]");
     }
 
     #[test]
-    fn 本文のメモリは_何人で共有しても_1_回だけ数え_最後の共有が消えたら戻る() {
+    fn 本文メモリは共有数にかかわらず_1_回のみ計上し_全解放後に戻る() {
         let send_memory = MemoryTotal::default();
         let body = EventBody::from_json(vec![b' '; 1000], &send_memory);
         let used = send_memory.used();
@@ -196,7 +196,7 @@ mod tests {
     }
 
     #[test]
-    fn 枠を使い切ると予約できず_返せばまた予約できる() {
+    fn バッファ枠を使い切ると予約できず_返却後に再予約できる() {
         let event = live_event(0);
         let budget = EventBudget::new(event.memory_estimate() * 2);
         let first = budget.try_reserve(&event).unwrap();
@@ -207,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn 枠より大きいイベントでも一件なら通る() {
+    fn バッファ枠より大きいイベントでも_1_件なら許可する() {
         let budget = EventBudget::new(1000);
         let event = live_event(500);
         assert!(event.memory_estimate() > 1000);

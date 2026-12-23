@@ -230,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn 仕様の例のとおりに_項目の大きさを読む() {
+    fn 仕様の例どおりに項目のサイズを読む() {
         for (head, len) in [
             (&[0b0100_0010][..], 2),
             (&[0b0101_1100], 28),
@@ -240,7 +240,7 @@ mod tests {
         ] {
             let bytes = followed_by(head, len);
             let Ok((Field::Text(text), end)) = read(&bytes) else {
-                panic!("文字列のはず: {head:?}");
+                panic!("文字列フィールドを期待した: {head:?}");
             };
             assert_eq!((text.len(), end), (len, bytes.len()));
             assert_eq!(
@@ -264,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn 仕様のとおりに_4_通りの大きさのポインターを読む() {
+    fn 仕様どおりに_4_通りのサイズのポインターを読む() {
         for (bytes, target) in [
             (&[0b0010_0101, 3][..], 0x503),
             (&[0b0010_1101, 0, 3], 0x5_0003 + 2048),
@@ -276,7 +276,7 @@ mod tests {
     }
 
     #[test]
-    fn 形式に合わない型と大きさを断る() {
+    fn 不正な型とサイズを拒否する() {
         let long = |head: &[u8]| followed_by(head, 40);
         for bytes in [
             long(&[0b0000_0000, 0]),
@@ -316,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn 入れ子の値を_ポインターをたどらずに読み飛ばす() {
+    fn 入れ子の値をポインターをたどらずにスキップする() {
         let pointer_to_itself = [0b0010_0000, 0];
         let nested = [
             0b1110_0010,
@@ -343,7 +343,7 @@ mod tests {
     }
 
     #[test]
-    fn ポインターの先のポインターを断る() {
+    fn ポインターがポインターを指す場合を拒否する() {
         let section = Section::new(&[0b0010_0000, 0]);
         let mut work = Work::at_most(100);
         assert_eq!(
@@ -362,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn 名乗る数が多すぎる値は_手間の上限か_データの終わりで止まる() {
+    fn 宣言された要素数が過大な値は処理コスト上限かデータ終端で停止する() {
         let endless_maps = vec![0b1111_1111; 1 << 20];
         assert_eq!(
             Section::new(&endless_maps).skip(0, &mut Work::at_most(1000)),

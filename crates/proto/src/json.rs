@@ -131,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn エスケープが要る文字をどの位置でも見つける() {
+    fn エスケープが必要な文字をどの位置でも検出する() {
         for byte in 0..=0x7fu8 {
             let special = byte < 0x20 || byte == b'"' || byte == b'\\';
             for len in 0..40 {
@@ -148,7 +148,7 @@ mod tests {
     }
 
     #[test]
-    fn 形によって変わるのは二文字のエスケープが無い制御文字だけ() {
+    fn 表現形式に依存するのは二文字エスケープの無い制御文字のみ() {
         let dependence = |text: &str| write_string(text, Controls::Escaped, &mut Vec::new());
         assert_eq!(
             dependence("a\n\"\\\r\t\u{8}\u{c}\u{7f}あ"),
@@ -160,7 +160,7 @@ mod tests {
     }
 
     #[test]
-    fn 二文字のエスケープは七つだけ() {
+    fn 二文字エスケープは七種類のみ() {
         for controls in [Controls::Verbatim, Controls::Escaped] {
             assert_eq!(
                 string("\n\"\\\r\t\u{8}\u{c}", controls),
@@ -172,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn 残りの制御文字は形によって変わる() {
+    fn 二文字エスケープ以外の制御文字は表現形式に依存する() {
         for code in 0..0x20u8 {
             if matches!(code, 0x08 | 0x09 | 0x0a | 0x0c | 0x0d) {
                 continue;

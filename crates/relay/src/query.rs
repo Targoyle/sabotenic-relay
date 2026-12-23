@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn 手間とバイト数のどちらでも区切る() {
+    fn 処理コストとバイト数のどちらでもスライス境界で区切る() {
         let (store, _dir) = filled_store();
         for limits in [
             SliceLimits {
@@ -367,7 +367,7 @@ mod tests {
     }
 
     #[test]
-    fn 件数も区切って数える() {
+    fn count_クエリもスライス単位で集計する() {
         let (store, _dir) = filled_store();
         let limits = SliceLimits {
             budget: 7,
@@ -390,7 +390,7 @@ mod tests {
     }
 
     #[test]
-    fn 手間の累計が上限を超えたら_続きがあっても終わらせる() {
+    fn 累計コストが上限を超えたら途中でも打ち切る() {
         let (store, _dir) = filled_store();
         let limits = |max_effort| SliceLimits {
             budget: 10,

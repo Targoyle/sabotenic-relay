@@ -430,7 +430,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 小文字の_16_進数_64_文字だけを読む() {
+    fn 小文字16進数_64_文字のみを受け付ける() {
         assert_eq!(parse_hex32(&"0f".repeat(32)), Some([0x0f; 32]));
         assert_eq!(parse_hex32(&"0F".repeat(32)), None);
         assert_eq!(parse_hex32(&"0f".repeat(31)), None);
@@ -440,7 +440,7 @@ mod tests {
     }
 
     #[test]
-    fn a_タグの値を読む() {
+    fn a_タグの値をパースする() {
         let pk = [0xab; 32];
         let hex = "ab".repeat(32);
         let parse = |text: String| parse_address(&text, &pk);

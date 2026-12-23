@@ -26,7 +26,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 使えるコアを順に割り当て_足りなければ最初に戻る() {
+    fn 利用可能なコアを順に割り当て_末尾で先頭に折り返す() {
         let mut allowed = CpuSet::new();
         for cpu in [1, 4, 6] {
             allowed.set(cpu);

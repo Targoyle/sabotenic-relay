@@ -400,7 +400,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn フィルターの大きさは_80_バイト以下() {
+    fn フィルターのサイズは_80_バイト以下() {
         assert!(size_of::<Compiled>() <= 80, "{}", size_of::<Compiled>());
     }
 }

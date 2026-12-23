@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn 条件が無ければ何にでも一致する() {
+    fn 条件が無いフィルターはすべてのイベントに一致する() {
         assert!(Filter::default().matches(&event()));
     }
 
@@ -151,7 +151,7 @@ mod tests {
     }
 
     #[test]
-    fn タグは名前ごとに_and_値どうしは_or() {
+    fn タグは名前ごとに_and_同じ名前の値どうしは_or() {
         let ev = event();
         let f = |tags: Vec<TagFilter>| {
             Filter {
@@ -168,7 +168,7 @@ mod tests {
     }
 
     #[test]
-    fn 空の配列はどれにも一致しない() {
+    fn 空の配列はどのイベントにも一致しない() {
         let ev = event();
         let empty = [
             Filter {

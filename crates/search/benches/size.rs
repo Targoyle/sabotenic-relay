@@ -50,7 +50,7 @@ fn add_all(corpus: &Corpus, docs: std::ops::Range<u64>) -> Added {
             added
                 .index
                 .add(id_of(*n), text)
-                .expect("番号の順に足している");
+                .expect("ID 順に追加している");
             let took = started.elapsed();
             added.adding += took;
             added.longest = added.longest.max(took);
@@ -90,7 +90,7 @@ fn report_memory(corpus: &Corpus) {
             megabytes(bytes.len()),
             per_doc(bytes.len(), docs),
             Segment::open(&bytes)
-                .expect("作ったばかりの区分")
+                .expect("生成直後のセグメント")
                 .gram_count(),
         );
     }
@@ -98,19 +98,20 @@ fn report_memory(corpus: &Corpus) {
 
 fn report_merge(parts: &[Vec<u8>], docs: u64) -> Vec<u8> {
     let opened: Vec<Segment<'_>> = (parts.iter())
-        .map(|bytes| Segment::open(bytes).expect("作ったばかりの区分"))
+        .map(|bytes| Segment::open(bytes).expect("生成直後のセグメント"))
         .collect();
     let input: usize = parts.iter().map(Vec::len).sum();
     let mut result = Vec::new();
     for (name, dropped_every) in [("keep all", None), ("drop 10%", Some(10))] {
-        let mut merger = Merger::new(&opened).expect("番号の範囲は重ならない");
+        let mut merger = Merger::new(&opened).expect("ID 範囲が重複していない");
         let (mut merged, mut out) = (Vec::new(), Vec::new());
         let (mut total, mut longest, mut most_out) = (Duration::ZERO, Duration::ZERO, 0);
         let mut remains = true;
         while remains {
             let started = Instant::now();
             let is_kept = |id: u64| dropped_every.is_none_or(|n| !(id / 3).is_multiple_of(n));
-            remains = (merger.advance(MERGE_STEPS, is_kept, &mut out)).expect("壊れていない");
+            remains = (merger.advance(MERGE_STEPS, is_kept, &mut out))
+                .expect("セグメントが破損していない");
             let took = started.elapsed();
             total += took;
             longest = longest.max(took);
@@ -127,7 +128,7 @@ fn report_merge(parts: &[Vec<u8>], docs: u64) -> Vec<u8> {
             most_out as f64 / 1e3,
         );
         if dropped_every.is_none() {
-            let kept = Segment::open(&merged).expect("作ったばかりの区分").len();
+            let kept = Segment::open(&merged).expect("生成直後のセグメント").len();
             assert_eq!(kept as u64, docs);
             result = merged;
         }
@@ -140,7 +141,7 @@ fn report_wrong_candidates(corpus: &Corpus, merged: &[u8]) {
         "\n{:<16} {:>10} {:>8} {:>8} {:>7} {:>12} {:>14}",
         "query", "candidates", "wrong", "wrong %", "calls", "all of them", "longest call"
     );
-    let segment = Segment::open(merged).expect("作ったばかりの区分");
+    let segment = Segment::open(merged).expect("生成直後のセグメント");
     let text_of = |id: u64| NormalizedText::new(&corpus.post((id - 1) / 3));
     let more = [
         ("ja_3", "東京都"),
@@ -162,7 +163,7 @@ fn report_wrong_candidates(corpus: &Corpus, merged: &[u8]) {
                 }
                 let started = Instant::now();
                 remains = (state.advance(&[Source::Segment(segment)], LIMITS, &mut found))
-                    .expect("壊れていない");
+                    .expect("セグメントが破損していない");
                 let took = started.elapsed();
                 match fastest.get_mut(call) {
                     Some(fastest) => *fastest = took.min(*fastest),
@@ -198,12 +199,12 @@ fn main() {
             .collect();
         let merged = report_merge(&parts, docs);
         drop(parts);
-        let segment = Segment::open(&merged).expect("作ったばかりの区分");
+        let segment = Segment::open(&merged).expect("生成直後のセグメント");
         let started = Instant::now();
         black_box(Segment::open(black_box(&merged)).is_ok());
         let opening = started.elapsed();
         let started = Instant::now();
-        segment.verify().expect("壊れていない");
+        segment.verify().expect("セグメントが破損していない");
         println!(
             "one segment: {:.1} MB, {:.1} B/doc, {} grams, open {opening:.1?}, verify {:.1?}",
             megabytes(merged.len()),

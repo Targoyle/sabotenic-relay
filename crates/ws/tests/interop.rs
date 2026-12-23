@@ -103,7 +103,7 @@ impl EchoServer {
                             upgrade.write_response(&mut out, &[]).unwrap();
                             self.head[request.head_len()..].to_vec()
                         }
-                        Ok(None) => panic!("アップグレードの要求のはず"),
+                        Ok(None) => panic!("アップグレードリクエストを期待した"),
                         Err(error) => {
                             write_response(&mut out, error.status(), error.headers(), b"").unwrap();
                             self.pipe.write_all(&out).unwrap();
@@ -139,7 +139,7 @@ fn connect(read_size: usize) -> (WebSocket<Pipe>, EchoServer) {
     let Err(HandshakeError::Interrupted(pending)) =
         tungstenite::client("ws://relay.example/path?q=1", client_pipe)
     else {
-        panic!("応答が届く前なので、途中で止まるはず");
+        panic!("応答到着前のためハンドシェイクが中断されるはず");
     };
     server.run();
     let (socket, response) = pending.handshake().unwrap();
@@ -212,13 +212,13 @@ fn tungstenite_client_reads_our_rejection() {
     let Err(HandshakeError::Interrupted(pending)) =
         tungstenite::client("ws://relay.example/", client_pipe)
     else {
-        panic!("応答が届く前なので、途中で止まるはず");
+        panic!("応答到着前のためハンドシェイクが中断されるはず");
     };
     server.pipe.incoming.borrow_mut().clear();
     server.pipe.incoming.borrow_mut().extend(request);
     server.run();
     let Err(HandshakeError::Failure(Error::Http(response))) = pending.handshake() else {
-        panic!("HTTP のエラーとして読めるはず");
+        panic!("HTTP エラー応答として解釈できるはず");
     };
     assert_eq!(response.status(), 426);
     assert_eq!(response.headers()["sec-websocket-version"], "13");

@@ -106,7 +106,7 @@ mod tests {
     const DAY: u64 = 86_400;
 
     #[test]
-    fn 時刻を_utc_の_rfc_3339_の形で書く() {
+    fn 時刻を_utc_の_rfc_3339_形式で出力する() {
         for (seconds, millis, expected) in [
             (0, 0, "1970-01-01T00:00:00.000Z"),
             (0, 1, "1970-01-01T00:00:00.001Z"),
@@ -127,7 +127,7 @@ mod tests {
     }
 
     #[test]
-    fn 日付は_1970_年から_400_年の周期を越えるまで_暦のとおりに_1_日ずつ進む() {
+    fn 日付は_1970_年から_400_年周期を超えて暦どおりに_1_日ずつ進む() {
         let is_leap = |year: u64| {
             year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
         };
@@ -147,7 +147,7 @@ mod tests {
     }
 
     #[test]
-    fn 暦に無い日付と_決まった書き方でない日付は読まない() {
+    fn 存在しない日付や形式外の日付は拒否する() {
         for text in [
             "",
             "2026-12",
@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn とても大きい時刻でも_止まらずに書く() {
+    fn 極端に大きい時刻でもパニックせずにフォーマットできる() {
         assert!(UtcTime::new(u64::MAX).to_string().ends_with("Z"));
         assert_eq!(
             Day::parse("4294967295-12-31").map(|day| day.date().0),

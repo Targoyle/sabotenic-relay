@@ -6,7 +6,7 @@ PERCENTILES = {"p50": 50.0, "p90": 90.0, "p99": 99.0, "p999": 99.9}
 
 def percentile(ordered: Sequence[float], percent: float) -> float:
     if not ordered:
-        raise ValueError("値が無い")
+        raise ValueError("入力データが空")
     rank = math.ceil(percent / 100 * len(ordered))
     return ordered[min(len(ordered), max(1, rank)) - 1]
 

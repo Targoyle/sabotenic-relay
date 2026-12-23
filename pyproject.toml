@@ -1,7 +1,7 @@
 [project]
 name = "sabotenic-relay-tools"
 version = "0.1.0"
-description = "sabotenic-relay の開発用ツール（適合性の検査、負荷の生成、計測の集計）"
+description = "sabotenic-relay の開発用ツール（適合性テスト、負荷生成ツール、ベンチマーク集計）"
 requires-python = ">=3.12"
 license = "MIT"
 dependencies = [
@@ -13,9 +13,9 @@ dependencies = [
 dev = ["pytest", "ruff"]
 
 [tool.uv]
-# 開発用のスクリプトの集まりで、配布するパッケージではない。
+# 開発用スクリプトの集まりであり、配布パッケージではない。
 package = false
-# キャッシュをプロジェクトの中に置く。
+# キャッシュをプロジェクトディレクトリ内に配置する。
 cache-dir = ".uv-cache"
 
 [tool.pytest.ini_options]
@@ -23,8 +23,8 @@ testpaths = ["tools"]
 pythonpath = ["."]
 addopts = ["--strict-markers"]
 markers = [
-    "nip(*numbers, level=None): テストの根拠の NIP と強さ（MUST、SHOULD、DEFINITION）",
-    "unspecified: NIP の本文から決まらない動作を調べる（-m \"not unspecified\" で外す）",
+    "nip(*numbers, level=None): テスト根拠の NIP と要件レベル（MUST、SHOULD、DEFINITION）",
+    "unspecified: NIP 本文からは決まらない挙動を検証する（-m \"not unspecified\" で除外）",
 ]
 
 [tool.ruff]
