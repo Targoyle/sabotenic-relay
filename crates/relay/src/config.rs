@@ -110,6 +110,7 @@ impl Config {
         [
             self.server_warnings(),
             self.access_warnings(),
+            self.limits_warnings(),
             self.access_log_warnings(),
         ]
         .concat()
