@@ -143,6 +143,7 @@ created_at_future_secs = 900
 # 空でなければ、一覧に無い kind のイベントを断る。保存しない kind（20000 から 29999）にも効き、断ったものは配らない。
 # 絞るときは、削除の依頼（kind 5）も入れる。入れないと、利用者が自分の投稿を消せなくなる。
 # 問い合わせ（REQ と COUNT）は変わらない。すでに保存してあるイベントは、一覧を変えても消えない。
+# 絞っても、NIP-11 の restricted_writes は変わらない。狭く絞ったリレーなら、info.restricted_writes を true にする。
 allowed_kinds = []
 # イベントの本文（`content`）の長さの上限（文字の数。Unicode のスカラー値で数える）。0 は無制限。NIP-11 の max_content_length に載せる。
 # すべての kind に効く。プロフィール（kind 0）、暗号文（kind 4 など）、リポスト（kind 6 と 16。本文は元のイベントの JSON）も断るので、
@@ -209,6 +210,12 @@ contact = ""
 software = ""
 icon = ""
 banner = ""
+# 書く前に方針を知っておく必要があるリレーかを、NIP-11 の limitation.restricted_writes で伝える。
+# 許可した公開鍵だけが書ける、特定の狭い kind や内容だけを受け取る、といったリレーなら true にする。
+# ふつうの kind を誰からでも受け取り、ほかの kind や迷惑な投稿を断っているだけなら、false のままにする。
+# true だと、クライアントが利用者に「書ける人が限られている」と注意を出すことがある。
+# 伝えるだけで、受け付け方は変わらない。limits.min_pow_difficulty が 1 以上なら、false でも true と伝える。
+restricted_writes = false
 
 [web]
 # リレーの URL をブラウザーで開いたとき（`Accept` に `text/html` がある `GET /`）に、検索のページを返す。

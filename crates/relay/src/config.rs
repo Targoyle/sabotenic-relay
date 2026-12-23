@@ -302,6 +302,7 @@ pub struct Info {
     pub software: String,
     pub icon: String,
     pub banner: String,
+    pub restricted_writes: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -447,6 +448,7 @@ impl Default for Info {
             software: String::new(),
             icon: String::new(),
             banner: String::new(),
+            restricted_writes: false,
         }
     }
 }
@@ -891,7 +893,7 @@ mod tests {
         assert_eq!(count("storage"), 14);
         assert_eq!(count("limits"), 33);
         assert_eq!(count("search"), 6);
-        assert_eq!(count("info"), 7);
+        assert_eq!(count("info"), 8);
         assert_eq!(count("web"), 2);
         assert_eq!(count("log"), 1);
         assert_eq!(count("access_log"), 5);

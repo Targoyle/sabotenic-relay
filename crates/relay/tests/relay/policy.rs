@@ -62,7 +62,10 @@ fn 許可した_kind_だけを受け_問い合わせと保存済みのイベン�
 
     relay.adjust(|config| config.limits.allowed_kinds = vec![1, 20001]);
     relay.restart();
-    assert_eq!(information(&relay)["limitation"]["restricted_writes"], true);
+    assert_eq!(
+        information(&relay)["limitation"]["restricted_writes"],
+        false
+    );
 
     let mut reader = relay.connect();
     let stored = reader.query("s", json!({"kinds": [1, 7, 20001, 20002]}));
