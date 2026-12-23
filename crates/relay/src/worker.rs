@@ -37,6 +37,7 @@ const TIDY_TURNS_BEFORE_REFUSAL: usize = 8;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ENDED_BY_FORCE: &str = "aborted";
+const SENDS_EOSE_HINTS: bool = true;
 
 #[derive(Debug)]
 pub struct Shared {
@@ -294,6 +295,7 @@ impl Worker {
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
             source_load,
+            SENDS_EOSE_HINTS,
         );
         let conn = Rc::new(Conn {
             client,
@@ -585,7 +587,7 @@ mod tests {
     use bytes::Bytes;
     use sabotenic_proto::signing::SigningKey;
     use sabotenic_proto::{Event, hex};
-    use sabotenic_store::StoreOptions;
+    use sabotenic_store::{Completeness, StoreOptions};
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role, client};
     use serde_json::{Value, json};
     use socket2::SockRef;
@@ -699,6 +701,7 @@ mod tests {
                 job: job.unwrap(),
                 frames: Bytes::new(),
                 end: SliceEnd::Done,
+                completeness: Completeness::Unknown,
             };
             self.worker.shared.inboxes[0]
                 .try_send(Inbox::Slice(Box::new(slice)))
@@ -1239,6 +1242,7 @@ mod tests {
                     job: job.unwrap(),
                     frames: Bytes::new(),
                     end: SliceEnd::Done,
+                    completeness: Completeness::Unknown,
                 };
                 stage.worker.shared.inboxes[0]
                     .try_send(Inbox::Slice(Box::new(late)))

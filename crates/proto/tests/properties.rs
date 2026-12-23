@@ -3,7 +3,7 @@ use std::io;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use sabotenic_proto::{
-    ClientMessage, Event, EventError, EventLimits, Filter, FilterError, FilterLimits,
+    ClientMessage, EoseHint, Event, EventError, EventLimits, Filter, FilterError, FilterLimits,
     MessageLimits, RelayMessage, SubscriptionId, TagFilter, hex,
 };
 use serde::Serialize;
@@ -543,7 +543,11 @@ proptest! {
                 RelayMessage::Ok { event_id: &event.id, accepted, message, params: None },
                 json!(["OK", hex::encode(&event.id), accepted, message]),
             ),
-            (RelayMessage::Eose { subscription_id: sub }, json!(["EOSE", sub])),
+            (RelayMessage::Eose { subscription_id: sub, hints: &[] }, json!(["EOSE", sub])),
+            (
+                RelayMessage::Eose { subscription_id: sub, hints: &[EoseHint::Finish] },
+                json!(["EOSE", sub, ["finish"]]),
+            ),
             (
                 RelayMessage::Closed { subscription_id: sub, message, params: Some(message) },
                 json!(["CLOSED", sub, message, message]),

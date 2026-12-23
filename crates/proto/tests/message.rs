@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{
-    ClientMessage, ClientMessageError, ErrorReply, Event, EventError, EventField, EventLimits,
-    Filter, FilterError, FilterField, InvalidSubscriptionId, MessageErrorKind, MessageLimits,
-    RelayMessage, Request, RequestKind, SubscriptionId, hex,
+    ClientMessage, ClientMessageError, EoseHint, ErrorReply, Event, EventError, EventField,
+    EventLimits, Filter, FilterError, FilterField, InvalidSubscriptionId, MessageErrorKind,
+    MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId, hex,
 };
 
 fn parse(message: &str) -> Result<ClientMessage, ClientMessageError> {
@@ -545,8 +545,30 @@ fn リレーからのメッセージ() {
         (
             RelayMessage::Eose {
                 subscription_id: "あ",
+                hints: &[],
             },
             r#"["EOSE","あ"]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::Finish],
+            },
+            r#"["EOSE","s",["finish"]]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::More],
+            },
+            r#"["EOSE","s",["more"]]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::More, EoseHint::Finish],
+            },
+            r#"["EOSE","s",["more","finish"]]"#.to_owned(),
         ),
         (
             RelayMessage::Closed {

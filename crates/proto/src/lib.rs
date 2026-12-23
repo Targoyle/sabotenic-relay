@@ -18,6 +18,6 @@ pub use event::{
 pub use filter::{Filter, FilterError, FilterField, FilterLimits, TagFilter};
 pub use kind::{KIND_DELETION, KindClass, classify};
 pub use message::{
-    ClientMessage, ClientMessageError, ErrorReply, InvalidSubscriptionId, MessageErrorKind,
-    MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
+    ClientMessage, ClientMessageError, EoseHint, ErrorReply, InvalidSubscriptionId,
+    MessageErrorKind, MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
 };
