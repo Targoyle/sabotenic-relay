@@ -8,8 +8,9 @@ const ALWAYS_SUPPORTED: [u16; 2] = [1, 11];
 struct Need {
     nip: &'static str,
     is_enabled: bool,
-    setting: &'static str,
-    is_set: bool,
+    is_met: bool,
+    problem: &'static str,
+    remedy: &'static str,
 }
 
 impl Need {
@@ -17,12 +18,13 @@ impl Need {
         let Self {
             nip,
             is_enabled,
-            setting,
-            is_set,
+            is_met,
+            problem,
+            remedy,
         } = self;
-        if is_enabled && !is_set {
+        if is_enabled && !is_met {
             return invalid(format!(
-                "nips.{nip} is true but {setting} is empty; set {setting}, or set nips.{nip} to false"
+                "nips.{nip} is true but {problem}; {remedy}, or set nips.{nip} to false"
             ));
         }
         Ok(())
@@ -31,8 +33,9 @@ impl Need {
 
 macro_rules! define_nips {
     ($(
-        $key:ident: $number:literal = $default:literal
-        $(, needs $section:ident.$item:ident)?;
+        $key:ident: $($number:literal),+ = $default:literal
+        $(, needs $section:ident.$item:ident)?
+        $(, requires $required:ident)?;
     )+) => {
         #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
         #[serde(default, deny_unknown_fields)]
@@ -48,37 +51,53 @@ macro_rules! define_nips {
 
         impl Nips {
             pub fn supported(&self) -> Vec<u16> {
-                let optional = [$(self.$key.then_some($number),)+];
-                let mut numbers: Vec<u16> = ALWAYS_SUPPORTED
-                    .into_iter()
-                    .chain(optional.into_iter().flatten())
-                    .collect();
+                let mut numbers = ALWAYS_SUPPORTED.to_vec();
+                $(if self.$key {
+                    numbers.extend([$($number),+]);
+                })+
                 numbers.sort_unstable();
+                numbers.dedup();
                 numbers
             }
         }
 
         impl Config {
             fn needs_of_nips(&self) -> Vec<Need> {
-                vec![$($(Need {
-                    nip: stringify!($key),
-                    is_enabled: self.nips.$key,
-                    setting: concat!(stringify!($section), ".", stringify!($item)),
-                    is_set: self.$section.$item.is_some(),
-                },)?)+]
+                vec![$(
+                    $(Need {
+                        nip: stringify!($key),
+                        is_enabled: self.nips.$key,
+                        is_met: self.$section.$item.is_some(),
+                        problem: concat!(stringify!($section), ".", stringify!($item), " is empty"),
+                        remedy: concat!("set ", stringify!($section), ".", stringify!($item)),
+                    },)?
+                    $(Need {
+                        nip: stringify!($key),
+                        is_enabled: self.nips.$key,
+                        is_met: self.nips.$required,
+                        problem: concat!("nips.", stringify!($required), " is false"),
+                        remedy: concat!("set nips.", stringify!($required), " to true"),
+                    },)?
+                )+]
             }
         }
     };
 }
 
 define_nips! {
+    nip04: 4 = false, requires nip42;
     nip09: 9 = true;
     nip13: 13 = false;
+    nip37: 37 = false, requires nip42;
     nip40: 40 = true;
+    nip42: 42 = false, needs server.public_url;
     nip45: 45 = true;
     nip50: 50 = false;
+    nip59: 17, 59 = false, requires nip42;
     nip67: 67 = true;
     nip70: 70 = true;
+    nip78: 78 = false, requires nip42;
+    nip86: 86, 98 = false, needs server.public_url;
 }
 
 impl Config {
@@ -109,10 +128,25 @@ mod tests {
                 let nips: Nips = toml::from_str(&format!("{key} = {is_enabled}")).unwrap();
                 let supported = nips.supported();
                 assert_eq!(supported.contains(&number), is_enabled, "{key}");
+                let direct_messages = is_enabled && key == "nip59";
+                assert_eq!(supported.contains(&17), direct_messages, "{key}");
                 assert!(supported.is_sorted(), "{supported:?}");
                 assert!(supported.contains(&1) && supported.contains(&11));
             }
         }
+    }
+
+    #[test]
+    fn 管理_api_を有効にすると_認証に使う_nip_98_も載る() {
+        let supported = |nip86| {
+            let nips = Nips {
+                nip86,
+                ..Nips::default()
+            };
+            nips.supported()
+        };
+        assert!(supported(true).ends_with(&[86, 98]));
+        assert!(!supported(false).contains(&98));
     }
 
     #[test]
@@ -125,20 +159,37 @@ mod tests {
 
     #[test]
     fn 有効な_nip_が必要とする項目が空ならエラーにする() {
-        let need = |is_enabled, is_set| Need {
+        let need = |is_enabled, is_met| Need {
             nip: "nip98",
             is_enabled,
-            setting: "server.public_url",
-            is_set,
+            is_met,
+            problem: "server.public_url is empty",
+            remedy: "set server.public_url",
         };
-        for (is_enabled, is_set) in [(true, true), (false, true), (false, false)] {
-            need(is_enabled, is_set).check().unwrap();
+        for (is_enabled, is_met) in [(true, true), (false, true), (false, false)] {
+            need(is_enabled, is_met).check().unwrap();
         }
         assert_eq!(
             need(true, false).check().unwrap_err().to_string(),
             "invalid configuration value: nips.nip98 is true but server.public_url is empty; \
              set server.public_url, or set nips.nip98 to false"
         );
+    }
+
+    #[test]
+    fn 閲覧の制限に使う_nip_は_認証が無効ならエラーにする() {
+        let with_auth = "nip42 = true\n[server]\npublic_url = \"wss://relay.example/\"\n";
+        for nip in ["nip04", "nip37", "nip59", "nip78"] {
+            let enabled = format!("[nips]\n{nip} = true\n");
+            assert_eq!(
+                Config::from_toml(&enabled).unwrap_err().to_string(),
+                format!(
+                    "invalid configuration value: nips.{nip} is true but nips.nip42 is false; \
+                     set nips.nip42 to true, or set nips.{nip} to false"
+                )
+            );
+            assert_valid(&[&format!("{enabled}{with_auth}")]);
+        }
     }
 
     #[test]

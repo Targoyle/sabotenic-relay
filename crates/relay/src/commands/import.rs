@@ -18,6 +18,7 @@ use super::arguments::{Arguments, UsageError};
 use super::lines::Lines;
 use super::{CommandError, Finding, load_config, open_for_writing};
 use crate::clock::unix_now;
+use crate::moderation::ModerationError;
 use crate::search::has_segments;
 
 pub const USAGE: &str = "\
@@ -44,6 +45,8 @@ const MAX_BUDGET: usize = 32_768;
 pub enum ImportError {
     #[error("cannot open the input file ({path}): {source}")]
     OpenInput { path: PathBuf, source: io::Error },
+    #[error(transparent)]
+    Moderation(#[from] ModerationError),
     #[error("cannot read the input: {0}")]
     Read(io::Error),
     #[error("cannot start a thread: {0}")]
@@ -114,7 +117,7 @@ pub fn run(args: &mut Arguments) -> Result<Finding, CommandError> {
     let store = open_for_writing(&config)?;
     refuse_index_of_another_database(&store, &config.search_path())?;
     let limits = match options.apply_limits {
-        true => Limits::of_relay(&config),
+        true => Limits::of_relay(&config).map_err(ImportError::from)?,
         false => Limits::least(),
     };
     let import = Import {

@@ -1,9 +1,11 @@
 mod access;
 mod access_log;
+mod auth;
 mod info;
 mod limits;
 mod link;
 mod log;
+mod management;
 mod nips;
 mod public_url;
 mod search;
@@ -18,9 +20,11 @@ use serde::Deserialize;
 
 pub use self::access::{Access, COUNTRY_NOT_KNOWN, UnknownCountry};
 pub use self::access_log::AccessLog;
+pub use self::auth::Auth;
 pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
+pub use self::management::Management;
 pub use self::nips::Nips;
 pub use self::public_url::PublicUrl;
 pub use self::search::Search;
@@ -28,6 +32,7 @@ pub use self::server::{ListenAddress, Server, SocketMode};
 pub use self::storage::{Durability, Storage};
 pub use self::web::Web;
 use crate::icon::{Icon, IconError};
+use crate::moderation::{Moderation, StateFileError};
 
 const MIB: usize = 1024 * 1024;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
@@ -49,10 +54,12 @@ pub struct Config {
     pub nips: Nips,
     pub server: Server,
     pub access: Access,
+    pub auth: Auth,
     pub storage: Storage,
     pub limits: Limits,
     pub search: Search,
     pub info: Info,
+    pub management: Management,
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
@@ -71,6 +78,8 @@ pub enum ConfigError {
     Invalid(String),
     #[error(transparent)]
     Icon(#[from] IconError),
+    #[error(transparent)]
+    ManagementState(#[from] StateFileError),
 }
 
 impl Config {
@@ -93,6 +102,7 @@ impl Config {
 
     pub fn check_files(&self) -> Result<(), ConfigError> {
         Icon::load(&self.web)?;
+        Moderation::check_file(self)?;
         Ok(())
     }
 
@@ -102,8 +112,10 @@ impl Config {
         self.validate_storage()?;
         self.validate_limits()?;
         self.validate_nips()?;
+        self.validate_auth()?;
         self.validate_search()?;
         self.validate_info()?;
+        self.validate_management()?;
         self.validate_access_log()
     }
 

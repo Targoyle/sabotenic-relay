@@ -6,7 +6,9 @@ use std::sync::mpsc::{Sender, channel};
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, EventView, Filter, Id};
 use sabotenic_search::{NormalizedText, Query as Terms};
-use sabotenic_store::{Query as StoreQuery, Store, StoreOptions, WriteOutcome};
+use sabotenic_store::{
+    Query as StoreQuery, ReadRules, Readers, Store, StoreOptions, Viewer, WriteOutcome,
+};
 
 use super::content_of;
 use super::folder::Folder;
@@ -55,6 +57,7 @@ struct Stage {
     indexer: Option<Indexer>,
     _stop: Sender<()>,
     options: IndexerOptions,
+    viewer: Viewer,
     dir: TemporaryDir,
 }
 
@@ -76,6 +79,7 @@ impl Stage {
             indexer: Some(indexer),
             _stop: stop,
             options,
+            viewer: Viewer::default(),
             dir,
         }
     }
@@ -150,8 +154,9 @@ impl Stage {
         let (searches, mut plain): (Vec<_>, Vec<_>) = filters
             .into_iter()
             .partition(|filter| filter.search.is_some());
-        let mut search = SearchQuery::new(&self.index, searches, NOW, &mut plain);
-        let mut query = StoreQuery::new(plain, NOW);
+        let mut search =
+            SearchQuery::new(&self.index, searches, self.viewer.clone(), NOW, &mut plain);
+        let mut query = StoreQuery::for_viewer(plain, NOW, self.viewer.clone());
         let mut ids = Vec::new();
         let mut on_event = |record: &sabotenic_store::Record<'_>| {
             ids.push(*record.id());
@@ -605,4 +610,49 @@ fn 複数のフィルターに一致しても_1_回だけ返す() {
     let found = stage.search_in_steps(filters, 1, || {});
     let contents: Vec<String> = found.iter().map(|id| stage.content(id)).collect();
     assert_eq!(contents, ["鳥", "犬", "猫", "猫と犬"]);
+}
+
+#[test]
+fn 対象の_kind_に制限があっても_読めないイベントを返さず_limit_にも数えない() {
+    const OWN: u64 = 1;
+    const OTHER: u64 = 2;
+    let mut stage = Stage::new(small_segments());
+    stage.settle();
+    let articles_are_private = ReadRules::new([(30023, Readers::Author)]);
+    let write = |created_at: u64, author, kind| {
+        let tags = vec![vec!["d".to_owned(), created_at.to_string()]];
+        let event = SigningKey::from_seed(author).sign_event(created_at, kind, tags, "猫");
+        assert_eq!(stage.write(&event), WriteOutcome::Stored);
+        event.id
+    };
+    let note = write(1, OTHER, 1);
+    let own_article = write(2, OWN, 30023);
+    let newest_note = write(3, OTHER, 1);
+    write(4, OTHER, 30023);
+    stage.settle_without_loading();
+
+    let viewers = [
+        (vec![], vec![newest_note, note]),
+        (vec![OWN], vec![newest_note, own_article, note]),
+    ];
+    for (people, expected) in viewers {
+        let pubkeys: Vec<_> = people
+            .iter()
+            .map(|seed| SigningKey::from_seed(*seed).pubkey())
+            .collect();
+        stage.viewer = Viewer::new(articles_are_private.clone(), &pubkeys);
+        for text in ["猫", ""] {
+            for limit in 1..=4 {
+                let filter = Filter {
+                    limit: Some(limit),
+                    ..search_for(text)
+                };
+                let expected = &expected[..expected.len().min(limit as usize)];
+                for budget in [1, usize::MAX] {
+                    let found = stage.search_in_steps(vec![filter.clone()], budget, || {});
+                    assert_eq!(found, expected, "{text:?} を {limit} 件まで");
+                }
+            }
+        }
+    }
 }

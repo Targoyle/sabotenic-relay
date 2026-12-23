@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 use sabotenic_geoip::CountryCode;
-use sabotenic_proto::{Event, Id, VerifyError, hex};
+use sabotenic_proto::{Event, Id, Pubkey, VerifyError, hex};
 use sabotenic_store::WriteOutcome;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -24,6 +24,7 @@ use crate::clock::Clock;
 use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
+use crate::management::{ChangeRecord, ChangeResult};
 
 const QUEUE_LINES: usize = 8192;
 const USUAL_LINE_BYTES: usize = 384;
@@ -105,11 +106,15 @@ impl From<WriteResult> for EventResult {
 
 impl From<VerifyError> for EventResult {
     fn from(error: VerifyError) -> Self {
-        Self::Refused(match error {
-            VerifyError::IdMismatch => "id_mismatch",
-            VerifyError::InvalidPubkey => "invalid_pubkey",
-            VerifyError::InvalidSignature => "invalid_signature",
-        })
+        Self::Refused(name_of_verify_error(error))
+    }
+}
+
+pub fn name_of_verify_error(error: VerifyError) -> &'static str {
+    match error {
+        VerifyError::IdMismatch => "id_mismatch",
+        VerifyError::InvalidPubkey => "invalid_pubkey",
+        VerifyError::InvalidSignature => "invalid_signature",
     }
 }
 
@@ -202,11 +207,28 @@ struct EventDetails {
 }
 
 #[derive(Debug, Serialize)]
+struct Auth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
+    result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
 struct Query {
     verb: QueryVerb,
     sub: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     filters: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct Change {
+    admin: String,
+    method: &'static str,
+    target: String,
+    result: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -331,6 +353,29 @@ impl AccessLog {
         self.record("http", visit.source, &details);
     }
 
+    pub fn answered_call(&self, source: Source, visitor: Visitor, status: u16) {
+        let details = Http {
+            method: Some("POST".to_owned()),
+            status,
+            visitor,
+        };
+        self.record("http", source, &details);
+    }
+
+    pub fn changed(&self, source: Source, change: &ChangeRecord) {
+        let details = Change {
+            admin: change.admin.to_string(),
+            method: change.method,
+            target: shortened(change.target.as_bytes()),
+            result: match change.result {
+                ChangeResult::Done => "done",
+                ChangeResult::Refused => "refused",
+                ChangeResult::NotSaved => "failed",
+            },
+        };
+        self.record("change", source, &details);
+    }
+
     pub fn opened(&self, client: Client, visitor: &Visitor) {
         self.record_of_connection("open", client, visitor);
     }
@@ -367,6 +412,18 @@ impl AccessLog {
             reason: result.reason(),
         };
         self.record_of_connection("event", client, details);
+    }
+
+    pub fn auth(&self, client: Client, pubkey: Option<&Pubkey>, result: Result<(), &'static str>) {
+        let details = Auth {
+            pubkey: pubkey.map(|pubkey| hex::encode(pubkey)),
+            result: match result {
+                Ok(()) => "accepted",
+                Err(_) => "refused",
+            },
+            reason: result.err(),
+        };
+        self.record_of_connection("auth", client, details);
     }
 
     pub fn query(&self, client: Client, verb: QueryVerb, sub: &str, filters: Option<usize>) {
@@ -501,6 +558,12 @@ mod tests {
             queries: 2,
         };
         let refused = EventResult::Refused("content_too_long");
+        let change = ChangeRecord {
+            admin: [0xef; 32].into(),
+            method: "changerelayname",
+            target: format!("\n{}", "x".repeat(1000)),
+            result: ChangeResult::NotSaved,
+        };
         let lines = recorded(|log| {
             log.answered(&visit, 200);
             log.answered(&without_headers, 404);
@@ -509,11 +572,18 @@ mod tests {
             log.event(client(), &event(), EventResult::Stored);
             log.event(client(), &event(), refused);
             log.malformed_event(client(), &event().id);
+            log.auth(client(), Some(&event().pubkey), Ok(()));
+            log.auth(client(), Some(&event().pubkey), Err("wrong_challenge"));
+            log.auth(client(), None, Err("malformed"));
             log.query(client(), QueryVerb::Req, "sub", Some(2));
             log.query(client(), QueryVerb::Close, "sub", None);
             log.closed(client(), "closed", 12, received);
+            log.answered_call(source(), (&visit).into(), 401);
+            log.changed(source(), &change);
         });
 
+        let target = lines.last().unwrap()["target"].as_str().unwrap();
+        assert!((200..=256).contains(&target.len()), "{target}");
         let (t, src) = ("2026-12-23T12:00:00.000Z", "192.0.2.1");
         let (id, pubkey) = ("ab".repeat(32), "cd".repeat(32));
         let (ua, origin) = ("test", "https://client.example");
@@ -531,12 +601,22 @@ mod tests {
                 "reason": "content_too_long"}),
             json!({"t": t, "e": "event", "src": src, "conn": 7, "worker": 1,
                 "id": id, "result": "refused", "reason": "malformed"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "pubkey": pubkey, "result": "accepted"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "pubkey": pubkey, "result": "refused", "reason": "wrong_challenge"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "result": "refused", "reason": "malformed"}),
             json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,
                 "verb": "REQ", "sub": "sub", "filters": 2}),
             json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,
                 "verb": "CLOSE", "sub": "sub"}),
             json!({"t": t, "e": "close", "src": src, "conn": 7, "worker": 1,
                 "reason": "closed", "secs": 12, "events": 3, "queries": 2}),
+            json!({"t": t, "e": "http", "src": src, "method": "POST", "status": 401,
+                "path": "/", "ua": ua, "origin": origin, "country": "JP"}),
+            json!({"t": t, "e": "change", "src": src, "admin": "ef".repeat(32),
+                "method": "changerelayname", "target": target, "result": "failed"}),
         ];
         assert_eq!(lines, expected);
     }

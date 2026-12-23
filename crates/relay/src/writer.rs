@@ -1,4 +1,3 @@
-use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -6,8 +5,12 @@ use sabotenic_store::{Cleaned, Store, WriteOutcome};
 use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 use crate::access_log::AccessLog;
+use crate::admission::SourceKey;
 use crate::clock::unix_now;
+use crate::fair_queue::FairQueue;
 use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult};
+use crate::free_space::{FreeSpace, SpaceWarnings};
+use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
 
@@ -24,10 +27,13 @@ pub struct Writer {
     options: WriterOptions,
     incoming: Receiver<IncomingEvent>,
     inboxes: Vec<mpsc::Sender<Inbox>>,
+    free_space: FreeSpace,
     access_log: Option<AccessLog>,
-    waiting: VecDeque<IncomingEvent>,
+    waiting: FairQueue<SourceKey, IncomingEvent>,
     pace: CommitPace,
     is_refusing: bool,
+    refusal_reports: RepeatedReports<bool>,
+    space_warnings: SpaceWarnings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +92,7 @@ impl Writer {
         options: WriterOptions,
         incoming: Receiver<IncomingEvent>,
         inboxes: Vec<mpsc::Sender<Inbox>>,
+        free_space: FreeSpace,
         access_log: Option<AccessLog>,
     ) -> Self {
         Self {
@@ -93,15 +100,19 @@ impl Writer {
             options,
             incoming,
             inboxes,
+            free_space,
             access_log,
-            waiting: VecDeque::new(),
+            waiting: FairQueue::default(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
+            refusal_reports: RepeatedReports::default(),
+            space_warnings: SpaceWarnings::default(),
         }
     }
 
     pub fn run(mut self) {
         let mut next_clean_up = Instant::now();
+        self.measure_free_space();
         loop {
             let after_writing = match self.receive_until_next_step(next_clean_up) {
                 Step::Write => self.write_waiting(unix_now()),
@@ -117,8 +128,25 @@ impl Writer {
                     }
                 };
             }
+            self.measure_free_space();
         }
         self.sync_deferred_commits();
+    }
+
+    fn measure_free_space(&mut self) {
+        match self.store.space() {
+            Ok(space) => {
+                self.free_space.update(space);
+                self.space_warnings
+                    .report(space, tokio::time::Instant::now());
+            }
+            Err(error) => tracing::error!(%error, "cannot measure the free storage space"),
+        }
+    }
+
+    fn enqueue(&mut self, incoming: IncomingEvent) {
+        let source = SourceKey::from(incoming.client.source);
+        self.waiting.push(source, incoming.charge.units(), incoming);
     }
 
     fn receive_until_next_step(&mut self, next_clean_up: Instant) -> Step {
@@ -131,7 +159,7 @@ impl Writer {
                 return step;
             }
             match self.incoming.recv_timeout(wait) {
-                Ok(incoming) => self.waiting.push_back(incoming),
+                Ok(incoming) => self.enqueue(incoming),
                 Err(RecvTimeoutError::Timeout) => return step,
                 Err(RecvTimeoutError::Disconnected) if self.waiting.is_empty() => {
                     return Step::Stop;
@@ -143,11 +171,13 @@ impl Writer {
 
     fn write_waiting(&mut self, now: u64) -> Backlog {
         let started_at = Instant::now();
-        let room = MAX_WAITING_EVENTS.saturating_sub(self.waiting.len());
-        self.waiting.extend(self.incoming.try_iter().take(room));
+        while let Ok(incoming) = self.incoming.try_recv() {
+            self.enqueue(incoming);
+        }
         let items = self
             .waiting
             .iter()
+            .take(MAX_WAITING_EVENTS)
             .map(|incoming| (&incoming.live.event, incoming.live.body.json()));
         let (results, backlog) = match self.store.write_batch(items, now, self.options.budget) {
             Ok(written) => {
@@ -173,8 +203,10 @@ impl Writer {
         let mut receipts: Vec<Vec<Receipt>> = self.inboxes.iter().map(|_| Vec::new()).collect();
         let mut events: Vec<LiveEvent> = Vec::new();
         let mut budget: Option<OwnedSemaphorePermit> = None;
-        let decided = results.len().min(self.waiting.len());
-        for (incoming, result) in self.waiting.drain(..decided).zip(results) {
+        for result in results {
+            let Some(incoming) = self.waiting.pop() else {
+                break;
+            };
             if let Some(log) = &self.access_log {
                 log.event(incoming.client, &incoming.live.event, result.into());
             }
@@ -184,6 +216,9 @@ impl Writer {
                     event_id: incoming.live.event.id,
                     result,
                 });
+            }
+            if matches!(result, WriteResult::Decided(outcome) if outcome.is_stored()) {
+                incoming.charge.keep();
             }
             if matches!(result, WriteResult::Decided(outcome) if outcome.should_broadcast()) {
                 events.push(incoming.live);
@@ -248,18 +283,26 @@ impl Writer {
         } else {
             return;
         };
-        match (self.is_refusing, is_refusing) {
-            (false, true) => tracing::error!("not enough space left; refusing new events"),
-            (true, false) => tracing::info!("events can be stored again"),
-            _ => {}
+        if self.is_refusing == is_refusing {
+            return;
         }
         self.is_refusing = is_refusing;
+        let now = tokio::time::Instant::now();
+        let Some(unreported) = self.refusal_reports.due(is_refusing, now) else {
+            return;
+        };
+        if is_refusing {
+            tracing::error!(unreported, "not enough space left; refusing new events");
+        } else {
+            tracing::info!(unreported, "events can be stored again");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
+    use std::sync::Arc;
     use std::thread::JoinHandle;
 
     use sabotenic_proto::Event;
@@ -267,8 +310,10 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
+    use crate::config::Limits;
     use crate::flow::{Client, EventBody, EventBudget};
     use crate::memory::MemoryTotal;
+    use crate::quota::{Quota, StorageCost, Usage, UsageLimits};
     use crate::test_support::{TemporaryDir, temporary_store};
 
     const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -314,7 +359,14 @@ mod tests {
         let (incoming, receiver) = std::sync::mpsc::channel();
         let (senders, inboxes) = (0..2).map(|_| mpsc::channel(16)).unzip();
         Bench {
-            writer: Writer::new(store.clone(), options, receiver, senders, None),
+            writer: Writer::new(
+                store.clone(),
+                options,
+                receiver,
+                senders,
+                FreeSpace::default(),
+                None,
+            ),
             store,
             _dir: dir,
             budget: EventBudget::new(64 * 1024 * 1024),
@@ -324,6 +376,16 @@ mod tests {
     }
 
     fn incoming_event(
+        budget: &EventBudget,
+        worker: usize,
+        conn: u64,
+        event: Event,
+    ) -> IncomingEvent {
+        incoming_event_from([192, 0, 2, 1], budget, worker, conn, event)
+    }
+
+    fn incoming_event_from(
+        address: [u8; 4],
         budget: &EventBudget,
         worker: usize,
         conn: u64,
@@ -339,9 +401,16 @@ mod tests {
             client: Client {
                 worker,
                 conn,
-                source: IpAddr::from([192, 0, 2, 1]).into(),
+                source: IpAddr::from(address).into(),
             },
             budget: budget.try_reserve(&live).unwrap(),
+            charge: Quota::unlimited()
+                .charge(
+                    StorageCost::of(&live.event, live.body.json()),
+                    None,
+                    tokio::time::Instant::now(),
+                )
+                .unwrap(),
             live,
         }
     }
@@ -711,6 +780,107 @@ mod tests {
         let stats = store.stats().unwrap();
         assert_eq!(stats.events, 41);
         assert!(stats.removing < 40, "{stats:?}");
+    }
+
+    fn receipts_in_order(bench: Bench) -> Vec<Receipt> {
+        let Running {
+            mut inbox,
+            incoming,
+            writer,
+            other_worker,
+            ..
+        } = bench.start();
+        drop(incoming);
+        let mut all = Vec::new();
+        while let Some(message) = inbox.blocking_recv() {
+            let Inbox::Written { receipts, .. } = message else {
+                panic!("書き込みの結果が届くはず");
+            };
+            all.extend(receipts);
+        }
+        writer.join().unwrap();
+        other_worker.join().unwrap();
+        all
+    }
+
+    #[test]
+    fn 重い依頼を続けて送る接続元があっても_ほかの接続元の依頼を先に書き_接続内の順序は変えない() {
+        const HEAVY: usize = 20;
+        let bench = bench(8 * 1024 * 1024, 64);
+        let key = SigningKey::from_seed(7);
+        let heavy: Vec<Event> = (0..HEAVY)
+            .map(|n| {
+                let tags = (0..100)
+                    .map(|tag| vec!["t".to_owned(), format!("{n}-{tag}")])
+                    .collect();
+                key.sign_event(1, 1, tags, "")
+            })
+            .collect();
+        let post = note(1, "light".to_owned());
+        let target = vec!["e".to_owned(), sabotenic_proto::hex::encode(&post.id)];
+        let deletion = key.sign_event(2, 5, vec![target], "");
+        for event in &heavy {
+            bench.send(0, 1, event.clone());
+        }
+        for event in [&post, &deletion] {
+            let incoming = incoming_event_from([192, 0, 2, 2], &bench.budget, 0, 2, event.clone());
+            bench.incoming.send(incoming).unwrap();
+        }
+        let store = bench.store.clone();
+        let receipts = receipts_in_order(bench);
+        assert!(receipts.iter().all(|receipt| receipt.result == STORED));
+        let ids_of = |conn| -> Vec<_> {
+            let of_conn = receipts.iter().filter(|receipt| receipt.conn == conn);
+            of_conn.map(|receipt| receipt.event_id).collect()
+        };
+        assert_eq!(ids_of(1), heavy.iter().map(|e| e.id).collect::<Vec<_>>());
+        assert_eq!(ids_of(2), [post.id, deletion.id]);
+        let last_light = receipts.iter().rposition(|receipt| receipt.conn == 2);
+        assert!(last_light.unwrap() <= 3, "{last_light:?}");
+        assert!(!store.contains(&post.id).unwrap());
+    }
+
+    #[test]
+    fn 保存したイベントの分だけ_接続元の使用量に残す() {
+        let limits = Limits {
+            write_cost_per_sec_per_ip: 1,
+            write_cost_burst_per_ip: 1000,
+            ..Limits::default()
+        };
+        let now = tokio::time::Instant::now();
+        let limits = Arc::new(UsageLimits::per_source(&limits));
+        let quota = Quota::new(Arc::new(Usage::new(limits, now)), None);
+        let bench = bench(8 * 1024 * 1024, 4096);
+        let event = note(1, "a".to_owned());
+        for _ in 0..100 {
+            let mut incoming = incoming_event(&bench.budget, 0, 1, event.clone());
+            let cost = StorageCost::of(&event, incoming.live.body.json());
+            assert_eq!(cost.units, 8);
+            incoming.charge = quota.charge(cost, None, now).unwrap();
+            bench.incoming.send(incoming).unwrap();
+        }
+        assert_eq!(receipts_in_order(bench).len(), 100);
+        let mut left = 0;
+        let another = StorageCost::of(&event, b"");
+        while let Ok(charge) = quota.charge(another, None, now) {
+            charge.keep();
+            left += another.units;
+        }
+        assert_eq!(left, 1000 - 8);
+    }
+
+    #[test]
+    fn 書き込みのたびに残量を測り_少なくなれば共有の値に反映する() {
+        let bench = bench(1024 * 1024, 4096);
+        let free_space = bench.writer.free_space.clone();
+        for n in 0..40 {
+            bench.send(0, 1, note(n, "x".repeat(20_000)));
+        }
+        assert_eq!(free_space.if_scarce(), None);
+        let (results, _dir) = bench.run_to_end();
+        assert!(results.contains(&WriteResult::Decided(WriteOutcome::Full)));
+        let left = free_space.if_scarce().unwrap().left;
+        assert!(left < 150_000, "{left}");
     }
 
     #[test]

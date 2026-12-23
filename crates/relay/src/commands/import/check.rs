@@ -1,8 +1,11 @@
+use std::sync::Arc;
+
 use sabotenic_proto::{Event, EventError, EventLimits};
 use sabotenic_store::{Store, StoreError};
 
 use crate::commands::lines::{Line, LineText};
 use crate::config::{self, Config, Nips};
+use crate::moderation::{Moderation, ModerationError};
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::refused_events::EventRefusal;
@@ -10,7 +13,34 @@ use crate::refused_events::EventRefusal;
 #[derive(Debug, Clone)]
 pub struct Limits {
     event: EventLimits,
-    of_relay: Option<(config::Limits, Nips)>,
+    of_relay: Option<LimitsOfRelay>,
+}
+
+#[derive(Debug, Clone)]
+struct LimitsOfRelay {
+    limits: config::Limits,
+    nips: Nips,
+    moderation: Arc<Moderation>,
+}
+
+impl LimitsOfRelay {
+    fn load(config: &Config) -> Result<Self, ModerationError> {
+        let mut config = config.clone();
+        config.limits.created_at_past_secs = 0;
+        config.nips.nip86 = false;
+        Ok(Self {
+            moderation: Arc::new(Moderation::open(&config)?),
+            limits: config.limits,
+            nips: config.nips,
+        })
+    }
+
+    fn refuse(&self, event: &Event, now: u64) -> bool {
+        let refusal =
+            policy::refuse_event(&self.limits, &self.nips, &self.moderation, &[], event, now);
+        refusal.is_some_and(|refusal| refusal != EventRefusal::Expired)
+            || refuse_too_little_work(self.limits.min_pow_difficulty, event).is_some()
+    }
 }
 
 impl Limits {
@@ -26,23 +56,16 @@ impl Limits {
         }
     }
 
-    pub fn of_relay(config: &Config) -> Self {
-        let limits = config::Limits {
-            created_at_past_secs: 0,
-            ..config.limits.clone()
-        };
-        Self {
+    pub fn of_relay(config: &Config) -> Result<Self, ModerationError> {
+        Ok(Self {
             event: policy::message_limits(config).event,
-            of_relay: Some((limits, config.nips.clone())),
-        }
+            of_relay: Some(LimitsOfRelay::load(config)?),
+        })
     }
 
     fn refuse(&self, event: &Event, now: u64) -> bool {
-        self.of_relay.as_ref().is_some_and(|(limits, nips)| {
-            let refusal = policy::refuse_event(limits, nips, event, now);
-            refusal.is_some_and(|refusal| refusal != EventRefusal::Expired)
-                || refuse_too_little_work(limits.min_pow_difficulty, event).is_some()
-        })
+        let limits = self.of_relay.as_ref();
+        limits.is_some_and(|limits| limits.refuse(event, now))
     }
 }
 

@@ -1,13 +1,16 @@
 use sabotenic_proto::{
-    ClientMessage, ErrorReply, Event, EventLimits, Filter, FilterLimits, KIND_GENERIC_REPOST,
-    KIND_REPOST, MessageLimits, RequestKind, SubscriptionId, embeds_protected_event,
+    ErrorReply, Event, EventLimits, Filter, FilterLimits, KIND_AUTHENTICATION, KIND_GENERIC_REPOST,
+    KIND_REPOST, MessageLimits, Pubkey, RequestKind, SubscriptionId, embeds_protected_event,
 };
-use sabotenic_store::{Count, Query};
+use sabotenic_store::{Count, Query, Viewer, Visibility};
 use sabotenic_subs::count_values;
 
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
+use crate::moderation::Moderation;
+use crate::read_rules::APP_DATA;
 use crate::refused_events::EventRefusal;
+use crate::session::Denial;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weight {
@@ -62,7 +65,14 @@ pub fn message_limits(config: &Config) -> MessageLimits {
     }
 }
 
-pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Option<EventRefusal> {
+pub fn refuse_event(
+    limits: &Limits,
+    nips: &Nips,
+    moderation: &Moderation,
+    authenticated: &[Pubkey],
+    event: &Event,
+    now: u64,
+) -> Option<EventRefusal> {
     let past = limits.created_at_past_secs;
     let future = limits.created_at_future_secs;
     if past != 0 && event.created_at < now.saturating_sub(past) {
@@ -71,11 +81,17 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
     if future != 0 && event.created_at > now.saturating_add(future) {
         return Some(EventRefusal::TooNew);
     }
-    if !limits.allowed_kinds.is_empty() && !limits.allowed_kinds.contains(&event.kind) {
-        return Some(EventRefusal::KindNotAllowed);
+    if event.kind == KIND_AUTHENTICATION {
+        return Some(EventRefusal::AuthEvent);
     }
-    if event.is_protected() {
-        return Some(EventRefusal::Protected);
+    if let Some(refusal) = moderation.refuse(&limits.allowed_kinds, event) {
+        return Some(refusal);
+    }
+    if let Some(refusal) = refuse_protected(nips, authenticated, event) {
+        return Some(refusal);
+    }
+    if nips.nip78 && authenticated.is_empty() && APP_DATA.contains(&event.kind) {
+        return Some(EventRefusal::AppDataNotAuthenticated);
     }
     if let Some(refusal) = refuse_long_content(limits, event) {
         return Some(refusal);
@@ -92,6 +108,22 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
         return Some(EventRefusal::Expired);
     }
     None
+}
+
+fn refuse_protected(nips: &Nips, authenticated: &[Pubkey], event: &Event) -> Option<EventRefusal> {
+    if !event.is_protected() {
+        return None;
+    }
+    if !nips.nip70 || !nips.nip42 {
+        return Some(EventRefusal::Protected);
+    }
+    if authenticated.contains(&event.pubkey) {
+        return None;
+    }
+    Some(match Denial::of(authenticated) {
+        Denial::AuthRequired => EventRefusal::AuthorNotAuthenticated,
+        Denial::Restricted => EventRefusal::NotTheAuthor,
+    })
 }
 
 fn refuse_long_content(limits: &Limits, event: &Event) -> Option<EventRefusal> {
@@ -127,6 +159,11 @@ pub fn refuse_heavy_request(limits: &Limits, weight: Weight) -> Option<String> {
     })
 }
 
+pub fn asks_only_for_hidden_events(viewer: &Viewer, filters: &[Filter]) -> bool {
+    let is_hidden = |filter| viewer.visibility_of(filter) == Visibility::Hidden;
+    !filters.is_empty() && filters.iter().all(is_hidden)
+}
+
 pub fn searches_only_new_events(filter: &Filter) -> bool {
     filter.search.is_some() && filter.limit == Some(0)
 }
@@ -138,10 +175,10 @@ pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
     }
 }
 
-pub fn reply_over_rate<'r>(message: &str, reply: &'r ErrorReply) -> &'r ErrorReply {
+pub fn reply_over_rate(reply: &ErrorReply) -> &ErrorReply {
     let has_id_to_echo = match reply {
         ErrorReply::Notice => false,
-        ErrorReply::Ok(_) => ClientMessage::label_of(message) == Some("EVENT"),
+        ErrorReply::Ok(_) => true,
         ErrorReply::Closed {
             subscription_id, ..
         } => SubscriptionId::new(subscription_id).is_ok(),
@@ -164,15 +201,17 @@ pub fn subscription_ended_by(reply: &ErrorReply) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use sabotenic_proto::Request;
     use sabotenic_proto::signing::SigningKey;
+    use sabotenic_proto::{ClientMessage, Request, hex};
 
     use super::*;
+    use crate::read_rules::read_rules;
 
     const NOW: u64 = 1_700_000_000;
 
     fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
-        super::refuse_event(limits, &Nips::default(), event, now)
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        super::refuse_event(limits, &Nips::default(), &moderation, &[], event, now)
     }
 
     fn event_at(created_at: u64, tags: Vec<Vec<String>>) -> Event {
@@ -220,7 +259,10 @@ mod tests {
             ..Nips::default()
         };
         let expired = event_at(NOW, vec![vec!["expiration".to_owned(), "1".to_owned()]]);
-        let refusal = |nips: &Nips| super::refuse_event(&Limits::default(), nips, &expired, NOW);
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        let refusal = |nips: &Nips| {
+            super::refuse_event(&Limits::default(), nips, &moderation, &[], &expired, NOW)
+        };
         assert_eq!(refusal(&Nips::default()), Some(EventRefusal::Expired));
         assert_eq!(refusal(&nips), None);
     }
@@ -269,12 +311,20 @@ mod tests {
             event_at(NOW, tags).write_json(&mut json);
             String::from_utf8(json).unwrap()
         };
+        let moderation = Moderation::open(&Config::default()).unwrap();
         let protected = embed(vec![vec!["-".to_owned()]]);
         let unprotected = embed(vec![vec!["t".to_owned(), "-".to_owned()]]);
         for nips in [Nips::default(), without_nip70] {
             let refusal = |kind, content: &str| {
                 let event = SigningKey::from_seed(2).sign_event(NOW, kind, vec![], content);
-                super::refuse_event(&Limits::default(), &nips, &event, NOW)
+                super::refuse_event(
+                    &Limits::default(),
+                    &nips,
+                    &moderation,
+                    &[event.pubkey],
+                    &event,
+                    NOW,
+                )
             };
             for kind in [6, 16] {
                 let refused = refusal(kind, &protected);
@@ -285,6 +335,126 @@ mod tests {
             }
             for kind in [1, 7, 30023] {
                 assert_eq!(refusal(kind, &protected), None, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn 保護されたイベントは_nip_42_と_nip_70_が有効なら_認証済みの本人からだけ受け付ける() {
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        let protected = event_at(NOW, vec![vec!["-".to_owned()]]);
+        let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
+        let refusal = |nip42: bool, nip70: bool, authenticated: &[Pubkey]| {
+            let nips = Nips {
+                nip42,
+                nip70,
+                ..Nips::default()
+            };
+            super::refuse_event(
+                &Limits::default(),
+                &nips,
+                &moderation,
+                authenticated,
+                &protected,
+                NOW,
+            )
+        };
+        for (authenticated, expected) in [
+            (&[][..], Some(EventRefusal::AuthorNotAuthenticated)),
+            (&[other], Some(EventRefusal::NotTheAuthor)),
+            (&[author], None),
+            (&[other, author], None),
+        ] {
+            assert_eq!(refusal(true, true, authenticated), expected);
+            for (nip42, nip70) in [(false, true), (true, false), (false, false)] {
+                assert_eq!(
+                    refusal(nip42, nip70, authenticated),
+                    Some(EventRefusal::Protected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn アプリのデータは_nip_78_が有効なら_認証していない接続からは受け付けない() {
+        let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        let refusal = |nip78: bool, kind: u16, authenticated: &[Pubkey]| {
+            let nips = Nips {
+                nip42: true,
+                nip78,
+                ..Nips::default()
+            };
+            let event = SigningKey::from_seed(1).sign_event(NOW, kind, vec![], "");
+            super::refuse_event(
+                &Limits::default(),
+                &nips,
+                &moderation,
+                authenticated,
+                &event,
+                NOW,
+            )
+        };
+        for kind in [78, 30078] {
+            assert_eq!(
+                refusal(true, kind, &[]),
+                Some(EventRefusal::AppDataNotAuthenticated)
+            );
+            assert_eq!(refusal(true, kind, &[author]), None);
+            assert_eq!(refusal(true, kind, &[other]), None);
+            assert_eq!(refusal(false, kind, &[]), None);
+        }
+        for kind in [1, 4, 1059, 31234] {
+            assert_eq!(refusal(true, kind, &[]), None);
+        }
+    }
+
+    #[test]
+    fn すべてのフィルターが読めないイベントだけを求めているかを判定する() {
+        let nips = Nips {
+            nip59: true,
+            nip78: true,
+            ..Nips::default()
+        };
+        let [own, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
+        let anonymous = Viewer::new(read_rules(&nips), &[]);
+        let viewer = Viewer::new(read_rules(&nips), &[own]);
+        let by_other = format!(r#"{{"kinds":[78],"authors":["{}"]}}"#, hex::encode(&other));
+        for (filters, for_anonymous, for_viewer) in [
+            (r#"{"kinds":[1059]}"#, true, false),
+            (r#"{"kinds":[1059]},{"kinds":[78,30078]}"#, true, false),
+            (r#"{"kinds":[1059]},{"kinds":[1]}"#, false, false),
+            (r#"{"kinds":[1,1059]}"#, false, false),
+            (r#"{}"#, false, false),
+            (&by_other, true, true),
+        ] {
+            let filters = request(&format!(r#"["REQ","s",{filters}]"#)).filters;
+            let asks = |viewer| asks_only_for_hidden_events(viewer, &filters);
+            assert_eq!(asks(&anonymous), for_anonymous, "{filters:?}");
+            assert_eq!(asks(&viewer), for_viewer, "{filters:?}");
+            assert!(!asks(&Viewer::default()));
+        }
+        assert!(!asks_only_for_hidden_events(&anonymous, &[]));
+    }
+
+    #[test]
+    fn 認証イベントは_許可する_kind_に含めても_認証の有効無効によらず拒否する() {
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        let event = SigningKey::from_seed(1).sign_event(NOW, KIND_AUTHENTICATION, vec![], "");
+        for nip42 in [true, false] {
+            for allowed_kinds in [vec![], vec![1], vec![KIND_AUTHENTICATION]] {
+                let limits = Limits {
+                    allowed_kinds,
+                    ..Limits::default()
+                };
+                let nips = Nips {
+                    nip42,
+                    ..Nips::default()
+                };
+                assert_eq!(
+                    super::refuse_event(&limits, &nips, &moderation, &[event.pubkey], &event, NOW),
+                    Some(EventRefusal::AuthEvent)
+                );
             }
         }
     }
@@ -448,7 +618,8 @@ mod tests {
     }
 
     #[test]
-    fn レート制限の超過時は_規定の長さの購読_id_か_event_の_id_を読めたときだけ_その_id_で答える() {
+    fn レート制限の超過時は_規定の長さの購読_id_かイベントの_id_を読めたときだけ_その_id_で答える()
+    {
         let written = |reply: &ErrorReply| {
             let mut out = Vec::new();
             reply.write_to("rate-limited: too many requests", Some("1000"), &mut out);
@@ -461,10 +632,11 @@ mod tests {
             r#"["COUNT","s"]"#.to_owned(),
             format!(r#"["REQ","{longest}",{{"limit":-1}}]"#),
             format!(r#"["EVENT",{{"id":"{id}"}}]"#),
+            format!(r#"["AUTH",{{"id":"{id}"}}]"#),
         ] {
             let reply = reply_to_unreadable(&message);
             assert_ne!(reply, ErrorReply::Notice, "{message}");
-            assert_eq!(reply_over_rate(&message, &reply), &reply, "{message}");
+            assert_eq!(reply_over_rate(&reply), &reply, "{message}");
             assert!(written(&reply) <= message.len() + 48, "{message}");
         }
         for message in [
@@ -475,14 +647,9 @@ mod tests {
             r#"["CLOSE","s","x"]"#.to_owned(),
             format!(r#"["REQ","{longest}x",{{}}]"#),
             format!(r#"["COUNT","{}",{{}}]"#, "x".repeat(10_000)),
-            format!(r#"["AUTH",{{"id":"{id}"}}]"#),
         ] {
             let reply = reply_to_unreadable(&message);
-            assert_eq!(
-                reply_over_rate(&message, &reply),
-                &ErrorReply::Notice,
-                "{message}"
-            );
+            assert_eq!(reply_over_rate(&reply), &ErrorReply::Notice, "{message}");
         }
     }
 

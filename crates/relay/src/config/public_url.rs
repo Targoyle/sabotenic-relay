@@ -41,6 +41,21 @@ impl PublicUrl {
     pub fn as_str(&self) -> &str {
         &self.text
     }
+
+    pub fn spellings(&self) -> [String; 4] {
+        let (_, rest) = self.text.split_once("://").unwrap_or_default();
+        let rest = rest.strip_suffix('/').unwrap_or(rest);
+        let (websocket, http) = match self.target.is_encrypted {
+            true => ("wss", "https"),
+            false => ("ws", "http"),
+        };
+        [
+            format!("{websocket}://{rest}"),
+            format!("{websocket}://{rest}/"),
+            format!("{http}://{rest}"),
+            format!("{http}://{rest}/"),
+        ]
+    }
 }
 
 impl Display for PublicUrl {
@@ -208,6 +223,30 @@ mod tests {
     }
 
     #[test]
+    fn 完全一致で比較する表記は_2_つのスキームと末尾のスラッシュの有無だけになる() {
+        for text in ["wss://relay.example", "wss://relay.example/"] {
+            assert_eq!(
+                public_url(text).spellings(),
+                [
+                    "wss://relay.example",
+                    "wss://relay.example/",
+                    "https://relay.example",
+                    "https://relay.example/",
+                ]
+            );
+        }
+        assert_eq!(
+            public_url("WS://Localhost:7777/nostr").spellings(),
+            [
+                "ws://Localhost:7777/nostr",
+                "ws://Localhost:7777/nostr/",
+                "http://Localhost:7777/nostr",
+                "http://Localhost:7777/nostr/",
+            ]
+        );
+    }
+
+    #[test]
     fn 書き方だけが違う_url_は同じリレーを指すとみなす() {
         let root = public_url("wss://relay.example/");
         for url in [
@@ -272,6 +311,9 @@ mod tests {
         ) {
             if let Ok(url) = PublicUrl::try_from(text.clone()) {
                 prop_assert!(url.matches(&text));
+                for spelling in url.spellings() {
+                    prop_assert!(url.matches(&spelling), "{}", spelling);
+                }
                 let with_query = format!("{text}?");
                 prop_assert!(!url.matches(&with_query));
             }

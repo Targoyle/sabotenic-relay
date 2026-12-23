@@ -50,6 +50,10 @@ pub fn count_values(filters: &[Filter]) -> usize {
         .sum()
 }
 
+pub fn estimate_memory(filters: &[Filter]) -> usize {
+    Size::of(filters).weight()
+}
+
 fn values_in(filter: &Filter) -> usize {
     let listed = filter.ids.as_ref().map_or(0, Vec::len)
         + filter.authors.as_ref().map_or(0, Vec::len)

@@ -1,4 +1,5 @@
 mod access_log;
+mod auth;
 mod commands;
 mod common;
 mod completeness;
@@ -7,14 +8,17 @@ mod flow_control;
 mod icon;
 mod lifecycle;
 mod limits;
+mod management;
 mod messages;
 mod nips;
 mod policy;
 #[cfg(unix)]
 mod process;
 mod rates;
+mod restricted_reads;
 mod search;
 mod search_page;
+mod source_limits;
 #[cfg(unix)]
 mod unix_socket;
 mod version;

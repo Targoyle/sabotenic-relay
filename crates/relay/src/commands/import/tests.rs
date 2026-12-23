@@ -6,12 +6,13 @@ use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, EventView, Filter, Id, hex};
-use sabotenic_store::{Progress, Query, ReadOnlyStore, StoreOptions};
+use sabotenic_store::{Progress, Query, ReadOnlyStore, StoreOptions, WriteOutcome};
 
 use super::*;
 use crate::commands::export::export;
 use crate::commands::stop_flag::StopFlag;
 use crate::config::Config;
+use crate::moderation::{Decision, Moderation, State};
 use crate::test_support::{TemporaryDir, temporary_dir, temporary_store};
 
 const NOW: u64 = 1000;
@@ -224,7 +225,34 @@ fn 受け付けの制限は_指定したときだけ適用する() {
         (tally.stored, tally.refused_by_limits, tally.expired)
     };
     assert_eq!(count(Limits::least()), (4, 0, 1));
-    assert_eq!(count(Limits::of_relay(&config)), (1, 3, 1));
+    assert_eq!(count(Limits::of_relay(&config).unwrap()), (1, 3, 1));
+}
+
+#[test]
+fn 管理_api_で禁止した内容は_受け付けの制限を適用するときだけ使い_状態のファイルを作らない() {
+    let dir = temporary_dir();
+    let mut config = Config::default();
+    config.nips.nip86 = true;
+    config.management.state_file = dir.path().join("management.json");
+    let events = [signed(1, 1, 100, &[], ""), signed(2, 1, 101, &[], "")];
+    let stored = |limits| {
+        let (store, _dir) = new_store();
+        let import = Import {
+            limits,
+            ..default_import()
+        };
+        run_with(import, &store, lines(&events)).0.stored
+    };
+    assert_eq!(stored(Limits::of_relay(&config).unwrap()), 2);
+    assert!(!config.management.state_file.exists());
+
+    let ban = |state: &mut State| {
+        let key = events[0].pubkey.into();
+        state.pubkeys.decide(Decision::Ban, key, String::new())
+    };
+    Moderation::open(&config).unwrap().change(ban).unwrap();
+    assert_eq!(stored(Limits::of_relay(&config).unwrap()), 1);
+    assert_eq!(stored(Limits::least()), 2);
 }
 
 #[test]
@@ -263,18 +291,36 @@ fn 置き換えで空いた領域を再利用して_容量を超える量を取�
 
 #[test]
 fn 容量が足りなくなったら_削除予定のイベントをすべて消してから_もう一度保存する() {
-    let small = "x".repeat(3_000);
-    let large = "x".repeat(30_000);
-    let mut events: Vec<Event> = (0..300).map(|n| signed(1, 1, n, &[], &small)).collect();
-    let targets: Vec<String> = events.iter().map(|event| hex::encode(&event.id)).collect();
-    let tags: Vec<[&str; 2]> = targets.iter().map(|id| ["e", id.as_str()]).collect();
-    let tags: Vec<&[&str]> = tags.iter().map(|tag| &tag[..]).collect();
-    events.push(signed(1, 5, 300, &tags, ""));
-    events.extend((301..331).map(|n| signed(1, 1, n, &[], &large)));
-    let (store, _dir) = temporary_store(2 * 1024 * 1024);
+    let content = "x".repeat(3_000);
+    let note = |created_at| signed(1, 1, created_at, &[], &content);
+    let (store, _dir) = temporary_store(4 * 1024 * 1024);
+    let save_without_cleaning = |event: &Event| {
+        let written = store.write_batch([(event, &json(event)[..])], NOW, 1);
+        written.unwrap().outcomes[0]
+    };
+    let mut targets = Vec::new();
+    for created_at in 0.. {
+        let event = note(created_at);
+        match save_without_cleaning(&event) {
+            WriteOutcome::Stored => targets.push(hex::encode(&event.id)),
+            outcome => {
+                assert_eq!(outcome, WriteOutcome::Full);
+                break;
+            }
+        }
+    }
+    for targets in targets.chunks(10).take(10) {
+        let tags: Vec<[&str; 2]> = targets.iter().map(|id| ["e", id.as_str()]).collect();
+        let tags: Vec<&[&str]> = tags.iter().map(|tag| &tag[..]).collect();
+        let request = signed(1, 5, 5_000, &tags, "");
+        assert_eq!(save_without_cleaning(&request), WriteOutcome::Stored);
+    }
+    let events: Vec<Event> = (5_000..5_060).map(note).collect();
+    assert_eq!(save_without_cleaning(&events[0]), WriteOutcome::Full);
+
     let (tally, _) = run_with(small_import(), &store, lines(&events));
-    assert_eq!(tally.stored, 331);
-    assert_eq!(query(&store, Filter::default()).len(), 31);
+    assert_eq!(tally.stored, 60);
+    assert_eq!(store.stats().unwrap().removing, 0);
 }
 
 #[test]
