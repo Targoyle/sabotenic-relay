@@ -14,7 +14,7 @@ use tokio::time::Instant;
 
 use self::auth::Authentication;
 pub use self::auth::Denial;
-use self::query::Subscription;
+use self::query::{Registering, Subscription};
 use self::sync::OpenSync;
 use crate::access_log::Received;
 use crate::config::Limits;
@@ -51,6 +51,7 @@ pub struct Session {
     query_slice_bytes: usize,
     outbox: Outbox,
     subscriptions: Vec<Option<Subscription>>,
+    registering: Option<Registering>,
     syncs: Vec<OpenSync>,
     next_serial: u64,
     waiting_jobs: VecDeque<QueryJob>,
@@ -89,6 +90,7 @@ impl Session {
             query_slice_bytes,
             outbox: Outbox::new(send_memory),
             subscriptions: Vec::new(),
+            registering: None,
             syncs: Vec::new(),
             next_serial: 0,
             waiting_jobs: VecDeque::new(),
@@ -132,7 +134,11 @@ impl Session {
         self.receipts_expected > 0
     }
 
-    pub fn has_room_for_replies(&self) -> bool {
+    pub fn accepts_messages(&self) -> bool {
+        self.registering.is_none() && self.has_room_for_replies()
+    }
+
+    fn has_room_for_replies(&self) -> bool {
         let expected = self
             .receipts_expected
             .saturating_mul(RECEIPT_BYTES_ESTIMATE);
@@ -269,6 +275,7 @@ impl Session {
     }
 
     pub fn end_everything(&mut self, worker: &Worker) {
+        self.cancel_registering(worker);
         for slot in 0..self.subscriptions.len() {
             self.end_slot(worker, slot);
         }

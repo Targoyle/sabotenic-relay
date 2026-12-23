@@ -15,6 +15,7 @@ const OLDEST: u64 = 1_700_000_000;
 const NOW: u64 = OLDEST + EVENTS;
 const JSON_LEN: usize = 500;
 const EVENTS_PER_REPLY_TO_FIRST: u64 = 1_000;
+const EVENTS_PER_REACTION_TO_POPULAR: u64 = 10;
 const MAP_SIZE: usize = 1 << 30;
 const HEAVY_EVENTS: u64 = 100;
 const HEAVY_TAGS: u64 = 1_999;
@@ -326,6 +327,37 @@ fn all_events(c: &mut Criterion, store: &Store) {
     group.finish();
 }
 
+fn count_reactions_to_popular(c: &mut Criterion) {
+    let popular = hex(&event_id(EVENTS));
+    let (store, _dir) = open(Durability::None);
+    let json = vec![b'x'; JSON_LEN];
+    let events: Vec<Event> = (0..EVENTS)
+        .map(|n| {
+            let mut ev = event(n);
+            if n % EVENTS_PER_REACTION_TO_POPULAR == 0 {
+                ev.kind = 7;
+                ev.tags = vec![vec!["e".to_string(), popular.clone()]];
+            }
+            ev
+        })
+        .collect();
+    for batch in events.chunks(1_000) {
+        write(&store, batch, &json);
+    }
+    drop(events);
+
+    let reactions = Filter {
+        kinds: Some(vec![7]),
+        ..tag_filter(b'e', [popular.into_bytes()])
+    };
+    let counted = store.count_all(vec![reactions.clone()], NOW).unwrap();
+    assert_eq!(counted, EVENTS / EVENTS_PER_REACTION_TO_POPULAR);
+    c.benchmark_group("count")
+        .bench_function("popular_e_tag_kind_7", |b| {
+            b.iter(|| store.count_all(vec![reactions.clone()], NOW).unwrap());
+        });
+}
+
 fn wide_filters(c: &mut Criterion, store: &Store) {
     let filters = vec![
         Filter {
@@ -450,5 +482,11 @@ fn heavy_inputs(_: &mut Criterion) {
     });
 }
 
-criterion_group!(benches, write_batches, reads, heavy_inputs);
+criterion_group!(
+    benches,
+    write_batches,
+    reads,
+    count_reactions_to_popular,
+    heavy_inputs
+);
 criterion_main!(benches);

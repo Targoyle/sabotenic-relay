@@ -1,4 +1,5 @@
 use crate::event::Id;
+use crate::hyperloglog::HyperLogLog;
 use crate::json::{Controls, write_hex, write_string, write_uint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +45,7 @@ pub enum RelayMessage<'a> {
         subscription_id: &'a str,
         count: u64,
         approximate: bool,
+        hll: Option<&'a HyperLogLog>,
     },
     Auth {
         challenge: &'a str,
@@ -114,6 +116,7 @@ impl RelayMessage<'_> {
                 subscription_id,
                 count,
                 approximate,
+                hll,
             } => {
                 out.extend_from_slice(b"[\"COUNT\",");
                 write_text(subscription_id, out);
@@ -121,6 +124,10 @@ impl RelayMessage<'_> {
                 write_uint(count, out);
                 if approximate {
                     out.extend_from_slice(b",\"approximate\":true");
+                }
+                if let Some(hll) = hll {
+                    out.extend_from_slice(b",\"hll\":");
+                    write_hex(hll.registers(), out);
                 }
                 out.extend_from_slice(b"}]");
             }

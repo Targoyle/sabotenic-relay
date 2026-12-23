@@ -558,7 +558,7 @@ proptest! {
             ),
             (RelayMessage::Notice { message }, json!(["NOTICE", message])),
             (
-                RelayMessage::Count { subscription_id: sub, count, approximate: false },
+                RelayMessage::Count { subscription_id: sub, count, approximate: false, hll: None },
                 json!(["COUNT", sub, { "count": count }]),
             ),
             (RelayMessage::Auth { challenge: message }, json!(["AUTH", message])),
