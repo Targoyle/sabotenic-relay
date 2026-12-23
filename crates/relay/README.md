@@ -70,7 +70,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `version` | バージョン文字列とビルド識別子の付与 |
 | `worker` | ワーカー。接続テーブル、購読インデックス、受信箱処理、配信 |
 | `connection` | 接続 1 本の入出力とタイムアウト管理 |
-| `session` | 接続 1 本のプロトコル状態。購読、送信キュー、メッセージ応答。入出力は行わない |
+| `session` | 接続 1 本のプロトコル状態とメッセージ種別ごとの振り分け。入出力は行わない。種別ごとの処理は `session/` の下に分ける（`event` は `EVENT`、`query` は `REQ`・`COUNT`・`CLOSE` と購読） |
 | `policy` | 設定上限のイベントおよび要求への適用 |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` がイベントを拒否する理由、応答文言、間引きログ |

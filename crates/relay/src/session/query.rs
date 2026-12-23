@@ -1,0 +1,338 @@
+use bytes::Bytes;
+use sabotenic_proto::{Filter, RelayMessage, Request, RequestKind, SubscriptionId};
+use tokio::time::Instant;
+
+use super::{Phase, Session};
+use crate::access_log::QueryVerb;
+use crate::clock::unix_now;
+use crate::flow::EventBody;
+use crate::policy::{self, Weight};
+use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work};
+use crate::rate::WaitMillis;
+use crate::search::SearchQuery;
+use crate::worker::{SubKey, Worker};
+
+const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
+const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
+const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
+
+#[derive(Debug)]
+pub(super) struct Subscription {
+    id: SubscriptionId,
+    serial: u64,
+    event_prefix: Box<[u8]>,
+    weight: Weight,
+    held_until_eose: Option<Vec<Bytes>>,
+}
+
+impl Subscription {
+    fn load(&self) -> usize {
+        match self.held_until_eose {
+            Some(_) => self.weight.while_running(),
+            None => self.weight.after_running(),
+        }
+    }
+}
+
+impl Session {
+    pub(super) fn on_req(&mut self, worker: &Worker, request: Request) {
+        self.note_request(worker, RequestKind::Req, &request);
+        self.end_subscription(worker, request.id.as_str());
+        let weight = Weight::of_req(&request.filters);
+        if !self.admits(worker, &request.id, weight) {
+            return;
+        }
+        let Request { id, mut filters } = request;
+        policy::clamp_limits(&self.limits, &mut filters);
+        let mut event_prefix = Vec::new();
+        RelayMessage::write_event_prefix(id.as_str(), &mut event_prefix);
+        let event_prefix = event_prefix.into_boxed_slice();
+        let serial = self.next_serial;
+        self.next_serial += 1;
+
+        let slot = self.free_slot();
+        let searches: Vec<Filter> = filters
+            .extract_if(.., |filter| filter.search.is_some())
+            .collect();
+        if !filters.is_empty() {
+            worker.subscribe(self.key(slot), &filters);
+        }
+        let now = unix_now();
+        let search = (worker.search().filter(|_| !searches.is_empty()))
+            .map(|index| SearchQuery::new(index, searches, now, &mut filters));
+        let stored = StoredQuery::new(
+            serial,
+            event_prefix.clone(),
+            filters,
+            search,
+            weight,
+            now,
+            worker.subscription_memory(),
+        );
+        let subscription = Subscription {
+            id,
+            serial,
+            event_prefix,
+            weight,
+            held_until_eose: Some(Vec::new()),
+        };
+        if let Some(place) = self.subscriptions.get_mut(slot) {
+            *place = Some(subscription);
+        }
+        if stored.is_done() {
+            self.finish_stored_events(slot);
+        } else {
+            self.waiting_jobs.push_back(QueryJob {
+                worker: worker.index(),
+                conn: self.client.conn,
+                work: Work::Stored(stored),
+            });
+        }
+    }
+
+    pub(super) fn on_count(&mut self, worker: &Worker, request: Request) {
+        self.note_request(worker, RequestKind::Count, &request);
+        if request.filters.iter().any(|filter| filter.search.is_some()) {
+            if self.passes_request_rate() {
+                self.reply_closed(&request.id, COUNT_OF_SEARCH);
+            }
+            return;
+        }
+        let weight = Weight::of_count(&request.filters);
+        if !self.admits(worker, &request.id, weight) {
+            return;
+        }
+        let Request { id, filters } = request;
+        self.pending_counts += 1;
+        self.waiting_jobs.push_back(QueryJob {
+            worker: worker.index(),
+            conn: self.client.conn,
+            work: Work::Count(CountQuery::new(
+                id,
+                filters,
+                weight,
+                unix_now(),
+                worker.subscription_memory(),
+            )),
+        });
+    }
+
+    pub(super) fn on_close(&mut self, worker: &Worker, id: &SubscriptionId) {
+        if let Some(log) = worker.access_log() {
+            log.query(self.client, QueryVerb::Close, id.as_str(), None);
+        }
+        self.end_subscription(worker, id.as_str());
+    }
+
+    fn note_request(&mut self, worker: &Worker, kind: RequestKind, request: &Request) {
+        self.received.queries += 1;
+        self.note_query(
+            worker,
+            kind,
+            request.id.as_str(),
+            Some(request.filters.len()),
+        );
+    }
+
+    pub(super) fn note_query(
+        &self,
+        worker: &Worker,
+        kind: RequestKind,
+        id: &str,
+        filters: Option<usize>,
+    ) {
+        if let Some(log) = worker.access_log() {
+            let verb = match kind {
+                RequestKind::Req => QueryVerb::Req,
+                RequestKind::Count => QueryVerb::Count,
+            };
+            log.query(self.client, verb, id, filters);
+        }
+    }
+
+    fn admits(&mut self, worker: &Worker, id: &SubscriptionId, weight: Weight) -> bool {
+        if let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) {
+            self.outbox.push_message(RelayMessage::Closed {
+                subscription_id: id.as_str(),
+                message: "rate-limited: too many requests",
+                params: Some(&wait.to_string()),
+            });
+            return false;
+        }
+        let refusal = policy::refuse_subscription_id(&self.limits, id)
+            .or_else(|| policy::refuse_heavy_request(&self.limits, weight))
+            .or_else(|| self.refuse_for_open_work(weight))
+            .or_else(|| {
+                (!worker.has_room_for_subscriptions())
+                    .then(|| "error: the relay has too many subscriptions and queries".to_owned())
+            })
+            .or_else(|| self.count_unless_source_is_over_limit(weight));
+        if let Some(reason) = &refusal {
+            self.reply_closed(id, reason);
+        }
+        refusal.is_none()
+    }
+
+    fn refuse_for_open_work(&self, weight: Weight) -> Option<String> {
+        let max_open = self.limits.max_subscriptions;
+        if self.subscriptions.iter().flatten().count() + self.pending_counts >= max_open {
+            return Some(format!(
+                "error: too many open subscriptions (at most {max_open})"
+            ));
+        }
+        let max_load = self.limits.max_filter_values_per_connection;
+        (self.load.used() + weight.while_running() > max_load).then(|| {
+            format!(
+                "error: open subscriptions have too many filter values or author and kind pairs (at most {max_load})"
+            )
+        })
+    }
+
+    fn count_unless_source_is_over_limit(&mut self, weight: Weight) -> Option<String> {
+        let max_load = self.limits.max_filter_values_per_ip;
+        (!self.load.try_add(weight.while_running())).then(|| {
+            format!(
+                "error: open subscriptions from your address have too many filter values or author and kind pairs (at most {max_load})"
+            )
+        })
+    }
+
+    fn key(&self, slot: usize) -> SubKey {
+        SubKey {
+            conn: self.client.conn,
+            slot,
+        }
+    }
+
+    fn free_slot(&mut self) -> usize {
+        match self.subscriptions.iter().position(Option::is_none) {
+            Some(slot) => slot,
+            None => {
+                self.subscriptions.push(None);
+                self.subscriptions.len() - 1
+            }
+        }
+    }
+
+    pub(super) fn end_subscription(&mut self, worker: &Worker, id: &str) {
+        let found = self
+            .subscriptions
+            .iter()
+            .position(|place| place.as_ref().is_some_and(|open| open.id.as_str() == id));
+        if let Some(slot) = found {
+            self.end_slot(worker, slot);
+        }
+    }
+
+    pub(super) fn end_slot(&mut self, worker: &Worker, slot: usize) -> Option<Subscription> {
+        let ended = self.subscriptions.get_mut(slot)?.take()?;
+        worker.unsubscribe(self.key(slot));
+        self.load.give_back(ended.load());
+        self.held_bytes -= ended
+            .held_until_eose
+            .iter()
+            .flatten()
+            .map(held_cost)
+            .sum::<usize>();
+        self.waiting_jobs.retain(|job| {
+            !matches!(&job.work, Work::Stored(stored) if stored.subscription_serial == ended.serial)
+        });
+        Some(ended)
+    }
+
+    fn close_slot(&mut self, worker: &Worker, slot: usize, reason: &str) {
+        if let Some(ended) = self.end_slot(worker, slot) {
+            self.reply_closed(&ended.id, reason);
+        }
+    }
+
+    pub fn deliver(&mut self, worker: &Worker, slot: usize, body: &EventBody) {
+        let Some(Some(subscription)) = self.subscriptions.get_mut(slot) else {
+            return;
+        };
+        let shared = body.end_of_message();
+        match &mut subscription.held_until_eose {
+            Some(held) => {
+                held.push(shared.clone());
+                self.held_bytes += held_cost(shared);
+                if self.held_bytes > self.limits.send_buffer_bytes / 2 {
+                    self.close_slot(
+                        worker,
+                        slot,
+                        "error: too many new events arrived before the stored events were sent",
+                    );
+                }
+            }
+            None => self
+                .outbox
+                .push_shared_text(&subscription.event_prefix, shared),
+        }
+    }
+
+    pub fn on_slice(&mut self, worker: &Worker, slice: Slice) {
+        self.slice_in_flight = false;
+        if self.phase != Phase::Open {
+            return;
+        }
+        let Slice { job, frames, end } = slice;
+        match &job.work {
+            Work::Stored(stored) => {
+                let serial = stored.subscription_serial;
+                let found = self
+                    .subscriptions
+                    .iter()
+                    .position(|place| place.as_ref().is_some_and(|open| open.serial == serial));
+                let Some(slot) = found else {
+                    return;
+                };
+                self.outbox.push_query_frames(frames);
+                match end {
+                    SliceEnd::More => self.waiting_jobs.push_back(job),
+                    SliceEnd::Done => self.finish_stored_events(slot),
+                    SliceEnd::TooMuchWork => self.close_slot(worker, slot, TOO_MUCH_WORK),
+                    SliceEnd::Failed => {
+                        self.close_slot(worker, slot, "error: could not read the stored events");
+                    }
+                }
+            }
+            Work::Count(count) => {
+                match end {
+                    SliceEnd::More => return self.waiting_jobs.push_back(job),
+                    SliceEnd::Done => self.outbox.push_message(RelayMessage::Count {
+                        subscription_id: count.id.as_str(),
+                        count: count.total(),
+                        approximate: false,
+                    }),
+                    SliceEnd::TooMuchWork => self.reply_closed(&count.id, TOO_MUCH_WORK),
+                    SliceEnd::Failed => {
+                        self.reply_closed(&count.id, "error: could not count the stored events");
+                    }
+                }
+                self.pending_counts -= 1;
+                self.load.give_back(count.weight.while_running());
+            }
+        }
+    }
+
+    fn finish_stored_events(&mut self, slot: usize) {
+        let Some(Some(subscription)) = self.subscriptions.get_mut(slot) else {
+            return;
+        };
+        self.outbox.push_message(RelayMessage::Eose {
+            subscription_id: subscription.id.as_str(),
+        });
+        let load_while_running = subscription.load();
+        let held_until_eose = subscription.held_until_eose.take();
+        self.load
+            .give_back(load_while_running.saturating_sub(subscription.load()));
+        for held in held_until_eose.into_iter().flatten() {
+            self.held_bytes -= held_cost(&held);
+            self.outbox
+                .push_shared_text(&subscription.event_prefix, &held);
+        }
+    }
+}
+
+fn held_cost(shared: &Bytes) -> usize {
+    shared.len() + HELD_EVENT_OVERHEAD_BYTES
+}
