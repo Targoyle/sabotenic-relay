@@ -3,22 +3,28 @@ use std::process::{Command, Stdio};
 
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
-use sabotenic_relay::config::Config;
+use sabotenic_relay::config::{Config, PublicUrl};
 use serde_json::{Value, json};
 
 use crate::common::*;
 
 type Switch = fn(&mut Config, bool);
 
-const SWITCHES: [(u16, Switch); 6] = [
+const SWITCHES: [(u16, Switch); 8] = [
     (9, |config, is_enabled| config.nips.nip09 = is_enabled),
     (13, |config, is_enabled| {
         config.nips.nip13 = is_enabled;
         config.limits.min_pow_difficulty = u32::from(is_enabled);
     }),
     (40, |config, is_enabled| config.nips.nip40 = is_enabled),
+    (42, |config, is_enabled| {
+        config.nips.nip42 = is_enabled;
+        let url = "wss://relay.example/".to_owned();
+        config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
+    }),
     (45, |config, is_enabled| config.nips.nip45 = is_enabled),
     (50, |config, is_enabled| config.nips.nip50 = is_enabled),
+    (67, |config, is_enabled| config.nips.nip67 = is_enabled),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),
 ];
 
@@ -154,6 +160,32 @@ fn nip_50_を無効にすると_search_を含む_req_を拒否する() {
             false => json!(["CLOSED", "s", "unsupported: filter contains `search`"]),
         };
         assert_eq!(client.recv(), expected);
+    }
+}
+
+#[test]
+fn nip_67_を無効にすると_eose_に何も付けない() {
+    for is_enabled in [true, false] {
+        let relay = TestRelay::start(|config| config.nips.nip67 = is_enabled);
+        let mut client = relay.connect();
+        for seed in 1..=2 {
+            client.publish_accepted(&event_of(seed, 1, &[]));
+        }
+        for (filter, sent, hint) in [
+            (json!({"kinds": [1]}), 2, "finish"),
+            (json!({"kinds": [1], "limit": 1}), 1, "more"),
+            (json!({"kinds": []}), 0, "finish"),
+        ] {
+            client.send(json!(["REQ", "s", filter]));
+            for _ in 0..sent {
+                assert_eq!(client.recv()[0], "EVENT");
+            }
+            let expected = match is_enabled {
+                true => json!(["EOSE", "s", [hint]]),
+                false => json!(["EOSE", "s"]),
+            };
+            assert_eq!(client.recv(), expected);
+        }
     }
 }
 

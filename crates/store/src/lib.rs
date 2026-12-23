@@ -13,7 +13,7 @@ mod write;
 
 pub use cleanup::Cleaned;
 pub use error::StoreError;
-pub use query::{Count, Progress, Query};
+pub use query::{Completeness, Count, Progress, Query};
 pub use record::Record;
 pub use size::stored_bytes;
 pub use snapshot::Snapshot;

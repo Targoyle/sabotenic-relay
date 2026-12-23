@@ -10,6 +10,7 @@ use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::quota::{StorageCharge, StorageCost};
 use crate::rate::WaitMillis;
+use crate::refused_events::EventRefusal;
 use crate::worker::Worker;
 
 impl Session {
@@ -30,8 +31,10 @@ impl Session {
             });
             return None;
         }
-        if let Some(refusal) = policy::refuse_event(&self.limits, worker.nips(), &event, unix_now())
-        {
+        if let Some(refusal) = self.refuse_event(worker, &event) {
+            if refusal.asks_for_authentication() {
+                self.challenge_if_unsent(worker);
+            }
             worker.shared().refused_events.report(&refusal, event.kind);
             self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
             self.reply_ok(&event, false, &refusal.to_string());
@@ -101,6 +104,20 @@ impl Session {
                 None
             }
         }
+    }
+
+    fn refuse_event(&self, worker: &Worker, event: &Event) -> Option<EventRefusal> {
+        let authenticated = self.authenticated_pubkeys();
+        if worker.auth().required_to_write && authenticated.is_empty() {
+            return Some(EventRefusal::AuthRequired);
+        }
+        policy::refuse_event(
+            &self.limits,
+            worker.nips(),
+            authenticated,
+            event,
+            unix_now(),
+        )
     }
 
     pub fn on_receipt(&mut self, receipt: &Receipt) {

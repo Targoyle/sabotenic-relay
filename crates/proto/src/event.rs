@@ -1,7 +1,9 @@
+mod embedded;
 mod parse;
 mod verify;
 mod write;
 
+pub use embedded::embeds_protected_event;
 pub use parse::{EventError, EventField, EventLimits};
 pub use verify::{VerifyError, verify_schnorr};
 
