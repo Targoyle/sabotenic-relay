@@ -1,11 +1,12 @@
 use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use memmap2::Mmap;
 use sabotenic_search::{Segment, SegmentError};
+
+use super::folder::{Folder, SegmentName};
 
 #[derive(Debug, thiserror::Error)]
 pub enum OpenError {
@@ -19,21 +20,21 @@ pub enum OpenError {
 
 #[derive(Debug)]
 pub struct SegmentFile {
-    serials: Range<u64>,
+    name: SegmentName,
     bytes: Mmap,
     is_broken: AtomicBool,
 }
 
 impl SegmentFile {
-    pub fn open(path: &Path, serials: Range<u64>) -> Result<Self, OpenError> {
-        let bytes = map_finished_file(&File::open(path)?)?;
+    pub fn open(folder: &Folder, name: SegmentName) -> Result<Self, OpenError> {
+        let bytes = map_finished_file(&File::open(folder.path_of(&name))?)?;
         let segment = Segment::open(&bytes)?;
         let ids = [segment.first_id(), segment.last_id()];
-        if !ids.iter().flatten().all(|id| serials.contains(id)) {
+        if !ids.iter().flatten().all(|id| name.serials.contains(id)) {
             return Err(OpenError::OutOfRange);
         }
         Ok(Self {
-            serials,
+            name,
             bytes,
             is_broken: AtomicBool::new(false),
         })
@@ -43,8 +44,12 @@ impl SegmentFile {
         self.segment()?.verify()
     }
 
+    pub fn name(&self) -> &SegmentName {
+        &self.name
+    }
+
     pub fn serials(&self) -> &Range<u64> {
-        &self.serials
+        &self.name.serials
     }
 
     pub fn segment(&self) -> Result<Segment<'_>, SegmentError> {
@@ -61,7 +66,7 @@ impl SegmentFile {
 
     pub fn mark_broken(&self, reason: SegmentError) {
         if !self.is_broken.swap(true, Ordering::Relaxed) {
-            let serials = &self.serials;
+            let serials = self.serials();
             tracing::error!(%reason, ?serials, "search index segment is corrupt; removing and rebuilding it");
         }
     }

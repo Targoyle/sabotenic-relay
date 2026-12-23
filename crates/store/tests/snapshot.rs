@@ -76,6 +76,33 @@ fn 削除対象イベントはクリーンアップ完了前から見えない()
 }
 
 #[test]
+fn 実削除の累計は_どの原因でも削除を終えたときに増え_減らない() {
+    let t = TestStore::new();
+    let removed = || t.store.snapshot().unwrap().removed_so_far().unwrap();
+    assert_eq!(removed(), 0);
+    let targets = [
+        event(1, 1, 1, 1, &[]),
+        event(2, 2, 0, 1, &[]),
+        event(3, 3, 1, 1, &[&["expiration", "5000"]]),
+    ];
+    t.write_many(&targets);
+    assert_eq!(removed(), 0);
+
+    write_in_steps(&t.store, &[request_for(9, 1, &targets[..1])], NOW, 1);
+    t.write(&event(4, 2, 0, 2, &[]));
+    t.clean_all(4_999);
+    assert_eq!(removed(), 2);
+    t.clean_all(5_000);
+    assert_eq!(removed(), 3);
+
+    let snapshot = t.store.snapshot().unwrap();
+    t.write(&event(5, 2, 0, 3, &[]));
+    t.clean_all(5_000);
+    assert_eq!(snapshot.removed_so_far().unwrap(), 3);
+    assert_eq!(removed(), 4);
+}
+
+#[test]
 fn 期限切れは呼び出し側が時刻を渡して判定する() {
     let t = TestStore::new();
     t.write(&event(1, 1, 1, 1, &[&["expiration", "5000"]]));

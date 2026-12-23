@@ -358,7 +358,11 @@ fn open_search(
     store: &Store,
     stop: std::sync::mpsc::Receiver<()>,
 ) -> Result<Option<(Arc<SearchIndex>, Indexer)>, IndexerError> {
+    let path = config.search_path();
     if !config.nips.nip50 {
+        if Folder::holds_segments(&path) {
+            tracing::warn!(path = %path.display(), "nips.nip50 is disabled and the search index left on disk may keep words of removed events; delete the folder if it is not needed");
+        }
         return Ok(None);
     }
     let search = &config.search;
@@ -366,7 +370,7 @@ fn open_search(
         search.kinds.clone(),
         search.max_candidates,
     ));
-    let folder = Folder::open(&config.search_path(), index.kinds())?;
+    let folder = Folder::open(&path, index.kinds())?;
     let options = IndexerOptions {
         memory_bytes: config.search_memory(),
         serials_per_segment: SERIALS_PER_SEARCH_SEGMENT,
@@ -421,6 +425,7 @@ fn warn_if_pinning_is_unavailable(config: &Config) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{lines_logged_by, temporary_store};
 
     #[test]
     fn 保存の設定を_保存層の設定に反映する() {
@@ -435,5 +440,25 @@ mod tests {
         assert!(!changed.read_ahead);
         assert_eq!(changed.durability, StoreDurability::None);
         assert_eq!(changed.max_readers, 200);
+    }
+
+    #[test]
+    fn 検索を無効にしてもセグメントのファイルが残っていれば_起動時に警告する() {
+        let (store, dir) = temporary_store(16 * 1024 * 1024);
+        let path = dir.path().join("search");
+        let settings = format!("[search]\npath = '{}'\n", path.display());
+        let config = Config::from_toml(&settings).unwrap();
+        let logged = || {
+            let (_stop, stopped) = std::sync::mpsc::channel();
+            lines_logged_by(|| assert!(open_search(&config, &store, stopped).unwrap().is_none()))
+        };
+        assert!(logged().is_empty());
+
+        let segment = "00000000000000000001-00000000000000000005.segment";
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join(segment), b"").unwrap();
+        let lines = logged();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("nips.nip50 is disabled"), "{lines:?}");
     }
 }
