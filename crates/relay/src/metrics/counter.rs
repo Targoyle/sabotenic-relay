@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::histogram::{Histogram, HistogramTotal};
 use super::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
-    HttpStatus, ManagementResult, MessageType, RefusalReason, SyncRefusalReason,
+    HttpStatus, ManagementResult, MessageType, RefusalReason, SyncRefusalReason, WriteQueueShare,
 };
 
 #[derive(Debug)]
@@ -116,6 +116,7 @@ thread_counts! {
         omitted_access_log_lines: 1,
         writes_requested: 1,
         writes_decided: 1,
+        write_queue_waits: WriteQueueShare::COUNT,
         query_nanos: 1,
     }
     histograms {
