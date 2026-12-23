@@ -5,7 +5,7 @@ use std::path::Path;
 
 use heed::types::Bytes;
 use heed::{CommitOrAbort, Database, Env, EnvOpenOptions};
-use sabotenic_proto::{Event, EventView, Filter, Id, TagFilter};
+use sabotenic_proto::{Event, EventView, Filter, Id, Pubkey, TagFilter};
 use sabotenic_store::{
     Cleaned, Durability, Progress, Query, Store, StoreError, StoreOptions, WriteItem, WriteOutcome,
 };
@@ -292,4 +292,67 @@ pub fn put_all_raw(dir: &Path, name: &str, entries: &[(Vec<u8>, Vec<u8>)]) {
         db.put(&mut txn, key, value).unwrap();
     }
     txn.commit().unwrap();
+}
+
+pub fn gift_wrap(n: u8, recipient: &Pubkey, created_at: u64) -> Event {
+    event(n, 200, 1059, created_at, &[&["p", &hex(recipient)]])
+}
+
+pub fn by_author(author: u8) -> Filter {
+    Filter {
+        authors: Some(vec![[author; 32]]),
+        ..Filter::default()
+    }
+}
+
+pub fn numbered(n: u32, author: u8, kind: u16, created_at: u64, tags: &[&[&str]]) -> Event {
+    let mut ev = event(0, author, kind, created_at, tags);
+    ev.id[..4].copy_from_slice(&n.wrapping_mul(0x9e37_79b1).to_be_bytes());
+    ev.id[4..8].copy_from_slice(&n.to_be_bytes());
+    ev
+}
+
+pub fn assert_only_visible(t: &TestStore, hidden: &[Event], visible: &[Id]) {
+    assert_eq!(t.all(), visible);
+    for filter in [
+        Filter::default(),
+        by_author(1),
+        Filter {
+            kinds: Some(vec![1, 1059]),
+            ..by_author(1)
+        },
+        Filter {
+            kinds: Some(vec![1, 1059]),
+            ..Filter::default()
+        },
+        tag_filter(b'p', &[&hex(&[1; 32])]),
+        Filter {
+            ids: Some(hidden.iter().map(|ev| ev.id).collect()),
+            ..Filter::default()
+        },
+        Filter {
+            authors: Some((0..20).map(|author| [author; 32]).collect()),
+            since: Some(0),
+            ..Filter::default()
+        },
+    ] {
+        let found = t.query(filter.clone());
+        assert!(found.iter().all(|id| visible.contains(id)), "{filter:?}");
+        let counted = t.store.count_all(vec![filter.clone()], NOW).unwrap();
+        assert_eq!(counted, found.len() as u64, "{filter:?}");
+    }
+    for ev in hidden {
+        assert!(!t.store.contains(&ev.id).unwrap());
+    }
+    let snapshot = t.store.snapshot().unwrap();
+    let mut readable = Vec::new();
+    for serial in 1..snapshot.next_serial().unwrap() {
+        let record = snapshot.record(serial).unwrap();
+        assert_eq!(snapshot.contains(serial).unwrap(), record.is_some());
+        readable.extend(record.map(|record| *record.id()));
+    }
+    readable.sort_unstable();
+    let mut expected = visible.to_vec();
+    expected.sort_unstable();
+    assert_eq!(readable, expected);
 }

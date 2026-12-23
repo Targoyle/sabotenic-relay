@@ -7,6 +7,7 @@ mod gift_wrap;
 mod keys;
 mod query;
 mod record;
+mod scan;
 mod size;
 mod snapshot;
 mod store;

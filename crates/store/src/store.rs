@@ -120,6 +120,7 @@ pub(crate) struct Dbs {
     pub(crate) vanished: Db,
     pub(crate) vanishing: Db,
     pub(crate) vanished_wraps: Db,
+    pub(crate) erasing_banned: Db,
     by_id: Db,
     by_time: Db,
     by_author: Db,
@@ -154,7 +155,7 @@ impl Dbs {
             .try_fold(0, |total, (_, db)| Ok(total + pages(&db.stat(txn)?)))
     }
 
-    fn named(&self) -> [(&'static str, Db); 15] {
+    fn named(&self) -> [(&'static str, Db); 16] {
         [
             ("meta", self.meta),
             ("events", self.events),
@@ -163,6 +164,7 @@ impl Dbs {
             ("vanished", self.vanished),
             ("vanishing", self.vanishing),
             ("vanished_wraps", self.vanished_wraps),
+            ("erasing_banned", self.erasing_banned),
             ("by_id", self.by_id),
             ("by_time", self.by_time),
             ("by_author", self.by_author),
@@ -187,6 +189,7 @@ pub struct Stats {
     pub vanish_marks: u64,
     pub vanishing: u64,
     pub vanished_wraps: u64,
+    pub erasing_banned: u64,
     pub map_size: u64,
     pub save_limit_bytes: u64,
     pub file_bytes: u64,
@@ -241,6 +244,7 @@ impl Store {
                     open_db(opener, txn, "vanished")?,
                     open_db(opener, txn, "vanishing")?,
                     open_db(opener, txn, "vanished_wraps")?,
+                    open_db(opener, txn, "erasing_banned")?,
                     open_db(opener, txn, "by_id")?,
                     open_db(opener, txn, "by_time")?,
                     open_db(opener, txn, "by_author")?,
@@ -261,6 +265,7 @@ impl Store {
                 vanished,
                 vanishing,
                 vanished_wraps,
+                erasing_banned,
                 by_id,
                 by_time,
                 by_author,
@@ -279,6 +284,7 @@ impl Store {
             vanished,
             vanishing,
             vanished_wraps,
+            erasing_banned,
             by_id,
             by_time,
             by_author,
@@ -347,6 +353,7 @@ impl Store {
             vanish_marks: self.dbs.vanished.len(&txn)?,
             vanishing: self.dbs.vanishing.len(&txn)?,
             vanished_wraps: self.dbs.vanished_wraps.len(&txn)?,
+            erasing_banned: self.dbs.erasing_banned.len(&txn)?,
             map_size: info.map_size as u64,
             save_limit_bytes: self.limits.save_pages * page_size,
             file_bytes: (info.last_page_number as u64 + 1) * page_size,
