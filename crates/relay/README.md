@@ -82,6 +82,9 @@ Windows では、稼働中に実行できるコマンドは無い（`crates/stor
 | 3 | 最後まで処理したが、データに問題があった。`import` は不正な行と、上限のため適用できなかった消去依頼、`export` は破損したレコード、`check-database` は検査の不合格 |
 
 エラーと途中の報告は標準エラーに、結果は標準出力に英語で出力する。
+標準出力に書けないとき（空き容量の不足、読み手が閉じたパイプ）は、終了コード 1 で終了する。
+`import` が最後の内訳を表示できなかったときも 1 になるが、イベントの保存は済んでいる。
+標準エラーに書けないときは、報告を省略して処理を続ける。
 
 ### `export`
 
@@ -102,8 +105,10 @@ Windows では、稼働中に実行できるコマンドは無い（`crates/stor
 - 開始前に保存が完了していて、終了まで削除も置き換えもされなかったイベントは必ず出力する。
   実行中に保存されたイベントも、終わりに追いつくまで出力する（`crates/store/README.md` の「`Export`」）。
 - `--output` では、同じディレクトリの一時ファイル（`<ファイル>.<16 進数>.unfinished`）に書き、`fsync` の後にリネームする。
-  途中で失敗したとき、および SIGINT か SIGTERM を受けたときは、一時ファイルを削除する。
+  途中で失敗したとき、および SIGINT か SIGTERM を受けたときは、一時ファイルを削除し、終了コード 1 で終了する。
   強制終了（SIGKILL）と停電では一時ファイルが残るため、手で削除する。
+- 標準出力に書いているときは、シグナルを受けると直ちに終了する。読み手が止まっていて書き込みを待っている間も同じである。
+  出力は行の途中で切れることがある。終了コードが 0 か 3 のときだけ、出力は最後まで揃っている。
 - Unix では、出力したファイルを所有者だけが読める権限（0600）で作成する。
 
 ### `import`
@@ -207,10 +212,10 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 | `admission` | 接続数上限（全体・接続元ごと）と、接続元ごとの購読クォータと使用量の割り当て。使用量は切断後も回復するまで保持する |
 | `load` | 購読と問い合わせが消費する値数とメモリの見積もりを接続ごと・接続元ごとに集計 |
 | `handshake` | HTTP リクエスト応答。接続元、禁止した IP アドレス、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`call` は管理 API の応答、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
-| `management` | 管理 API（NIP-86）。`management/authorization.rs` は NIP-98 の検証、`management/replay.rs` は認証イベントの再利用の拒否、`management/methods.rs` はメソッドの一覧と引数の解析 |
+| `management` | 管理 API（NIP-86）。`management/authorization.rs` は NIP-98 の検証、`management/replay.rs` は認証イベントの再利用の拒否、`management/failures.rs` は認証の失敗の回数の上限、`management/methods.rs` はメソッドの一覧と引数の解析 |
 | `moderation` | 管理 API で変更した内容の保持と適用。`moderation/state.rs` は状態と件数の上限、`moderation/membership.rs` はロールと招待コード、`moderation/file.rs` はファイルの読み書き |
 | `erasure` | 禁止した公開鍵とイベントの、保存済みの分の消去。管理 API からライターへの依頼と、時間の上限を設けた完了待ち |
-| `membership` | メンバー管理（NIP-43）。申請の確認と応答文言。`membership/desk.rs` は申請を処理するスレッド、`membership/quota.rs` は回数の制限、`membership/announcements.rs` は状態の変化から発行するイベントの組み立て |
+| `membership` | メンバー管理（NIP-43）。申請の確認と応答文言。`membership/desk.rs` は申請を処理するスレッド、`membership/quota.rs` は回数の制限（管理 API の認証の失敗にも使う）、`membership/announcements.rs` は状態の変化から発行するイベントの組み立て |
 | `search_page` | ブラウザー向けの検索ページとそのヘッダー |
 | `icon` | リレーアイコンのファイル読み込みと検証 |
 | `client_address` | リバースプロキシが付与したヘッダーから接続元アドレスを決定 |
@@ -285,6 +290,7 @@ NIP-01 と NIP-11 はリレーとして動作するために必要なので常�
   無効な間に保存したイベントは、有効に戻しても期限切れにならない。
   期限はレコードとインデックスに保存時に書き込むため、切り替えのたびに保存済みのイベントを書き換えずに済む。
 - `nip50`：無効な間はインデックスを更新しない。有効に戻すと、続きから追いつく。
+  残っているファイルからは、消えたイベントの語も取り除かない。使わないならディレクトリを削除する（「全文検索（NIP-50）」）。
 - `nip04`、`nip37`、`nip59`、`nip78`：保存済みのイベントにも、切り替えた時点の設定を適用する。
   無効な間に誰かが読み取ったイベントは、有効にしても取り戻せない。
 - `nip62`：有効な間に受け付けた消去は、無効にしても取り消さない。途中の消去は完了まで進み、消したイベントの再投稿も拒否し続ける。
@@ -330,6 +336,10 @@ NIP を追加するときは、`src/config/nips.rs` の `define_nips!` に `nip4
 設定すると、NIP-11 の `self` に公開鍵を載せ、リレーがイベントに署名できるようになる（「リレーが署名するイベント」の節）。
 現時点で署名するのは、メンバー管理（NIP-43）のイベントだけである。
 `self` は、リレー自身を表す公開鍵である。管理者の連絡先を表す `info.pubkey` とは別の値であり、互いに影響しない。
+
+鍵を設定すると、その公開鍵のイベントはリレーだけが発行できる。クライアントが `EVENT` で送ってきたものは、kind によらず `blocked:` で拒否する。
+リレーが取り除いた以前の状態を、送り直しによって戻せないようにするためである。保存済みのイベントが再び届いた場合は、ほかのイベントと同じく `duplicate:` を返す。
+利用者としての投稿には、別の鍵を使う。`import` には適用しないため、書き出したファイルからリレーのイベントを復元できる。
 
 鍵のファイルは次のコマンドで作る。
 
@@ -387,6 +397,7 @@ sabotenic-relay generate-key relay.key
 | このリレーを指さない消去依頼（`nips.nip62` が有効なとき） | `OK` の false、`invalid:` |
 | 消去依頼の記録数の上限（`storage.max_vanish_marks`） | `OK` の false、`error:` |
 | 非許可 kind（`limits.allowed_kinds`）、`EVENT` で届いた認証イベント（kind 22242） | `OK` の false、`blocked:` |
+| リレー自身の公開鍵（`server.secret_key_file`）のイベント。保存済みなら上の「保存済み」と同じ | `OK` の false、`blocked:` |
 | 保護イベント（NIP-70）で、`nips.nip42` か `nips.nip70` が無効 | `OK` の false、`blocked:` |
 | 保護イベントで、両方有効 | 認証していなければ `OK` の false、`auth-required:`。別の公開鍵だけを認証していれば `restricted:` |
 | 保護イベントを埋め込んだリポスト（NIP-70） | `OK` の false、`blocked:` |
@@ -493,6 +504,7 @@ sabotenic-relay generate-key relay.key
 
 **処理の順序。** 消去依頼は通常のイベントと同じ queue でライターに渡し、同じ接続元のイベントと届いた順に、同じトランザクションの中で適用する。
 応答を返した時点で、対象のイベントはどの接続からも見えない。依頼自体は通常のイベントと同じように購読者へ配信する。
+検索インデックスのファイルからは、本体の削除が完了してから 24 時間以内に取り除く（「全文検索（NIP-50）」）。
 保存済みかどうかの事前確認は省く。`nip62` が無効な間に保存した依頼を、再送されたときに適用するためである。
 
 ### 値の多い `REQ` の分割登録
@@ -631,6 +643,7 @@ ID と署名の検証前であるため、ID が不正なイベントでも理�
   `search.max_candidates` にも数えない。
 - `EVENT` で届いたイベントを送信者が読めない場合は、署名を検証してから、保存済みかを調べる。
   署名が正しくなければ、保存済みかによらず `invalid:` で拒否する。
+  再送のたびに署名を検証する処理量は、新しいイベントを受け付ける場合と同じなので、`limits.event_rate_per_sec` による制限（接続ごとと接続元ごと）で足りる。
 - 存在や件数を応答で示すことはないが、処理時間と、処理コストの上限（`storage.max_query_effort`）に達したかどうかは、読めないイベントの量に影響される。
 
 制限のある kind を追加するときは、`src/read_rules.rs` の表に、フラグ、kind、読める人（`Readers`）を 1 行追加する。
@@ -675,9 +688,9 @@ INFO sabotenic_relay::refused_events: refusing events reason=content_too_long ki
   拒否総数は行数と `unreported` の合計になる。最終行以降に省略された分は次回出力まで不明であり、停止時には失われる。
 - `kind`、`characters`（本文文字数）、`max_characters`（上限）はその行の出力契機となった 1 件の値であり、省略分の内訳ではない。
 - 本文・ID・公開鍵・接続元は出力しない。1 件ごとの記録はアクセスログに残る（「アクセスログ」の節）。同一イベントが再送されればその都度計上する。
-- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
+- `reason` は `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`author_is_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、
   `protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` のいずれかである。
-  `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind である。
+  `auth_required` は `auth.required_to_write` による拒否、`auth_event` は `EVENT` で届いた認証イベント、`only_from_the_relay` は `nips.nip43` が有効なときにリレーだけが発行できる kind、`author_is_the_relay` はリレー自身の公開鍵のイベントである。
   保護されたイベントの拒否は、認証しても受け付けない場合が `protected`、認証していない場合が `protected_auth_required`、別の公開鍵だけを認証している場合が `protected_not_the_author` になる。
   `app_data_auth_required` は、認証していない接続から届いたアプリのデータ（NIP-78）である。
   ID・署名エラー、Proof of Work、レート制限による拒否はここには計上しない。
@@ -821,6 +834,7 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
 | `Content-Length` がある | 411 |
 | `Content-Length` が 1 つの数である | 400 |
 | 長さが `management.max_body_bytes`（既定は 65536）以下である | 413 |
+| 接続元の認証の失敗が、60 秒あたり 100 回に達していない | 429 |
 | `Authorization` が有効である | 401 |
 
 - 認証できない要求の本文は読まない。`Expect: 100-continue` には、認証できたときだけ `100 Continue` を返す。
@@ -854,6 +868,18 @@ print(call("wss://relay.example", key, "banpubkey", "<公開鍵>", "spam"))
   招待コードを返す `listclaims` は一覧の取得だが、例外として保存する。保存できなければ、一覧を返さずに 500 を返す。
 - 同じ秒に同じ内容の要求を 2 回送ると、認証イベントの ID が同じになり、2 回目は 401 になる。
   続けて送るクライアントは、認証イベントに毎回違う値の `nonce` などのタグを付ける。
+
+認証の失敗の回数は、接続元ごとに 60 秒あたり 100 回までに制限する。
+
+- 上限に達した接続元には、署名を検証せずに 429 を返す。正しい管理者の要求も同じである。
+  上限は最初の失敗から 60 秒後に解除する。残りの秒数を `Retry-After` ヘッダーと `error` に載せる。
+- 数えるのは、ID か署名を計算した後に分かる失敗だけである（ID、署名、公開鍵、本文、再利用）。
+  `Authorization` ヘッダーが無い要求、時刻や URL が違う要求は、署名を検証しないため数えない。
+- IPv6 は先頭 64 ビットが同じアドレスを 1 つの接続元とし、先頭 48 ビットが同じ接続元の合計も 800 回までに制限する。
+- 100 回は、1 つの接続元が署名の検証に使える CPU 時間から決めている。1 回を 60 µs（`docs/benchmarks.md`）とすると、60 秒あたり 6 ms、1 コアの 0.01% である。
+- 失敗を記録する接続元は 1,024 個までで、超えたら最も古い記録を忘れる。ほかの接続元の失敗を理由に、失敗していない管理者を拒否しないためである。
+- 管理者と同じ接続元に数えられるほかの利用者が失敗を続けると、管理者も拒否される。
+  リバースプロキシを使う場合は、`server.client_ip_header` を設定しないと、全員が 1 つの接続元になる。
 
 認証の失敗は、理由と接続元を付けて警告ログに出力する。理由ごとに 60 秒に 1 行までとし、省略した件数を `unreported` に出力する。
 
@@ -890,6 +916,7 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 - 禁止すると許可の一覧から取り除き、許可すると禁止の一覧から取り除く。`unban...` と `unallow...` は、もう一方の一覧に加えない。
 - リレー自身の公開鍵（`server.secret_key_file` の鍵）は `banpubkey` で禁止できない。`error` を返し、何も変更しない。
   リレーが発行したメンバーの一覧やロールの定義まで消えることを防ぐためである。
+  その鍵で署名した保存済みのイベントも、同じ理由で `banevent` で禁止できない。署名した公開鍵は保存済みのイベントから調べるため、保存していない ID は、誰のイベントでも禁止できる。
 - 許可の一覧は、それだけではほかの利用者を締め出さない。
   公開鍵は `management.only_allowed_pubkeys_can_write`、kind は `limits.allowed_kinds` という設定ファイルの項目が、一覧に無いものを拒否するかを決める。
   管理 API で 1 件許可しただけで、意図せずほかの全員が書き込めなくなることを防ぐためである。
@@ -914,6 +941,7 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 
 - 成功（`true`）の応答を返した時点で、対象のイベントは `REQ`、`COUNT`、検索、同期（`NEG-OPEN`）の結果に出なくなっている。
   ディスクからは、その後にクリーンアップの処理が少しずつ取り除く。件数が多くても、ほかの書き込みを長く止めない。
+  検索インデックスのファイルからは、クリーンアップを終えてから 24 時間以内に取り除く（「全文検索（NIP-50）」）。
   応答より前に始めた問い合わせと同期には、対象のイベントやその ID が残ることがある。
 - `export` も、ディスクから取り除く前の対象を出力しない。
   `import` は、`--apply-limits` を付けない限り禁止を適用しない。消したイベントを含むファイルを取り込むと、そのイベントは戻る。
@@ -925,7 +953,7 @@ WARN sabotenic_relay::management: refusing calls of the management API without v
 - `nips.nip62` が有効なときは、消した kind 62 が再び届くと、禁止が続いていても受け付けて保存する。消去依頼には禁止を適用しないためである。
 - その公開鍵を宛先とする gift wrap（NIP-59）は消さない。署名者が別であり、禁止した公開鍵の投稿ではないためである。
 - 許可した ID のイベントを残すのは、投稿の判定で ID の許可が公開鍵の禁止より優先するためである。それも消すには `banevent` を呼ぶ。
-- `banevent` は、リレーが署名したイベントも消せる。メンバーの一覧かロールの定義を消した場合は、次に内容を変更したときか、リレーの起動時に、新しい ID で発行し直す。
+- リレーの鍵を交換した後に残っている、以前の鍵で署名したイベントは、`banevent` と `banpubkey` で消せる。
 - `disallowkind` は保存済みのイベントを消さない。kind 1 などを誤って禁止したときに失うものが大きいためである。
 - 起動時や、`erase_banned_events` を false から true に変えたときに、すでに禁止しているものを消すことはない。消すには、同じメソッドをもう一度呼ぶ。
 
@@ -1020,11 +1048,17 @@ only_allowed_pubkeys_can_write = true
   消去を確認できずに 500 を返した場合も、禁止とメンバーからの除外は有効で、一覧も発行し直す。状態を保存できずに 500 を返した場合は、どれも行わない。
 - 消去依頼（NIP-62）を受け付けても、メンバーからは外さない。消去するのは依頼した公開鍵のイベントとその公開鍵に宛てた gift wrap であり、リレーが署名した一覧は対象にならない。
   外れるには、離脱の申請が必要である。
+- `unallowpubkey` は、その時点のメンバーから外すだけで、再び参加することを妨げない。有効な招待コードを知っていれば、もう一度参加できる。
+  再参加を防ぐには、`deleteclaim` でその招待コードを無効にするか、`banpubkey` で公開鍵を禁止する。
+  `banpubkey` は保存済みのイベントも消す。消さずに再参加だけを防ぐには、`management.erase_banned_events` を false にしておく。
+- 禁止した公開鍵も、投稿を読むことはできる。禁止で拒否するのは、投稿と参加である。
 
 #### 申請への応答
 
 申請には、その公開鍵の認証（NIP-42）が必要である。どちらの申請も、保存も配信もしない。招待コードが第三者に伝わることを防ぐためである。
 `limits.allowed_kinds`、`only_allowed_pubkeys_can_write`、Proof of Work、`disallowkind` は、申請には適用しない。投稿のレート制限は適用する。
+申請を受け付けると、リレーが追加（8000）または削除（8001）のイベントを保存する。その 1 件分の書き込みコストと保存量を、申請した接続元に計上する（`limits.write_cost_per_sec_per_ip`、`limits.max_stored_mib_per_day_per_ip`）。
+計上は申請を処理する前に行い、メンバーが変わらなかった場合は戻す。上限を超えていれば、投稿と同じ `rate-limited:` で断る。
 
 | 状況 | `OK` | メッセージ |
 | --- | --- | --- |
@@ -1060,9 +1094,20 @@ only_allowed_pubkeys_can_write = true
 - 記録する接続元は 1,024 個までとする。埋まっている間は、記録の無い接続元からの参加を断る。リレー全体で確認するコードの数にも、これで上限が付く。
   IPv6 では、先頭 48 ビットが同じ接続元を合わせて 128 個までとする。超えた分は、その 48 ビットの中の新しい接続元だけを断る。
   1 つの回線で多数の /64 を使える相手が、1 人で記録を埋めてほかの利用者の参加を止めることを防ぐためである。
-- `server.client_ip_header` を設定せずにリバースプロキシの背後に置くと、全員が 1 つの接続元になる。1 人が間違え続けると、全員が参加できなくなる。
+- `server.client_ip_header` を設定せずにリバースプロキシの背後に置くと、全員が 1 つの接続元になる。1 人が間違え続けるか、続けて 10 人が参加すると、しばらく誰も参加できなくなる。
 
-参加と離脱は、公開鍵ごとに 10 分間に合わせて 4 回までとする。1 回ごとに `state_file` 全体の書き直しと一覧の再発行が必要なためである。
+参加の成功にも、次の上限がある。1 回ごとに `state_file` 全体の書き直しと一覧の再発行が必要なためと、1 つの接続元だけでメンバーの上限に達することを防ぐためである。
+
+| 数える単位 | 10 分間の上限 | 超えたときの応答 |
+| --- | --- | --- |
+| 接続元（IPv6 は先頭 64 ビット） | 参加 10 回 | `rate-limited: too many people joined from your address` |
+| 先頭 48 ビットが同じ IPv6 の接続元の合計 | 参加 80 回 | 同上 |
+| 公開鍵 | 参加と離脱を合わせて 4 回。超えると参加だけを断る | `rate-limited: too many requests to join or leave` |
+
+- 接続元の上限を超えている間は、招待コードが正しくても誤っていても同じ応答を返す。
+- 会場などの同じ回線から多くの人が参加する場合は、`allowpubkey` で加えるか、時間を空けて参加してもらう。
+- 離脱は、これらの回数の上限では断らない。離脱できるのはメンバーだけであり、参加の上限が離脱の回数も抑えるためである。
+- 公開鍵の記録は 10,000 個までとする。埋まっている間は、記録の無い公開鍵の参加を断る。
 
 #### 発行するイベント
 
@@ -1164,6 +1209,8 @@ NIP-11 文書には国制限を記載しない。
   | 名前 | 内容 |
   | --- | --- |
   | `<始まり>-<終わり>.segment` | セグメントファイル。ファイル名は担当する通し番号の範囲（末尾は非包含） |
+  | `<始まり>-<終わり>-<回数>.segment` | 消えたイベントを除くために書き直したセグメントファイル。回数は 1 から始まる |
+  | `inspections` | セグメントごとの、最後に検査を始めた時刻とその時点の削除の累計。削除すると起動後にすべて検査し直す |
   | `*.unfinished` | 書き込み途中のファイル。次回起動時に削除する |
   | `settings` | 対象 kind。設定と異なれば全セグメントを破棄して再構築する |
   | `lock` | 複数プロセスの同時利用を防止するロックファイル。使用中であれば起動しない |
@@ -1175,8 +1222,19 @@ NIP-11 文書には国制限を記載しない。
 - 書き出しに失敗した場合（ディスク満杯など）、30 秒間隔で再試行する。
   その間もメモリ上のインデックスで応答するが、次の分も規定サイズに達した時点で新規イベントの追加を一時停止する。
   書き込みが回復すれば停止位置から再開する。
+  書き出し中に次の分が規定サイズに達した場合も、書き出しが終わるまで追加を止める。その間に保存したイベントは、追加が再開するまで検索に出ない。
 - セグメントファイルは参照中の問い合わせがすべて終了した後に削除する。
   Windows ではメモリマップ中のファイルを削除できないためである。
+  削除に失敗したら警告を出し、30 秒以上の間隔を空けて再試行する。
+- 削除依頼、置き換え、期限切れ、消去依頼（NIP-62）、管理 API の禁止による消去などで消えたイベントの語は、本体の削除が完了してから 24 時間以内にセグメントファイルから取り除く。
+  仕組みと、時間の上限を守れる範囲は `docs/architecture.md` の「消えたイベントの除去」にある。
+  - 書き直すたびに `rewrote a search index segment to leave out removed events` とログ出力する。
+  - 書き直し中は、対象のセグメント 1 個分の空き容量を余分に使う。
+  - 定数は `inspection.rs` と `indexer.rs` にあり、設定項目は無い。
+  - `inspections` の無いバージョンから更新すると、初回起動時にすべてのセグメントを検査する。
+- **`nips.nip50` を無効にすると、残っているセグメントファイルは更新も検査もされない。**
+  消えたイベントの語も残り続けるため、使わないならインデックスディレクトリを削除すること。
+  無効のままセグメントファイルが残っていれば、起動時に警告を出す。
 - `fsync` 実行中だけ短命スレッド（`search-sync`）を使用する。
   その間もインデックススレッドは新規イベントの追加を継続する。
 
@@ -1421,7 +1479,7 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
 
 | `reason` | 拒否理由 |
 | --- | --- |
-| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
+| `auth_required`、`created_at_too_old`、`created_at_too_new`、`auth_event`、`only_from_the_relay`、`author_is_the_relay`、`event_banned`、`pubkey_banned`、`pubkey_not_allowed`、`kind_not_allowed`、`protected`、`protected_repost`、`protected_auth_required`、`protected_not_the_author`、`app_data_auth_required`、`content_too_long`、`data_url`、`expired`、`not_for_this_relay` | 「拒否したイベントのログ」の `reason` と同じ。`expired` は書き込み時点の期限切れも含む |
 | `malformed` | ID は読めたがイベントとして不正 |
 | `id_mismatch` | ID が内容と一致しない |
 | `invalid_pubkey`、`invalid_signature` | 公開鍵または署名のエラー |
@@ -1604,7 +1662,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 | `connections_open` | | 現在の WebSocket 接続数 |
 | `connections_accepted_total` | | 待ち受けで受け付けた接続の数。HTTP リクエストを読む前に数える |
 | `connections_opened_total` | | WebSocket を開始した接続の数 |
-| `connections_refused_total` | `reason` | WebSocket を開始せずに終えた接続の数。検索ページや NIP-11 への応答は含まない |
+| `connections_refused_total` | `reason` | WebSocket を開始せずに終えた接続の数。検索ページ、NIP-11、アイコンへの応答は、送信が途中で終わったものも含まない |
 | `connections_closed_total` | `reason` | 開始後に終了した接続の数 |
 | `http_responses_total` | `status` | 接続の最初のリクエストに返した HTTP 応答の数。`101` は WebSocket の開始。一覧に無い状態コードは `other` にまとめる |
 
@@ -1676,7 +1734,8 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
   | `out_of_turn` | 前の `NEG-MSG` に応答する前に届いた `NEG-MSG` |
 
 - `management_calls_total` の `result` は、`answered`（一覧などの読み取り）、`changed`（変更を保存した）、`change_refused`（変更の内容を拒否した）、
-  `change_not_saved`（ファイルに保存できなかった）、`not_erased`（禁止は保存したが、保存済みのイベントの消去を確認できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）である。
+  `change_not_saved`（ファイルに保存できなかった）、`not_erased`（禁止は保存したが、保存済みのイベントの消去を確認できなかった）、`invalid`（ヘッダー、本文、メソッド、引数が正しくない）、`unauthorized`（認証の失敗）、
+  `too_many_failures`（認証の失敗が上限に達した接続元からの要求）である。
   メソッド名と管理者は出力しない。変更の内容はログとアクセスログに、認証に失敗した理由はログに記録する。
 
 レイテンシ（ヒストグラム。境界は 0.1 ミリ秒から 10 秒までの 16 個で固定）
@@ -2150,7 +2209,8 @@ GeoIP データベースはファイル全体をメモリに保持する。2 倍
 4 倍にするのは、追加中の分に加えて、書き出し待ちの分、再構築中の分、書き出し後も実行中の検索が参照している分が同時に存在し得るためである。
 書き出し後のインデックスは、マージの途中でも 1 段ごとに解放する。
 検索が参照するのは 1 ステップの間だけで、参照が残っていた分は次に解放を試みるときに解放する。
-書き出し時はこれとは別にセグメント 1 つ分のバイト列（インデックスの約半分）を確保する。
+書き出し時はこれとは別にセグメント 1 つ分のバイト列（インデックスの約半分）を確保し、消えたイベントを除いて書き終えるまで保持する。
+このとき再構築は進まないため、合計は上の 4 倍に収まる。
 マージで使用するのは 1 MiB の書き出しバッファと、100 万件あたり 1 MB 未満の作業メモリである。
 セグメントファイルはメモリマップで読むため、データベースページと同様にメモリ不足時はカーネルが解放する。
 
@@ -2325,6 +2385,7 @@ Linux 以外では何もしない。
 | 検索インデックス（`nips.nip50`） | 1 | インデックスに登録するイベント |
 | 計測値（`[metrics]` の出力をどれか 1 つでも有効にしたとき） | 1 | データベースの統計 |
 | リレーのイベントの発行（`server.secret_key_file`） | 1 | 前回発行したイベント |
+| 管理 API の変更（`nips.nip86` と `server.secret_key_file` の両方を設定したとき） | 1 | `banevent` で指定されたイベントを署名した公開鍵。変更は 1 件ずつ処理する |
 
 - 起動時の読み取りは、ワーカーとクエリスレッドを開始する前に 1 つずつ開いて閉じるため、合計に含めない。
 - 書き込みトランザクションは数えない。

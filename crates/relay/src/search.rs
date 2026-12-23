@@ -1,6 +1,7 @@
 mod folder;
 mod index;
 mod indexer;
+mod inspection;
 mod merge_choice;
 mod query;
 mod segment_file;

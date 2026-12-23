@@ -1,4 +1,5 @@
 mod client;
+mod plain;
 mod relay;
 
 pub use client::{

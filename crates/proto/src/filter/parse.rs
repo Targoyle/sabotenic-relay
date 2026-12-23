@@ -35,6 +35,26 @@ pub enum FilterField {
     Tag(u8),
 }
 
+impl FilterField {
+    pub(crate) fn of_key(key: &[u8]) -> Option<Self> {
+        Some(match key {
+            b"ids" => Self::Ids,
+            b"authors" => Self::Authors,
+            b"kinds" => Self::Kinds,
+            b"since" => Self::Since,
+            b"until" => Self::Until,
+            b"limit" => Self::Limit,
+            b"search" => Self::Search,
+            [b'#', name] if name.is_ascii_alphabetic() => Self::Tag(*name),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn must_be_hex_32(tag_name: u8) -> bool {
+        matches!(tag_name, b'e' | b'p')
+    }
+}
+
 impl fmt::Display for FilterField {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -134,40 +154,25 @@ impl FilterState {
     }
 }
 
-enum Key {
-    Field(FilterField),
-    Unknown,
-}
-
 struct KeySeed;
 
 impl<'de> DeserializeSeed<'de> for KeySeed {
-    type Value = Key;
+    type Value = Option<FilterField>;
 
-    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Key, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
         deserializer.deserialize_identifier(self)
     }
 }
 
 impl Visitor<'_> for KeySeed {
-    type Value = Key;
+    type Value = Option<FilterField>;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a key")
     }
 
-    fn visit_str<E: de::Error>(self, key: &str) -> Result<Key, E> {
-        Ok(match key.as_bytes() {
-            b"ids" => Key::Field(FilterField::Ids),
-            b"authors" => Key::Field(FilterField::Authors),
-            b"kinds" => Key::Field(FilterField::Kinds),
-            b"since" => Key::Field(FilterField::Since),
-            b"until" => Key::Field(FilterField::Until),
-            b"limit" => Key::Field(FilterField::Limit),
-            b"search" => Key::Field(FilterField::Search),
-            [b'#', name] if name.is_ascii_alphabetic() => Key::Field(FilterField::Tag(*name)),
-            _ => Key::Unknown,
-        })
+    fn visit_str<E: de::Error>(self, key: &str) -> Result<Self::Value, E> {
+        Ok(FilterField::of_key(key.as_bytes()))
     }
 }
 
@@ -199,9 +204,8 @@ impl<'de> Visitor<'de> for FilterSeed<'_> {
         let mut filter = Filter::default();
 
         while let Some(key) = map.next_key_seed(KeySeed)? {
-            let field = match key {
-                Key::Field(field) => field,
-                Key::Unknown => return Err(state.error.fail(FilterError::UnknownField)),
+            let Some(field) = key else {
+                return Err(state.error.fail(FilterError::UnknownField));
             };
             state.field.set(field);
             let seen = match field {
@@ -239,7 +243,7 @@ impl<'de> Visitor<'de> for FilterSeed<'_> {
                 }
                 FilterField::Tag(name) => {
                     let element = TagValueSeed {
-                        must_be_hex_32: matches!(name, b'e' | b'p'),
+                        must_be_hex_32: FilterField::must_be_hex_32(name),
                     };
                     let values = map.next_value_seed(self.list(field, element))?;
                     filter.tags.push(TagFilter { name, values });
@@ -262,6 +266,39 @@ impl<'a> FilterSeed<'a> {
     }
 }
 
+pub(crate) trait Sortable: Ord + Sized {
+    fn sort(values: &mut [Self]) {
+        values.sort_unstable();
+    }
+}
+
+impl Sortable for u16 {}
+
+impl Sortable for Vec<u8> {}
+
+impl Sortable for [u8; 32] {
+    fn sort(values: &mut [Self]) {
+        values.sort_unstable_by(|a, b| {
+            leading_bytes(a)
+                .cmp(&leading_bytes(b))
+                .then_with(|| a.cmp(b))
+        });
+    }
+}
+
+fn leading_bytes(&[a, b, c, d, e, f, g, h, ..]: &[u8; 32]) -> u64 {
+    u64::from_be_bytes([a, b, c, d, e, f, g, h])
+}
+
+pub(crate) fn sorted_set<T: Sortable>(mut values: Vec<T>) -> Vec<T> {
+    T::sort(&mut values);
+    values.dedup();
+    if values.capacity() / 2 > values.len() {
+        values.shrink_to_fit();
+    }
+    values
+}
+
 struct ListSeed<'a, S> {
     field: FilterField,
     element: S,
@@ -272,7 +309,7 @@ struct ListSeed<'a, S> {
 
 impl<'de, S> DeserializeSeed<'de> for ListSeed<'_, S>
 where
-    S: DeserializeSeed<'de, Value: Ord> + Copy,
+    S: DeserializeSeed<'de, Value: Sortable> + Copy,
 {
     type Value = Vec<S::Value>;
 
@@ -283,7 +320,7 @@ where
 
 impl<'de, S> Visitor<'de> for ListSeed<'_, S>
 where
-    S: DeserializeSeed<'de, Value: Ord> + Copy,
+    S: DeserializeSeed<'de, Value: Sortable> + Copy,
 {
     type Value = Vec<S::Value>;
 
@@ -309,12 +346,7 @@ where
             self.state.total_values.set(total + 1);
             values.push(value);
         }
-        values.sort_unstable();
-        values.dedup();
-        if values.capacity() / 2 > values.len() {
-            values.shrink_to_fit();
-        }
-        Ok(values)
+        Ok(sorted_set(values))
     }
 }
 

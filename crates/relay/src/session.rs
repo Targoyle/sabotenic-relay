@@ -47,7 +47,7 @@ pub enum Submission {
     Write(LiveEvent, StorageCharge),
     Vanish(LiveEvent, StorageCharge),
     Broadcast(LiveEvent),
-    Membership(LiveEvent),
+    Membership(LiveEvent, StorageCharge),
 }
 
 impl Submission {
@@ -55,8 +55,8 @@ impl Submission {
         match self {
             Self::Write(live, _)
             | Self::Vanish(live, _)
-            | Self::Broadcast(live)
-            | Self::Membership(live) => live,
+            | Self::Membership(live, _)
+            | Self::Broadcast(live) => live,
         }
     }
 }

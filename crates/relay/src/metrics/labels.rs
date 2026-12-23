@@ -112,6 +112,7 @@ labels! {
         CreatedAtTooNew => "created_at_too_new",
         AuthEvent => "auth_event",
         OnlyFromTheRelay => "only_from_the_relay",
+        AuthorIsTheRelay => "author_is_the_relay",
         EventBanned => "event_banned",
         PubkeyBanned => "pubkey_banned",
         PubkeyNotAllowed => "pubkey_not_allowed",
@@ -210,6 +211,7 @@ labels! {
         NotErased => "not_erased",
         Invalid => "invalid",
         Unauthorized => "unauthorized",
+        TooManyFailures => "too_many_failures",
     }
 
     enum WriteQueueShare {
@@ -331,6 +333,7 @@ impl From<CallRefusal> for ManagementResult {
                 Self::Invalid
             }
             CallRefusal::Unauthorized => Self::Unauthorized,
+            CallRefusal::TooManyFailures(_) => Self::TooManyFailures,
         }
     }
 }
@@ -358,6 +361,7 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::TooNew => Self::CreatedAtTooNew,
             EventRefusal::AuthEvent => Self::AuthEvent,
             EventRefusal::OnlyFromTheRelay => Self::OnlyFromTheRelay,
+            EventRefusal::AuthorIsTheRelay => Self::AuthorIsTheRelay,
             EventRefusal::EventBanned => Self::EventBanned,
             EventRefusal::PubkeyBanned => Self::PubkeyBanned,
             EventRefusal::PubkeyNotAllowed => Self::PubkeyNotAllowed,

@@ -1,15 +1,16 @@
 mod announcements;
 mod desk;
-mod quota;
+pub mod quota;
 
 use sabotenic_proto::{Event, Pubkey};
 use sabotenic_store::{Store, StoreError};
 
 pub use self::announcements::between as announcements_between;
-use self::announcements::{of_everything, published_roles};
+use self::announcements::{change_of_member, of_everything, published_roles};
 pub use self::desk::{Application, Desk, DeskParts};
 use crate::moderation::{Decision, Key, State};
 use crate::publisher::Draft;
+use crate::quota::StorageCost;
 use crate::rate::WaitMillis;
 
 const KIND_MEMBER_LIST: u16 = 13534;
@@ -50,6 +51,7 @@ pub enum MembershipAnswer {
     Left,
     NotAMember,
     TooManyWrongClaims(WaitMillis),
+    TooManyJoins(WaitMillis),
     TooManyChanges(WaitMillis),
     NotSaved,
 }
@@ -73,9 +75,33 @@ impl MembershipRequest {
             _ => Ok(()),
         }
     }
+
+    pub fn cost_of_recording(self, request: &Event) -> StorageCost {
+        let kind = match self {
+            Self::Join => KIND_MEMBER_ADDED,
+            Self::Leave => KIND_MEMBER_REMOVED,
+        };
+        let Draft { tags, content, .. } = change_of_member(kind, &Key::from(request.pubkey));
+        let record = Event {
+            id: request.id,
+            pubkey: request.pubkey,
+            created_at: request.created_at,
+            kind,
+            tags,
+            content,
+            sig: request.sig,
+        };
+        let mut json = Vec::new();
+        record.write_json(&mut json);
+        StorageCost::of(&record, &json)
+    }
 }
 
 impl MembershipAnswer {
+    pub fn has_changed_members(self) -> bool {
+        matches!(self, Self::Joined | Self::Left)
+    }
+
     pub fn is_accepted(self) -> bool {
         matches!(
             self,
@@ -85,7 +111,9 @@ impl MembershipAnswer {
 
     pub fn wait(self) -> Option<WaitMillis> {
         match self {
-            Self::TooManyWrongClaims(wait) | Self::TooManyChanges(wait) => Some(wait),
+            Self::TooManyWrongClaims(wait)
+            | Self::TooManyJoins(wait)
+            | Self::TooManyChanges(wait) => Some(wait),
             _ => None,
         }
     }
@@ -100,6 +128,7 @@ impl MembershipAnswer {
             Self::Left => "info: you are no longer a member of this relay",
             Self::NotAMember => "duplicate: you are not a member of this relay",
             Self::TooManyWrongClaims(_) => "rate-limited: too many invalid invite codes",
+            Self::TooManyJoins(_) => "rate-limited: too many people joined from your address",
             Self::TooManyChanges(_) => "rate-limited: too many requests to join or leave",
             Self::NotSaved => "error: could not save the change of the member list",
         }
@@ -158,6 +187,7 @@ fn leave(state: &mut State, member: Key) -> Result<(), MembershipAnswer> {
 
 #[cfg(test)]
 mod tests {
+    use sabotenic_proto::hex;
     use sabotenic_proto::signing::SigningKey;
 
     use super::*;
@@ -209,6 +239,21 @@ mod tests {
     }
 
     #[test]
+    fn 申請の前に計上する量は_リレーが発行する増減のイベントと一致する() {
+        let member = hex::encode(&SigningKey::from_seed(1).pubkey());
+        for (request, recorded) in [(28934, 8000), (28936, 8001)] {
+            let request = event(request, NOW, &[&["-"], &["claim", CODE]]);
+            let recorded = event(recorded, NOW, &[&["-"], &["p", &member]]);
+            let mut json = Vec::new();
+            recorded.write_json(&mut json);
+            let estimated = MembershipRequest::of(&request)
+                .unwrap()
+                .cost_of_recording(&request);
+            assert_eq!(estimated, StorageCost::of(&recorded, &json));
+        }
+    }
+
+    #[test]
     fn 正しい招待コードで参加し_もう一度の申請と禁止した相手は参加させない() {
         let mut state = State::default();
         let alice = Key::from([1; 32]);
@@ -249,6 +294,11 @@ mod tests {
             (MembershipAnswer::Banned, false, "restricted: "),
             (
                 MembershipAnswer::TooManyWrongClaims(WaitMillis(1)),
+                false,
+                "rate-limited: ",
+            ),
+            (
+                MembershipAnswer::TooManyJoins(WaitMillis(1)),
                 false,
                 "rate-limited: ",
             ),

@@ -1,31 +1,38 @@
 mod authorization;
+mod failures;
 mod methods;
 mod replay;
 #[cfg(test)]
 mod tests;
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use sabotenic_store::Store;
 use sabotenic_ws::{BodyLengthError, Request as HttpRequest};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
 pub use self::authorization::Authorization;
 use self::authorization::{AuthorizationError, Verifier};
+use self::failures::FailedAuthorizations;
 use self::methods::{Call, Change, List, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
-use crate::erasure::{Banned, Eraser};
+use crate::erasure::{Banned, Eraser, has_event_signed_by};
 use crate::metrics::ManagementResult;
 use crate::moderation::{ChangeError, Key, Moderation, State};
+use crate::rate::WaitMillis;
 use crate::repeated::RepeatedReports;
 
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
 const NOT_A_REQUEST: &str = "body is not a management request";
 const BLOCKS_THE_CALLER: &str = "this address is the one you are calling from";
 const BANS_THE_RELAY: &str = "this public key is the one of this relay itself";
+const BANS_AN_EVENT_OF_THE_RELAY: &str = "this event is signed by the key of this relay itself";
+const SIGNER_UNKNOWN: &str =
+    "cannot check who signed this event, so nothing was changed; see the log of the relay";
 const NOT_SAVED: &str = "cannot save the change, so nothing was changed; see the log of the relay";
 const NOT_ERASED: &str = "the ban is in effect, but the relay cannot confirm that the stored events were erased; call this method again";
 const USE_NOT_SAVED: &str = "cannot save the use of this authorization, so the list is not returned; see the log of the relay";
@@ -40,6 +47,8 @@ pub enum CallRefusal {
     TooLarge,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("too many failed authorizations; try again in {} seconds", retry_after_secs(*.0))]
+    TooManyFailures(WaitMillis),
 }
 
 impl CallRefusal {
@@ -49,8 +58,20 @@ impl CallRefusal {
             Self::BodyLength(error) => error.status(),
             Self::TooLarge => 413,
             Self::Unauthorized => 401,
+            Self::TooManyFailures(_) => 429,
         }
     }
+
+    pub fn retry_after_secs(self) -> Option<u64> {
+        match self {
+            Self::TooManyFailures(wait) => Some(retry_after_secs(wait)),
+            _ => None,
+        }
+    }
+}
+
+fn retry_after_secs(WaitMillis(wait): WaitMillis) -> u64 {
+    wait.div_ceil(1000)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +135,7 @@ pub struct Management {
     max_body_bytes: usize,
     erases_banned_events: bool,
     used: Mutex<UsedAuthorizations>,
+    failures: Mutex<FailedAuthorizations>,
     refusals: Mutex<RepeatedReports<AuthorizationError>>,
 }
 
@@ -127,6 +149,7 @@ impl Management {
             used: Mutex::new(UsedAuthorizations::refusing_until(
                 moderation.last_authorized_at(),
             )),
+            failures: Mutex::default(),
             refusals: Mutex::default(),
             moderation,
         })
@@ -145,6 +168,10 @@ impl Management {
             .ok()
             .filter(|len| *len <= self.max_body_bytes)
             .ok_or(CallRefusal::TooLarge)?;
+        if let Err(wait) = self.failures().check(source, Instant::now()) {
+            self.report(AuthorizationError::TooManyFailures, source);
+            return Err(CallRefusal::TooManyFailures(wait));
+        }
         let authorization = self
             .verifier
             .verify(request, now)
@@ -164,6 +191,7 @@ impl Management {
         source: Source,
         now: u64,
         eraser: &Eraser,
+        store: &Store,
     ) -> Outcome {
         let authorization = &call.authorization;
         if let Err(error) = self.use_authorization(authorization, body, now) {
@@ -188,7 +216,7 @@ impl Management {
                 }
             },
             Ok(Call::Change(method, change)) => {
-                self.change(method, change, authorization, source, eraser)
+                self.change(method, change, authorization, source, eraser, store)
             }
             Err(error) => Outcome::error(200, ManagementResult::Invalid, &error.to_string()),
         }
@@ -231,14 +259,14 @@ impl Management {
         authorization: &Authorization,
         source: Source,
         eraser: &Eraser,
+        store: &Store,
     ) -> Outcome {
         let target = change.to_string();
-        let refusal = self.refuse_harming_the_relay(&change, source);
         let blocks_a_source = matches!(change, Change::BlockIp(..));
         let to_erase = change.newly_banned().filter(|_| self.erases_banned_events);
         let saved = self.moderation.change(|state| {
             note_use(state, authorization);
-            if let Some(refusal) = refusal {
+            if let Some(refusal) = self.refuse_harming_the_relay(&change, source, store) {
                 return Ok::<_, Infallible>(Err(refusal.to_owned()));
             }
             let mut changed = state.clone();
@@ -277,20 +305,43 @@ impl Management {
         outcome
     }
 
-    fn refuse_harming_the_relay(&self, change: &Change, source: Source) -> Option<&'static str> {
+    fn refuse_harming_the_relay(
+        &self,
+        change: &Change,
+        source: Source,
+        store: &Store,
+    ) -> Option<&'static str> {
         let blocks = |address| change.blocks(address);
         if source.address().is_some_and(blocks) {
             return Some(BLOCKS_THE_CALLER);
         }
-        match change.newly_banned() {
-            Some(Banned::Author(pubkey)) if self.moderation.is_relay(&pubkey) => {
-                Some(BANS_THE_RELAY)
-            }
-            _ => None,
+        let banned = change.newly_banned()?;
+        let relay = self.moderation.relay()?;
+        match banned {
+            Banned::Author(pubkey) => (*pubkey.bytes() == relay).then_some(BANS_THE_RELAY),
+            Banned::Event(id) => match has_event_signed_by(store, id.bytes(), &relay) {
+                Ok(is_from_relay) => is_from_relay.then_some(BANS_AN_EVENT_OF_THE_RELAY),
+                Err(error) => {
+                    tracing::error!(%id, %error, "cannot read the event to ban");
+                    Some(SIGNER_UNKNOWN)
+                }
+            },
         }
     }
 
+    fn failures(&self) -> MutexGuard<'_, FailedAuthorizations> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn refuse(&self, error: AuthorizationError, source: Source) -> CallRefusal {
+        if error.is_found_by_hashing_or_verifying() {
+            self.failures().count(source, Instant::now());
+        }
+        self.report(error, source);
+        CallRefusal::Unauthorized
+    }
+
+    fn report(&self, error: AuthorizationError, source: Source) {
         tracing::debug!(%source, reason = %error, "refused a call of the management API");
         let due = self
             .refusals
@@ -305,7 +356,6 @@ impl Management {
                 "refusing calls of the management API without valid authorization"
             );
         }
-        CallRefusal::Unauthorized
     }
 }
 

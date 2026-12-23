@@ -130,11 +130,13 @@ fn 破損したレコードとキーを飛ばして_件数を数える() {
         put_raw(dir, "events", &2u64.to_be_bytes(), b"broken");
         put_raw(dir, "events", &[0, 0, 0, 0, 0, 0, 0, 4, 9], b"?");
         put_raw(dir, "events", &[0, 0, 0, 0, 0, 0, 0, 4, 9, 9], b"?");
+        put_raw(dir, "events", &[0, 0, 0, 0, 0, 0, 0, 8, 9], b"?");
+        put_raw(dir, "events", &10u64.to_be_bytes(), b"broken");
     });
     for budget in [1, 2, 3, usize::MAX] {
         let (ids, export) = export_with(&t.store, Filter::default(), budget);
         assert_eq!(ids, [id(1), id(3), id(4), id(5), id(6)], "{budget}");
-        assert_eq!(export.damaged(), 3, "{budget}");
+        assert_eq!(export.damaged(), 5, "{budget}");
     }
 }
 

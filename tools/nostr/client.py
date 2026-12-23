@@ -7,6 +7,7 @@ from typing import Any, Self
 from websockets.asyncio.client import ClientConnection, connect, unix_connect
 
 from .event import Key, to_json
+from .exchanges import record_of_new_connection
 from .negentropy import decode_hex
 from .net import UNIX_SOCKET_UNSUPPORTED, unix_sockets_supported
 from .nip42 import make_auth_event
@@ -63,6 +64,7 @@ class RelayClient:
     def __init__(self, websocket: ClientConnection, timeout: float):
         self._websocket = websocket
         self._pending: list[Message] = []
+        self._record = record_of_new_connection()
         self.timeout = timeout
         self.challenge: str | None = None
 
@@ -75,7 +77,8 @@ class RelayClient:
         compression: str | None = "deflate",
         max_size: int = 16 * 1024 * 1024,
         unix_socket: str | None = None,
-    ) -> "RelayClient":
+        headers: dict[str, str] | None = None,
+    ) -> Self:
         websocket = await open_websocket(
             url,
             unix_socket,
@@ -84,6 +87,7 @@ class RelayClient:
             open_timeout=timeout,
             close_timeout=1,
             proxy=None,
+            additional_headers=headers,
         )
         return cls(websocket, timeout)
 
@@ -97,6 +101,7 @@ class RelayClient:
         await self._websocket.close()
 
     async def send_raw(self, data: str | bytes) -> None:
+        self._record("送信", data)
         await self._websocket.send(data)
 
     async def send(self, message: Message) -> None:
@@ -126,6 +131,7 @@ class RelayClient:
         if remaining <= 0:
             raise TimeoutError("応答がタイムアウトした")
         data = await asyncio.wait_for(self._websocket.recv(), remaining)
+        self._record("受信", data)
         message = json.loads(data)
         if not isinstance(message, list) or not message:
             raise ProtocolError(f"メッセージが配列形式ではない: {data[:200]!r}")
