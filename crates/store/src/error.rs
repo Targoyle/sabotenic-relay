@@ -13,6 +13,14 @@ pub enum StoreError {
     Corrupt(&'static str),
     #[error("event is too large to store")]
     TooLarge,
+    #[error("another process has the database open for writing")]
+    InUse,
+    #[error("there is no database in the directory")]
+    NotFound,
+    #[error(
+        "database does not have the table `{0}`; start the relay of this version once to add it"
+    )]
+    MissingTable(&'static str),
 }
 
 impl From<heed::Error> for StoreError {

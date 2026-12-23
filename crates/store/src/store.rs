@@ -1,5 +1,7 @@
 use std::convert::Infallible;
+use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use heed::types::Bytes;
 use heed::{
@@ -9,6 +11,7 @@ use heed::{
 use sabotenic_proto::Id;
 
 use crate::keys::{Index, Slot, short};
+use crate::writer_lock::lock_for_writing;
 use crate::{Result, StoreError};
 
 pub(crate) const SCHEMA_VERSION: u32 = 2;
@@ -69,6 +72,13 @@ pub struct Store {
     pub(crate) dbs: Dbs,
     pub(crate) limits: Limits,
     pub(crate) rules: Rules,
+    _writer_lock: Option<Arc<File>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Write,
+    ReadOnly,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -113,6 +123,23 @@ pub(crate) struct Dbs {
 }
 
 impl Dbs {
+    pub(crate) fn from_names(open: impl Fn(&'static str) -> Result<Db>) -> Result<Self> {
+        Ok(Self {
+            meta: open("meta")?,
+            events: open("events")?,
+            deleted: open("deleted")?,
+            removing: open("removing")?,
+            by_id: open("by_id")?,
+            by_time: open("by_time")?,
+            by_author: open("by_author")?,
+            by_author_kind: open("by_author_kind")?,
+            by_kind: open("by_kind")?,
+            by_tag: open("by_tag")?,
+            by_replaceable: open("by_replaceable")?,
+            by_expiration: open("by_expiration")?,
+        })
+    }
+
     pub(crate) fn index(&self, index: Index) -> Db {
         match index {
             Index::Id => self.by_id,
@@ -182,7 +209,8 @@ pub struct DatabaseStats {
 impl Store {
     pub fn open(path: impl AsRef<Path>, options: &StoreOptions) -> Result<Self> {
         std::fs::create_dir_all(&path)?;
-        let env = open_env(path.as_ref(), options)?;
+        let writer_lock = lock_for_writing(path.as_ref())?;
+        let env = open_env(path.as_ref(), options, Access::Write)?;
         env.clear_stale_readers()?;
 
         let opened = env.create_databases_and_commit(
@@ -235,6 +263,15 @@ impl Store {
             by_replaceable,
             by_expiration,
         };
+        Self::assemble(env, dbs, options, Some(writer_lock))
+    }
+
+    pub(crate) fn assemble(
+        env: Env<WithoutTls>,
+        dbs: Dbs,
+        options: &StoreOptions,
+        writer_lock: Option<File>,
+    ) -> Result<Self> {
         let page_size = {
             let txn = env.read_txn()?;
             dbs.meta.stat(&txn)?.page_size
@@ -249,6 +286,7 @@ impl Store {
             dbs,
             limits,
             rules,
+            _writer_lock: writer_lock.map(Arc::new),
         })
     }
 
@@ -292,7 +330,11 @@ impl Store {
 }
 
 #[allow(unsafe_code)]
-fn open_env(path: &Path, options: &StoreOptions) -> Result<Env<WithoutTls>> {
+pub(crate) fn open_env(
+    path: &Path,
+    options: &StoreOptions,
+    access: Access,
+) -> Result<Env<WithoutTls>> {
     let mut flags = EnvFlags::empty();
     match options.durability {
         Durability::Full => {}
@@ -312,9 +354,14 @@ fn open_env(path: &Path, options: &StoreOptions) -> Result<Env<WithoutTls>> {
 
     let mut builder = EnvOpenOptions::new().read_txn_without_tls();
     builder
-        .map_size(map_size)
         .max_readers(options.max_readers)
         .max_dbs(MAX_DATABASES);
+    match access {
+        Access::Write => {
+            builder.map_size(map_size);
+        }
+        Access::ReadOnly => flags |= EnvFlags::READ_ONLY,
+    }
     unsafe { builder.flags(flags) };
     let env = unsafe { builder.open(path)? };
     Ok(env)
@@ -334,22 +381,25 @@ fn check_schema(
     events: heed::Database<'_, Bytes, Bytes>,
 ) -> Result<()> {
     match meta.get(txn, META_SCHEMA)? {
-        Some(bytes) => {
-            let found = bytes
-                .try_into()
-                .map(u32::from_be_bytes)
-                .map_err(|_| StoreError::Corrupt("unreadable schema version"))?;
-            if found != SCHEMA_VERSION {
-                return Err(StoreError::SchemaVersion {
-                    found,
-                    expected: SCHEMA_VERSION,
-                });
-            }
-        }
+        Some(bytes) => check_schema_version(bytes)?,
         None if events.is_empty(txn)? => {
             meta.put(txn, META_SCHEMA, &SCHEMA_VERSION.to_be_bytes())?;
         }
         None => return Err(StoreError::Corrupt("missing schema version")),
+    }
+    Ok(())
+}
+
+pub(crate) fn check_schema_version(bytes: &[u8]) -> Result<()> {
+    let found = bytes
+        .try_into()
+        .map(u32::from_be_bytes)
+        .map_err(|_| StoreError::Corrupt("unreadable schema version"))?;
+    if found != SCHEMA_VERSION {
+        return Err(StoreError::SchemaVersion {
+            found,
+            expected: SCHEMA_VERSION,
+        });
     }
     Ok(())
 }
