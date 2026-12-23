@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::histogram::{Histogram, HistogramTotal};
 use super::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
-    HttpStatus, ManagementResult, MessageType, RefusalReason, SyncRefusalReason,
+    HttpStatus, ManagementResult, MessageType, RefusalReason, SyncRefusalReason, WriteQueueShare,
 };
 
 #[derive(Debug)]
@@ -116,6 +116,7 @@ thread_counts! {
         omitted_access_log_lines: 1,
         writes_requested: 1,
         writes_decided: 1,
+        write_queue_waits: WriteQueueShare::COUNT,
         query_nanos: 1,
     }
     histograms {
@@ -175,7 +176,7 @@ mod tests {
         }
         let earlier = Totals::of(&threads);
         assert_eq!(earlier.deliveries, [111]);
-        assert_eq!(earlier.events, [222, 0, 0, 0, 0, 0]);
+        assert_eq!(earlier.events, [222, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(earlier.open_connections(), 111);
 
         threads[0].deliveries.add(0, 5);
@@ -185,7 +186,7 @@ mod tests {
         assert_eq!(now.open_connections(), 101);
         let difference = now.since(&earlier);
         assert_eq!(difference.deliveries, [5]);
-        assert_eq!(difference.events, [0; 6]);
+        assert_eq!(difference.events, [0; 8]);
         assert_eq!(difference.connections_closed, [4, 6, 0, 0, 0, 0]);
     }
 

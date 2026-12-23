@@ -9,14 +9,14 @@ use sabotenic_proto::{classify, hex};
 use sabotenic_store::{Store, StoreError};
 
 use crate::clock::Clock;
-use crate::flow::{EventBody, EventBudget, IncomingEvent, LiveEvent, Submitter};
+use crate::flow::{EventBody, EventBudget, EventReservation, IncomingEvent, LiveEvent, Submitter};
 use crate::memory::MemoryTotal;
 use crate::metrics;
 
 const LONGEST_WAIT_SECS: u64 = 2;
 const REMEMBERED_SECS: u64 = 60 * 60;
 const MILLIS: u64 = 1000;
-const NO_LIMITS: EventLimits = EventLimits {
+pub const NO_LIMITS: EventLimits = EventLimits {
     max_bytes: usize::MAX,
     max_tags: usize::MAX,
     max_tag_elements: usize::MAX,
@@ -115,6 +115,12 @@ impl Draft {
 }
 
 impl Publisher {
+    #[cfg(test)]
+    pub fn recording() -> (Self, Receiver<Draft>) {
+        let (drafts, recorded) = channel();
+        (Self { drafts }, recorded)
+    }
+
     pub fn new(parts: PublisherParts) -> (Self, PublisherThread) {
         let PublisherParts {
             key,
@@ -257,13 +263,13 @@ impl PublisherThread {
             body: EventBody::from_json(json, &self.send_memory),
             event,
         };
-        let Some(budget) = self.event_budget.reserve_or_exceed(&live) else {
+        let Some(in_total) = self.event_budget.reserve_or_exceed(live.memory_estimate()) else {
             return tracing::error!("cannot store an event of the relay without a memory budget");
         };
         let incoming = IncomingEvent {
             submitter: Submitter::Relay,
             asks_to_vanish: false,
-            budget,
+            reservation: EventReservation::of_relay(in_total),
             live,
         };
         match self.writer.send(incoming) {

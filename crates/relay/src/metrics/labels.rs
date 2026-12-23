@@ -3,6 +3,7 @@ use sabotenic_proto::{ClientMessage, MessageErrorKind, VerifyError};
 use crate::access_log::EventResult;
 use crate::load::OverLimit;
 use crate::management::{CallRefusal, ChangeResult};
+use crate::membership::MalformedRequest;
 use crate::quota::StorageRefusal;
 use crate::refused_events::EventRefusal;
 
@@ -101,6 +102,8 @@ labels! {
         Broadcast => "broadcast",
         Refused => "refused",
         Failed => "failed",
+        Joined => "joined",
+        Left => "left",
     }
 
     enum RefusalReason {
@@ -108,6 +111,7 @@ labels! {
         CreatedAtTooOld => "created_at_too_old",
         CreatedAtTooNew => "created_at_too_new",
         AuthEvent => "auth_event",
+        OnlyFromTheRelay => "only_from_the_relay",
         EventBanned => "event_banned",
         PubkeyBanned => "pubkey_banned",
         PubkeyNotAllowed => "pubkey_not_allowed",
@@ -135,6 +139,12 @@ labels! {
         Vanished => "vanished",
         VanishLimit => "vanish_limit",
         StorageFull => "storage_full",
+        MembershipAuthRequired => "membership_auth_required",
+        MembershipWrongTime => "membership_wrong_time",
+        MembershipNoClaim => "membership_no_claim",
+        MembershipNotProtected => "membership_not_protected",
+        WrongClaim => "wrong_claim",
+        MemberListFull => "member_list_full",
     }
 
     enum AuthenticationFailure {
@@ -164,6 +174,7 @@ labels! {
         ConnectionTooHeavy => "connection_too_heavy",
         SourceTooHeavy => "source_too_heavy",
         SourceMemoryFull => "source_memory_full",
+        NetworkMemoryFull => "network_memory_full",
         SubscriptionMemoryFull => "subscription_memory_full",
         TooMuchWork => "too_much_work",
         TooManyHeldEvents => "too_many_held_events",
@@ -198,6 +209,12 @@ labels! {
         ChangeNotSaved => "change_not_saved",
         Invalid => "invalid",
         Unauthorized => "unauthorized",
+    }
+
+    enum WriteQueueShare {
+        Source => "source",
+        Network => "network",
+        Relay => "relay",
     }
 
     enum MemoryUse {
@@ -281,6 +298,7 @@ impl From<OverLimit> for ClosedReason {
         match over {
             OverLimit::Values => Self::SourceTooHeavy,
             OverLimit::Bytes => Self::SourceMemoryFull,
+            OverLimit::BytesOfNetwork => Self::NetworkMemoryFull,
         }
     }
 }
@@ -289,7 +307,7 @@ impl From<OverLimit> for SyncRefusalReason {
     fn from(over: OverLimit) -> Self {
         match over {
             OverLimit::Values => Self::SourceTooHeavy,
-            OverLimit::Bytes => Self::SourceMemoryFull,
+            OverLimit::Bytes | OverLimit::BytesOfNetwork => Self::SourceMemoryFull,
         }
     }
 }
@@ -324,6 +342,8 @@ impl From<EventResult> for EventOutcome {
             EventResult::Broadcast => Self::Broadcast,
             EventResult::Refused(_) => Self::Refused,
             EventResult::Failed => Self::Failed,
+            EventResult::Joined => Self::Joined,
+            EventResult::Left => Self::Left,
         }
     }
 }
@@ -335,6 +355,7 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::TooOld => Self::CreatedAtTooOld,
             EventRefusal::TooNew => Self::CreatedAtTooNew,
             EventRefusal::AuthEvent => Self::AuthEvent,
+            EventRefusal::OnlyFromTheRelay => Self::OnlyFromTheRelay,
             EventRefusal::EventBanned => Self::EventBanned,
             EventRefusal::PubkeyBanned => Self::PubkeyBanned,
             EventRefusal::PubkeyNotAllowed => Self::PubkeyNotAllowed,
@@ -348,6 +369,16 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::DataUrl => Self::DataUrl,
             EventRefusal::Expired => Self::Expired,
             EventRefusal::NotForThisRelay => Self::NotForThisRelay,
+        }
+    }
+}
+
+impl From<MalformedRequest> for RefusalReason {
+    fn from(error: MalformedRequest) -> Self {
+        match error {
+            MalformedRequest::WrongTime { .. } => Self::MembershipWrongTime,
+            MalformedRequest::NoClaim => Self::MembershipNoClaim,
+            MalformedRequest::NotProtected => Self::MembershipNotProtected,
         }
     }
 }
@@ -407,6 +438,7 @@ mod tests {
             names::<ClosedReason>(),
             names::<SyncRefusalReason>(),
             names::<ManagementResult>(),
+            names::<WriteQueueShare>(),
             names::<MemoryUse>(),
         ] {
             assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len());

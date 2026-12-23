@@ -21,7 +21,7 @@ pub use self::exporter::OPEN_FILES as OPEN_FILES_OF_EXPORTER;
 use self::histogram::whole_nanos;
 pub use self::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, ManagementResult,
-    RefusalReason, SyncRefusalReason,
+    RefusalReason, SyncRefusalReason, WriteQueueShare,
 };
 use self::labels::{EventOutcome, HttpStatus, MessageType};
 pub use self::readings::Readings;
@@ -241,6 +241,10 @@ pub fn observe_stored_events_sent(since_req: Duration) {
 
 pub fn count_requested_write() {
     here(|counts| counts.writes_requested.add(0, 1));
+}
+
+pub fn count_write_queue_wait(full: WriteQueueShare) {
+    here(|counts| counts.write_queue_waits.add(full as usize, 1));
 }
 
 pub fn observe_commit(elapsed: Duration, events: usize) {

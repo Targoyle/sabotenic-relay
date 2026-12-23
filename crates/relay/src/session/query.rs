@@ -74,6 +74,9 @@ impl Session {
         let received_at = Instant::now();
         self.note_request(worker, RequestKind::Req, &request);
         let Request { id, mut filters } = request;
+        if !self.is_within_rate_or_closed(&id) {
+            return self.end_subscription(worker, id.as_str());
+        }
         policy::clamp_limits(&self.limits, &mut filters);
         let registers_at_once = Worker::registers_at_once(&filters);
         let mut superseded_slot = self.slot_of(id.as_str());
@@ -89,7 +92,7 @@ impl Session {
         let index = worker.search().map(Arc::as_ref);
         let load = RequestLoad::of_req(&filters, weight, &self.viewer, index);
         let is_admitted = if filters.iter().any(policy::searches_only_new_events) {
-            self.refuse_unsupported(&id, SEARCH_FOR_NEW_EVENTS);
+            self.reply_closed(&id, ClosedReason::Unsupported, SEARCH_FOR_NEW_EVENTS);
             false
         } else {
             self.admits(worker, &id, &filters, weight, load)
@@ -211,13 +214,16 @@ impl Session {
 
     pub(super) fn on_count(&mut self, worker: &Worker, request: Request) {
         self.note_request(worker, RequestKind::Count, &request);
+        if !self.is_within_rate_or_closed(&request.id) {
+            return;
+        }
         let has_search = request.filters.iter().any(|filter| filter.search.is_some());
         let unsupported = match worker.nips().nip45 {
             false => Some(COUNT_TURNED_OFF),
             true => has_search.then_some(COUNT_OF_SEARCH),
         };
         if let Some(reason) = unsupported {
-            return self.refuse_unsupported(&request.id, reason);
+            return self.reply_closed(&request.id, ClosedReason::Unsupported, reason);
         }
         let weight = Weight::of_count(&request.filters);
         let load = RequestLoad::of_count(&request.filters, weight, &self.viewer);
@@ -273,12 +279,6 @@ impl Session {
         }
     }
 
-    fn refuse_unsupported(&mut self, id: &SubscriptionId, reason: &str) {
-        if self.is_within_rate_or_closed(id) {
-            self.reply_closed(id, ClosedReason::Unsupported, reason);
-        }
-    }
-
     fn is_within_rate_or_closed(&mut self, id: &SubscriptionId) -> bool {
         let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) else {
             return true;
@@ -300,9 +300,6 @@ impl Session {
         weight: Weight,
         load: RequestLoad,
     ) -> bool {
-        if !self.is_within_rate_or_closed(id) {
-            return false;
-        }
         let refusal = self
             .refuse_unauthenticated_reading(worker)
             .map(|message| (ClosedReason::AuthRequired, message))
@@ -384,6 +381,10 @@ impl Session {
             OverLimit::Bytes => format!(
                 "error: open subscriptions and queries from your address need too much memory (at most {} bytes)",
                 max.bytes
+            ),
+            OverLimit::BytesOfNetwork => format!(
+                "error: open subscriptions and queries from your IPv6 /48 network need too much memory (at most {} bytes)",
+                self.limits.max_load_per_network().bytes
             ),
         };
         Some((over, message))

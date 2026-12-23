@@ -4,6 +4,7 @@ mod replay;
 #[cfg(test)]
 mod tests;
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use sabotenic_ws::{BodyLengthError, Request as HttpRequest};
@@ -12,18 +13,19 @@ use tokio::time::Instant;
 
 pub use self::authorization::Authorization;
 use self::authorization::{AuthorizationError, Verifier};
-use self::methods::{Call, Change, Request, supported_methods};
+use self::methods::{Call, Change, List, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
 use crate::metrics::ManagementResult;
-use crate::moderation::{ChangeError, Key, Moderation};
+use crate::moderation::{ChangeError, Key, Moderation, State};
 use crate::repeated::RepeatedReports;
 
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
 const NOT_A_REQUEST: &str = "body is not a management request";
 const BLOCKS_THE_CALLER: &str = "this address is the one you are calling from";
 const NOT_SAVED: &str = "cannot save the change, so nothing was changed; see the log of the relay";
+const USE_NOT_SAVED: &str = "cannot save the use of this authorization, so the list is not returned; see the log of the relay";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CallRefusal {
@@ -158,15 +160,20 @@ impl Management {
         let Ok(request) = serde_json::from_slice::<Request>(body) else {
             return Outcome::error(400, ManagementResult::Invalid, NOT_A_REQUEST);
         };
-        match request.call() {
-            Ok(Call::SupportedMethods) => {
-                Outcome::result(ManagementResult::Answered, &supported_methods())
-            }
-            Ok(Call::List(list)) => {
-                let configured_kinds = self.moderation.configured_kinds();
-                let listed = self.moderation.read(|state| list(state, configured_kinds));
-                Outcome::result(ManagementResult::Answered, &listed)
-            }
+        let has_membership = self.moderation.has_membership();
+        match request.call(has_membership) {
+            Ok(Call::SupportedMethods) => Outcome::result(
+                ManagementResult::Answered,
+                &supported_methods(has_membership),
+            ),
+            Ok(Call::List(list)) => self.list(list),
+            Ok(Call::ListSecrets(list)) => match self.save_last_use(authorization) {
+                Ok(()) => self.list(list),
+                Err(error) => {
+                    tracing::error!(%error, "cannot save the last use of the management API");
+                    Outcome::error(500, ManagementResult::ChangeNotSaved, USE_NOT_SAVED)
+                }
+            },
             Ok(Call::Change(method, change)) => self.change(method, change, authorization, source),
             Err(error) => Outcome::error(200, ManagementResult::Invalid, &error.to_string()),
         }
@@ -189,6 +196,19 @@ impl Management {
             .ok_or(AuthorizationError::Used)
     }
 
+    fn list(&self, list: List) -> Outcome {
+        let configured_kinds = self.moderation.configured_kinds();
+        let listed = self.moderation.read(|state| list(state, configured_kinds));
+        Outcome::result(ManagementResult::Answered, &listed)
+    }
+
+    fn save_last_use(&self, authorization: &Authorization) -> Result<(), ChangeError<Infallible>> {
+        self.moderation.change(|state| {
+            note_use(state, authorization);
+            Ok(())
+        })
+    }
+
     fn change(
         &self,
         method: &'static str,
@@ -201,35 +221,28 @@ impl Management {
             .address()
             .is_some_and(|address| change.blocks(address));
         let blocks_a_source = matches!(change, Change::BlockIp(..));
-        let changed = if blocks_the_caller {
-            Err((ChangeResult::Refused, BLOCKS_THE_CALLER.to_owned()))
-        } else {
-            self.moderation
-                .change(|state| {
-                    state.last_authorized_at =
-                        state.last_authorized_at.max(authorization.created_at);
-                    change.apply(state)
-                })
-                .map_err(|error| match error {
-                    ChangeError::Refused(error) => (ChangeResult::Refused, error.to_string()),
-                    ChangeError::NotSaved(error) => {
-                        tracing::error!(method, %error, "cannot save a change by the management API");
-                        (ChangeResult::NotSaved, NOT_SAVED.to_owned())
-                    }
-                })
+        let saved = self.moderation.change(|state| {
+            note_use(state, authorization);
+            if blocks_the_caller {
+                return Ok::<_, Infallible>(Err(BLOCKS_THE_CALLER.to_owned()));
+            }
+            let mut changed = state.clone();
+            let applied = change.apply(&mut changed);
+            Ok(applied
+                .map(|()| *state = changed)
+                .map_err(|error| error.to_string()))
+        });
+        let (result, answer) = match saved {
+            Ok(Ok(())) => (ChangeResult::Done, Ok(Value::Bool(true))),
+            Ok(Err(message)) => (ChangeResult::Refused, Err((200, message))),
+            Err(error) => {
+                tracing::error!(method, %error, "cannot save a change by the management API");
+                (ChangeResult::NotSaved, Err((500, NOT_SAVED.to_owned())))
+            }
         };
-        let (result, mut outcome) = match changed {
-            Ok(()) => {
-                let done = ChangeResult::Done;
-                (done, Outcome::result(done.into(), &Value::Bool(true)))
-            }
-            Err((result, message)) => {
-                let status = match result {
-                    ChangeResult::NotSaved => 500,
-                    ChangeResult::Done | ChangeResult::Refused => 200,
-                };
-                (result, Outcome::error(status, result.into(), &message))
-            }
+        let mut outcome = match answer {
+            Ok(value) => Outcome::result(result.into(), &value),
+            Err((status, message)) => Outcome::error(status, result.into(), &message),
         };
         let admin = authorization.admin;
         tracing::info!(%admin, %source, method, ?target, ?result, "change by the management API");
@@ -260,6 +273,10 @@ impl Management {
         }
         CallRefusal::Unauthorized
     }
+}
+
+fn note_use(state: &mut State, authorization: &Authorization) {
+    state.last_authorized_at = state.last_authorized_at.max(authorization.created_at);
 }
 
 pub fn error_json(message: &str) -> Vec<u8> {
