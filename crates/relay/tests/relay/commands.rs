@@ -40,7 +40,7 @@ fn command(folder: &Path, args: &[&str]) -> Command {
     command
 }
 
-fn run(folder: &Path, args: &[&str]) -> Output {
+pub fn run(folder: &Path, args: &[&str]) -> Output {
     command(folder, args).output().unwrap()
 }
 
@@ -63,7 +63,7 @@ fn code(output: &Output) -> i32 {
     output.status.code().unwrap()
 }
 
-fn succeeded(output: Output) -> Output {
+pub fn succeeded(output: Output) -> Output {
     assert_eq!(code(&output), 0, "{output:?}");
     output
 }
@@ -382,7 +382,7 @@ fn 復元の手順どおりに_書き出し_取り込み_検査_件数の比較�
 }
 
 #[cfg(unix)]
-mod while_running {
+pub mod while_running {
     use std::collections::HashSet;
     use std::io::{BufRead, BufReader};
     use std::net::TcpStream;
@@ -407,13 +407,13 @@ mod while_running {
         events.iter().map(hex_id).collect()
     }
 
-    struct RunningRelay {
+    pub struct RunningRelay {
         process: Child,
-        address: String,
+        pub address: String,
     }
 
     impl RunningRelay {
-        fn start(folder: &Path) -> Self {
+        pub fn start(folder: &Path) -> Self {
             let mut process = Command::new(env!("CARGO_BIN_EXE_sabotenic-relay"))
                 .args(["--config", "relay.toml"])
                 .current_dir(folder)
@@ -432,13 +432,13 @@ mod while_running {
             }
         }
 
-        fn connect(&self) -> Client {
+        pub fn connect(&self) -> Client {
             let stream = TcpStream::connect(&self.address).unwrap();
             stream.wait_at_most(PATIENCE);
             Client::shake_hands(stream, &[]).unwrap()
         }
 
-        fn stop(mut self) {
+        pub fn stop(mut self) {
             let id = self.process.id().to_string();
             let sent = Command::new("kill").args(["-TERM", &id]).status().unwrap();
             assert!(sent.success());
