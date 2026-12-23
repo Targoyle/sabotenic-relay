@@ -1,0 +1,195 @@
+import asyncio
+import contextlib
+import json
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..loadgen.stats import summarize_ms
+from ..nostr.event import Key
+from .authors import mined_event
+from .clients import open_client, publish_plans
+from .ledger import Ledger, Plan
+from .load import KIND_NOTE, PATIENCE_SECONDS, Load, run_load
+from .relay_process import RelayFailed, RelayProcess, count_warnings, problem_lines
+from .settings import (
+    MIB,
+    Tables,
+    example_tables,
+    memory_left_when_idle,
+    memory_limit,
+    mixed_load_tables,
+    to_toml,
+)
+
+SAMPLE_SECONDS = 0.5
+SETTLE_SECONDS = 20.0
+STOP_SECONDS = 20.0
+GRACE_SECONDS = 25.0
+SLOWEST_PROBE_SECONDS = 15.0
+OPEN_COUNTS = (
+    "connections_open",
+    "subscriptions_open",
+    "subscriptions_registering",
+    "write_queue_events",
+    "query_queue_jobs",
+)
+MEMORY_IN_USE = 'memory_bytes{use="'
+SUBSCRIPTION_MEMORY = 'memory_bytes{use="subscriptions_and_queries"}'
+
+
+@dataclass
+class Peaks:
+    memory: dict[str, int] = field(default_factory=dict)
+    metrics: dict[str, float] = field(default_factory=dict)
+
+    def add(self, memory: dict[str, int], metrics: dict[str, float]) -> None:
+        for name, value in memory.items():
+            self.memory[name] = max(value, self.memory.get(name, 0))
+        for name, value in metrics.items():
+            if name.startswith(MEMORY_IN_USE) or name in OPEN_COUNTS:
+                self.metrics[name] = max(value, self.metrics.get(name, 0))
+
+
+def left_over(metrics: dict[str, float], allowed_subscription_bytes: int) -> dict[str, float]:
+    left = {
+        name: value
+        for name, value in metrics.items()
+        if value and (name in OPEN_COUNTS or name.startswith(MEMORY_IN_USE))
+    }
+    if left.get(SUBSCRIPTION_MEMORY, 0) <= allowed_subscription_bytes:
+        left.pop(SUBSCRIPTION_MEMORY, None)
+    return left
+
+
+def file_bytes(folder: Path) -> int:
+    return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
+
+
+async def watch(relay: RelayProcess, peaks: Peaks) -> None:
+    while True:
+        metrics = await asyncio.to_thread(relay.metrics)
+        peaks.add(relay.memory(), metrics)
+        await asyncio.sleep(SAMPLE_SECONDS)
+
+
+async def wait_until_released(relay: RelayProcess, allowed: int) -> dict[str, float]:
+    deadline = time.monotonic() + SETTLE_SECONDS
+    while True:
+        left = left_over(await asyncio.to_thread(relay.metrics), allowed)
+        if not left or time.monotonic() > deadline:
+            return left
+        await asyncio.sleep(0.1)
+
+
+async def is_still_serving(relay: RelayProcess, ledger: Ledger) -> bool:
+    plan = Plan(mined_event(Key.from_label("soak last"), KIND_NOTE, "after the load"))
+    async with await open_client(relay.url, "192.0.2.250", PATIENCE_SECONDS) as client:
+        ((_, ok),) = await publish_plans(client, [plan], ledger)
+        events = await client.req("last", {"ids": [plan.id]})
+    return ok.accepted and [event["id"] for event in events] == [plan.id]
+
+
+def exported_ids(relay: RelayProcess) -> set[str]:
+    result = relay.command("export")
+    if result.returncode != 0:
+        raise RelayFailed(f"export exited with {result.returncode}: {result.stderr}")
+    return {json.loads(line)["id"] for line in result.stdout.splitlines()}
+
+
+def ledger_problems(relay: RelayProcess, ledger: Ledger) -> list[str]:
+    now = int(time.time())
+    mismatch = ledger.compare(exported_ids(relay), now)
+    problems = []
+    if mismatch.lost:
+        problems.append(f"{len(mismatch.lost)} accepted events were lost: {mismatch.lost[:3]}")
+    if mismatch.revived:
+        problems.append(
+            f"{len(mismatch.revived)} removed events are stored: {mismatch.revived[:3]}"
+        )
+    return problems
+
+
+def in_mib(memory: dict[str, float]) -> dict[str, float]:
+    return {name: round(value / MIB, 2) for name, value in memory.items()}
+
+
+async def put_under_load(
+    relay: RelayProcess, tables: Tables, admin_key: Key, seconds: float, seed: int
+) -> tuple[dict[str, Any], Ledger, list[str]]:
+    idle = relay.memory()
+    allowed = memory_left_when_idle(tables)
+    load = Load(relay.address, admin_key, seconds, seed)
+    peaks = Peaks()
+    watching = asyncio.create_task(watch(relay, peaks))
+    try:
+        await run_load(load, GRACE_SECONDS)
+    finally:
+        watching.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watching
+    failures = load.faults
+    left = await wait_until_released(relay, allowed)
+    if left:
+        failures.append(f"still counted {SETTLE_SECONDS} seconds after the load: {left}")
+    if not await is_still_serving(relay, load.ledger):
+        failures.append("the relay did not store and return an event after the load")
+    peaks.add(relay.memory(), {})
+
+    counted = memory_limit(tables)
+    files = file_bytes(Path(tables["storage"]["path"]))
+    anonymous_limit = idle["RssAnon"] + counted
+    resident_limit = idle["VmRSS"] + counted + files
+    if peaks.memory["RssAnon"] > anonymous_limit:
+        failures.append("RssAnon exceeded the limit computed from the configuration")
+    if peaks.memory["VmHWM"] > resident_limit:
+        failures.append("VmHWM exceeded the limit computed from the configuration")
+    slowest = max(load.probe_seconds, default=0.0)
+    if slowest > SLOWEST_PROBE_SECONDS:
+        failures.append(f"the slowest round trip of the probe took {slowest:.1f} seconds")
+    report = {
+        "seconds": seconds,
+        "seed": seed,
+        "memory_mib": {
+            "idle": in_mib(idle),
+            "peak": in_mib(peaks.memory),
+            "after_the_load": in_mib(relay.memory()),
+            "limit_of_rss_anon": round(anonymous_limit / MIB, 2),
+            "limit_of_vm_hwm": round(resident_limit / MIB, 2),
+            "database_and_search_files": round(files / MIB, 2),
+        },
+        "peak_metrics": peaks.metrics,
+        "probe_ms": summarize_ms(load.probe_seconds),
+        "events_that_must_be_stored": len(load.ledger.kept),
+        "events_that_must_be_gone": len(load.ledger.gone),
+        "counts": dict(sorted(load.counts.items())),
+    }
+    return report, load.ledger, failures
+
+
+def run_mixed(binary: Path, folder: Path, seconds: float, seed: int) -> dict[str, Any]:
+    admin_key = Key.from_label("soak administrator")
+    tables = mixed_load_tables(example_tables(), folder, admin_key.pubkey)
+    config = folder / "relay.toml"
+    config.write_text(to_toml(tables), encoding="utf-8")
+    relay = RelayProcess(binary, config, folder / "relay.log")
+    try:
+        relay.start()
+        report, ledger, failures = asyncio.run(
+            put_under_load(relay, tables, admin_key, seconds, seed)
+        )
+        stopping_since = time.monotonic()
+        exit_code = relay.terminate(STOP_SECONDS)
+        report["stopped_in_seconds"] = round(time.monotonic() - stopping_since, 2)
+    finally:
+        relay.kill()
+    if exit_code != 0:
+        failures.append(f"exit status after SIGTERM: {exit_code}")
+    log = relay.log()
+    failures += [f"log: {line}" for line in problem_lines(log)]
+    problem = relay.database_problem()
+    if problem is not None:
+        failures.append(problem)
+    failures += ledger_problems(relay, ledger)
+    return {"failures": failures, **report, "warnings": count_warnings(log)}

@@ -75,7 +75,8 @@ class RelayClient:
         compression: str | None = "deflate",
         max_size: int = 16 * 1024 * 1024,
         unix_socket: str | None = None,
-    ) -> "RelayClient":
+        headers: dict[str, str] | None = None,
+    ) -> Self:
         websocket = await open_websocket(
             url,
             unix_socket,
@@ -84,6 +85,7 @@ class RelayClient:
             open_timeout=timeout,
             close_timeout=1,
             proxy=None,
+            additional_headers=headers,
         )
         return cls(websocket, timeout)
 
