@@ -477,7 +477,8 @@ impl<'w> Connection<'w> {
         let message = self
             .unfinished_message
             .map(|unfinished| unfinished.since + self.timing.message_timeout);
-        [message, self.backlog.deadline()]
+        let sync = self.conn.session.borrow().next_sync_deadline(self.worker);
+        [message, self.backlog.deadline(), sync]
             .into_iter()
             .flatten()
             .fold(self.next_ping.min(idle), Instant::min)
@@ -515,6 +516,7 @@ impl<'w> Connection<'w> {
                 return;
             }
         }
+        session.on_sync_timer(self.worker, now);
         if now >= self.next_ping {
             session.send_ping();
             self.next_ping = now + self.timing.ping_interval;

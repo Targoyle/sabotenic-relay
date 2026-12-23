@@ -31,9 +31,9 @@ impl ReadOnlyStore {
             .transpose()?;
         let env = open_env(path, options, Access::ReadOnly)?;
         env.clear_stale_readers()?;
-        let dbs = Dbs::from_names(|name| open_existing(&env, name))?;
+        let dbs = Dbs::from_names(|name| open_if_any(&env, name))?;
         check_schema(&env, &dbs)?;
-        Store::assemble(env, dbs, options, writer_lock).map(Self)
+        Store::assemble(env, dbs, options, Access::ReadOnly, writer_lock).map(Self)
     }
 
     pub fn snapshot(&self) -> Result<Snapshot<'_>> {
@@ -63,7 +63,7 @@ impl ReadOnlyStore {
     }
 }
 
-fn open_existing(env: &Env<WithoutTls>, name: &'static str) -> Result<Db> {
+fn open_if_any(env: &Env<WithoutTls>, name: &str) -> Result<Option<Db>> {
     let opened = env.open_databases_and_commit(env.read_txn()?, |opener, txn| -> Result<_> {
         Ok(
             match opener.open_database::<Bytes, Bytes>(txn, Some(name))? {
@@ -72,7 +72,7 @@ fn open_existing(env: &Env<WithoutTls>, name: &'static str) -> Result<Db> {
             },
         )
     })?;
-    opened.commit().ok_or(StoreError::MissingTable(name))
+    Ok(opened.commit())
 }
 
 fn check_schema(env: &Env<WithoutTls>, dbs: &Dbs) -> Result<()> {

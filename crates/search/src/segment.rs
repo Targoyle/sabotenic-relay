@@ -11,7 +11,7 @@ pub(crate) const MAGIC: [u8; 8] = *b"SBTNSRCH";
 pub(crate) const FORMAT_VERSION: u32 = 1;
 pub(crate) const GRAMS_PER_GROUP: usize = 64;
 
-const TEXT_RULES_VERSION: u8 = 1;
+const TEXT_RULES_VERSION: u8 = 2;
 const HEADER_BYTES: usize = 16;
 const FOOTER_BYTES: usize = 64;
 const IDS_INDEX_ENTRY_BYTES: usize = 16;

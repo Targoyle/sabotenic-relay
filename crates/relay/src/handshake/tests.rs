@@ -12,7 +12,7 @@ fn rules(config: &Config) -> HandshakeRules {
     config.validate().unwrap();
     HandshakeRules::new(
         config,
-        Arc::new(Moderation::open(config).unwrap()),
+        Arc::new(Moderation::open(config, None).unwrap()),
         CountryRules::load(&config.access).unwrap(),
         Icon::load(&config.web).unwrap(),
     )

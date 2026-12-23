@@ -13,7 +13,7 @@ use sabotenic_store::{
 use super::content_of;
 use super::folder::Folder;
 use super::index::SearchIndex;
-use super::indexer::{Indexer, IndexerOptions};
+use super::indexer::{Growing, Indexer, IndexerOptions, Reading};
 use super::query::SearchQuery;
 use crate::test_support::{TemporaryDir, temporary_dir};
 
@@ -244,6 +244,63 @@ fn search_for(text: &str) -> Filter {
         search: Some(text.to_owned()),
         ..Filter::default()
     }
+}
+
+#[test]
+fn 受付時に求める検索のメモリの見積もりは_実行時に計上する量を下回らない() {
+    let stage = Stage::new(small_segments());
+    let limited = |text: &str, limit| Filter {
+        limit: Some(limit),
+        ..search_for(text)
+    };
+    for filters in [
+        vec![search_for("東京 天気")],
+        vec![limited("relay", 10), limited("language:ja", 5)],
+        vec![limited("relay", 0), Filter::default()],
+    ] {
+        let at_admission = SearchQuery::most_memory(&stage.index, &filters);
+        let search = SearchQuery::new(
+            &stage.index,
+            filters,
+            Viewer::default(),
+            NOW,
+            &mut Vec::new(),
+        );
+        assert!(at_admission >= search.memory_estimate());
+        assert!(at_admission > 0);
+    }
+}
+
+#[test]
+fn 長文が続くと_規定の量を読むごとにスナップショットを取り直す() {
+    let mut stage = Stage::new(small_segments());
+    let long = "同じ文の繰り返し".repeat(5_000);
+    stage.write_notes(&[long.as_str(); 20]);
+    let mut growing = Growing::starting_at(1);
+    let first = stage.indexer().index_some(&mut growing, None).unwrap();
+    assert_eq!((first, growing.serials.end), (Reading::Paused, 10));
+    let mut snapshots = 1;
+    while stage.indexer().index_some(&mut growing, None).unwrap() == Reading::Paused {
+        snapshots += 1;
+    }
+    assert_eq!((snapshots, growing.serials.end), (2, 21));
+}
+
+#[test]
+fn 語の種類が多い長文は_登録した先頭の範囲に一致するときだけ見つかる() {
+    let mut stage = Stage::new(IndexerOptions {
+        memory_bytes: 16 * 1024 * 1024,
+        ..small_segments()
+    });
+    stage.settle();
+    let kanji: String = (0..30_000)
+        .filter_map(|n| char::from_u32(0x4E00 + n * 7919 % 20_000))
+        .collect();
+    stage.write_notes(&[&format!("はじめ{kanji}おわり"), "おわり"]);
+    stage.settle_without_loading();
+    assert_eq!(stage.find("はじめ").len(), 1);
+    assert_eq!(stage.find("おわり"), ["おわり"]);
+    assert_eq!(stage.expected(&search_for("おわり")).len(), 2);
 }
 
 #[test]

@@ -102,6 +102,87 @@ fn スキーマバージョンが違うデータベースと_表が足りない�
 }
 
 #[test]
+fn 消去用の表が無い古いデータベースを_表が空のものとして読める() {
+    let t = TestStore::new();
+    let events = [
+        event(1, 1, 1, 100, &[]),
+        event(2, 2, 62, 200, &[&["relay", "ALL_RELAYS"]]),
+        event(3, 2, 1, 100, &[]),
+    ];
+    t.write_many(&events);
+    let old = temp_dir();
+    copy_without_vanish_databases(close(t).path(), old.path());
+    let read = || std::fs::read(old.path().join("data.mdb")).unwrap();
+    let before = read();
+
+    let store = open_read_only(old.path()).unwrap();
+    store.verify().unwrap();
+    assert_eq!(ids_in(&store), [1, 2, 3]);
+    assert_eq!(
+        store.kind_counts().unwrap(),
+        BTreeMap::from([(1, 2), (62, 1)])
+    );
+    let stats = store.stats().unwrap();
+    let counts = (
+        stats.events,
+        stats.vanish_marks,
+        stats.vanishing,
+        stats.vanished_wraps,
+    );
+    assert_eq!(counts, (3, 0, 0, 0));
+    let absent = stats
+        .databases
+        .iter()
+        .filter(|db| db.name.starts_with("vanish"));
+    assert!(absent.clone().all(|db| (db.entries, db.bytes) == (0, 0)));
+    assert_eq!(absent.count(), 3);
+    drop(store);
+    assert!(read() == before, "データファイルの内容が変わった");
+}
+
+fn ids_in(store: &ReadOnlyStore) -> Vec<u8> {
+    let mut ids = Vec::new();
+    let mut export = Export::new(Filter::default());
+    let sink = |record: &sabotenic_store::Record<'_>| ids.push(record.id()[0]);
+    let progress = store.export_step(&mut export, NOW, usize::MAX, sink);
+    assert_eq!(progress.unwrap(), Progress::Done);
+    ids
+}
+
+fn events_to_erase() -> Vec<sabotenic_proto::Event> {
+    let mut events: Vec<_> = (1..=30).map(|n| event(n, 1, 1, 100, &[])).collect();
+    events.push(event(31, 2, 1059, 100, &[&["p", &hex(&[1; 32])]]));
+    events.push(event(32, 1, 1, 201, &[]));
+    events.push(event(33, 2, 1, 100, &[]));
+    events
+}
+
+fn begin_erasing(t: &TestStore) {
+    let request = event(40, 1, 62, 200, &[&["relay", "ALL_RELAYS"]]);
+    assert_eq!(
+        t.vanish(&request, 1).0,
+        sabotenic_store::WriteOutcome::Stored
+    );
+    let stats = t.store.stats().unwrap();
+    assert_eq!(stats.vanishing, 1);
+    assert!(stats.events > 30, "{stats:?}");
+}
+
+#[test]
+fn 消去の途中のイベントは_書き出しにも件数にも含めない() {
+    let t = TestStore::new();
+    t.write_many(&events_to_erase());
+    begin_erasing(&t);
+    let expected = BTreeMap::from([(1, 2), (62, 1)]);
+    assert_eq!(t.store.kind_counts().unwrap(), expected);
+    let store = open_read_only(close(t).path()).unwrap();
+    assert_eq!(ids_in(&store), [32, 33, 40]);
+    assert_eq!(store.kind_counts().unwrap(), expected);
+    assert!(!store.snapshot().unwrap().contains(1).unwrap());
+    store.verify().unwrap();
+}
+
+#[test]
 fn ほかのプロセスが書き込み用に開いていれば_書き込み用には開けない() {
     let dir = close(TestStore::new());
     let lock = File::open(dir.path().join("writer.lock")).unwrap();
@@ -147,8 +228,8 @@ fn kind_ごとの件数は_削除予定のイベントを数えない() {
 
 #[cfg(unix)]
 mod with_another_process {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
+    use std::io::{BufRead, BufReader, Lines, Write};
+    use std::process::{Child, ChildStdout, Command, Stdio};
 
     use super::*;
 
@@ -170,18 +251,71 @@ mod with_another_process {
         drop(snapshot);
     }
 
-    fn hold_snapshot(dir: &Path) -> Child {
-        let mut holder = Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "--nocapture", HOLDER])
+    const FOUND: &str = "found ";
+    const READER: &str =
+        "with_another_process::ほかのテストが起動する_開いたまま_要求されるたびに読むプロセス";
+
+    #[test]
+    #[ignore = "ほかのテストが子プロセスとして実行する"]
+    fn ほかのテストが起動する_開いたまま_要求されるたびに読むプロセス() {
+        let Some(dir) = std::env::var_os(HELD_FOLDER) else {
+            return;
+        };
+        let store = open_read_only(Path::new(&dir)).unwrap();
+        println!();
+        for line in std::io::stdin().lines() {
+            line.unwrap();
+            println!(
+                "{FOUND}{}",
+                describe(&ids_in(&store), &store.kind_counts().unwrap())
+            );
+        }
+    }
+
+    fn describe(ids: &[u8], kinds: &BTreeMap<u16, u64>) -> String {
+        format!("{ids:?} {kinds:?}")
+    }
+
+    fn start(test: &str, dir: &Path) -> (Child, Lines<BufReader<ChildStdout>>) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "--nocapture", test])
             .env(HELD_FOLDER, dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
-        let output = BufReader::new(holder.stdout.take().unwrap());
-        let mut lines = output.lines().map(Result::unwrap);
-        assert!(lines.any(|line| line == HOLDING));
+        let output = BufReader::new(child.stdout.take().unwrap());
+        (child, output.lines())
+    }
+
+    fn hold_snapshot(dir: &Path) -> Child {
+        let (holder, lines) = start(HOLDER, dir);
+        assert!(lines.map(Result::unwrap).any(|line| line == HOLDING));
         holder
+    }
+
+    #[test]
+    fn 開いた後に別のプロセスが始めた消去の対象も_読み出さない() {
+        let t = TestStore::new();
+        t.write_many(&events_to_erase());
+        let (mut reader, lines) = start(READER, t.dir.path());
+        let mut requests = reader.stdin.take().unwrap();
+        let mut found =
+            lines.filter_map(|line| Some(line.unwrap().strip_prefix(FOUND)?.to_owned()));
+        let mut read = || {
+            writeln!(requests).unwrap();
+            found.next().unwrap()
+        };
+        let all: Vec<u8> = (1..=33).collect();
+        let kinds = BTreeMap::from([(1, 32), (1059, 1)]);
+        assert_eq!(read(), describe(&all, &kinds));
+        begin_erasing(&t);
+        let kinds = BTreeMap::from([(1, 2), (62, 1)]);
+        assert_eq!(read(), describe(&[32, 33, 40], &kinds));
+        t.clean_all(NOW);
+        assert_eq!(read(), describe(&[32, 33, 40], &kinds));
+        drop(requests);
+        assert!(reader.wait().unwrap().success());
     }
 
     #[test]

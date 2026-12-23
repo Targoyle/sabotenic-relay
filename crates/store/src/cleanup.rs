@@ -1,8 +1,9 @@
-use sabotenic_proto::EventView;
+use sabotenic_proto::{EventView, Pubkey};
 
 use crate::keys::{Index, IndexEntry, Slot, index_entries, parse_expiration_key};
 use crate::record::Record;
 use crate::store::Store;
+use crate::vanish::Erasure;
 use crate::write::Writer;
 use crate::{Result, StoreError};
 
@@ -35,8 +36,10 @@ impl Store {
 
 enum Task {
     Remove { slot: Slot, entries_done: usize },
+    Erase { pubkey: Pubkey, erasure: Erasure },
     Discard { expiration_key: Vec<u8>, slot: Slot },
     DropBrokenRemoval(Vec<u8>),
+    DropBrokenErasure(Vec<u8>),
     DropBrokenExpiration(Vec<u8>),
 }
 
@@ -77,6 +80,13 @@ impl Writer<'_> {
                 None => Task::DropBrokenRemoval(key.to_vec()),
             }));
         }
+        if let Some((key, value)) = self.dbs.vanishing.first(&self.txn)? {
+            let found = Erasure::read(&self.dbs, &self.txn, key, value)?;
+            return Ok(Some(match found {
+                Some((pubkey, erasure)) => Task::Erase { pubkey, erasure },
+                None => Task::DropBrokenErasure(key.to_vec()),
+            }));
+        }
         let Some((key, _)) = self.dbs.index(Index::Expiration).first(&self.txn)? else {
             return Ok(None);
         };
@@ -97,6 +107,11 @@ impl Writer<'_> {
             Task::Remove { slot, entries_done } => {
                 return self.remove(slot, entries_done, budget, cleaned);
             }
+            Task::Erase { pubkey, erasure } => {
+                let step = self.erase_step(&pubkey, erasure, budget)?;
+                cleaned.damaged += step.damaged;
+                return Ok(step.spent);
+            }
             Task::Discard {
                 expiration_key,
                 slot,
@@ -107,6 +122,11 @@ impl Writer<'_> {
             }
             Task::DropBrokenRemoval(key) => {
                 self.dbs.removing.delete(&mut self.txn, &key)?;
+                cleaned.damaged += 1;
+            }
+            Task::DropBrokenErasure(key) => {
+                self.dbs.vanishing.delete(&mut self.txn, &key)?;
+                self.erasing_changed = true;
                 cleaned.damaged += 1;
             }
             Task::DropBrokenExpiration(key) => {

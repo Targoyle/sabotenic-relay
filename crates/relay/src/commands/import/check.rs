@@ -4,11 +4,12 @@ use sabotenic_proto::{Event, EventError, EventLimits};
 use sabotenic_store::{Store, StoreError};
 
 use crate::commands::lines::{Line, LineText};
-use crate::config::{self, Config, Nips};
+use crate::config::Config;
 use crate::moderation::{Moderation, ModerationError};
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::refused_events::EventRefusal;
+use crate::vanish_request::{applies_to_this_relay, asks_to_vanish, refuse_vanish_request};
 
 #[derive(Debug, Clone)]
 pub struct Limits {
@@ -18,8 +19,7 @@ pub struct Limits {
 
 #[derive(Debug, Clone)]
 struct LimitsOfRelay {
-    limits: config::Limits,
-    nips: Nips,
+    config: Config,
     moderation: Arc<Moderation>,
 }
 
@@ -29,17 +29,21 @@ impl LimitsOfRelay {
         config.limits.created_at_past_secs = 0;
         config.nips.nip86 = false;
         Ok(Self {
-            moderation: Arc::new(Moderation::open(&config)?),
-            limits: config.limits,
-            nips: config.nips,
+            moderation: Arc::new(Moderation::open(&config, None)?),
+            config,
         })
     }
 
     fn refuse(&self, event: &Event, now: u64) -> bool {
-        let refusal =
-            policy::refuse_event(&self.limits, &self.nips, &self.moderation, &[], event, now);
+        let Config { limits, nips, .. } = &self.config;
+        let is_vanish_request = asks_to_vanish(&self.config, event);
+        let refusal = match is_vanish_request {
+            true => refuse_vanish_request(&self.config, &[], event, now),
+            false => policy::refuse_event(limits, nips, &self.moderation, &[], event, now),
+        };
         refusal.is_some_and(|refusal| refusal != EventRefusal::Expired)
-            || refuse_too_little_work(self.limits.min_pow_difficulty, event).is_some()
+            || !is_vanish_request
+                && refuse_too_little_work(limits.min_pow_difficulty, event).is_some()
     }
 }
 
@@ -82,11 +86,13 @@ pub struct ValidEvent {
     pub line: u64,
     pub event: Event,
     pub json: Vec<u8>,
+    pub asks_to_vanish: bool,
 }
 
 #[derive(Debug)]
 pub struct Checker {
     pub store: Store,
+    pub config: Arc<Config>,
     pub limits: Limits,
     pub max_line_bytes: usize,
     pub now: u64,
@@ -113,7 +119,8 @@ impl Checker {
         if let Err(error) = event.verify_id_and_write_json(&mut json) {
             return invalid(error.to_string());
         }
-        if self.store.contains(&event.id)? {
+        let asks_to_vanish = applies_to_this_relay(&self.config, &event, self.now);
+        if !asks_to_vanish && self.store.contains(&event.id)? {
             return Ok(Checked::AlreadyStored);
         }
         if let Err(error) = event.verify_signature_of_claimed_id() {
@@ -126,6 +133,7 @@ impl Checker {
             line: line.number,
             event,
             json,
+            asks_to_vanish,
         }))
     }
 }

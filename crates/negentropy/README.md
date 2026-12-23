@@ -3,7 +3,7 @@
 Negentropy プロトコル v1（NIP-77 で使う集合の差分検出）のメッセージ処理。
 `(created_at, id)` の集合を 2 者が 1 つずつ持つとき、相手だけが持つ ID と自分だけが持つ ID を、全件を送らずに求める。
 入出力もランタイムも持たない。メッセージはバイト列で受け渡し、16 進数との変換は呼び出し側で行う。
-リレー本体への組み込みはまだない。
+リレー本体での使い方は `crates/relay/README.md` の「差分の同期（NIP-77）」に記載している。
 
 仕様は [NIP-77](https://github.com/nostr-protocol/nips/blob/master/77.md) の付録と、
 [Negentropy Protocol V1](https://github.com/hoytech/negentropy/blob/master/docs/negentropy-protocol-v1.md) にある。
@@ -100,7 +100,7 @@ while let Some(message) = next {
 
 | 項目 | 扱い |
 | --- | --- |
-| バージョンの 1 バイト目 | `0x60` から `0x6f` をバージョンとみなす。それ以外は `MessageError::NotAVersion` |
+| バージョンの 1 バイト目 | `0x60` 以上をバージョンとみなす（本文は `0x61` をバージョン 1、`0x62` をバージョン 2 とし、以降も同様とするだけで、上限を定めていない）。`0x5f` 以下は `MessageError::NotAVersion` |
 | 未対応のバージョン | サーバーは `0x61` の 1 バイトを返す。続くバイト列は読まない。クライアントは `MessageError::UnsupportedVersion` を返す |
 | 先頭に 0 の桁がある varint | 拒否する（本文は最短の桁数と定めている） |
 | 64 ビットに収まらない varint | 拒否する |
@@ -210,6 +210,9 @@ cargo test -p sabotenic-negentropy
 | `tests/messages.rs` | バイト列での期待値と、壊れたメッセージの拒否。フィンガープリントの期待値は、仕様から別に書いた Python のスクリプトで計算した |
 | `tests/properties.rs` | 任意の 2 つの集合でやり取りを終えると差分が正しく求まること（上限が最小の場合を含む）。任意のバイト列で panic しないこと |
 | `src/tests.rs` | varint、境界、部分和、整列、メモリ、計算量の上限 |
+
+`tests/properties.rs` の ID は、先頭と末尾を似た値にしつつ、間の 13 バイトを乱数に近い値にしている。
+フィンガープリントは ID の和と件数から求めるため、数バイト以外が 0 の ID では、件数の同じ別の集合の和が一致し、差分の無い範囲と判定されることがある。
 
 仕様にはメッセージの例が載っていない。参照実装やほかの実装と接続した確認はしていない。
 

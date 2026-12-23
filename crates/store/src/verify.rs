@@ -4,6 +4,7 @@ use crate::cleanup::parse_progress;
 use crate::keys::{Index, MARK_KEY_LEN, Mark, Slot, index_entries};
 use crate::record::Record;
 use crate::store::{Store, read_next_serial};
+use crate::vanish::verify_vanish_marks;
 use crate::{Result, StoreError};
 
 impl Store {
@@ -64,6 +65,6 @@ impl Store {
                 return Err(StoreError::Corrupt("malformed deletion mark"));
             }
         }
-        Ok(())
+        verify_vanish_marks(&self.dbs, &txn)
     }
 }

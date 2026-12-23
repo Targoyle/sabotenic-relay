@@ -1,6 +1,7 @@
 mod auth;
 mod event;
 mod query;
+mod sync;
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use tokio::time::Instant;
 use self::auth::Authentication;
 pub use self::auth::Denial;
 use self::query::{Registering, Subscription};
+use self::sync::OpenSync;
 use crate::access_log::Received;
 use crate::config::Limits;
 use crate::flow::{Client, LiveEvent};
@@ -41,7 +43,16 @@ pub enum Phase {
 #[derive(Debug)]
 pub enum Submission {
     Write(LiveEvent, StorageCharge),
+    Vanish(LiveEvent, StorageCharge),
     Broadcast(LiveEvent),
+}
+
+impl Submission {
+    pub fn live_event(&self) -> &LiveEvent {
+        match self {
+            Self::Write(live, _) | Self::Vanish(live, _) | Self::Broadcast(live) => live,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -52,6 +63,7 @@ pub struct Session {
     outbox: Outbox,
     subscriptions: Vec<Option<Subscription>>,
     registering: Option<Registering>,
+    syncs: Vec<OpenSync>,
     next_serial: u64,
     waiting_jobs: VecDeque<QueryJob>,
     slice_in_flight: bool,
@@ -94,6 +106,7 @@ impl Session {
             outbox: Outbox::new(send_memory),
             subscriptions: Vec::new(),
             registering: None,
+            syncs: Vec::new(),
             next_serial: 0,
             waiting_jobs: VecDeque::new(),
             slice_in_flight: false,
@@ -169,6 +182,9 @@ impl Session {
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
             Ok(ClientMessage::Close(id)) => self.on_close(worker, &id),
             Ok(ClientMessage::Auth(event)) => self.on_auth(worker, &event),
+            Ok(ClientMessage::NegOpen(request)) => self.on_neg_open(worker, request),
+            Ok(ClientMessage::NegMsg(message)) => self.on_neg_msg(worker, message),
+            Ok(ClientMessage::NegClose(id)) => self.on_neg_close(worker, &id),
             Err(error) => self.on_unreadable(worker, text, &error),
         }
         None
@@ -195,7 +211,7 @@ impl Session {
         let label = ClientMessage::label_of(text);
         match label {
             Some("EVENT") => self.received.events += 1,
-            Some("REQ" | "COUNT") => self.received.queries += 1,
+            Some("REQ" | "COUNT" | "NEG-OPEN") => self.received.queries += 1,
             Some("AUTH") => self.note_malformed_auth(worker),
             _ => {}
         }
@@ -206,6 +222,9 @@ impl Session {
                 }
             }
             ErrorReply::Notice | ErrorReply::Ok(_) => {}
+            ErrorReply::NegErr { subscription_id } => {
+                self.on_malformed_sync_message(worker, label, subscription_id);
+            }
             ErrorReply::Closed {
                 request,
                 subscription_id,
@@ -281,6 +300,7 @@ impl Session {
         for slot in 0..self.subscriptions.len() {
             self.end_slot(worker, slot);
         }
+        self.syncs.clear();
         self.waiting_jobs.clear();
         self.load.give_back_everything();
     }

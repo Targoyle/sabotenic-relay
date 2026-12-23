@@ -86,6 +86,10 @@ impl Viewer {
         }
     }
 
+    pub fn memory_usage(&self) -> usize {
+        size_of_val(&*self.sorted_pubkeys)
+    }
+
     pub fn is_anonymous(&self) -> bool {
         self.sorted_pubkeys.is_empty()
     }

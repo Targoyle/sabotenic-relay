@@ -21,6 +21,8 @@ pub enum StoreError {
         "database does not have the table `{0}`; start the relay of this version once to add it"
     )]
     MissingTable(&'static str),
+    #[error("event is not a request to vanish")]
+    NotVanishRequest,
 }
 
 impl From<heed::Error> for StoreError {

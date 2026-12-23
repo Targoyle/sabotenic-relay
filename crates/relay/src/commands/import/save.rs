@@ -1,12 +1,14 @@
 use std::collections::VecDeque;
 
-use sabotenic_store::{Store, StoreError, WriteOutcome};
+use sabotenic_store::{Store, StoreError, WriteItem, WriteOutcome};
 
 use super::check::{Checked, ValidEvent};
 use super::{ImportError, Tally};
 
 const MAX_WAITING_EVENTS: usize = 4096;
 const MAX_WAITING_BYTES: usize = 16 * 1024 * 1024;
+const TOO_MANY_VANISH_MARKS: &str =
+    "cannot apply the request to vanish because storage.max_vanish_marks is reached";
 
 pub struct Saver<'s> {
     store: &'s Store,
@@ -68,8 +70,7 @@ impl<'s> Saver<'s> {
         tally: &mut Tally,
         report: &mut impl FnMut(u64, &str),
     ) -> Result<(), ImportError> {
-        let items = self.waiting.iter();
-        let items = items.map(|valid| (&valid.event, &valid.json[..]));
+        let items = self.waiting.iter().map(write_item);
         let written = match self.store.write_batch(items, self.now, self.budget) {
             Err(error @ StoreError::TooLarge) => {
                 if let Some(first) = self.next_waiting() {
@@ -83,9 +84,13 @@ impl<'s> Saver<'s> {
         let mut without_space = Vec::new();
         for outcome in written.outcomes {
             let event = self.next_waiting();
-            match outcome {
-                WriteOutcome::Full => without_space.extend(event),
-                outcome => tally.add(outcome),
+            tally.add(outcome);
+            match (outcome, event) {
+                (WriteOutcome::Full, event) => without_space.extend(event),
+                (WriteOutcome::VanishLimitReached, Some(request)) => {
+                    report(request.line, TOO_MANY_VANISH_MARKS);
+                }
+                _ => {}
             }
         }
         if without_space.is_empty() {
@@ -123,6 +128,13 @@ impl<'s> Saver<'s> {
     }
 }
 
+fn write_item(valid: &ValidEvent) -> WriteItem<'_> {
+    match valid.asks_to_vanish {
+        true => WriteItem::vanish_request(&valid.event, &valid.json),
+        false => WriteItem::event(&valid.event, &valid.json),
+    }
+}
+
 impl Tally {
     fn add(&mut self, outcome: WriteOutcome) {
         let count = match outcome {
@@ -130,6 +142,8 @@ impl Tally {
             WriteOutcome::Duplicate => &mut self.already_stored,
             WriteOutcome::Superseded => &mut self.superseded,
             WriteOutcome::Deleted => &mut self.deleted,
+            WriteOutcome::Vanished => &mut self.vanished,
+            WriteOutcome::VanishLimitReached => &mut self.vanish_requests_over_limit,
             WriteOutcome::Expired => &mut self.expired,
             WriteOutcome::Ephemeral => &mut self.ephemeral,
             WriteOutcome::Full => return,

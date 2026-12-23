@@ -18,6 +18,7 @@ use super::arguments::{Arguments, UsageError};
 use super::lines::Lines;
 use super::{CommandError, Finding, load_config, open_for_writing};
 use crate::clock::unix_now;
+use crate::config::Config;
 use crate::moderation::ModerationError;
 use crate::search::has_segments;
 
@@ -35,7 +36,7 @@ interrupted import can be run again.
   --help                print this help
 
 exit status: 0 on success, 1 on failure, 2 for wrong arguments or configuration,
-3 if some lines were invalid
+3 if some lines were invalid or some requests to vanish could not be applied
 ";
 
 const LEAST_MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -71,9 +72,11 @@ pub struct Tally {
     pub already_stored: u64,
     pub superseded: u64,
     pub deleted: u64,
+    pub vanished: u64,
     pub expired: u64,
     pub ephemeral: u64,
     pub refused_by_limits: u64,
+    pub vanish_requests_over_limit: u64,
     pub invalid: u64,
 }
 
@@ -83,10 +86,22 @@ impl Tally {
         println!("already stored: {}", self.already_stored);
         println!("older than a stored version: {}", self.superseded);
         println!("deleted by a deletion request: {}", self.deleted);
+        println!("erased by a request to vanish: {}", self.vanished);
         println!("expired: {}", self.expired);
         println!("ephemeral: {}", self.ephemeral);
         println!("refused by limits: {}", self.refused_by_limits);
+        println!(
+            "requests to vanish that could not be applied: {}",
+            self.vanish_requests_over_limit
+        );
         println!("invalid lines: {}", self.invalid);
+    }
+
+    fn finding(&self) -> Finding {
+        match self.invalid + self.vanish_requests_over_limit {
+            0 => Finding::NoProblem,
+            _ => Finding::Problems,
+        }
     }
 }
 
@@ -126,6 +141,7 @@ pub fn run(args: &mut Arguments) -> Result<Finding, CommandError> {
         max_line_bytes: config.limits.max_message_bytes.max(LEAST_MAX_LINE_BYTES),
         budget: config.max_write_budget().min(MAX_BUDGET),
         now: unix_now(),
+        config: Arc::new(config),
     };
     let mut tally = Tally::default();
     let result = import.run(&store, input, &mut tally, |line, reason| {
@@ -133,10 +149,7 @@ pub fn run(args: &mut Arguments) -> Result<Finding, CommandError> {
     });
     tally.print();
     result?;
-    Ok(match tally.invalid {
-        0 => Finding::NoProblem,
-        _ => Finding::Problems,
-    })
+    Ok(tally.finding())
 }
 
 type Input = Box<dyn BufRead + Send>;
@@ -168,6 +181,7 @@ fn refuse_index_of_another_database(store: &Store, folder: &Path) -> Result<(), 
 
 #[derive(Debug, Clone)]
 struct Import {
+    config: Arc<Config>,
     limits: Limits,
     threads: usize,
     max_line_bytes: usize,
@@ -185,6 +199,7 @@ impl Import {
     ) -> Result<(), ImportError> {
         let checker = Arc::new(Checker {
             store: store.clone(),
+            config: self.config,
             limits: self.limits,
             max_line_bytes: self.max_line_bytes,
             now: self.now,

@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{authenticate_as, start};
 use crate::common::*;
+use crate::sync::{expect_refusal, ids_of, open_empty, set_of, synchronize};
 
 const ALICE: u64 = 1;
 const BOB: u64 = 2;
@@ -483,4 +484,30 @@ fn ヒントか閲覧の制限が無効なら_auth_を付けない() {
         let hints = hints_after_stored_events(&mut client, &[json!({})]);
         assert_eq!(hints, expected);
     }
+}
+
+#[test]
+fn 同期の集合に読めないイベントを含めず_読めないイベントだけの同期は拒否する() {
+    let relay = start(|config| {
+        restrict_everything(config);
+        config.nips.nip77 = true;
+    });
+    let published = Published::to(&relay);
+    for person in [None, Some(ALICE), Some(BOB), Some(CAROL)] {
+        let people: Vec<u64> = person.into_iter().collect();
+        let mut client = challenged_client(&relay, &people);
+        let found = synchronize(&mut client, "s", &json!({}), &set_of([]), 60_000);
+        assert_eq!(
+            found.need,
+            ids_of(published.visible_to(person)),
+            "{person:?}"
+        );
+    }
+    let mut anonymous = challenged_client(&relay, &[]);
+    open_empty(&mut anonymous, "s", &json!({"kinds": [1059]}));
+    expect_refusal(&mut anonymous, "s", AUTH_REQUIRED);
+    let mut carol = challenged_client(&relay, &[CAROL]);
+    let of_alice = json!({"kinds": [78], "authors": [pubkey(ALICE)]});
+    open_empty(&mut carol, "s", &of_alice);
+    expect_refusal(&mut carol, "s", RESTRICTED);
 }

@@ -14,6 +14,7 @@ use crate::commands::stop_flag::StopFlag;
 use crate::config::Config;
 use crate::moderation::{Decision, Moderation, State};
 use crate::test_support::{TemporaryDir, temporary_dir, temporary_store};
+use crate::vanish_request::applies_to_this_relay;
 
 const NOW: u64 = 1000;
 const MAP_SIZE: usize = 16 * 1024 * 1024;
@@ -43,11 +44,24 @@ fn lines<'e>(events: impl IntoIterator<Item = &'e Event>) -> Vec<u8> {
 
 fn default_import() -> Import {
     Import {
+        config: Arc::default(),
         limits: Limits::least(),
         threads: 3,
         max_line_bytes: 64 * 1024,
         budget: 128,
         now: NOW,
+    }
+}
+
+fn with_nip62(settings: &str) -> Config {
+    let base = "[nips]\nnip62 = true\n[server]\npublic_url = \"wss://relay.example/\"\n";
+    Config::from_toml(&format!("{base}{settings}")).unwrap()
+}
+
+fn import_with_nip62() -> Import {
+    Import {
+        config: Arc::new(with_nip62("")),
+        ..default_import()
     }
 }
 
@@ -250,9 +264,125 @@ fn 管理_api_で禁止した内容は_受け付けの制限を適用すると�
         let key = events[0].pubkey.into();
         state.pubkeys.decide(Decision::Ban, key, String::new())
     };
-    Moderation::open(&config).unwrap().change(ban).unwrap();
+    Moderation::open(&config, None)
+        .unwrap()
+        .change(ban)
+        .unwrap();
     assert_eq!(stored(Limits::of_relay(&config).unwrap()), 1);
     assert_eq!(stored(Limits::least()), 2);
+}
+
+const THIS_RELAY: &[&str] = &["relay", "wss://relay.example"];
+const OTHER_RELAY: &[&str] = &["relay", "wss://other.example"];
+
+fn ids_in(store: &Store) -> Vec<Id> {
+    let found = query(store, Filter::default());
+    found.into_iter().map(|(id, _)| id).collect()
+}
+
+#[test]
+fn このリレーを対象にした消去依頼は_行の順序によらず適用し_消したイベントの再送を拒否する() {
+    let old = signed(1, 1, 100, &[], "");
+    let old_deletion = signed(1, 5, 101, &[], "");
+    let of_others = signed(2, 1, 100, &[], "");
+    let request = signed(1, 62, 200, &[THIS_RELAY, &["-"]], "");
+    let new = signed(1, 1, 201, &[], "");
+    let expected = [new.id, request.id, of_others.id];
+    for (order, vanished) in [
+        ([&old, &old_deletion, &of_others, &request, &new], 0),
+        ([&request, &new, &old, &of_others, &old_deletion], 2),
+        ([&new, &old, &request, &old_deletion, &of_others], 1),
+    ] {
+        let (store, _dir) = new_store();
+        let (tally, reports) = run_with(import_with_nip62(), &store, lines(order));
+        assert_eq!(reports, vec![]);
+        assert_eq!((tally.stored, tally.vanished), (5 - vanished, vanished));
+        assert_eq!(ids_in(&store), expected);
+        assert_eq!(store.stats().unwrap().events, 3);
+
+        let (again, _) = run_with(import_with_nip62(), &store, lines(order));
+        let counts = (again.stored, again.already_stored, again.vanished);
+        assert_eq!(counts, (0, 3, 2));
+        assert_eq!(ids_in(&store), expected);
+    }
+}
+
+#[test]
+fn 適用しない消去依頼は_イベントとして保存する() {
+    let old = signed(1, 1, 100, &[], "");
+    let request = |created_at, relay| signed(1, 62, created_at, &[relay], "");
+    let for_this_relay = request(200, THIS_RELAY);
+    for (import, request) in [
+        (default_import(), &for_this_relay),
+        (import_with_nip62(), &request(200, OTHER_RELAY)),
+        (import_with_nip62(), &request(NOW + 901, THIS_RELAY)),
+    ] {
+        let (store, _dir) = new_store();
+        let (tally, _) = run_with(import, &store, lines([request, &old]));
+        assert_eq!(tally.stored, 2);
+        assert_eq!(ids_in(&store), [request.id, old.id]);
+        assert_eq!(store.stats().unwrap().vanish_marks, 0);
+    }
+}
+
+#[test]
+fn イベントとして保存済みの消去依頼も_nip_62_を有効にして取り込み直すと適用する() {
+    let old = signed(1, 1, 100, &[], "");
+    let request = signed(1, 62, 200, &[THIS_RELAY], "");
+    let (store, _dir) = new_store();
+    run_with(default_import(), &store, lines([&old, &request]));
+    assert_eq!(ids_in(&store), [request.id, old.id]);
+    let (tally, _) = run_with(import_with_nip62(), &store, lines([&request]));
+    assert_eq!(tally.stored, 1);
+    assert_eq!(ids_in(&store), [request.id]);
+}
+
+#[test]
+fn 消去依頼は_依頼より前の行にある_gift_wrap_だけを消す() {
+    let recipient = hex::encode(&SigningKey::from_seed(1).pubkey());
+    let wrap = |created_at| signed(2, 1059, created_at, &[&["p", &recipient]], "");
+    let request = signed(1, 62, 200, &[THIS_RELAY], "");
+    let (before, after) = (wrap(100), wrap(101));
+    let (store, _dir) = new_store();
+    let input = lines([&before, &request, &after, &before]);
+    let (tally, _) = run_with(import_with_nip62(), &store, input);
+    assert_eq!((tally.stored, tally.vanished), (3, 1));
+    assert_eq!(ids_in(&store), [request.id, after.id]);
+}
+
+#[test]
+fn 消去マーカーの上限に達して適用できない依頼は_行番号と理由を報告する() {
+    let requests = [1, 2].map(|author| signed(author, 62, 200, &[THIS_RELAY], ""));
+    let dir = temporary_dir();
+    let options = StoreOptions {
+        max_vanish_marks: 1,
+        ..StoreOptions::new(MAP_SIZE)
+    };
+    let store = Store::open(dir.path(), &options).unwrap();
+    let (tally, reports) = run_with(import_with_nip62(), &store, lines(&requests));
+    assert_eq!((tally.stored, tally.vanish_requests_over_limit), (1, 1));
+    let reason = "cannot apply the request to vanish because storage.max_vanish_marks is reached";
+    assert_eq!(reports, [(2, reason.to_owned())]);
+    assert_eq!(tally.finding(), Finding::Problems);
+    assert_eq!(ids_in(&store), [requests[0].id]);
+}
+
+#[test]
+fn 受け付けの制限を適用するときの消去依頼は_リレーと同じ基準で判定する() {
+    let mut config = with_nip62("[limits]\nallowed_kinds = [1]\n");
+    config.nips.nip13 = true;
+    config.limits.min_pow_difficulty = 255;
+    let requests: [&[&[&str]]; 3] = [&[THIS_RELAY], &[OTHER_RELAY], &[THIS_RELAY, &["-"]]];
+    let requests = requests.map(|tags| signed(1, 62, 200, tags, ""));
+    let (store, _dir) = new_store();
+    let import = Import {
+        limits: Limits::of_relay(&config).unwrap(),
+        config: Arc::new(config),
+        ..default_import()
+    };
+    let (tally, _) = run_with(import, &store, lines(&requests));
+    assert_eq!((tally.stored, tally.refused_by_limits), (1, 2));
+    assert_eq!(ids_in(&store), [requests[0].id]);
 }
 
 #[test]
@@ -293,22 +423,30 @@ fn 置き換えで空いた領域を再利用して_容量を超える量を取�
 fn 容量が足りなくなったら_削除予定のイベントをすべて消してから_もう一度保存する() {
     let content = "x".repeat(3_000);
     let note = |created_at| signed(1, 1, created_at, &[], &content);
+    let topics: Vec<String> = (0..20).map(|topic| topic.to_string()).collect();
+    let topics: Vec<[&str; 2]> = topics.iter().map(|topic| ["t", topic.as_str()]).collect();
+    let topics: Vec<&[&str]> = topics.iter().map(|tag| &tag[..]).collect();
+    let slow_to_remove = |created_at| signed(1, 1, created_at, &topics, &content);
     let (store, _dir) = temporary_store(4 * 1024 * 1024);
     let save_without_cleaning = |event: &Event| {
         let written = store.write_batch([(event, &json(event)[..])], NOW, 1);
         written.unwrap().outcomes[0]
     };
-    let mut targets = Vec::new();
-    for created_at in 0.. {
-        let event = note(created_at);
-        match save_without_cleaning(&event) {
-            WriteOutcome::Stored => targets.push(hex::encode(&event.id)),
-            outcome => {
-                assert_eq!(outcome, WriteOutcome::Full);
-                break;
+    let save_until_full = |events: &mut dyn Iterator<Item = Event>| {
+        let mut saved = Vec::new();
+        for event in events {
+            match save_without_cleaning(&event) {
+                WriteOutcome::Stored => saved.push(hex::encode(&event.id)),
+                outcome => {
+                    assert_eq!(outcome, WriteOutcome::Full);
+                    break;
+                }
             }
         }
-    }
+        saved
+    };
+    let targets = save_until_full(&mut (0..).map(slow_to_remove));
+    save_until_full(&mut (10_000..).map(note));
     for targets in targets.chunks(10).take(10) {
         let tags: Vec<[&str; 2]> = targets.iter().map(|id| ["e", id.as_str()]).collect();
         let tags: Vec<&[&str]> = tags.iter().map(|tag| &tag[..]).collect();
@@ -359,13 +497,14 @@ fn 空のデータベースに_ほかのデータベースの検索インデッ�
     refuse_index_of_another_database(&store, &folder.path().join("missing")).unwrap();
 }
 
-const KINDS: [u16; 9] = [0, 1, 1, 5, 5, 7, 62, 10002, 30023];
+const KINDS: [u16; 11] = [0, 1, 1, 5, 5, 7, 62, 62, 1059, 10002, 30023];
 
 #[derive(Debug, Clone)]
 enum RawTag {
     EventId(Index),
     Address(u64, u16, &'static str),
     Plain(&'static str, &'static str),
+    Recipient(u64),
     Expiration(u64),
 }
 
@@ -378,6 +517,9 @@ fn raw_event() -> impl Strategy<Value = RawEvent> {
         2 => (1..4u64, select(vec![0u16, 10002, 30023]), value())
             .prop_map(|(author, kind, d)| RawTag::Address(author, kind, d)),
         4 => (select(vec!["t", "d"]), value()).prop_map(|(name, value)| RawTag::Plain(name, value)),
+        3 => select(vec!["ALL_RELAYS", "wss://relay.example", "wss://other.example"])
+            .prop_map(|relay| RawTag::Plain("relay", relay)),
+        2 => (1..4u64).prop_map(RawTag::Recipient),
         1 => (995..1005u64).prop_map(RawTag::Expiration),
     ];
     let content = select(vec!["", "本文\t\u{1}\u{7f}\\"]).prop_map(str::to_owned);
@@ -403,7 +545,11 @@ fn build(raws: &[RawEvent]) -> Vec<Event> {
                 Some(vec!["a".to_owned(), format!("{kind}:{author}:{d}")])
             }
             RawTag::Plain(name, value) => Some(vec![(*name).to_owned(), (*value).to_owned()]),
-            RawTag::Expiration(_) if *kind == 5 => None,
+            RawTag::Recipient(author) => {
+                let recipient = SigningKey::from_seed(*author).pubkey();
+                Some(vec!["p".to_owned(), hex::encode(&recipient)])
+            }
+            RawTag::Expiration(_) if matches!(kind, 5 | 62) => None,
             RawTag::Expiration(at) => Some(vec!["expiration".to_owned(), at.to_string()]),
         });
         let tags = tags.collect();
@@ -411,6 +557,14 @@ fn build(raws: &[RawEvent]) -> Vec<Event> {
         events.push(key.sign_event(*created_at, *kind, tags, content.clone()));
     }
     events
+}
+
+fn has_vanished(event: &Event, events: &[Event]) -> bool {
+    let is_effective = |request: &&Event| {
+        request.pubkey == event.pubkey && applies_to_this_relay(&with_nip62(""), request, NOW)
+    };
+    let mut requests = events.iter().filter(is_effective);
+    event.kind != 62 && requests.any(|request| event.created_at <= request.created_at)
 }
 
 fn filters() -> Vec<Filter> {
@@ -434,14 +588,16 @@ proptest! {
     #[test]
     fn 書き出した内容を新しいデータベースに取り込むと_同じクエリに同じ結果を返す(
         raws in vec(raw_event(), 0..40),
+        nip62: bool,
     ) {
+        let import = || if nip62 { import_with_nip62() } else { default_import() };
         let events = build(&raws);
         let (source, source_dir) = new_store();
-        run_with(default_import(), &source, lines(&events));
+        run_with(import(), &source, lines(&events));
         let (source, output) = exported(source, source_dir.path());
 
         let (restored, restored_dir) = new_store();
-        let (tally, reports) = run_with(default_import(), &restored, output.clone());
+        let (tally, reports) = run_with(import(), &restored, output.clone());
         prop_assert_eq!(reports, vec![]);
         prop_assert_eq!(tally.stored, output.iter().filter(|byte| **byte == b'\n').count() as u64);
         for filter in filters() {
@@ -452,10 +608,37 @@ proptest! {
         let (restored, output_again) = exported(restored, restored_dir.path());
         prop_assert_eq!(output, output_again);
 
-        let tallies = [&source, &restored].map(|store| run_with(default_import(), store, lines(&events)).0);
-        prop_assert_eq!(tallies[0], tallies[1]);
-        let answers = [&source, &restored].map(|store| query(store, Filter::default()));
-        prop_assert_eq!(&answers[0], &answers[1]);
+        let tallies = [&source, &restored].map(|store| run_with(import(), store, lines(&events)).0);
+        let answers = [&source, &restored].map(ids_in);
+        if nip62 {
+            let vanished = events.iter().filter(|event| has_vanished(event, &events));
+            for event in vanished {
+                prop_assert!(answers.iter().all(|ids| !ids.contains(&event.id)), "{:?}", event);
+            }
+        } else {
+            prop_assert_eq!(tallies[0], tallies[1]);
+            prop_assert_eq!(&answers[0], &answers[1]);
+        }
+    }
+
+    #[test]
+    fn 消去依頼を含む入力は_行の順序によらず_同じ結果になる(
+        (events, shuffled) in vec(raw_event(), 0..40).prop_flat_map(|raws| {
+            let mut events = build(&raws);
+            events.retain(|event| !matches!(event.kind, 5 | 1059));
+            (Just(events.clone()), Just(events).prop_shuffle())
+        }),
+    ) {
+        let results = [&events, &shuffled].map(|events| {
+            let (store, dir) = new_store();
+            run_with(import_with_nip62(), &store, lines(events));
+            store.verify().unwrap();
+            (query(&store, Filter::default()), dir)
+        });
+        prop_assert_eq!(&results[0].0, &results[1].0);
+        for event in events.iter().filter(|event| has_vanished(event, &events)) {
+            prop_assert!(results[0].0.iter().all(|(id, _)| *id != event.id), "{:?}", event);
+        }
     }
 
     #[test]

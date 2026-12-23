@@ -474,6 +474,7 @@ mod while_running {
         drop(input);
         assert_eq!(log.count(), 999);
         assert_eq!(import.wait().unwrap().code(), Some(3));
-        RunningRelay::start(dir.path()).stop();
+        let relay = RunningRelay::start(dir.path());
+        assert!(relay.connect().query("all", json!({})).is_empty());
     }
 }
