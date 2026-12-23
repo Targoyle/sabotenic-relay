@@ -8,14 +8,16 @@ use std::time::Duration;
 use bytes::BufMut;
 use sabotenic_ws::{CloseCode, Decoder, DecoderConfig, Message, Role};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::task::yield_now;
+use tokio::task::{spawn_blocking, yield_now};
 use tokio::time::{Instant, Sleep, sleep_until, timeout};
 
 use crate::access_log::Visitor;
 use crate::admission::ConnectionPermit;
 use crate::backlog::BacklogWatch;
 use crate::client_address::Source;
-use crate::handshake::{Answer, Reply, status_of};
+use crate::clock::unix_now;
+use crate::handshake::{Answer, CONTINUE, Reply, status_of, write_call_response};
+use crate::management::IncomingCall;
 use crate::outbox::Outbox;
 use crate::session::Phase;
 use crate::stream::Stream;
@@ -45,6 +47,9 @@ pub async fn serve(
     let opened = match greeting {
         Ok(Ok(Greeting::Opened(opened))) => opened,
         Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
+        Ok(Ok(Greeting::Called(called))) => {
+            return answer_call(&worker, stream, called, handshake_timeout).await;
+        }
         Ok(Err(error)) => {
             return tracing::debug!(%peer, %error, "connection broke during the handshake");
         }
@@ -56,8 +61,14 @@ pub async fn serve(
         source,
         visitor,
     } = opened;
-    let registration = worker.register(source, permit.source_load(), visitor.as_ref());
+    let registration = worker.register(
+        source,
+        permit.source_load(),
+        permit.quota(),
+        visitor.as_ref(),
+    );
     drop(visitor);
+    worker.close_if_blocked(&registration.conn);
     let conn = registration.conn.client.conn;
     tracing::debug!(%peer, conn, "connection opened");
     let mut connection = Connection::new(&worker, &registration.conn, stream, early_bytes);
@@ -89,9 +100,17 @@ struct Opened {
     visitor: Option<Visitor>,
 }
 
+struct Called {
+    call: IncomingCall,
+    body: Vec<u8>,
+    source: Source,
+    visitor: Option<Visitor>,
+}
+
 enum Greeting {
     Opened(Opened),
     Answered,
+    Called(Called),
 }
 
 async fn shake_hands(
@@ -125,7 +144,7 @@ async fn shake_hands(
     let source = visit.source;
     let visitor = match (worker.access_log(), answer) {
         (None, _) => None,
-        (Some(_), Answer::Upgraded { .. }) => Some(Visitor::from(&visit)),
+        (Some(_), Answer::Upgraded { .. } | Answer::Called(_)) => Some(Visitor::from(&visit)),
         (Some(log), Answer::Finished | Answer::FinishedWithSharedBody(_)) => {
             if let Some(status) = status_of(&out) {
                 log.answered(&visit, status);
@@ -139,12 +158,71 @@ async fn shake_hands(
     }
     Ok(match answer {
         Answer::Finished | Answer::FinishedWithSharedBody(_) => Greeting::Answered,
+        Answer::Called(call) => Greeting::Called(Called {
+            body: read_body(stream, &call, &head).await?,
+            call,
+            source,
+            visitor,
+        }),
         Answer::Upgraded { head_len } => Greeting::Opened(Opened {
             early_bytes: head.split_off(head_len.min(head.len())),
             source,
             visitor,
         }),
     })
+}
+
+async fn read_body(stream: &mut Stream, call: &IncomingCall, head: &[u8]) -> io::Result<Vec<u8>> {
+    let early = head.get(call.head_len..).unwrap_or_default();
+    let mut body = Vec::with_capacity(call.body_len);
+    body.extend_from_slice(early.get(..call.body_len).unwrap_or(early));
+    if call.waits_for_permission && body.is_empty() && call.body_len > 0 {
+        stream.write_all(CONTINUE).await?;
+    }
+    while body.len() < call.body_len {
+        let room = call.body_len - body.len();
+        if stream.read_buf(&mut (&mut body).limit(room)).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(body)
+}
+
+async fn answer_call(worker: &Worker, mut stream: Stream, called: Called, write_timeout: Duration) {
+    let Some(management) = worker.shared().rules.management.clone() else {
+        return;
+    };
+    let Called {
+        call,
+        body,
+        source,
+        visitor,
+    } = called;
+    let answering = spawn_blocking(move || management.answer(&call, &body, source, unix_now()));
+    let outcome = match answering.await {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return tracing::error!(%error, "a call of the management API stopped unexpectedly");
+        }
+    };
+    if outcome.has_blocked_a_source {
+        worker.close_blocked_connections_everywhere().await;
+    }
+    if let Some(log) = worker.access_log() {
+        if let Some(visitor) = visitor {
+            log.answered_call(source, visitor, outcome.status);
+        }
+        if let Some(change) = &outcome.change {
+            log.changed(source, change);
+        }
+    }
+    let mut out = Vec::new();
+    if let Err(error) = write_call_response(&mut out, outcome.status, &outcome.json) {
+        return tracing::error!(%error, "cannot build a response of the management API");
+    }
+    if let Ok(Ok(())) = timeout(write_timeout, stream.write_all(&out)).await {
+        finish_writing(stream).await;
+    }
 }
 
 pub async fn finish_writing(mut stream: Stream) {
@@ -399,7 +477,8 @@ impl<'w> Connection<'w> {
         let message = self
             .unfinished_message
             .map(|unfinished| unfinished.since + self.timing.message_timeout);
-        [message, self.backlog.deadline()]
+        let sync = self.conn.session.borrow().next_sync_deadline(self.worker);
+        [message, self.backlog.deadline(), sync]
             .into_iter()
             .flatten()
             .fold(self.next_ping.min(idle), Instant::min)
@@ -437,6 +516,7 @@ impl<'w> Connection<'w> {
                 return;
             }
         }
+        session.on_sync_timer(self.worker, now);
         if now >= self.next_ping {
             session.send_ping();
             self.next_ping = now + self.timing.ping_interval;

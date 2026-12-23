@@ -5,6 +5,7 @@ use serde::{Deserialize, Deserializer};
 
 use super::{Config, ConfigError, MIB, check_interval, invalid};
 use crate::backlog::HOPELESS_MULTIPLE;
+use crate::load::Load;
 
 const MAX_SUBSCRIPTION_MEMORY_MIB: usize = 1024 * 1024;
 const MAX_SEND_MEMORY_MIB: usize = 1024 * 1024;
@@ -33,6 +34,7 @@ pub struct Limits {
     pub max_filter_values_per_connection: usize,
     pub max_filter_values_per_ip: usize,
     pub max_subscription_memory_mib: usize,
+    pub max_subscription_memory_percent_per_ip: usize,
     pub max_limit: u64,
     pub default_limit: u64,
     pub created_at_past_secs: u64,
@@ -51,6 +53,10 @@ pub struct Limits {
     pub event_burst: u32,
     pub req_rate_per_sec: u32,
     pub req_burst: u32,
+    pub write_cost_per_sec_per_ip: u32,
+    pub write_cost_burst_per_ip: u32,
+    pub max_stored_mib_per_day_per_ip: u32,
+    pub ipv6_48_limit_multiple: u32,
 }
 
 fn distinct_kinds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u16>, D::Error> {
@@ -89,6 +95,24 @@ impl Limits {
             .unwrap_or(self.max_content_length);
         (max != 0).then_some(max)
     }
+
+    pub(crate) fn max_load_per_source(&self) -> Load {
+        let percent = self.max_subscription_memory_percent_per_ip;
+        Load {
+            values: match self.max_filter_values_per_ip {
+                0 => usize::MAX,
+                max => max,
+            },
+            bytes: match percent {
+                0 => usize::MAX,
+                percent => (self.max_subscription_memory() / 100).saturating_mul(percent),
+            },
+        }
+    }
+
+    pub fn max_subscription_memory(&self) -> usize {
+        self.max_subscription_memory_mib.saturating_mul(MIB)
+    }
 }
 
 impl Default for Limits {
@@ -111,6 +135,7 @@ impl Default for Limits {
             max_filter_values_per_connection: 20_000,
             max_filter_values_per_ip: 100_000,
             max_subscription_memory_mib: 256,
+            max_subscription_memory_percent_per_ip: 12,
             max_limit: 500,
             default_limit: 500,
             created_at_past_secs: 0,
@@ -127,6 +152,10 @@ impl Default for Limits {
             event_burst: 50,
             req_rate_per_sec: 20,
             req_burst: 100,
+            write_cost_per_sec_per_ip: 500,
+            write_cost_burst_per_ip: 20_000,
+            max_stored_mib_per_day_per_ip: 64,
+            ipv6_48_limit_multiple: 8,
         }
     }
 }
@@ -190,6 +219,11 @@ impl Config {
                 "limits.max_subscription_memory_mib must be between 1 and {MAX_SUBSCRIPTION_MEMORY_MIB}"
             ));
         }
+        if l.max_subscription_memory_percent_per_ip > 100 {
+            return invalid(
+                "limits.max_subscription_memory_percent_per_ip must be between 0 and 100",
+            );
+        }
         if l.max_subid_length == 0 || l.max_subid_length > 64 {
             return invalid("limits.max_subid_length must be between 1 and 64 (NIP-01)");
         }
@@ -245,6 +279,11 @@ impl Config {
                 "limits.req_rate_per_sec and limits.req_burst must both be 0 or both be at least 1",
             );
         }
+        if (l.write_cost_per_sec_per_ip == 0) != (l.write_cost_burst_per_ip == 0) {
+            return invalid(
+                "limits.write_cost_per_sec_per_ip and limits.write_cost_burst_per_ip must both be 0 or both be at least 1",
+            );
+        }
         Ok(())
     }
 
@@ -264,7 +303,7 @@ impl Config {
     }
 
     pub fn max_subscription_memory(&self) -> usize {
-        self.limits.max_subscription_memory_mib.saturating_mul(MIB)
+        self.limits.max_subscription_memory()
     }
 }
 
@@ -280,6 +319,8 @@ mod tests {
             "[limits]\nmax_limit = 10\ndefault_limit = 11\n",
             "[limits]\nping_interval_secs = 60\nidle_timeout_secs = 60\n",
             "[limits]\nevent_rate_per_sec = 0\n",
+            "[limits]\nwrite_cost_per_sec_per_ip = 0\n",
+            "[limits]\nwrite_cost_burst_per_ip = 0\n",
             "[limits]\nmin_pow_difficulty = 257\n",
             "[limits]\nsend_buffer_bytes = 1024\n",
             "[limits]\nsend_buffer_bytes = 524287\n",
@@ -287,6 +328,7 @@ mod tests {
             "[limits]\nmax_send_memory_mib = 23\n",
             "[limits]\nmax_send_memory_mib = 1048577\n",
             "[limits]\nmax_subscription_memory_mib = 0\n",
+            "[limits]\nmax_subscription_memory_percent_per_ip = 101\n",
             "[limits]\nmessage_timeout_secs = 0\n",
             "[limits]\nidle_timeout_secs = 9223372036854775807\n",
             "[limits]\nmax_filter_values_per_request = 1999\n",
@@ -296,10 +338,33 @@ mod tests {
         assert_valid(&[
             "[limits]\nevent_rate_per_sec = 0\nevent_burst = 0\n",
             "[limits]\nsend_buffer_bytes = 524288\n",
+            "[limits]\nwrite_cost_per_sec_per_ip = 0\nwrite_cost_burst_per_ip = 0\n",
+            "[limits]\nmax_stored_mib_per_day_per_ip = 0\nipv6_48_limit_multiple = 0\n",
             "[limits]\nmax_filter_values_per_ip = 0\n",
             "[limits]\nmax_filter_values_per_ip = 20000\n",
+            "[limits]\nmax_subscription_memory_percent_per_ip = 0\n",
+            "[limits]\nmax_subscription_memory_percent_per_ip = 100\n",
             "[limits]\nmax_send_memory_mib = 24\n",
         ]);
+    }
+
+    #[test]
+    fn 接続元_1_つの上限は_値の数と_全体のメモリに対する割合から決まり_0_なら無制限になる() {
+        let of = |max_values, mib, percent| {
+            let limits = Limits {
+                max_filter_values_per_ip: max_values,
+                max_subscription_memory_mib: mib,
+                max_subscription_memory_percent_per_ip: percent,
+                ..Limits::default()
+            };
+            limits.max_load_per_source()
+        };
+        let load = |values, bytes| Load { values, bytes };
+        assert_eq!(of(20_000, 100, 12), load(20_000, 12 * MIB));
+        assert_eq!(of(20_000, 100, 100), load(20_000, 100 * MIB));
+        assert_eq!(of(0, 100, 1), load(usize::MAX, MIB));
+        assert_eq!(of(20_000, 100, 0), load(20_000, usize::MAX));
+        assert_eq!(of(0, 100, 0), Load::UNLIMITED);
     }
 
     #[test]

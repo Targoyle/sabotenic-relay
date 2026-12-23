@@ -186,7 +186,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | オプション              | 意味                                                             |
 | ----------------------- | ---------------------------------------------------------------- |
 | `--relay-url <URL>`     | テスト対象。`RELAY_URL` より優先する                             |
-| `--service-url <URL>`   | 対象リレーが自身の URL として設定している値。NIP-42 と NIP-62 の `relay` タグに使う。環境変数 `RELAY_SERVICE_URL` でも指定できる。既定は接続先の URL |
+| `--service-url <URL>`   | 対象リレーが自身の URL として設定している値。NIP-42 と NIP-62 の `relay` タグ、NIP-86 の認証の `u` タグに使う。環境変数 `RELAY_SERVICE_URL` でも指定できる。既定は接続先の URL |
 | `--allow-remote`        | ループバックでない対象を許可する。指定しなければ接続前に終了する |
 | `-m "not unspecified"`  | NIP 本文に基づくテストのみ実行する                               |
 | `-m unspecified`        | 本文から決まらない動作のテストのみ実行する                       |
@@ -219,6 +219,18 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 uv run python -m tools.refrelay --port 7000 --auth-required
 uv run pytest tools/conformance/test_nip42.py --relay-url ws://127.0.0.1:7000
 ```
+
+管理 API（NIP-86）のテストには、対象リレーの `management.admins` にある公開鍵の秘密鍵が必要である。
+環境変数 `RELAY_ADMIN_SECRET` に 16 進数で渡す。未設定なら、認証が無い場合の拒否を除いてスキップする。
+テスト専用のリレーに、テスト専用の鍵を設定して実行する。運用中のリレーの管理者の鍵は使わない。
+
+```sh
+uv run python -c "from tools.nostr.event import Key; k = Key.random(); print(k.secret.hex(), k.pubkey)"
+RELAY_ADMIN_SECRET=<1 つ目の値> uv run pytest tools/conformance/test_nip86.py --relay-url ws://127.0.0.1:7000 --service-url ws://relay.example/
+```
+
+`--service-url` には `server.public_url` に設定した値を渡す。
+テストは、公開鍵、イベント、IP アドレスの禁止を取り除き、リレーの名前などを元の値に戻して終わる。kind 9321 は許可の一覧に残る。
 
 ### 根拠と強さ
 
@@ -458,6 +470,7 @@ NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップ
 ### `tools/conformance/test_nip67.py`
 
 NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップする。参照実装リレーも対応していない。
+どのテストも、`auth` のヒントが付いていれば、それより前に challenge が届いていること（MUST）を調べる。`auth` を付けるかどうかは問わない。
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
@@ -482,6 +495,26 @@ NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップ
 | `test_protected_event_reason_tells_whether_auth_helps` | 42、70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。`supported_nips` に 42 があるリレーでは、認証した本人から受け付ける場合の `auth-required:` も認める。 |
 | `test_tag_with_more_elements_also_protects` | 70 | 決まらない | 後ろに要素が続くタグも保護タグとみなす（`docs/interop.md`）。本文の形式は要素が 1 つの `["-"]` である。 |
 | `test_support_is_announced` | 11、70 | 決まらない | 拒否のみのリレーも、`nips.nip70` が有効なら `supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
+
+### `tools/conformance/test_nip86.py`
+
+`supported_nips` に 86 が無いリレーと、管理者の秘密鍵を渡していない場合はスキップする。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_request_without_authorization_gets_401` | 86 | SHOULD | `Authorization` が無ければ 401 を返す。 |
+| `test_key_of_a_stranger_gets_401` | 86 | SHOULD | `Authorization` が無効なら 401 を返す。管理者でない公開鍵を無効とみなす。 |
+| `test_event_that_fails_a_check_gets_401` | 98 | MUST | kind、`created_at`、`u`、`method` を確認する。 |
+| `test_payload_tag_is_required` | 86 | 定義 | NIP-98 では任意の `payload` タグを必須とする。本文と違うハッシュも拒否する。 |
+| `test_forged_signature_gets_401` | 98 | 定義 | 認証イベントは、公開鍵の持ち主が署名したものである。 |
+| `test_authorization_event_can_be_used_once` | 98 | 決まらない | 使った認証イベントを再び受け付けない（`docs/interop.md`）。 |
+| `test_supported_methods_are_listed_without_itself` | 86 | 定義 | ほかの対応するメソッドの名前をすべて返す。 |
+| `test_banned_pubkey_cannot_publish` | 86 | 定義 | 公開鍵を禁止し、一覧に理由と一緒に載せる。取り除けば投稿できる。 |
+| `test_banned_event_is_refused` | 86 | 定義 | イベントを禁止し、取り除けば受け付ける。 |
+| `test_ban_and_allow_exclude_each_other` | 86 | SHOULD | 禁止すると許可の一覧から取り除き、許可すると禁止の一覧から取り除く。取り除く操作は、もう一方の一覧に加えない。 |
+| `test_disallowed_kind_is_refused` | 86 | 定義 | kind を禁止し、許可すると受け付ける。 |
+| `test_blocked_address_is_listed_until_unblocked` | 86 | 定義 | IP アドレスを禁止の一覧に加え、取り除く。文書用のアドレスを使い、接続の拒否は確認しない。 |
+| `test_changed_information_is_returned` | 86、11 | 定義 | 名前、説明、アイコンの変更が NIP-11 リレー情報に反映される。 |
 
 ### `tools/conformance/test_nip77.py`
 
@@ -717,18 +750,24 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 #### 測るときの注意
 
-- リレー本体は既定設定で接続ごとのレート制限と接続元ごとの量制限を持つ。
+- リレー本体は既定設定で接続ごとと接続元ごとのレート制限、接続元ごとの量制限（書き込みコストと 1 日の保存量を含む）を持つ。
   超過分は `rate-limited:` や `error:` の理由が付いて返りエラーになる。ベンチマーク時はリレー側で外す。
 
   ```toml
   [limits]
   max_connections_per_ip = 0
   max_filter_values_per_ip = 0
+  max_subscription_memory_percent_per_ip = 0
   event_rate_per_sec = 0
   event_burst = 0
   req_rate_per_sec = 0
   req_burst = 0
+  write_cost_per_sec_per_ip = 0
+  write_cost_burst_per_ip = 0
+  max_stored_mib_per_day_per_ip = 0
   ```
+
+  データベースの残量が 2 割を下回ると、これらを 0 にしても接続元ごとに受け付けを絞る。計測に使う量に対して余裕のある `storage.map_size_mib` を設定する。
 
 - 接続 1 本が同時に持てる購読は、既定で 20 個である。`--query-in-flight` はそれ以下にする。
 - 生成側の 1 プロセスが受けられるのは、Windows で優先度を通常以下にした目安で、毎秒 8 万件ほどのイベントか、0 件のクエリで毎秒 8,000 件ほどである。

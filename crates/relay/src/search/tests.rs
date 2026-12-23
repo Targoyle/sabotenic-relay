@@ -6,12 +6,14 @@ use std::sync::mpsc::{Sender, channel};
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, EventView, Filter, Id};
 use sabotenic_search::{NormalizedText, Query as Terms};
-use sabotenic_store::{Query as StoreQuery, Store, StoreOptions, WriteOutcome};
+use sabotenic_store::{
+    Query as StoreQuery, ReadRules, Readers, Store, StoreOptions, Viewer, WriteOutcome,
+};
 
 use super::content_of;
 use super::folder::Folder;
 use super::index::SearchIndex;
-use super::indexer::{Indexer, IndexerOptions};
+use super::indexer::{Growing, Indexer, IndexerOptions, Reading};
 use super::query::SearchQuery;
 use crate::test_support::{TemporaryDir, temporary_dir};
 
@@ -55,6 +57,7 @@ struct Stage {
     indexer: Option<Indexer>,
     _stop: Sender<()>,
     options: IndexerOptions,
+    viewer: Viewer,
     dir: TemporaryDir,
 }
 
@@ -76,6 +79,7 @@ impl Stage {
             indexer: Some(indexer),
             _stop: stop,
             options,
+            viewer: Viewer::default(),
             dir,
         }
     }
@@ -150,8 +154,9 @@ impl Stage {
         let (searches, mut plain): (Vec<_>, Vec<_>) = filters
             .into_iter()
             .partition(|filter| filter.search.is_some());
-        let mut search = SearchQuery::new(&self.index, searches, NOW, &mut plain);
-        let mut query = StoreQuery::new(plain, NOW);
+        let mut search =
+            SearchQuery::new(&self.index, searches, self.viewer.clone(), NOW, &mut plain);
+        let mut query = StoreQuery::for_viewer(plain, NOW, self.viewer.clone());
         let mut ids = Vec::new();
         let mut on_event = |record: &sabotenic_store::Record<'_>| {
             ids.push(*record.id());
@@ -239,6 +244,63 @@ fn search_for(text: &str) -> Filter {
         search: Some(text.to_owned()),
         ..Filter::default()
     }
+}
+
+#[test]
+fn 受付時に求める検索のメモリの見積もりは_実行時に計上する量を下回らない() {
+    let stage = Stage::new(small_segments());
+    let limited = |text: &str, limit| Filter {
+        limit: Some(limit),
+        ..search_for(text)
+    };
+    for filters in [
+        vec![search_for("東京 天気")],
+        vec![limited("relay", 10), limited("language:ja", 5)],
+        vec![limited("relay", 0), Filter::default()],
+    ] {
+        let at_admission = SearchQuery::most_memory(&stage.index, &filters);
+        let search = SearchQuery::new(
+            &stage.index,
+            filters,
+            Viewer::default(),
+            NOW,
+            &mut Vec::new(),
+        );
+        assert!(at_admission >= search.memory_estimate());
+        assert!(at_admission > 0);
+    }
+}
+
+#[test]
+fn 長文が続くと_規定の量を読むごとにスナップショットを取り直す() {
+    let mut stage = Stage::new(small_segments());
+    let long = "同じ文の繰り返し".repeat(5_000);
+    stage.write_notes(&[long.as_str(); 20]);
+    let mut growing = Growing::starting_at(1);
+    let first = stage.indexer().index_some(&mut growing, None).unwrap();
+    assert_eq!((first, growing.serials.end), (Reading::Paused, 10));
+    let mut snapshots = 1;
+    while stage.indexer().index_some(&mut growing, None).unwrap() == Reading::Paused {
+        snapshots += 1;
+    }
+    assert_eq!((snapshots, growing.serials.end), (2, 21));
+}
+
+#[test]
+fn 語の種類が多い長文は_登録した先頭の範囲に一致するときだけ見つかる() {
+    let mut stage = Stage::new(IndexerOptions {
+        memory_bytes: 16 * 1024 * 1024,
+        ..small_segments()
+    });
+    stage.settle();
+    let kanji: String = (0..30_000)
+        .filter_map(|n| char::from_u32(0x4E00 + n * 7919 % 20_000))
+        .collect();
+    stage.write_notes(&[&format!("はじめ{kanji}おわり"), "おわり"]);
+    stage.settle_without_loading();
+    assert_eq!(stage.find("はじめ").len(), 1);
+    assert_eq!(stage.find("おわり"), ["おわり"]);
+    assert_eq!(stage.expected(&search_for("おわり")).len(), 2);
 }
 
 #[test]
@@ -605,4 +667,49 @@ fn 複数のフィルターに一致しても_1_回だけ返す() {
     let found = stage.search_in_steps(filters, 1, || {});
     let contents: Vec<String> = found.iter().map(|id| stage.content(id)).collect();
     assert_eq!(contents, ["鳥", "犬", "猫", "猫と犬"]);
+}
+
+#[test]
+fn 対象の_kind_に制限があっても_読めないイベントを返さず_limit_にも数えない() {
+    const OWN: u64 = 1;
+    const OTHER: u64 = 2;
+    let mut stage = Stage::new(small_segments());
+    stage.settle();
+    let articles_are_private = ReadRules::new([(30023, Readers::Author)]);
+    let write = |created_at: u64, author, kind| {
+        let tags = vec![vec!["d".to_owned(), created_at.to_string()]];
+        let event = SigningKey::from_seed(author).sign_event(created_at, kind, tags, "猫");
+        assert_eq!(stage.write(&event), WriteOutcome::Stored);
+        event.id
+    };
+    let note = write(1, OTHER, 1);
+    let own_article = write(2, OWN, 30023);
+    let newest_note = write(3, OTHER, 1);
+    write(4, OTHER, 30023);
+    stage.settle_without_loading();
+
+    let viewers = [
+        (vec![], vec![newest_note, note]),
+        (vec![OWN], vec![newest_note, own_article, note]),
+    ];
+    for (people, expected) in viewers {
+        let pubkeys: Vec<_> = people
+            .iter()
+            .map(|seed| SigningKey::from_seed(*seed).pubkey())
+            .collect();
+        stage.viewer = Viewer::new(articles_are_private.clone(), &pubkeys);
+        for text in ["猫", ""] {
+            for limit in 1..=4 {
+                let filter = Filter {
+                    limit: Some(limit),
+                    ..search_for(text)
+                };
+                let expected = &expected[..expected.len().min(limit as usize)];
+                for budget in [1, usize::MAX] {
+                    let found = stage.search_in_steps(vec![filter.clone()], budget, || {});
+                    assert_eq!(found, expected, "{text:?} を {limit} 件まで");
+                }
+            }
+        }
+    }
 }

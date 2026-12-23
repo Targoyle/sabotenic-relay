@@ -19,9 +19,11 @@ pub use event::{
 pub use filter::{Filter, FilterError, FilterField, FilterLimits, TagFilter};
 pub use hyperloglog::HyperLogLog;
 pub use kind::{
-    KIND_AUTHENTICATION, KIND_DELETION, KIND_GENERIC_REPOST, KIND_REPOST, KindClass, classify,
+    KIND_AUTHENTICATION, KIND_DELETION, KIND_GENERIC_REPOST, KIND_GIFT_WRAP, KIND_REPOST,
+    KIND_VANISH, KindClass, classify,
 };
 pub use message::{
     ClientMessage, ClientMessageError, EoseHint, ErrorReply, InvalidSubscriptionId,
     MessageErrorKind, MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId,
+    SyncMessage, SyncRequest,
 };

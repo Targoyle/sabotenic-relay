@@ -1,7 +1,7 @@
 use sabotenic_ws::{ResponseError, write_response_head};
 
 use super::Answer;
-use super::response::{CLOSE, answer_without_body, with_cors};
+use super::response::{CLOSE, READ_ONLY, answer_without_body, with_cors};
 use crate::icon::Icon;
 
 pub(super) fn answer<'i>(
@@ -10,7 +10,7 @@ pub(super) fn answer<'i>(
     out: &mut Vec<u8>,
 ) -> Result<Answer<'i>, ResponseError> {
     if !matches!(method, "GET" | "HEAD") {
-        answer_without_body(method, out)?;
+        answer_without_body(method, READ_ONLY, out)?;
         return Ok(Answer::Finished);
     }
     let mut headers = with_cors(&Icon::HEADERS);

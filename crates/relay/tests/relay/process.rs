@@ -28,7 +28,10 @@ fn 設定警告を出して起動し_sigterm_で正常終了し_既定ログに�
         .unwrap();
     let mut log = BufReader::new(relay.stderr.take().unwrap()).lines();
     let warning = log.next().unwrap().unwrap();
-    assert!(warning.contains("max_connections_per_ip"), "{warning}");
+    assert!(
+        warning.contains("server.client_ip_header is empty"),
+        "{warning}"
+    );
     let address = log
         .by_ref()
         .find_map(|line| {

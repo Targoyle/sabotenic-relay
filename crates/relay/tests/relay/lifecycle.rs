@@ -134,6 +134,7 @@ fn 一本の接続で開いた購読は_切れたあとに索引に残らない(
     let relay = TestRelay::start(|config| {
         config.server.workers = 1;
         config.limits.max_subscription_memory_mib = 1;
+        config.limits.max_subscription_memory_percent_per_ip = 0;
         config.limits.max_filter_values_per_connection = 100_000;
     });
     let mut leaving = relay.connect();
@@ -188,6 +189,10 @@ write_budget = 128
 max_connections = 60
 max_connections_per_ip = 0
 max_filter_values_per_ip = 0
+max_subscription_memory_percent_per_ip = 0
+write_cost_per_sec_per_ip = 0
+write_cost_burst_per_ip = 0
+max_stored_mib_per_day_per_ip = 0
 "#;
 
     struct LimitedRelay {

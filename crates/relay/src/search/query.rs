@@ -2,9 +2,11 @@ use std::collections::{HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
-use sabotenic_proto::Filter;
+use sabotenic_proto::{EventView, Filter};
 use sabotenic_search::{Error as IndexError, Limits, NormalizedText, Query, Search};
-use sabotenic_store::{Query as StoreQuery, Record, Snapshot, Store, StoreError};
+use sabotenic_store::{
+    Query as StoreQuery, Record, Snapshot, Store, StoreError, Viewer, Visibility,
+};
 
 use super::content_of;
 use super::index::{SearchIndex, View};
@@ -30,6 +32,8 @@ pub struct SearchQuery {
     index: Arc<SearchIndex>,
     scans: VecDeque<Scan>,
     returned: HashSet<u64>,
+    viewer: Viewer,
+    may_have_withheld: bool,
     now: u64,
     effort: u64,
     memory_estimate: usize,
@@ -50,6 +54,7 @@ impl SearchQuery {
     pub fn new(
         index: &Arc<SearchIndex>,
         searches: Vec<Filter>,
+        viewer: Viewer,
         now: u64,
         without_terms: &mut Vec<Filter>,
     ) -> Self {
@@ -57,6 +62,8 @@ impl SearchQuery {
             index: Arc::clone(index),
             scans: VecDeque::new(),
             returned: HashSet::new(),
+            viewer,
+            may_have_withheld: false,
             now,
             effort: 0,
             memory_estimate: 0,
@@ -73,13 +80,11 @@ impl SearchQuery {
             if filter.is_empty_set() || may_return == 0 {
                 continue;
             }
+            this.may_have_withheld |= this.viewer.visibility_of(&filter) != Visibility::Full;
             let may_check = index.max_candidates();
-            let most_returned = usize::try_from(may_return).map_or(may_check, |n| n.min(may_check));
             this.memory_estimate = this
                 .memory_estimate
-                .saturating_add(SCAN_BYTES)
-                .saturating_add(text.len().saturating_mul(TERM_BYTES_PER_SEARCH_BYTE))
-                .saturating_add(most_returned.saturating_mul(RETURNED_EVENT_BYTES));
+                .saturating_add(scan_memory_estimate(&text, may_return, may_check));
             this.scans.push_back(Scan {
                 filter,
                 search: Search::new(&query),
@@ -93,6 +98,21 @@ impl SearchQuery {
         this
     }
 
+    pub fn most_memory(index: &SearchIndex, filters: &[Filter]) -> usize {
+        filters
+            .iter()
+            .filter_map(|filter| {
+                let may_return = filter.limit.unwrap_or(u64::MAX);
+                let text = filter.search.as_deref()?;
+                Some(scan_memory_estimate(
+                    text,
+                    may_return,
+                    index.max_candidates(),
+                ))
+            })
+            .fold(0, usize::saturating_add)
+    }
+
     pub fn filters(&self) -> impl Iterator<Item = &Filter> {
         self.scans.iter().map(|scan| &scan.filter)
     }
@@ -103,6 +123,10 @@ impl SearchQuery {
 
     pub fn effort(&self) -> u64 {
         self.effort
+    }
+
+    pub fn may_have_withheld(&self) -> bool {
+        self.may_have_withheld
     }
 
     pub fn memory_estimate(&self) -> usize {
@@ -124,7 +148,8 @@ impl SearchQuery {
             && let Some(scan) = self.scans.front_mut()
         {
             let mut cost = 0;
-            let found = scan.take_step(&view, &snapshot, self.now, &mut text, &mut cost);
+            let (viewer, now) = (&self.viewer, self.now);
+            let found = scan.take_step(&view, &snapshot, viewer, now, &mut text, &mut cost);
             left = left.saturating_sub(cost);
             self.effort = self.effort.saturating_add(cost as u64);
             if scan.is_finished() {
@@ -140,6 +165,13 @@ impl SearchQuery {
         }
         Ok(())
     }
+}
+
+fn scan_memory_estimate(text: &str, may_return: u64, may_check: usize) -> usize {
+    let most_returned = usize::try_from(may_return).map_or(may_check, |n| n.min(may_check));
+    SCAN_BYTES
+        .saturating_add(text.len().saturating_mul(TERM_BYTES_PER_SEARCH_BYTE))
+        .saturating_add(most_returned.saturating_mul(RETURNED_EVENT_BYTES))
 }
 
 fn restrict_to_covered_kinds(filter: &mut Filter, index: &SearchIndex) {
@@ -159,6 +191,7 @@ impl Scan {
         &mut self,
         view: &View,
         snapshot: &'s Snapshot<'_>,
+        viewer: &Viewer,
         now: u64,
         text: &mut NormalizedText,
         cost: &mut usize,
@@ -174,10 +207,10 @@ impl Scan {
             return Ok(None);
         };
         let units_to_read = record.json().len() / EVENT_BYTES_PER_UNIT;
-        if !self.filter.tags.is_empty() {
+        if !self.filter.tags.is_empty() || viewer.restricts(record.kind()) {
             *cost += units_to_read;
         }
-        if record.is_expired(now) || !record.matches(&self.filter)? {
+        if record.is_expired(now) || !record.matches(&self.filter)? || !viewer.can_read(&record) {
             return Ok(None);
         }
         *cost += units_to_read;

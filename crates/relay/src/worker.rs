@@ -6,8 +6,9 @@ use std::task::Waker;
 use std::time::Duration;
 
 use sabotenic_proto::{Filter, MessageLimits};
-use sabotenic_store::Store;
+use sabotenic_store::{ReadRules, Store, Viewer};
 use sabotenic_subs::{SubIndex, count_values};
+use sabotenic_ws::CloseCode;
 use tokio::sync::{Notify, OwnedSemaphorePermit, mpsc};
 use tokio::task::{spawn_local, yield_now};
 use tokio::time::{Instant, sleep};
@@ -17,16 +18,20 @@ use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
 use crate::flow::{
-    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
+    Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, Submitter, WorkerIndex,
 };
+use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
+use crate::moderation::Moderation;
 use crate::query::QueryJob;
+use crate::quota::Quota;
 use crate::refused_events::RefusedEvents;
 use crate::search::SearchIndex;
 use crate::session::{Session, Submission};
+use crate::sync::SyncRules;
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
 const INBOX_MESSAGES_PER_TURN: usize = 64;
@@ -39,19 +44,23 @@ const REGISTRATION_STEPS_PER_TURN: usize = 500;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const ENDED_BY_FORCE: &str = "aborted";
+const BLOCKED_SOURCE: &str = "blocked: this address is blocked";
 
 #[derive(Debug)]
 pub struct Shared {
     pub config: Config,
     pub limits: Arc<Limits>,
     pub message_limits: MessageLimits,
+    pub read_rules: ReadRules,
     pub rules: HandshakeRules,
     pub store: Store,
     pub search: Option<Arc<SearchIndex>>,
     pub admission: Arc<Admission>,
     pub event_budget: EventBudget,
+    pub free_space: FreeSpace,
     pub send_memory: MemoryTotal,
     pub subscription_memory: MemoryTotal,
+    pub syncs: SyncRules,
     pub refused_events: RefusedEvents,
     pub access_log: Option<AccessLog>,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
@@ -215,12 +224,34 @@ impl Worker {
         &self.shared.subscription_memory
     }
 
+    pub fn moderation(&self) -> &Moderation {
+        &self.shared.rules.moderation
+    }
+
+    pub fn close_if_blocked(&self, conn: &Conn) {
+        if self.moderation().blocks(conn.client.source) {
+            let mut session = conn.session.borrow_mut();
+            session.begin_close(self, Some(CloseCode::POLICY_VIOLATION), BLOCKED_SOURCE);
+            conn.wake();
+        }
+    }
+
+    pub async fn close_blocked_connections_everywhere(&self) {
+        for inbox in &self.shared.inboxes {
+            let _ = inbox.send(Inbox::CloseBlocked).await;
+        }
+    }
+
     pub fn nips(&self) -> &Nips {
         &self.shared.config.nips
     }
 
     pub fn auth(&self) -> &Auth {
         &self.shared.config.auth
+    }
+
+    pub fn read_rules(&self) -> &ReadRules {
+        &self.shared.read_rules
     }
 
     pub fn message_limits(&self) -> &MessageLimits {
@@ -303,6 +334,7 @@ impl Worker {
         self: &Rc<Self>,
         source: Source,
         source_load: SourceLoad,
+        quota: Quota,
         visitor: Option<&Visitor>,
     ) -> Registration {
         let id = self.next_conn.get();
@@ -318,6 +350,8 @@ impl Worker {
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
             source_load,
+            quota,
+            Viewer::new(self.read_rules().clone(), &[]),
         );
         session.challenge_if_unsent(self);
         let conn = Rc::new(Conn {
@@ -372,6 +406,11 @@ impl Worker {
                     self.push_to(&conn, |session| session.on_slice(self, *slice));
                 }
             }
+            Inbox::CloseBlocked => {
+                for conn in self.conns.borrow().values() {
+                    self.close_if_blocked(conn);
+                }
+            }
             Inbox::Shutdown => {
                 self.is_stopping.set(true);
                 for conn in self.conns.borrow().values() {
@@ -397,9 +436,12 @@ impl Worker {
     fn deliver_one(&self, live: &LiveEvent, matched: &mut Vec<SubKey>) {
         matched.clear();
         self.subs.borrow_mut().find_matches(&live.event, matched);
+        let is_restricted = self.read_rules().readers_of(live.event.kind).is_some();
+        let can_read =
+            |conn: &Conn| !is_restricted || conn.session.borrow().viewer().can_read(&live.event);
         let conns = self.conns.borrow();
         for key in matched.iter() {
-            if let Some(conn) = conns.get(&key.conn) {
+            if let Some(conn) = conns.get(&key.conn).filter(|conn| can_read(conn)) {
                 self.push_to(conn, |session| session.deliver(self, key.slot, &live.body));
             }
         }
@@ -468,8 +510,11 @@ impl Worker {
     }
 
     pub fn try_submit(&self, client: Client, submission: Submission) -> Result<(), Blocked> {
-        let (Submission::Write(live) | Submission::Broadcast(live)) = &submission;
-        match self.shared.event_budget.try_reserve(live) {
+        match self
+            .shared
+            .event_budget
+            .try_reserve(submission.live_event())
+        {
             Some(budget) => self.launch(client, submission, budget),
             None => Err(Blocked::OnBudget(Box::new(submission))),
         }
@@ -479,7 +524,7 @@ impl Worker {
         let undelivered = match blocked {
             Blocked::OnInboxes(undelivered) => undelivered,
             Blocked::OnBudget(submission) => {
-                let (Submission::Write(live) | Submission::Broadcast(live)) = &*submission;
+                let live = submission.live_event();
                 let Some(budget) = self.shared.event_budget.reserve(live).await else {
                     return;
                 };
@@ -504,11 +549,13 @@ impl Worker {
         submission: Submission,
         budget: OwnedSemaphorePermit,
     ) -> Result<(), Blocked> {
+        let asks_to_vanish = matches!(submission, Submission::Vanish(..));
         match submission {
-            Submission::Write(live) => {
+            Submission::Write(live, charge) | Submission::Vanish(live, charge) => {
                 let incoming = IncomingEvent {
-                    client,
+                    submitter: Submitter::Client { client, charge },
                     live,
+                    asks_to_vanish,
                     budget,
                 };
                 if self.writer.send(incoming).is_err() {
@@ -622,11 +669,15 @@ mod tests {
     use tokio::time::timeout;
 
     use super::*;
+    use crate::clock::unix_now;
+    use crate::config::PublicUrl;
     use crate::connection::serve;
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
+    use crate::load::Load;
     use crate::policy;
     use crate::query::{Slice, SliceEnd, SliceLimits, run_slice};
+    use crate::read_rules::read_rules;
     use crate::stream::Stream;
     use crate::test_support::{TemporaryDir, country, country_database, temporary_dir};
 
@@ -635,6 +686,7 @@ mod tests {
     const SOCKET_BUFFER_BYTES: usize = 8 * 1024;
     const LARGE: usize = 100_000;
     const MASK: [u8; 4] = [1, 2, 3, 4];
+    const PUBLIC_URL: &str = "wss://relay.example/";
 
     struct Stage {
         worker: Rc<Worker>,
@@ -661,14 +713,21 @@ mod tests {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, CountryRules::load(&config.access).unwrap(), None)
-                .unwrap(),
+            read_rules: read_rules(&config.nips),
+            rules: HandshakeRules::new(
+                &config,
+                Arc::new(Moderation::open(&config, None).unwrap()),
+                CountryRules::load(&config.access).unwrap(),
+                None,
+            ),
             store,
             search: None,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
+            syncs: SyncRules::new(&config).unwrap(),
             refused_events: RefusedEvents::default(),
             access_log: None,
             inboxes: vec![inbox_sender],
@@ -721,9 +780,18 @@ mod tests {
         }
 
         async fn finish_next_query(&mut self) {
+            let job = self.next_query().await;
+            self.finish_query(job);
+        }
+
+        async fn next_query(&mut self) -> QueryJob {
             let job = timeout(PATIENCE, self.queries.recv()).await.unwrap();
+            job.unwrap()
+        }
+
+        fn finish_query(&self, job: QueryJob) {
             let slice = Slice {
-                job: job.unwrap(),
+                job,
                 frames: Bytes::new(),
                 end: SliceEnd::Done,
                 completeness: Completeness::Unknown,
@@ -883,6 +951,26 @@ mod tests {
             let message = self.next_text().await;
             assert_eq!(message[0], "EVENT");
             assert_eq!(message[2]["id"], hex::encode(&event.id));
+        }
+
+        async fn authenticate(&mut self, seed: u64) {
+            let challenge = self.next_text().await;
+            assert_eq!(challenge[0], "AUTH");
+            let tags = [
+                vec!["relay".to_owned(), PUBLIC_URL.to_owned()],
+                vec![
+                    "challenge".to_owned(),
+                    challenge[1].as_str().unwrap().to_owned(),
+                ],
+            ];
+            let answer =
+                SigningKey::from_seed(seed).sign_event(unix_now(), 22242, tags.to_vec(), "");
+            let mut json = Vec::new();
+            answer.write_json(&mut json);
+            let event: Value = serde_json::from_slice(&json).unwrap();
+            self.send(&json!(["AUTH", event])).await;
+            let ok = self.next_text().await;
+            assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(true)), "{ok}");
         }
 
         async fn expect_pings(&mut self, mut count: usize) {
@@ -1198,19 +1286,20 @@ mod tests {
             let mut watcher = stage.worker.shared.admission.enter().unwrap();
             assert!(watcher.count_against(IpAddr::from([127, 0, 0, 1]).into()));
             let load = watcher.source_load();
+            let values = |load: &SourceLoad| load.used().values;
 
             let mut idle = Peer::join_worker(&other_worker).await;
             idle.send(&json!(["REQ", "s", {"kinds": [1, 2], "limit": 0}]))
                 .await;
             assert_eq!(idle.next_text().await[0], "EOSE");
-            assert_eq!(load.used(), 2);
+            assert_eq!(values(&load), 2);
 
             let mut peer = Peer::join(&stage).await;
             peer.send(&json!(["REQ", "a", pairs(64, 64)])).await;
             peer.send(&json!(["COUNT", "b", pairs(64, 64)])).await;
             stage
                 .until("実行中の分を数える", |_| {
-                    load.used() == 2 + 2 * 4096
+                    values(&load) == 2 + 2 * 4096
                 })
                 .await;
             for kind in ["REQ", "COUNT"] {
@@ -1220,20 +1309,20 @@ mod tests {
                 let reason = closed[2].as_str().unwrap();
                 assert!(reason.starts_with("error: ") && reason.contains("your address"));
             }
-            assert_eq!(load.used(), 2 + 2 * 4096);
+            assert_eq!(values(&load), 2 + 2 * 4096);
 
             stage.finish_next_query().await;
             assert_eq!(peer.next_text().await, json!(["EOSE", "a"]));
-            assert_eq!(load.used(), 2 + 128 + 4096);
+            assert_eq!(values(&load), 2 + 128 + 4096);
             stage.finish_next_query().await;
             assert_eq!(peer.next_text().await[0], "COUNT");
-            assert_eq!(load.used(), 2 + 128);
+            assert_eq!(values(&load), 2 + 128);
             peer.send(&json!(["REQ", "a", {"kinds": [1], "limit": 0}]))
                 .await;
             assert_eq!(peer.next_text().await[0], "EOSE");
-            assert_eq!(load.used(), 2 + 1);
+            assert_eq!(values(&load), 2 + 1);
             peer.send(&json!(["CLOSE", "a"])).await;
-            stage.until("閉じた分が戻る", |_| load.used() == 2).await;
+            stage.until("閉じた分が戻る", |_| values(&load) == 2).await;
 
             for ending in ["切断", "close", "打ち切り"] {
                 let mut leaving = Peer::join(&stage).await;
@@ -1243,7 +1332,7 @@ mod tests {
                 leaving.send(&json!(["COUNT", "c", pairs(64, 64)])).await;
                 stage
                     .until("実行中の分を数える", |_| {
-                        load.used() == 2 + 3 + 2 * 4096
+                        values(&load) == 2 + 3 + 2 * 4096
                     })
                     .await;
                 let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
@@ -1258,11 +1347,11 @@ mod tests {
                     _ => {
                         let conn = stage.conn(id).unwrap();
                         conn.session.borrow_mut().abandon(&stage.worker);
-                        assert_eq!(load.used(), 2);
+                        assert_eq!(values(&load), 2);
                         conn.wake();
                     }
                 }
-                stage.until(ending, |_| load.used() == 2).await;
+                stage.until(ending, |_| values(&load) == 2).await;
                 let late = Slice {
                     job: job.unwrap(),
                     frames: Bytes::new(),
@@ -1277,10 +1366,12 @@ mod tests {
                         stage.conn(id).is_none()
                     })
                     .await;
-                assert_eq!(load.used(), 2, "{ending}");
+                assert_eq!(values(&load), 2, "{ending}");
             }
             drop(idle);
-            stage.until("すべて戻る", |_| load.used() == 0).await;
+            stage
+                .until("すべて戻る", |_| load.used() == Load::default())
+                .await;
         });
     }
 
@@ -1290,6 +1381,7 @@ mod tests {
             let stage = stage(|config| {
                 config.server.workers = 2;
                 config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_subscription_memory_percent_per_ip = 0;
                 config.limits.max_filter_values_per_connection = 100_000;
                 config.limits.max_subscriptions = 1000;
                 config.limits.req_rate_per_sec = 0;
@@ -1346,6 +1438,7 @@ mod tests {
         run(async {
             let stage = stage(|config| {
                 config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_subscription_memory_percent_per_ip = 0;
                 config.limits.max_filter_values_per_connection = 100_000;
                 config.limits.max_subscriptions = 1000;
                 config.limits.req_rate_per_sec = 0;
@@ -1471,9 +1564,12 @@ mod tests {
 
     impl Caller {
         fn join(stage: &Stage) -> Self {
-            let load = SourceLoad::with_limit(0);
+            let load = SourceLoad::with_limit(Load::UNLIMITED);
             let source = IpAddr::from([127, 0, 0, 1]).into();
-            let registration = stage.worker.register(source, load.clone(), None);
+            let registration =
+                stage
+                    .worker
+                    .register(source, load.clone(), Quota::unlimited(), None);
             Self { registration, load }
         }
 
@@ -1665,7 +1761,7 @@ mod tests {
         stage.publish(EPHEMERAL, "held");
         caller.finish_queries(&stage);
         assert_eq!(caller.received(), ["EOSE", "held"]);
-        assert_eq!(caller.load.used(), 2000);
+        assert_eq!(caller.load.used().values, 2000);
     }
 
     #[test]
@@ -1683,7 +1779,7 @@ mod tests {
         caller.finish_registering(&stage);
         caller.finish_queries(&stage);
         assert_eq!(caller.received(), ["EOSE"]);
-        assert_eq!(caller.load.used(), 2000);
+        assert_eq!(caller.load.used().values, 2000);
     }
 
     #[test]
@@ -1701,12 +1797,12 @@ mod tests {
             caller.finish_queries(&stage);
             assert_eq!(caller.received(), ["EOSE"], "{id} {count}");
         }
-        assert_eq!(caller.load.used(), 2800);
+        assert_eq!(caller.load.used().values, 2800);
         assert_eq!(stage.worker.subs.borrow().len(), 2);
 
         caller.send(&stage, &json!(["REQ", "b", many_topics(0, 600)]));
         assert_eq!(caller.received(), ["CLOSED"]);
-        assert_eq!(caller.load.used(), 2800);
+        assert_eq!(caller.load.used().values, 2800);
 
         caller.send(
             &stage,
@@ -1714,7 +1810,7 @@ mod tests {
         );
         assert!(!caller.is_registering());
         assert_eq!(caller.received(), ["CLOSED"]);
-        assert_eq!(caller.load.used(), 1000);
+        assert_eq!(caller.load.used().values, 1000);
         assert_eq!(stage.worker.subs.borrow().len(), 1);
     }
 
@@ -1735,7 +1831,7 @@ mod tests {
                         assert!(caller.register_some(&stage));
                     }
                     assert!(caller.is_registering());
-                    assert_eq!(caller.load.used(), 2000);
+                    assert_eq!(caller.load.used().values, 2000);
                     assert!(worker.subscription_memory().used() > empty + 2000 * 32);
 
                     let load = caller.load.clone();
@@ -1745,7 +1841,7 @@ mod tests {
                         _ => drop(caller),
                     }
                     let case = format!("{ending} {is_replacing} {turns_before}");
-                    assert_eq!(load.used(), 0, "{case}");
+                    assert_eq!(load.used(), Load::default(), "{case}");
                     assert!(worker.subs.borrow().is_empty(), "{case}");
                     stage.finish_tidying();
                     assert_eq!(worker.subscription_memory().used(), empty, "{case}");
@@ -1824,6 +1920,7 @@ mod tests {
         run(async {
             let mut stage = stage(|config| {
                 config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_subscription_memory_percent_per_ip = 0;
                 config.limits.max_filter_values_per_connection = 1_000_000;
             });
             stage.serve_inbox_in_background();
@@ -1884,6 +1981,166 @@ mod tests {
             std::fs::write(&path, loopback_in("JP")).unwrap();
             assert!(database.load_again_if_updated().unwrap());
             Peer::join(&stage).await;
+        });
+    }
+
+    #[test]
+    fn 読めないイベントは_eose_までの保留にも加えない() {
+        const RECIPIENT: u64 = 2;
+        run(async {
+            let mut stage = stage(|config| {
+                config.nips.nip42 = true;
+                config.nips.nip59 = true;
+                config.server.public_url =
+                    Some(PublicUrl::try_from(PUBLIC_URL.to_owned()).unwrap());
+            });
+            stage.serve_inbox_in_background();
+            let mut anonymous = Peer::join(&stage).await;
+            assert_eq!(anonymous.next_text().await[0], "AUTH");
+            let mut recipient = Peer::join(&stage).await;
+            recipient.authenticate(RECIPIENT).await;
+            let mut other = Peer::join(&stage).await;
+            other.authenticate(RECIPIENT + 1).await;
+
+            let address = hex::encode(&SigningKey::from_seed(RECIPIENT).pubkey());
+            let to_recipient = vec![vec!["p".to_owned(), address.clone()]];
+            let wrap = |created_at, kind| {
+                SigningKey::from_seed(9).sign_event(created_at, kind, to_recipient.clone(), "")
+            };
+            let held = [wrap(1, 1059), wrap(2, 21059), wrap(3, 1)];
+            for (peer, can_read) in [
+                (&mut anonymous, false),
+                (&mut recipient, true),
+                (&mut other, false),
+            ] {
+                let eose = match can_read {
+                    true => json!(["EOSE", "s"]),
+                    false => json!(["EOSE", "s", ["auth"]]),
+                };
+                peer.send(&json!(["REQ", "s", {"#p": [address]}])).await;
+                let query = stage.next_query().await;
+                for event in &held {
+                    stage.hand_out(event.clone());
+                }
+                stage.finish_query(query);
+                assert_eq!(peer.next_text().await, eose);
+                let after_eose = wrap(4, 1059);
+                stage.hand_out(after_eose.clone());
+                let last = wrap(5, 1);
+                stage.hand_out(last.clone());
+                let received = held.iter().chain([&after_eose, &last]);
+                for event in received.filter(|event| can_read || event.kind == 1) {
+                    peer.expect_event(event).await;
+                }
+                peer.send(&json!(["CLOSE", "s"])).await;
+            }
+        });
+    }
+
+    fn one_slice_of(stage: &Stage, job: QueryJob) -> Slice {
+        let limits = SliceLimits {
+            budget: usize::MAX,
+            bytes: usize::MAX,
+            max_effort: u64::MAX,
+        };
+        run_slice(stage.worker.store(), limits, job)
+    }
+
+    fn return_slice(stage: &Stage, slice: Slice) {
+        stage.worker.shared.inboxes[0]
+            .try_send(Inbox::Slice(Box::new(slice)))
+            .unwrap();
+    }
+
+    async fn next_job(stage: &mut Stage) -> QueryJob {
+        let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
+        job.unwrap()
+    }
+
+    const OPEN_A_SYNC: [&str; 2] = ["NEG-OPEN", "s"];
+    const EMPTY_SET: &str = "6100000200";
+
+    #[test]
+    fn 接続を閉じ始めた時点で_閉じ終わる前でも同期のメモリを戻す() {
+        run(async {
+            let stage = stage(|config| config.nips.nip77 = true);
+            let used = || stage.worker.shared.syncs.memory.used();
+            let endings: [fn(&mut Session, &Worker); 2] = [
+                |session, worker| session.begin_close(worker, None, ""),
+                Session::abandon,
+            ];
+            for end in endings {
+                let caller = Caller::join(&stage);
+                for id in ["open", "waiting"] {
+                    caller.finish_queries(&stage);
+                    caller.send(&stage, &json!(["NEG-OPEN", id, {}, EMPTY_SET]));
+                }
+                assert!(used() > 2048, "{}", used());
+                end(&mut caller.session(), &stage.worker);
+                assert_eq!(used(), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn 同期のメモリは_切断すると戻り_処理中の分はスライスが戻った時点で戻る() {
+        run(async {
+            let mut stage = stage(|config| config.nips.nip77 = true);
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::join(&stage).await;
+            let [label, id] = OPEN_A_SYNC;
+            for id in [id, "second"] {
+                peer.send(&json!([label, id, {}, EMPTY_SET])).await;
+            }
+            let used = |stage: &Stage| stage.worker.shared.syncs.memory.used();
+            let job = next_job(&mut stage).await;
+            stage
+                .until("2 件目も計上する", |stage| used(stage) >= 2 * 2048)
+                .await;
+            let of_both = used(&stage);
+            let gone = peer.id;
+            drop(peer);
+            stage
+                .until("切断を検出する", |stage| stage.conn(gone).is_none())
+                .await;
+            assert_eq!(used(&stage), of_both / 2);
+            return_slice(&stage, one_slice_of(&stage, job));
+            stage.until("すべて戻る", |stage| used(stage) == 0).await;
+        });
+    }
+
+    #[test]
+    fn 応答を待たない_neg_msg_は同期を閉じ_処理中だった応答は開き直した同期に混ざらない() {
+        run(async {
+            let mut stage = stage(|config| config.nips.nip77 = true);
+            stage.serve_inbox_in_background();
+            let mut peer = Peer::join(&stage).await;
+            let [label, id] = OPEN_A_SYNC;
+            let open = json!([label, id, {}, EMPTY_SET]);
+            peer.send(&open).await;
+            let first = next_job(&mut stage).await;
+            peer.send(&json!(["NEG-MSG", id, EMPTY_SET])).await;
+            let refused = peer.next_text().await;
+            assert_eq!((&refused[0], &refused[1]), (&json!("NEG-ERR"), &json!(id)));
+            assert!(refused[2].as_str().unwrap().starts_with("invalid: "));
+
+            peer.send(&open).await;
+            peer.send(&json!(["REQ", "r", {"limit": 0}])).await;
+            assert_eq!(peer.next_text().await, json!(["EOSE", "r"]));
+            let mut stale = one_slice_of(&stage, first);
+            while stale.end == SliceEnd::More {
+                stale = one_slice_of(&stage, stale.job);
+            }
+            assert!(!stale.frames.is_empty());
+            return_slice(&stage, stale);
+
+            let second = next_job(&mut stage).await;
+            peer.send(&json!(["REQ", "r", {"limit": 0}])).await;
+            assert_eq!(peer.next_text().await, json!(["EOSE", "r"]));
+            return_slice(&stage, one_slice_of(&stage, second));
+            let second = next_job(&mut stage).await;
+            return_slice(&stage, one_slice_of(&stage, second));
+            assert_eq!(peer.next_text().await, json!(["NEG-MSG", id, "61"]));
         });
     }
 }

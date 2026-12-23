@@ -3,7 +3,7 @@ mod relay;
 
 pub use client::{
     ClientMessage, ClientMessageError, ErrorReply, MessageErrorKind, MessageLimits, Request,
-    RequestKind,
+    RequestKind, SyncMessage, SyncRequest,
 };
 pub use relay::{EoseHint, RelayMessage};
 
