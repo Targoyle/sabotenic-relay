@@ -346,7 +346,7 @@ fn assert_only_visible(client: &mut Client, visible: &[&Event]) {
     };
     for filter in [json!({"limit": 500}), json!({"kinds": [1, 62, 1059]})] {
         let found = client.query("found", filter.clone());
-        client.send(json!(["CLOSE", "found"]));
+        client.close_subscription("found");
         assert_eq!(found.len(), visible.len(), "{filter}");
         assert_eq!(count(client, filter), visible.len() as u64);
     }
