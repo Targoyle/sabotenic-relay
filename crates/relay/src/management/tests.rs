@@ -752,11 +752,16 @@ fn 招待コードの一覧を返し_変更の記録には値を残さない() {
 }
 
 #[test]
-fn ロールと招待コードの不正な引数はエラーにして_何も変更しない() {
+fn ロールと招待コードの不正な引数はエラーにして_最後に使った時刻のほかは何も変更しない() {
     let api = Sequence::new(Stage::with_membership());
     let member = "0a".repeat(32);
     api.result("allowpubkey", &json!([member]));
-    let before = api.stage.management.moderation.read(Clone::clone);
+    let state = || {
+        let mut state = api.stage.management.moderation.read(Clone::clone);
+        state.last_authorized_at = 0;
+        state
+    };
+    let before = state();
     for (method, params) in [
         ("createrole", json!([])),
         ("createrole", json!([""])),
@@ -783,7 +788,7 @@ fn ロールと招待コードの不正な引数はエラーにして_何も変�
         let outcome = api.call(method, &params);
         assert!(!error_of(&outcome).is_empty(), "{method} {params}");
     }
-    assert_eq!(api.stage.management.moderation.read(Clone::clone), before);
+    assert_eq!(state(), before);
 }
 
 #[test]
