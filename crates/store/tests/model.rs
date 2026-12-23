@@ -592,7 +592,7 @@ proptest! {
             1..30,
         ),
         raw in raw_filters(),
-        budget in 1..6usize,
+        budget in 1..24usize,
     ) {
         let t = TestStore::new();
         let mut world = World::default();

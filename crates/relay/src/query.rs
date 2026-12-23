@@ -19,7 +19,7 @@ use crate::sync::SyncJob;
 
 const QUERY_BYTES: usize = 2048;
 const FILTER_BYTES: usize = 1024;
-const SOURCE_BYTES: usize = 40;
+const ENTRY_BYTES: usize = 40;
 const TAG_VALUE_BYTES: usize = size_of::<Vec<u8>>() + 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,8 +219,8 @@ impl CountQuery {
 
 pub fn memory_estimate(filters: &[Filter], weight: Weight, viewer: &Viewer) -> usize {
     let values: usize = filters.iter().map(value_bytes).sum();
-    let sources = weight.sources * SOURCE_BYTES;
-    QUERY_BYTES + filters.len() * FILTER_BYTES + values + sources + viewer.memory_usage()
+    let entries = Query::most_entries_held(weight.sources) * ENTRY_BYTES;
+    QUERY_BYTES + filters.len() * FILTER_BYTES + values + entries + viewer.memory_usage()
 }
 
 fn search_memory_estimate(search: &SearchQuery) -> usize {
@@ -695,7 +695,7 @@ mod tests {
             kinds: Some((0..64).collect()),
             ..Filter::default()
         };
-        assert!(used_by(vec![pairs]) >= 4096 * SOURCE_BYTES);
+        assert!(used_by(vec![pairs]) >= Query::most_entries_held(4096) * ENTRY_BYTES);
         let long_value = Filter {
             tags: vec![TagFilter {
                 name: b't',
