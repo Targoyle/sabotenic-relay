@@ -154,6 +154,41 @@ fn 件数を返し_購読は作らない() {
 }
 
 #[test]
+fn 最初のタグ条件の値が_1_つなら件数に_hyperloglog_のレジスタを添える() {
+    let relay = TestRelay::start(|_| {});
+    let mut client = relay.connect();
+    let target = "0".repeat(64);
+    let mut expected = [0u8; 256];
+    for seed in 1..=5 {
+        let key = SigningKey::from_seed(seed);
+        let tags = vec![vec!["e".to_owned(), target.clone()]];
+        let reaction = key.sign_event(now(), 7, tags, "+");
+        client.publish_accepted(&reaction);
+        let bits: String = reaction.pubkey[9..]
+            .iter()
+            .map(|byte| format!("{byte:08b}"))
+            .collect();
+        let rank = bits.find('1').unwrap() as u8 + 1;
+        let register = &mut expected[usize::from(reaction.pubkey[8])];
+        *register = rank.max(*register);
+    }
+    let hll: String = expected.iter().map(|rank| format!("{rank:02x}")).collect();
+    client.send(json!(["COUNT", "c", {"kinds": [7], "#e": [target]}]));
+    assert_eq!(
+        client.recv(),
+        json!(["COUNT", "c", {"count": 5, "hll": hll}])
+    );
+
+    let other = "1".repeat(64);
+    for filter in [json!({"kinds": [7]}), json!({"#e": [target, other]})] {
+        client.send(json!(["COUNT", "c", filter]));
+        assert_eq!(client.recv(), json!(["COUNT", "c", {"count": 5}]));
+    }
+    client.send(json!(["COUNT", "c", {"#e": [target]}, {"kinds": [7]}]));
+    assert_eq!(client.recv(), json!(["COUNT", "c", {"count": 5}]));
+}
+
+#[test]
 fn 拒否した_req_は同_id_の購読を終了させ_拒否した_count_は終了させない() {
     let relay = TestRelay::start(|_| {});
     let mut client = relay.connect();
@@ -248,14 +283,4 @@ fn 削除済みイベントは再送されても拒否する() {
     client.publish_accepted(&deletion);
     let (accepted, reason) = client.publish(&event);
     assert!(!accepted && reason.starts_with("blocked: "), "{reason}");
-}
-
-#[test]
-fn 認証には未対応と応答する() {
-    let relay = TestRelay::start(|_| {});
-    let event = SigningKey::from_seed(1).sign_event(now(), 22242, vec![], "");
-    let mut client = relay.connect();
-    client.send_text(event_message(&event).replacen("EVENT", "AUTH", 1));
-    let ok = client.recv();
-    assert_eq!((&ok[0], &ok[2]), (&json!("OK"), &json!(false)));
 }

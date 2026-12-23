@@ -1,15 +1,18 @@
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, Request, RequestKind, SubscriptionId};
+use sabotenic_store::Completeness;
 use sabotenic_subs::estimate_memory;
 use tokio::time::Instant;
 
-use super::{Phase, Session};
+use super::{Phase, Session, TOO_MANY_REQUESTS};
 use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::flow::EventBody;
 use crate::memory::MemoryShare;
 use crate::policy::{self, Weight};
-use crate::query::{CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work, memory_estimate};
+use crate::query::{
+    CountQuery, QueryJob, Slice, SliceEnd, StoredQuery, Work, eose_hints, memory_estimate,
+};
 use crate::rate::WaitMillis;
 use crate::search::SearchQuery;
 use crate::worker::{SubKey, Worker};
@@ -17,6 +20,8 @@ use crate::worker::{SubKey, Worker};
 const HELD_EVENT_OVERHEAD_BYTES: usize = 32;
 const COUNT_TURNED_OFF: &str = "unsupported: this relay does not support COUNT";
 const COUNT_OF_SEARCH: &str = "unsupported: COUNT cannot be combined with `search`";
+const SEARCH_FOR_NEW_EVENTS: &str =
+    "unsupported: `search` returns stored events only, so it cannot be combined with `limit` 0";
 const TOO_MUCH_WORK: &str = "error: this query needs too much work, please narrow it down";
 
 #[derive(Debug)]
@@ -70,7 +75,13 @@ impl Session {
             }
         }
         let weight = Weight::of_req(&filters);
-        if !self.admits(worker, &id, weight) {
+        let is_admitted = if filters.iter().any(policy::searches_only_new_events) {
+            self.refuse_unsupported(&id, SEARCH_FOR_NEW_EVENTS);
+            false
+        } else {
+            self.admits(worker, &id, weight)
+        };
+        if !is_admitted {
             if let Some(slot) = superseded_slot {
                 self.end_slot(worker, slot);
             }
@@ -150,7 +161,8 @@ impl Session {
             weight,
             now,
             worker.subscription_memory(),
-        );
+        )
+        .reporting_completeness(worker.nips().nip67);
         let subscription = Subscription {
             id,
             serial,
@@ -163,7 +175,7 @@ impl Session {
             *place = Some(subscription);
         }
         if stored.is_done() {
-            self.finish_stored_events(slot);
+            self.finish_stored_events(slot, stored.completeness(worker.store()));
         } else {
             self.waiting_jobs.push_back(QueryJob {
                 worker: worker.index(),
@@ -181,10 +193,7 @@ impl Session {
             true => has_search.then_some(COUNT_OF_SEARCH),
         };
         if let Some(reason) = unsupported {
-            if self.is_within_rate_or_closed(&request.id) {
-                self.reply_closed(&request.id, reason);
-            }
-            return;
+            return self.refuse_unsupported(&request.id, reason);
         }
         let weight = Weight::of_count(&request.filters);
         if !self.admits(worker, &request.id, weight) {
@@ -238,13 +247,19 @@ impl Session {
         }
     }
 
+    fn refuse_unsupported(&mut self, id: &SubscriptionId, reason: &str) {
+        if self.is_within_rate_or_closed(id) {
+            self.reply_closed(id, reason);
+        }
+    }
+
     fn is_within_rate_or_closed(&mut self, id: &SubscriptionId) -> bool {
         let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) else {
             return true;
         };
         self.outbox.push_message(RelayMessage::Closed {
             subscription_id: id.as_str(),
-            message: "rate-limited: too many requests",
+            message: TOO_MANY_REQUESTS,
             params: Some(&wait.to_string()),
         });
         false
@@ -254,7 +269,9 @@ impl Session {
         if !self.is_within_rate_or_closed(id) {
             return false;
         }
-        let refusal = policy::refuse_subscription_id(&self.limits, id)
+        let refusal = self
+            .refuse_unauthenticated_reading(worker)
+            .or_else(|| policy::refuse_subscription_id(&self.limits, id))
             .or_else(|| policy::refuse_heavy_request(&self.limits, weight))
             .or_else(|| self.refuse_for_open_work(weight))
             .or_else(|| {
@@ -382,7 +399,12 @@ impl Session {
         if self.phase != Phase::Open {
             return;
         }
-        let Slice { job, frames, end } = slice;
+        let Slice {
+            job,
+            frames,
+            end,
+            completeness,
+        } = slice;
         match &job.work {
             Work::Stored(stored) => {
                 let serial = stored.subscription_serial;
@@ -396,7 +418,7 @@ impl Session {
                 self.outbox.push_query_frames(frames);
                 match end {
                     SliceEnd::More => self.waiting_jobs.push_back(job),
-                    SliceEnd::Done => self.finish_stored_events(slot),
+                    SliceEnd::Done => self.finish_stored_events(slot, completeness),
                     SliceEnd::TooMuchWork => self.close_slot(worker, slot, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
                         self.close_slot(worker, slot, "error: could not read the stored events");
@@ -410,6 +432,7 @@ impl Session {
                         subscription_id: count.id.as_str(),
                         count: count.total(),
                         approximate: false,
+                        hll: count.hll(),
                     }),
                     SliceEnd::TooMuchWork => self.reply_closed(&count.id, TOO_MUCH_WORK),
                     SliceEnd::Failed => {
@@ -422,12 +445,13 @@ impl Session {
         }
     }
 
-    fn finish_stored_events(&mut self, slot: usize) {
+    fn finish_stored_events(&mut self, slot: usize, completeness: Completeness) {
         let Some(Some(subscription)) = self.subscriptions.get_mut(slot) else {
             return;
         };
         self.outbox.push_message(RelayMessage::Eose {
             subscription_id: subscription.id.as_str(),
+            hints: eose_hints(completeness),
         });
         let load_while_running = subscription.load();
         let held_until_eose = subscription.held_until_eose.take();

@@ -8,8 +8,8 @@ use common::*;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
-use sabotenic_proto::{Event, EventView, Filter, Id, KindClass, Pubkey, classify};
-use sabotenic_store::{Count, Progress, Query, WriteOutcome};
+use sabotenic_proto::{Event, EventView, Filter, HyperLogLog, Id, KindClass, Pubkey, classify};
+use sabotenic_store::{Completeness, Count, Progress, Query, WriteOutcome};
 
 #[derive(Default)]
 struct Model {
@@ -113,11 +113,26 @@ impl Model {
             .collect()
     }
 
-    fn count(&self, filters: &[Filter], now: u64) -> u64 {
+    fn is_stopped_by_limit(&self, filter: &Filter, now: u64) -> bool {
+        let is_full = |limit| self.select(filter, now).len() as u64 == limit;
+        !filter.is_empty_set() && filter.limit.is_some_and(is_full)
+    }
+
+    fn counted(&self, filters: &[Filter], now: u64) -> impl Iterator<Item = &Event> {
         self.events
             .iter()
-            .filter(|ev| alive(ev, now) && filters.iter().any(|f| f.matches(*ev)))
-            .count() as u64
+            .filter(move |ev| alive(ev, now) && filters.iter().any(|f| f.matches(*ev)))
+    }
+
+    fn count(&self, filters: &[Filter], now: u64) -> u64 {
+        self.counted(filters, now).count() as u64
+    }
+
+    fn hll(&self, filters: &[Filter], now: u64) -> Option<HyperLogLog> {
+        let mut hll = HyperLogLog::for_filters(filters)?;
+        self.counted(filters, now)
+            .for_each(|ev| hll.add(&ev.pubkey));
+        Some(hll)
     }
 }
 
@@ -388,16 +403,26 @@ proptest! {
                 prop_assert_eq!(got, model.select(filter, now), "{:?}", filter);
             }
             let expected = model.query(&filters, now);
+            let left_out = model.count(&filters, now) - expected.len() as u64;
             let mut efforts = HashSet::new();
             for budget in [1, budget, usize::MAX] {
-                let got = query_ids(&t.store, filters.clone(), now, budget);
+                let (got, query) = finished_query(&t.store, filters.clone(), now, budget);
                 prop_assert_eq!(&got, &expected, "ステップ上限 {}、{:?}", budget, &filters);
+                match t.store.completeness(&query).unwrap() {
+                    Completeness::Complete => prop_assert_eq!(left_out, 0, "{:?}", &filters),
+                    Completeness::HasMore => prop_assert_ne!(left_out, 0, "{:?}", &filters),
+                    Completeness::Unknown => {
+                        let is_stopped = |filter| model.is_stopped_by_limit(filter, now);
+                        prop_assert!(filters.iter().any(is_stopped), "{:?}", &filters);
+                    }
+                }
 
                 let mut count = Count::new(filters.clone(), now);
                 while t.store.count_step(&mut count, budget).unwrap() == Progress::More {}
                 efforts.insert(count.effort());
                 if count_is_exact(&filters) {
                     prop_assert_eq!(count.total(), model.count(&filters, now));
+                    prop_assert_eq!(count.hll().cloned(), model.hll(&filters, now));
                 }
             }
             prop_assert_eq!(efforts.len(), 1, "分割方法によって累計コストが変わった");
@@ -433,6 +458,7 @@ proptest! {
         let mut query = Query::new(filters.clone(), NOW);
         let mut count = Count::new(filters.clone(), NOW);
         let mut got: Vec<Event> = Vec::new();
+        let mut is_checked = false;
         let mut between = between.iter();
         while !query.is_done() || !count.is_done() {
             t.store
@@ -443,6 +469,22 @@ proptest! {
                     ControlFlow::Continue(())
                 })
                 .unwrap();
+            if query.is_done() && !is_checked {
+                is_checked = true;
+                let is_left_out = |id: &Id| {
+                    let ev = events.iter().find(|ev| ev.id == *id).unwrap();
+                    filters.iter().any(|f| f.matches(ev)) && got.iter().all(|got| got.id != *id)
+                };
+                match t.store.completeness(&query).unwrap() {
+                    Completeness::Complete => {
+                        prop_assert!(!world.always.iter().any(is_left_out), "{:?}", &filters);
+                    }
+                    Completeness::HasMore => {
+                        prop_assert!(world.stored().iter().any(is_left_out), "{:?}", &filters);
+                    }
+                    Completeness::Unknown => {}
+                }
+            }
             t.store.count_step(&mut count, budget).unwrap();
             if let Some((batch, write_budget)) = between.next() {
                 world.write(&t, &events, batch, *write_budget);

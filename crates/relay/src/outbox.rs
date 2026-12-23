@@ -379,6 +379,7 @@ mod tests {
         let mut outbox = empty();
         outbox.push_message(RelayMessage::Eose {
             subscription_id: "a",
+            hints: &[],
         });
         assert_eq!(contents(&outbox), b"\x81\x0c[\"EOSE\",\"a\"]");
     }

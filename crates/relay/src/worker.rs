@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep};
 use crate::access_log::{AccessLog, Visitor};
 use crate::admission::Admission;
 use crate::client_address::Source;
-use crate::config::{Config, Limits, Nips};
+use crate::config::{Auth, Config, Limits, Nips};
 use crate::flow::{
     Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
 };
@@ -219,6 +219,10 @@ impl Worker {
         &self.shared.config.nips
     }
 
+    pub fn auth(&self) -> &Auth {
+        &self.shared.config.auth
+    }
+
     pub fn message_limits(&self) -> &MessageLimits {
         &self.shared.message_limits
     }
@@ -308,13 +312,14 @@ impl Worker {
             conn: id,
             source,
         };
-        let session = Session::new(
+        let mut session = Session::new(
             client,
             Arc::clone(&self.shared.limits),
             self.shared.config.storage.query_slice_bytes,
             self.send_memory(),
             source_load,
         );
+        session.challenge_if_unsent(self);
         let conn = Rc::new(Conn {
             client,
             session: RefCell::new(session),
@@ -607,7 +612,7 @@ mod tests {
     use bytes::Bytes;
     use sabotenic_proto::signing::SigningKey;
     use sabotenic_proto::{Event, TagFilter, hex};
-    use sabotenic_store::StoreOptions;
+    use sabotenic_store::{Completeness, StoreOptions};
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role, client};
     use serde_json::{Value, json};
     use socket2::SockRef;
@@ -721,6 +726,7 @@ mod tests {
                 job: job.unwrap(),
                 frames: Bytes::new(),
                 end: SliceEnd::Done,
+                completeness: Completeness::Unknown,
             };
             self.worker.shared.inboxes[0]
                 .try_send(Inbox::Slice(Box::new(slice)))
@@ -1261,6 +1267,7 @@ mod tests {
                     job: job.unwrap(),
                     frames: Bytes::new(),
                     end: SliceEnd::Done,
+                    completeness: Completeness::Unknown,
                 };
                 stage.worker.shared.inboxes[0]
                     .try_send(Inbox::Slice(Box::new(late)))
