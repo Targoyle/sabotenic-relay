@@ -28,7 +28,13 @@ const DEFAULT_MAX_DELETION_MARKS: u64 = 1_000_000;
 const DEFAULT_MAX_VANISH_MARKS: u64 = 100_000;
 const DEFAULT_MAX_VANISHED_WRAPS: u64 = 1_000_000;
 
-const MAX_DATABASES: u32 = 16;
+const MAX_DATABASES: u32 = 32;
+const NAMED_DATABASES: usize = 16;
+
+const _: () = assert!(
+    NAMED_DATABASES <= MAX_DATABASES as usize,
+    "MAX_DATABASES is too small to open every database"
+);
 
 pub(crate) type Db = heed::Database<'static, Bytes, Bytes>;
 
@@ -155,7 +161,7 @@ impl Dbs {
             .try_fold(0, |total, (_, db)| Ok(total + pages(&db.stat(txn)?)))
     }
 
-    fn named(&self) -> [(&'static str, Db); 16] {
+    fn named(&self) -> [(&'static str, Db); NAMED_DATABASES] {
         [
             ("meta", self.meta),
             ("events", self.events),
@@ -466,4 +472,27 @@ pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {
         }
     }
     Ok(stored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 作成するデータベースはすべて名前の一覧にある() {
+        let test_binary = std::env::current_exe().unwrap();
+        let dir = tempfile::tempdir_in(test_binary.parent().unwrap()).unwrap();
+        let store = Store::open(dir.path(), &StoreOptions::new(16 * 1024 * 1024)).unwrap();
+        let txn = store.env.read_txn().unwrap();
+        let unnamed: heed::Database<Bytes, Bytes> =
+            store.env.open_database(&txn, None).unwrap().unwrap();
+        let existing: Vec<&[u8]> = unnamed
+            .iter(&txn)
+            .unwrap()
+            .map(|entry| entry.unwrap().0)
+            .collect();
+        let mut named = store.dbs.named().map(|(name, _)| name.as_bytes());
+        named.sort_unstable();
+        assert_eq!(existing, named);
+    }
 }
