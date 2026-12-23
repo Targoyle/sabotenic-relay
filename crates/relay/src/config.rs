@@ -7,6 +7,7 @@ use sabotenic_store::StoreOptions;
 use serde::{Deserialize, Deserializer};
 
 use crate::backlog::HOPELESS_MULTIPLE;
+use crate::icon::{Icon, IconError};
 
 const MIB: usize = 1024 * 1024;
 const MAX_SUBSCRIPTION_MEMORY_MIB: usize = 1024 * 1024;
@@ -26,6 +27,7 @@ const MAX_SEARCH_MEMORY_MIB: usize = 1024;
 const MAX_SEARCH_QUERY_BYTES: usize = 4096;
 const OWNER_CAN_CONNECT: u32 = 0o600;
 const MAX_HEADER_NAME_BYTES: usize = 64;
+const MAX_ALLOWED_KINDS: usize = 256;
 pub const COUNTRY_NOT_KNOWN: &str = "XX";
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -220,6 +222,8 @@ pub struct Limits {
     pub default_limit: u64,
     pub created_at_past_secs: u64,
     pub created_at_future_secs: u64,
+    #[serde(deserialize_with = "distinct_kinds")]
+    pub allowed_kinds: Vec<u16>,
     pub min_pow_difficulty: u32,
     pub send_buffer_bytes: usize,
     pub send_buffer_grace_secs: u64,
@@ -228,6 +232,13 @@ pub struct Limits {
     pub event_burst: u32,
     pub req_rate_per_sec: u32,
     pub req_burst: u32,
+}
+
+fn distinct_kinds<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u16>, D::Error> {
+    let mut kinds = Vec::<u16>::deserialize(deserializer)?;
+    kinds.sort_unstable();
+    kinds.dedup();
+    Ok(kinds)
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -248,6 +259,7 @@ pub struct Info {
     pub description: String,
     pub pubkey: String,
     pub contact: String,
+    pub software: String,
     pub icon: String,
     pub banner: String,
 }
@@ -256,6 +268,7 @@ pub struct Info {
 #[serde(default, deny_unknown_fields)]
 pub struct Web {
     pub search_page: bool,
+    pub icon: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -333,6 +346,7 @@ impl Default for Limits {
             default_limit: 500,
             created_at_past_secs: 0,
             created_at_future_secs: 900,
+            allowed_kinds: Vec::new(),
             min_pow_difficulty: 0,
             send_buffer_bytes: 2 * 1024 * 1024,
             send_buffer_grace_secs: 5,
@@ -365,6 +379,7 @@ impl Default for Info {
             description: String::new(),
             pubkey: String::new(),
             contact: String::new(),
+            software: String::new(),
             icon: String::new(),
             banner: String::new(),
         }
@@ -390,6 +405,8 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("設定の値が正しくない: {0}")]
     Invalid(String),
+    #[error(transparent)]
+    Icon(#[from] IconError),
 }
 
 impl Config {
@@ -405,6 +422,11 @@ impl Config {
         let config: Self = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
+    }
+
+    pub fn check_files(&self) -> Result<(), ConfigError> {
+        Icon::load(&self.web)?;
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -550,6 +572,11 @@ impl Config {
             return invalid(
                 "limits.max_limit は 1 以上、limits.default_limit は 1 以上 max_limit 以下にする",
             );
+        }
+        if l.allowed_kinds.len() > MAX_ALLOWED_KINDS {
+            return Err(ConfigError::Invalid(format!(
+                "limits.allowed_kinds は {MAX_ALLOWED_KINDS} 個以下にする"
+            )));
         }
         if l.min_pow_difficulty > ID_BITS {
             return Err(ConfigError::Invalid(format!(
@@ -766,10 +793,10 @@ mod tests {
         assert_eq!(count("server"), 6);
         assert_eq!(count("access"), 4);
         assert_eq!(count("storage"), 14);
-        assert_eq!(count("limits"), 29);
+        assert_eq!(count("limits"), 30);
         assert_eq!(count("search"), 6);
-        assert_eq!(count("info"), 6);
-        assert_eq!(count("web"), 1);
+        assert_eq!(count("info"), 7);
+        assert_eq!(count("web"), 2);
         assert_eq!(count("log"), 1);
     }
 
@@ -876,6 +903,23 @@ mod tests {
         for text in good {
             Config::from_toml(text).unwrap_or_else(|e| panic!("読めるはず: {text:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn 許可する_kind_は_重複をまとめ_範囲と数を確認する() {
+        let read = |kinds: &str| Config::from_toml(&format!("[limits]\nallowed_kinds = {kinds}\n"));
+        let allowed = |kinds: &str| read(kinds).unwrap().limits.allowed_kinds;
+        assert!(allowed("[]").is_empty());
+        assert_eq!(allowed("[7, 1, 0, 1, 65535, 7]"), [0, 1, 7, 65535]);
+        for bad in ["[-1]", "[65536]", "[1.0]", "[\"1\"]", "1"] {
+            assert!(matches!(read(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
+        let first = |count: usize| format!("{:?}", (0..count).collect::<Vec<_>>());
+        assert_eq!(allowed(&first(MAX_ALLOWED_KINDS)).len(), MAX_ALLOWED_KINDS);
+        assert!(matches!(
+            read(&first(MAX_ALLOWED_KINDS + 1)),
+            Err(ConfigError::Invalid(_))
+        ));
     }
 
     #[test]

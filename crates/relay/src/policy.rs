@@ -69,6 +69,12 @@ pub fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<&'static
     if future != 0 && event.created_at > now.saturating_add(future) {
         return Some("invalid: event creation date is too far in the future");
     }
+    if !limits.allowed_kinds.is_empty() && !limits.allowed_kinds.contains(&event.kind) {
+        return Some("blocked: this relay does not accept events of this kind");
+    }
+    if event.is_protected() {
+        return Some("blocked: this relay does not accept protected events");
+    }
     if event.expiration().is_some_and(|at| at <= now) {
         return Some("invalid: event has expired");
     }
@@ -152,6 +158,46 @@ mod tests {
         assert!(refused(NOW - 1));
         assert!(refused(NOW));
         assert!(!refused(NOW + 1));
+    }
+
+    #[test]
+    fn 許可する_kind_を決めたら_一覧に無い_kind_を断る() {
+        let refusal = |allowed_kinds: &[u16], kind: u16| {
+            let limits = Limits {
+                allowed_kinds: allowed_kinds.to_vec(),
+                ..Limits::default()
+            };
+            let event = SigningKey::from_seed(1).sign_event(NOW, kind, vec![], "");
+            refuse_event(&limits, &event, NOW)
+        };
+        for kind in [0, 1, 5, 7, 20001, 30023, u16::MAX] {
+            assert_eq!(refusal(&[], kind), None, "{kind}");
+            assert_eq!(refusal(&[u16::MAX, 30023, 20001, 7, 5, 1, 0], kind), None);
+            let reason = refusal(&[3], kind).unwrap();
+            assert!(reason.starts_with("blocked: "), "{reason}");
+        }
+    }
+
+    #[test]
+    fn 保護されたイベントを断り_kind_の確認を先にする() {
+        let protected = event_at(NOW, vec![vec!["-".to_owned()]]);
+        let refusal = |allowed_kinds: &[u16]| {
+            let limits = Limits {
+                allowed_kinds: allowed_kinds.to_vec(),
+                ..Limits::default()
+            };
+            refuse_event(&limits, &protected, NOW).unwrap()
+        };
+        for allowed_kinds in [&[][..], &[1]] {
+            assert_eq!(
+                refusal(allowed_kinds),
+                "blocked: this relay does not accept protected events"
+            );
+        }
+        assert_eq!(
+            refusal(&[0]),
+            "blocked: this relay does not accept events of this kind"
+        );
     }
 
     #[test]

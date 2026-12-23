@@ -59,6 +59,8 @@ NIP-42 の条件（kind、`challenge`、`relay`）も、呼び出し側が確認
 - `Event::d_tag` は、`d` タグが無ければ空文字列を返す（NIP-01）。
 - `Event::expiration` は、`expiration` タグの時刻を返す（NIP-40）。
   数字だけの 10 進数でなければ（先頭の `+` を含む）、無いものとして扱う。
+- `Event::is_protected` は、最初の要素が `-` のタグが 1 つでもあれば true を返す（NIP-70）。
+  要素の数は問わない。本文の印（`["-"]`）より広く取る理由は `docs/interop.md` にある。
 
 ### `Filter`
 

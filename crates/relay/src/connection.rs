@@ -105,8 +105,11 @@ async fn shake_hands(
         }
     };
     stream.write_all(&out).await?;
+    if let Answer::FinishedWithSharedBody(body) = answer {
+        stream.write_all(body).await?;
+    }
     Ok(match answer {
-        Answer::Finished => Greeting::Answered,
+        Answer::Finished | Answer::FinishedWithSharedBody(_) => Greeting::Answered,
         Answer::Upgraded { head_len } => Greeting::Opened {
             early_bytes: head.split_off(head_len.min(head.len())),
         },

@@ -592,7 +592,7 @@ mod tests {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, CountryRules::load(&config.access).unwrap())
+            rules: HandshakeRules::new(&config, CountryRules::load(&config.access).unwrap(), None)
                 .unwrap(),
             store,
             search: None,

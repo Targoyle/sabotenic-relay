@@ -12,6 +12,7 @@ mod country_database;
 mod country_rules;
 mod flow;
 mod handshake;
+mod icon;
 mod info;
 mod listen;
 mod load;
@@ -34,7 +35,9 @@ mod stream;
 mod test_support;
 #[cfg(unix)]
 mod unix_socket;
+mod version;
 mod worker;
 mod writer;
 
 pub use relay::{Relay, StartError, StopError};
+pub use version::version;
