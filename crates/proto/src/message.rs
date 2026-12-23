@@ -5,7 +5,7 @@ pub use client::{
     ClientMessage, ClientMessageError, ErrorReply, MessageErrorKind, MessageLimits, Request,
     RequestKind,
 };
-pub use relay::RelayMessage;
+pub use relay::{EoseHint, RelayMessage};
 
 use std::borrow::Borrow;
 use std::fmt;

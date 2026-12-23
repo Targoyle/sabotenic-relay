@@ -141,7 +141,6 @@ fn ほかの条件と_件数の上限を_保存の新しい順に当てはめる
         (json!({"since": start + 30}), &["サボテン 2", "サボテン 1"]),
         (json!({"until": start + 1}), &["サボテンの記事"]),
         (json!({"ids": [hex_id(&newer)]}), &["サボテンの記事"]),
-        (json!({"limit": 0}), &[]),
     ] {
         let mut filter = conditions;
         filter["search"] = json!("サボテン");
@@ -205,6 +204,37 @@ fn 検索のフィルターは新しいイベントを配信せず_ほかのフ�
         }
     }
     assert_eq!(events, everything);
+}
+
+#[test]
+fn 新しいイベントだけを求める検索は_配信できないため_closed_で拒否する() {
+    let relay = TestRelay::start(with_search);
+    let mut client = relay.connect();
+    let new_only = json!({"search": "サボテン", "limit": 0});
+    let notes = json!({"kinds": [1], "limit": 0});
+    for filters in [
+        vec![new_only.clone()],
+        vec![json!({"search": "", "limit": 0})],
+        vec![notes.clone(), new_only],
+    ] {
+        assert!(client.query("s", notes.clone()).is_empty());
+        let request = [vec![json!("REQ"), json!("s")], filters].concat();
+        client.send(Value::from(request));
+        assert_eq!(
+            client.recv(),
+            json!([
+                "CLOSED",
+                "s",
+                "unsupported: `search` returns stored events only, so it cannot be combined with `limit` 0"
+            ])
+        );
+    }
+    relay
+        .connect()
+        .publish_accepted(&note(1, now(), "新しいサボテン"));
+    client.expect_silence();
+    let stored = json!({"search": "サボテン", "limit": 1});
+    wait_until_found(&mut client, &stored, &["新しいサボテン"]);
 }
 
 #[test]

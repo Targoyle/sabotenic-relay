@@ -22,7 +22,7 @@ struct Target {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Host {
+pub(super) enum Host {
     Name(String),
     Ipv6(Ipv6Addr),
 }
@@ -128,7 +128,7 @@ impl Scheme {
     }
 }
 
-fn parse_authority(authority: &str) -> Option<(Host, Option<u16>)> {
+pub(super) fn parse_authority(authority: &str) -> Option<(Host, Option<u16>)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (address, after) = rest.split_once(']')?;
         let port = match after {

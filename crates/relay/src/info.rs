@@ -21,6 +21,8 @@ struct RelayInformation<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     software: &'a str,
     version: String,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    terms_of_service: &'a str,
     limitation: Limitation,
 }
 
@@ -71,6 +73,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
         supported_nips: config.nips.supported(),
         software: &info.software,
         version: version(),
+        terms_of_service: &info.terms_of_service,
         limitation: Limitation {
             max_message_length: limits.max_message_bytes,
             max_subscriptions: limits.max_subscriptions,
@@ -80,7 +83,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
             max_event_tags: limits.max_event_tags,
             max_content_length: limits.max_content_length,
             min_pow_difficulty: limits.min_pow_difficulty,
-            auth_required: false,
+            auth_required: config.auth.is_required_for_everything(),
             payment_required: false,
             restricted_writes: restricts_writes(config),
             created_at_lower_limit: limits.created_at_past_secs,
@@ -110,6 +113,7 @@ mod tests {
             "software",
             "icon",
             "banner",
+            "terms_of_service",
         ] {
             assert!(document.get(name).is_none(), "{name}");
         }
@@ -126,11 +130,16 @@ mod tests {
         let mut config = Config::default();
         config.info.contact = "mailto:admin@relay.example".to_owned();
         config.info.software = "https://relay.example/software".to_owned();
+        config.info.terms_of_service = "https://relay.example/terms.txt".to_owned();
         config.limits.max_limit = 77;
         let document = document(&config);
         assert_eq!(document["contact"], "mailto:admin@relay.example");
         assert_eq!(document["software"], "https://relay.example/software");
         assert_eq!(document["version"], version());
+        assert_eq!(
+            document["terms_of_service"],
+            "https://relay.example/terms.txt"
+        );
         assert_eq!(document["limitation"]["max_limit"], 77);
         assert_eq!(document["limitation"]["min_pow_difficulty"], 0);
         assert_eq!(document["limitation"]["restricted_writes"], false);
@@ -155,6 +164,18 @@ mod tests {
         let document = document(&config);
         assert_eq!(document["limitation"]["min_pow_difficulty"], 20);
         assert_eq!(document["limitation"]["restricted_writes"], true);
+    }
+
+    #[test]
+    fn 読み書きの両方に認証を求めるときだけ_auth_required_を示し_書き込みの条件には数えない() {
+        let mut config = Config::default();
+        for (to_read, to_write) in [(false, false), (true, false), (false, true), (true, true)] {
+            config.auth.required_to_read = to_read;
+            config.auth.required_to_write = to_write;
+            let limitation = &document(&config)["limitation"];
+            assert_eq!(limitation["auth_required"], to_read && to_write);
+            assert_eq!(limitation["restricted_writes"], false);
+        }
     }
 
     #[test]

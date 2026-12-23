@@ -269,7 +269,7 @@ fn head_には検索ページのヘッダーだけを返す() {
     let request = format!("GET / HTTP/1.1\r\nHost: relay.example\r\n{FROM_A_BROWSER}\r\n");
     let (_, response) = exchange(&with_search_page(), &request);
     let (head, body) = response.split_once("\r\n\r\n").unwrap();
-    assert_eq!(body.as_bytes(), SearchPage::BODY);
+    assert_eq!(body.as_bytes(), SearchPage::new(None).body());
     assert!(head.contains(&format!("\r\nContent-Length: {}", body.len())));
     assert!(head.contains("\r\nConnection: close"));
     let (_, head_only) = exchange(&with_search_page(), &request.replace("GET", "HEAD"));

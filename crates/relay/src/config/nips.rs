@@ -80,8 +80,10 @@ define_nips! {
     nip09: 9 = true;
     nip13: 13 = false;
     nip40: 40 = true;
+    nip42: 42 = false, needs server.public_url;
     nip45: 45 = true;
     nip50: 50 = false;
+    nip67: 67 = true;
     nip70: 70 = true;
     nip86: 86 and 98 = false, needs server.public_url;
 }

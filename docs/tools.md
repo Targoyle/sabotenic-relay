@@ -102,7 +102,7 @@ uv run python -m tools.refrelay --port 0
 ログは標準エラーに出力する。
 公開用途には使わない。
 
-対応するのは NIP-01、09、11、40、42、45、62、70、77（70 は保護されたイベントを拒否する既定動作のみ）。
+対応するのは NIP-01、09、11、40、42、45、62、70、77（70 は、保護されたイベントと、それを埋め込んだリポストの拒否のみ）。
 性能は考慮していないため、ベンチマークの基準には使わない。
 
 | オプション                   | 意味                                                                                   |
@@ -129,10 +129,10 @@ uv run python -m tools.refrelay --port 0
 リレー本体が合わせる必要があるのは、テストが検証するものだけである。
 
 - ID は、本文どおりの形式か、残りの制御文字を `\u00xx` と書いた形式の、どちらかで計算した値が一致すれば受け付ける（`docs/architecture.md` の「イベント ID の計算仕様」）。U+007F はどちらの形式でもそのまま入れるため、`\u007f` と書いて計算した ID は拒否する。
-- 検証順序は、形式、ID、署名、保護タグ（`["-"]`）、期限、削除、保存しない kind、重複、置き換えである。設計は署名検証より先に重複を調べるため、署名だけが壊れた再送への応答はリレー本体と異なってよい。
-- 空のタグ `[]` は受け付ける。本文の「タグは 1 つ以上の文字列の配列」という定義には合致しない。
+- 検証順序は、形式、ID、署名、保護タグ（`["-"]`）、保護されたイベントの埋め込み、期限、削除、保存しない kind、重複、置き換えである。設計は署名検証より先に重複を調べるため、署名だけが壊れた再送への応答はリレー本体と異なってよい。
+- 要素の無いタグ `[]` は拒否する。本文は「タグは 1 つ以上の文字列の配列」と定義している。
 - 本文が範囲を決めていない kind（45 から 999、40000 以上）は通常の kind として保存する。
-- 古いバージョンが届いたら `OK` の true と `duplicate:` を返して捨てる。本文の true は受け付けを示すため、リレー本体はこれに合わせなくてよい。テストはこの `OK` の値を見ない。
+- 古いバージョンが届いたら `OK` の true と `duplicate:` を返して破棄する。本文の true は受け付けを示すため、リレー本体はこれに合わせなくてよい。テストはこの `OK` の値を見ない。
 - 削除済みイベントの再送は `OK` の false と `blocked:` で拒否する。
 - NIP-01 に無い項目は残さない。
 - 型の異なるフィルター、未知のフィルター条件、64 文字の小文字 16 進数でない `ids`、`authors`、`#e`、`#p` の値は `CLOSED` で拒否する。
@@ -270,7 +270,8 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_broken_event_with_readable_id_gets_ok_false` | 01 | MUST | `EVENT` には `OK` を返す。`id` が 64 文字の小文字 16 進数として読めれば、項目の欠落や型エラーがあっても `OK` の false で拒否する。`NOTICE` は通さない。 |
 | `test_broken_event_without_readable_id_is_refused` | 01 | 決まらない | `id` が無いか読めないイベントは `OK` の false か `NOTICE` で拒否する。 |
 | `test_extra_fields_are_dropped` | 01 | 決まらない | NIP-01 に無い項目は受け付けたうえで残さない（`docs/architecture.md` の「データ保存（ストレージ）」）。 |
-| `test_empty_tag_array_gets_a_reply` | 01 | MUST | `EVENT` には `OK` を返す。空のタグを受け付けるかは問わない。 |
+| `test_empty_tag_array_gets_a_reply` | 01 | MUST | `EVENT` には `OK` を返す。要素の無いタグを受け付けるかは問わない。 |
+| `test_empty_tag_array_is_rejected` | 01 | 決まらない | タグは 1 つ以上の文字列の配列と定義されるが、`[]` の拒否までは書かれていない（`docs/interop.md` の「要素の無いタグ」）。 |
 | `test_rejected_event_is_not_delivered` | 01 | 定義 | 受け付けなかったイベントは、保存も配信もしない。 |
 
 ### `tools/conformance/test_kinds.py`
@@ -278,15 +279,15 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
 | `test_regular_events_are_all_stored` | 01 | 定義 | 通常の kind は、すべて保存されると期待される。 |
-| `test_newer_version_is_stored` | 01 | MUST | 置き換えできる kind とアドレスで指す kind は、最新の 1 件を保存する。問い合わせの結果に最新が含まれることを調べる。 |
+| `test_newer_version_is_stored` | 01 | MUST | 置き換えできる kind とアドレスで指す kind は、最新の 1 件を保存する。クエリの結果に最新が含まれることを調べる。 |
 | `test_older_version_does_not_displace_newer` | 01 | MUST | あとから古いバージョンが届いても、最新を保存し続ける。 |
-| `test_only_newest_version_is_returned` | 01 | SHOULD | 問い合わせには最新の 1 件だけを返す。届く順序の両方を調べる。 |
+| `test_only_newest_version_is_returned` | 01 | SHOULD | クエリには最新の 1 件だけを返す。届く順序の両方を調べる。 |
 | `test_same_timestamp_keeps_lowest_id` | 01 | SHOULD | `created_at` が同じなら ID の小さいほうを残す。本文は置き換えできる kind について書くので、アドレスで指す kind の分は「決まらない」。 |
 | `test_replaceable_is_per_pubkey_and_kind` | 01 | MUST | 置き換えできる kind の組は、公開鍵と kind。 |
 | `test_addressable_is_per_d_value` | 01 | MUST | アドレスで指す kind の組は、kind、公開鍵、`d` タグの値。組ごとの最新が含まれることを調べ、古いバージョンが返らないことは調べない。 |
 | `test_missing_d_tag_is_empty_value` | 01 | 決まらない | `d` タグが無いもの、値が無いものは、値が空のものと同じ組にする。 |
 | `test_only_first_d_tag_counts` | 01 | 決まらない | `d` タグが複数あるときは、最初の値を使う。 |
-| `test_old_version_is_not_returned_by_id` | 01 | 決まらない | 本文は古いバージョンを残してもよい（MAY）とする。捨てるのは `docs/architecture.md` の「データ保存（ストレージ）」の規則。 |
+| `test_old_version_is_not_returned_by_id` | 01 | 決まらない | 本文は古いバージョンを残してもよい（MAY）とする。破棄するのは `docs/architecture.md` の「データ保存（ストレージ）」の規則。 |
 | `test_ephemeral_is_delivered_but_not_stored` | 01 | SHOULD | 保存しない kind は保存を期待されない（定義）。新しいイベントは購読に送る（SHOULD）。 |
 | `test_ephemeral_without_listener_gets_ok` | 01 | MUST | 聞き手がいなくても `OK` を返す。本文の例にある `mute:` の false も許す。 |
 
@@ -294,19 +295,19 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
-| `test_no_match_gets_eose` | 01 | MUST | 最初の問い合わせが終わったら `EOSE` を送る。一致が無くても同じ。 |
+| `test_no_match_gets_eose` | 01 | MUST | 最初のクエリが終わったら `EOSE` を送る。一致が無くても同じ。 |
 | `test_ids` | 01 | 定義 | `ids` は、ID がどれかに一致する。 |
 | `test_authors` | 01 | 定義 | `authors` は、公開鍵がどれかに一致する。 |
 | `test_kinds` | 01 | 定義 | `kinds` は、kind がどれかに一致する。 |
 | `test_tag_filter` | 01 | 定義 | `#x` は、タグの値と条件の値が 1 つでも共通なら一致する。 |
-| `test_tag_names_are_case_sensitive` | 01 | 定義 | 索引の対象は `a` から `z` と `A` から `Z`。大文字と小文字は別の名前。 |
+| `test_tag_names_are_case_sensitive` | 01 | 定義 | インデックスの対象は `a` から `z` と `A` から `Z`。大文字と小文字は別の名前。 |
 | `test_tag_values_are_exact` | 01 | 定義 | 値は同じものだけに一致する。前方一致や大文字小文字の違いは一致しない。 |
 | `test_unusual_tag_values` | 01 | 定義 | タグ値は任意の文字列。空、長い値、改行を含む値でも検索できる。 |
-| `test_only_first_tag_value_is_indexed` | 01 | 定義 | 索引にするのは、タグの最初の値だけ。 |
+| `test_only_first_tag_value_is_indexed` | 01 | 定義 | インデックスの対象にするのは、タグの最初の値だけ。 |
 | `test_since_and_until` | 01 | 定義 | `since <= created_at <= until`。両端を含む。 |
 | `test_conditions_are_and` | 01 | 定義 | 1 つのフィルターの条件は、すべて満たすものだけが一致する。 |
 | `test_multiple_filters_are_or` | 01 | 定義 | `REQ` の複数のフィルターは、どれかに一致すればよい。 |
-| `test_overlapping_filters_return_once` | 01 | 決まらない | 複数のフィルターに一致しても 1 回だけ返す（`docs/architecture.md` の「購読の索引」）。 |
+| `test_overlapping_filters_return_once` | 01 | 決まらない | 複数のフィルターに一致しても 1 回だけ返す（`docs/architecture.md` の「購読インデックス」）。 |
 | `test_empty_list_matches_nothing` | 01 | MUST | 空の配列はどのイベントにも一致しない（MUST NOT）。条件なしと扱わない（MUST NOT）。 |
 | `test_empty_list_filter_does_not_block_others` | 01 | 定義 | 一致しないフィルターがあっても、ほかのフィルターは働く。 |
 | `test_limit_returns_newest_in_order` | 01 | SHOULD | `limit` があれば、新しい順に n 件を返す。 |
@@ -315,7 +316,7 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_limit_applies_to_each_filter` | 01 | 定義 | `limit` はフィルターの属性なので、フィルターごとに数える。 |
 | `test_order_without_limit` | 01 | 決まらない | 本文が順序を決めているのは `limit` があるとき。無いときも新しい順にする。 |
 | `test_limit_zero_returns_no_stored_events` | 01 | MUST | `limit: 0` は保存済みを返さず（MUST NOT）、`EOSE` を送り、購読を続ける（MUST）。 |
-| `test_events_arriving_during_query_follow_eose` | 01 | SHOULD | `EOSE` は保存済みの終わりと新しく届いたものの始まり（定義）。読むのを止めて問い合わせを長引かせ、その間に保存済みより古い `created_at` のイベントを投稿する。`limit` 付きの結果（新しい順、SHOULD）に混ざらず、`EOSE` のあとに届くこと（SHOULD）を調べる。問い合わせが先に終わる実装では、混ざりは見つからない。 |
+| `test_events_arriving_during_query_follow_eose` | 01 | SHOULD | `EOSE` は保存済みの終わりと新しく届いたものの始まり（定義）。読むのを止めてクエリを長引かせ、その間に保存済みより古い `created_at` のイベントを投稿する。`limit` 付きの結果（新しい順、SHOULD）に混ざらず、`EOSE` のあとに届くこと（SHOULD）を調べる。クエリが先に終わる実装では、混ざりは見つからない。 |
 
 ### `tools/conformance/test_live.py`
 
@@ -328,8 +329,8 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_same_subscription_id_replaces` | 01 | 定義 | 同じ購読 ID の `REQ` は、前の購読を置き換える。 |
 | `test_subscriptions_are_delivered_separately` | 01 | MUST | `EVENT` は、`REQ` で作った購読の ID を付けて送る。 |
 | `test_subscription_ids_are_per_connection` | 01 | MUST | 購読 ID は接続ごとに別々に扱う。 |
-| `test_overlapping_filters_deliver_once` | 01 | 決まらない | 複数のフィルターに一致しても 1 回だけ配る（`docs/architecture.md` の「購読の索引」）。 |
-| `test_limit_is_ignored_after_initial_query` | 01 | MUST | `limit` は最初の問い合わせだけに効き、そのあとは無視する。 |
+| `test_overlapping_filters_deliver_once` | 01 | 決まらない | 複数のフィルターに一致しても 1 回だけ配信する（`docs/architecture.md` の「購読インデックス」）。 |
+| `test_limit_is_ignored_after_initial_query` | 01 | MUST | `limit` は最初のクエリだけに効き、そのあとは無視する。 |
 | `test_tag_subscription_receives_new_events` | 01 | SHOULD | タグの条件の購読にも、新しいイベントを送る。 |
 | `test_close_unknown_subscription_is_harmless` | 01 | 決まらない | 開いていない購読の `CLOSE` は、何も起こさない。 |
 
@@ -337,7 +338,7 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
-| `test_connection_survives_garbage` | 01 | 決まらない | 読めない入力のあとも、同じ接続で問い合わせと投稿ができる。 |
+| `test_connection_survives_garbage` | 01 | 決まらない | 読めない入力のあとも、同じ接続でクエリと投稿ができる。 |
 | `test_garbage_gets_notice` | 01 | 決まらない | 読めない入力に `NOTICE` で応答する。本文は `NOTICE` の使い方を決めていない。 |
 | `test_truncated_req_gets_notice_or_closed` | 01 | 決まらない | 途中で切れた `REQ` には `NOTICE` か、読めた購読 ID を付けた `CLOSED` で応答する。全体を読んでから拒否する実装と、読めた ID で拒否する実装のどちらも通す。 |
 | `test_lone_surrogate_content_is_not_accepted` | 01 | 決まらない | 孤立サロゲート（lone surrogate）は UTF-8 にできないため受け付けない。`id` は読めるため `OK` の false で応答する。 |
@@ -346,9 +347,10 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_invalid_subscription_id_is_refused` | 01 | 決まらない | 空や長すぎる購読 ID の `REQ` は `CLOSED` で拒否する。拒否するかどうかは本文から決まらない。NIP-11 の `max_subid_length` があればそれを超える長さで調べる。 |
 | `test_bad_filter_gets_eose_or_closed` | 01、45 | MUST | `REQ` や `COUNT` を拒否するときは `CLOSED` を返す。型の異なるフィルターを拒否するかは問わない。 |
 | `test_bad_filter_is_refused` | 01 | 決まらない | 型や範囲の異なるフィルターと、64 文字の小文字 16 進数でない `ids`、`authors`、`#e`、`#p` の値は `CLOSED` で拒否し、購読を作成しない。 |
+| `test_burst_of_unreadable_messages_is_answered_with_their_ids` | 01、45 | MUST | `REQ` と `COUNT` の拒否には `CLOSED`、`EVENT` には `OK` を返す。解析できないものを続けて 180 件送っても、購読 ID かイベント ID を付けて応答する。レート制限の理由で拒否する場合も同じである。 |
 | `test_refused_req_ends_previous_subscription` | 01 | 決まらない | 拒否した `REQ` と同じ ID の以前の購読は終了する。`CLOSED` を受け取った側が閉じたと扱うため。 |
-| `test_unknown_filter_element_is_refused` | 01 | 決まらない | 未知のフィルター条件（未知の項目、`search`、2 文字以上のタグ名）を含むフィルターは `CLOSED` で拒否する（`docs/architecture.md` の「問い合わせの流れ」）。`search` は `supported_nips` に 50 があるリレーではスキップする。 |
-| `test_uppercase_hex_in_filter_is_refused` | 01 | 決まらない | フィルター値は小文字の 16 進数と定められている。大文字の値は `CLOSED` で拒否する（`docs/architecture.md` の「問い合わせの流れ」）。 |
+| `test_unknown_filter_element_is_refused` | 01 | 決まらない | 未知のフィルター条件（未知の項目、`search`、2 文字以上のタグ名）を含むフィルターは `CLOSED` で拒否する（`docs/architecture.md` の「クエリの流れ（`REQ`）」）。`search` は `supported_nips` に 50 があるリレーではスキップする。 |
+| `test_uppercase_hex_in_filter_is_refused` | 01 | 決まらない | フィルター値は小文字の 16 進数と定められている。大文字の値は `CLOSED` で拒否する（`docs/architecture.md` の「クエリの流れ（`REQ`）」）。 |
 | `test_oversized_message_does_not_stop_relay` | 01 | 決まらない | 大きすぎるメッセージは拒否するか接続を閉じる。その後も新しい接続は使える。 |
 | `test_other_path_is_not_accepted` | 01 | MUST | パスで動作が変わらないリレーは 1 つのエンドポイントだけで接続を受ける。どのパスにするかと拒否方法は問わない。 |
 
@@ -360,7 +362,7 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_deletion_by_other_author_is_ignored` | 09 | SHOULD | 消すのは、依頼と同じ公開鍵のイベントだけ。 |
 | `test_deletion_request_is_stored_and_delivered` | 09 | SHOULD | 削除の依頼そのものは公開し続ける。 |
 | `test_deleted_event_is_not_published_again` | 09 | SHOULD | 消したイベントがもう一度届いても公開しない。再送についての明文は無く、「公開をやめる」から導いた読み。 |
-| `test_deleted_event_gets_ok_false` | 09 | 決まらない | 消したイベントの再送を `OK` の false で断る（`docs/architecture.md` の「データ保存（ストレージ）」）。 |
+| `test_deleted_event_gets_ok_false` | 09 | 決まらない | 消したイベントの再送を `OK` の false で拒否する（`docs/architecture.md` の「データ保存（ストレージ）」）。 |
 | `test_event_referenced_before_arrival_is_not_published` | 09 | SHOULD | 依頼より後に届いた、指されたイベントも公開しない。依頼が先に届く場合の明文は無く、導いた読み。 |
 | `test_deletion_by_other_before_arrival_does_not_block` | 09 | SHOULD | ほかの公開鍵の依頼は、あとから届くイベントに効かない。 |
 | `test_deletion_of_deletion_has_no_effect` | 09 | 定義 | 削除の依頼を削除の依頼で指しても、効果は無い。 |
@@ -381,19 +383,19 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_cors_allows_any_origin` | 11 | 決まらない | `Access-Control-Allow-Origin` を `*` にする。本文は値を決めていない。 |
 | `test_content_type` | 11 | 決まらない | 応答の `Content-Type` を `application/nostr+json` にする。 |
 | `test_field_types` | 11 | 定義 | どの項目も省ける。あるものは決められた型にする。`self` は 32 バイトの 16 進数（MUST）、`software` は URL（MUST）。 |
-| `test_supported_nips` | 11 | 決まらない | 段階 2 の NIP を公表する（`docs/architecture.md` の「対応する NIP」）。 |
+| `test_supported_nips` | 11 | 決まらない | フェーズ 2 の NIP を公表する（`docs/architecture.md` の「対応する NIP」）。 |
 | `test_same_uri_serves_websocket` | 11 | 定義 | 情報の文書と WebSocket は、同じ URI で受ける。 |
 
 ### `tools/conformance/test_nip40.py`
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
-| `test_already_expired_event_is_dropped` | 40 | SHOULD | 投稿された時点で期限を過ぎているイベントは捨てる。 |
-| `test_future_expiration_is_accepted` | 40 | 定義 | 期限の前のイベントは、ふつうに保存して配る。 |
+| `test_already_expired_event_is_dropped` | 40 | SHOULD | 投稿された時点で期限を過ぎているイベントは破棄する。 |
+| `test_future_expiration_is_accepted` | 40 | 定義 | 期限の前のイベントは、ふつうに保存して配信する。 |
 | `test_expired_event_is_not_sent` | 40 | SHOULD | 保存したあとに期限を過ぎたイベントは返さない（SHOULD NOT）。 |
-| `test_expired_event_resent_gets_ok_false` | 40 | SHOULD | 期限を過ぎてから再送されたイベントは、期限切れの投稿なので捨てる。保存が残っていても、重複として true を返さない。 |
+| `test_expired_event_resent_gets_ok_false` | 40 | SHOULD | 期限を過ぎてから再送されたイベントは、期限切れの投稿なので破棄する。保存が残っていても、重複として true を返さない。 |
 | `test_expired_event_is_not_counted` | 40、45 | 決まらない | 期限を過ぎたイベントは `COUNT` に数えない。本文は送らないことだけを定める。 |
-| `test_expired_ephemeral_is_dropped` | 40 | SHOULD | 保存しない kind でも、期限切れの投稿は捨てる。 |
+| `test_expired_ephemeral_is_dropped` | 40 | SHOULD | 保存しない kind でも、期限切れの投稿は破棄する。 |
 | `test_ephemeral_with_future_expiration_is_not_stored` | 40 | 定義 | 期限は、保存しない kind の扱いを変えない。 |
 | `test_unreadable_expiration_is_ignored` | 40 | 決まらない | 数として読めない `expiration` は、無いものとする。 |
 
@@ -423,12 +425,12 @@ NIP-11 の `supported_nips` に 42 が無いリレーではすべてスキップ
 | `test_count_ignores_limit` | 45 | 決まらない | `limit` は件数に効かせない。 |
 | `test_count_excludes_replaced_and_deleted` | 09、45 | 決まらない | 置き換えや削除で公開をやめたイベントは数えない。NIP-45 は置き換えと削除に触れていない。 |
 | `test_count_does_not_subscribe` | 45 | 決まらない | `COUNT` は購読を作らない。 |
-| `test_bad_count_is_closed` | 45 | 決まらない | 型の違うフィルターの `COUNT` を断る。断るときに `CLOSED` を使うのは MUST。 |
+| `test_bad_count_is_closed` | 45 | 決まらない | 型の違うフィルターの `COUNT` を拒否する。拒否するときに `CLOSED` を使うのは MUST。 |
 
 ### `tools/conformance/test_nip50.py`
 
 NIP-11 の `supported_nips` に 50 が無いリレーではすべてスキップする。参照実装リレーも対応していない。
-索引に入るまでの遅延を許すため、投稿したイベントが見つかるまで最大 5 秒待ってから調べる。
+インデックスに追加されるまでの遅延を許すため、投稿したイベントが見つかるまで最大 5 秒待ってから調べる。
 
 | テスト | NIP | 強さ | 根拠 |
 | --- | --- | --- | --- |
@@ -438,6 +440,7 @@ NIP-11 の `supported_nips` に 50 が無いリレーではすべてスキップ
 | `test_all_words_are_required_as_substrings` | 50 | 決まらない | 空白（全角を含む）で区切った語をすべて部分文字列として含むものが一致する（`docs/architecture.md` の「全文検索」）。 |
 | `test_width_case_and_combining_marks_are_folded` | 50 | 決まらない | 大文字と小文字、全角と半角、濁点結合の違いを区別しない。 |
 | `test_limit_keeps_last_stored_first` | 50 | 決まらない | 保存の新しい順に返し、`limit` もその順で数える。本文は関連度順を SHOULD とし、決定方法は実装に任せている。 |
+| `test_search_with_limit_zero_is_closed_or_delivers_new_events` | 01、50 | MUST | `limit: 0` の購読は、`EOSE` の後に届いた一致するイベントのために続ける。応じられない `REQ` には `CLOSED` を返す。どちらでもよい。 |
 | `test_search_does_not_deliver_new_events` | 50 | 決まらない | `EOSE` の後に届いたイベントは、検索フィルターに一致しても配信しない。混在するほかのフィルターは配信する（`docs/interop.md`）。 |
 | `test_deleted_event_is_not_found` | 09、50 | 決まらない | 削除で公開を停止したイベントは検索でも返さない。NIP-50 は削除に触れていない。 |
 | `test_search_without_words_applies_other_conditions` | 50 | 決まらない | 語の無い検索は検索条件が無いものとして扱う。 |
@@ -461,6 +464,19 @@ NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップ
 | `test_deleting_the_request_does_not_undo_it` | 62 | 定義 | 依頼を kind 5 で指しても効果は無い。 |
 | `test_gift_wraps_for_the_author_are_removed` | 59、62 | SHOULD | その公開鍵を `p` タグで指す gift wrap を削除する。ほかの宛先のものは残す。可能なら宛先の鍵で認証してから読む。gift wrap を受け付けないリレーではスキップする。 |
 
+### `tools/conformance/test_nip67.py`
+
+NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップする。参照実装リレーも対応していない。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_finish_is_sent_only_with_every_match` | 67 | 定義 | `finish` は一致する保存済みイベントをすべて送ったこと、`more` は送っていないものがあることを表す。省略は許す。 |
+| `test_finish_is_sent_when_matches_are_fewer_than_limit` | 67 | 決まらない | 一致が `limit` より少なければ `finish` を付ける。本文はヒントを付けることを MAY としている。 |
+| `test_exactly_limit_matches_are_finished` | 67 | 決まらない | 一致が `limit` と同数なら `finish`、1 件多ければ `more` を付ける。本文の動機にある例で、付けるかどうかは MAY。 |
+| `test_capped_limit_is_not_finished` | 67 | 定義 | 要求した `limit` をリレーの上限で切り詰めたときに `finish` を付けない。`until` でさかのぼり、`finish` までに全件が届くことも調べる。NIP-11 の `max_limit` が無いか 1,000 を超えるリレーではスキップする。 |
+| `test_limit_zero_is_not_finished_while_events_are_stored` | 67 | 定義 | `limit: 0` では一致する保存済みイベントを送らないので、`finish` を付けない。 |
+| `test_hint_does_not_stop_delivery` | 01、67 | 定義 | ヒントは保存済みイベントだけを対象とし、新しいイベントの配信に影響しない。 |
+
 ### `tools/conformance/test_nip70.py`
 
 テストは認証を行わないため、NIP-42 認証に対応するリレーでも保護されたイベントは拒否されるはずである。
@@ -469,8 +485,10 @@ NIP-11 の `supported_nips` に 62 が無いリレーではすべてスキップ
 | --- | --- | --- | --- |
 | `test_protected_event_is_rejected` | 70 | MUST | `["-"]` を含むイベントを拒否する。保護タグ（`["-"]`）がどの位置にあっても同様。拒否したものは保存しない。 |
 | `test_protected_event_is_not_delivered` | 70 | MUST | 拒否したイベントは配信しない。保存しない kind でも同様。 |
+| `test_repost_embedding_protected_event_is_rejected` | 18、70 | SHOULD | 保護されたイベントを `content` に埋め込んだリポスト（kind 6 と 16）を拒否する。 |
+| `test_repost_without_protected_event_is_accepted` | 18、70 | 定義 | 本文が空のリポストと、保護されていないイベントを埋め込んだリポストは対象ではない。 |
 | `test_other_tags_do_not_protect` | 70 | 定義 | 保護タグは最初の要素が `-` のタグである。ほかの位置の `-` や `-` で始まる別名は保護タグではない。 |
-| `test_protected_event_reason_is_blocked` | 70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。認証を求めるリレーなら `auth-required:` もありうる。 |
+| `test_protected_event_reason_tells_whether_auth_helps` | 42、70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。`supported_nips` に 42 があるリレーでは、認証した本人から受け付ける場合の `auth-required:` も認める。 |
 | `test_tag_with_more_elements_also_protects` | 70 | 決まらない | 後ろに要素が続くタグも保護タグとみなす（`docs/interop.md`）。本文の形式は要素が 1 つの `["-"]` である。 |
 | `test_support_is_announced` | 11、70 | 決まらない | 拒否のみのリレーも、`nips.nip70` が有効なら `supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
 
@@ -558,7 +576,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --connections 100 --rat
 | `--created-at-spread` | 0        | `created_at` を、今から何秒前までの範囲に一様に散らすか       |
 | `--created-at-order`  | `random` | `created_at` の割り当て順。`random` は範囲内に無作為に分散し、`ascending` は送信順に古い時刻から新しい時刻へ割り当てる（`--fill` と 1 以上の `--created-at-spread` が必要） |
 
-埋める形と問い合わせの形の引数は、下の節にある。
+データ投入とクエリの引数は、下の節にある。
 
 フィルターの型ごとの条件は次のとおり。
 どれも `limit: 0` を付け、保存済みのイベントは受け取らない。
@@ -575,13 +593,13 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --connections 100 --rat
 | 項目                  | 意味                                                             |
 | --------------------- | ---------------------------------------------------------------- |
 | `processes`           | 実際に使ったプロセスの数                                         |
-| `events`              | 用意した件数、送った件数、受け付けられた件数、断られた理由の内訳 |
+| `events`              | 用意した件数、送った件数、受け付けられた件数、拒否された理由の内訳 |
 | `deliveries`          | 届くはずの件数と、届いた件数。`foreign` はこの実行以外のイベント |
 | `per_second`          | 送信、`OK`、配信の毎秒の件数                                     |
 | `latency_ms.ok`       | `EVENT` を送ってから `OK` までの時間                             |
 | `latency_ms.delivery` | `EVENT` を送ってから購読に届くまでの時間                         |
 | `send_lag_ms`         | 予定の時刻から実際に送るまでの遅れ                               |
-| `errors`              | 断られた件数、`OK` が無い件数、届かない配信、重複した配信など    |
+| `errors`              | 拒否された件数、`OK` が無い件数、届かない配信、重複した配信など    |
 
 時間は、件数、平均、p50、p90、p99、p99.9、最大値を出力する。
 `errors.connection` はリレー側から閉じられた接続数である。
@@ -627,7 +645,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
   `--processes` が 2 以上では、各プロセスが自分の分を署名して送り、`--sign-processes` は使わない。
   `--processes` は `--publishers` までに減るので、そろえて増やす。
 - 保存しない kind（20000 台）と、置き換えできる kind は、埋めても残らないので使わない。
-- 時刻の範囲の問い合わせを測るなら、`--created-at-spread` を指定する。0 では、全件の `created_at` が同じになる。
+- 時刻の範囲のクエリを測るなら、`--created-at-spread` を指定する。0 では、全件の `created_at` が同じになる。
 - 時刻順のデータベースを作るなら、`--created-at-spread` に 1 以上を指定し、`--created-at-order ascending` を付ける。
   既定の `random` は保存順と時刻順に相関が無いが、`ascending` は実運用に近く、保存順と時刻順がほぼ一致する。
   接続を複数使うため厳密な順にはならない（`--processes` が 2 以上では、プロセス間の進み方の差もずれになる）。
@@ -635,27 +653,27 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 `--fill` でなくても、`--rate 0 --events N` でイベントは保存されるが、全件をメモリに持ち、条件のファイルを書かない。
 
-#### 問い合わせ
+#### クエリ
 
-1 回の問い合わせは、`REQ` を送り、`EOSE` か `CLOSED` を待ち、`EOSE` なら `CLOSE` を送るまでである。
-購読 ID は、問い合わせごとに別にする。
+1 回のクエリは、`REQ` を送り、`EOSE` か `CLOSED` を待ち、`EOSE` なら `CLOSE` を送るまでである。
+購読 ID は、クエリごとに別にする。
 
 | 引数                  | 既定 | 意味                                                                 |
 | --------------------- | ---- | -------------------------------------------------------------------- |
 | `--queries`           | 無し | `mix` か、`種類[=割合]` のカンマ区切り（例：`timeline`、`author=3,ids=1`） |
 | `--dataset`           | 無し | `--fill` が書いたファイル                                            |
-| `--query-connections` | 10   | 問い合わせる接続の数                                                 |
+| `--query-connections` | 10   | クエリを送る接続の数                                                 |
 | `--query-in-flight`   | 1    | 接続 1 本が同時に開く `REQ` の数                                     |
 | `--query-rate`        | 100  | 全体で毎秒の `REQ` の数。0 は送れるだけ送る                          |
-| `--duration`          | 10   | 問い合わせを送る秒数                                                 |
+| `--duration`          | 10   | クエリを送る秒数                                                 |
 | `--query-count`       | 0    | 件数を決めて流すときの `REQ` の数。0 は `--duration` で決める        |
 | `--query-sample`      | 100  | 返ったイベントの何件に 1 件を確認するか。1 は全件、0 は確認しない    |
 | `--query-seed`        | 0    | フィルターを生成するシード。同じシードと同じ条件ファイルなら n 番目は同じになる |
 | `--home-window`       | 14400 | `home` の `since` を、データセットの最新時刻（`--dataset` の `created_at`）から何秒前にするか |
 
-`--query-rate` を指定すると、n 番目の問い合わせを、開始から n / `--query-rate` 秒後に送る。
+`--query-rate` を指定すると、n 番目のクエリを、開始から n / `--query-rate` 秒後に送る。
 `--query-in-flight` の空きが無ければ、遅れて送る。空きを待てないまま `--duration` を過ぎたら打ち切る。
-接続 i は、番号を接続の数で割った余りが i の問い合わせを受け持つので、プロセスの数を変えても、接続ごとの問い合わせは変わらない。
+接続 i は、番号を接続の数で割った余りが i のクエリを受け持つので、プロセスの数を変えても、接続ごとのクエリは変わらない。
 送り終えたあと、応答が `--drain-timeout` 秒進まなければ、残りを `unanswered` に数えて終える。
 `--query-count` を指定したときは、空きを待つのも `--drain-timeout` 秒までである。
 
@@ -685,16 +703,16 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 #### 投稿と同時に流す
 
-`--with-publish` を付けると、受け付けと配信の負荷（`--connections`、`--subscriptions`、`--filter`、`--publishers`、`--rate`、`--in-flight`）を、問い合わせと同時に流す。
+`--with-publish` を付けると、受け付けと配信の負荷（`--connections`、`--subscriptions`、`--filter`、`--publishers`、`--rate`、`--in-flight`）を、クエリと同時に流す。
 
 ```sh
 uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset .build/loadtest/dataset.json \
   --query-rate 400 --with-publish --rate 500 --connections 50 --kinds 1,6 --duration 30
 ```
 
-投稿するイベントは、公開鍵とタグの値に条件のファイルのものを使うので、問い合わせの結果に入っていく。
+投稿するイベントは、公開鍵とタグの値に条件のファイルのものを使うので、クエリの結果に入っていく。
 `--authors` と `--tags` は使わない。`--kinds` と `--content-bytes` は、投稿するイベントに効く。
-`EOSE` から `CLOSE` が届くまでの間に問い合わせの購読へ配られた分は、`live_events` に数える。
+`EOSE` から `CLOSE` が届くまでの間にクエリの購読へ配信された分は、`live_events` に数える。
 投稿したイベントは相手に残るので、繰り返すとデータベースは増える。
 
 `--with-publish` が無いとき、上の受け付けと配信の引数は使わない。
@@ -713,9 +731,9 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 | `sent`、`eose`、`closed`            | 送った `REQ`、`EOSE` で終わった数、`CLOSED` で終わった数    |
 | `unanswered`                        | `EOSE` も `CLOSED` も来なかった数                           |
 | `events`、`bytes`                   | `EOSE` か `CLOSED` までに返った `EVENT` の数と、そのメッセージのバイト数（圧縮の前） |
-| `live_events`                       | 終わった問い合わせの購読に届いた `EVENT`                    |
+| `live_events`                       | 終わったクエリの購読に届いた `EVENT`                    |
 | `checked`、`mismatched`             | フィルターと突き合わせた数と、合わなかった数                |
-| `over_limit`                        | `limit` より多く返った問い合わせの数                        |
+| `over_limit`                        | `limit` より多く返ったクエリの数                        |
 | `per_second`                        | 開始から最後の応答までの、毎秒の `EOSE`、イベント、バイト数 |
 | `latency_ms.eose`                   | `REQ` を送ってから `EOSE` まで。`CLOSED` は入らない         |
 | `latency_ms.first_event`            | `REQ` を送ってから最初の `EVENT` まで。0 件の結果は入らない |
@@ -723,8 +741,8 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 | `closed_reasons`、`notice_reasons`  | 理由の文ごとの件数                                          |
 | `types.<種類>`                      | 種類ごとの `sent`、`eose`、`closed`、`empty`（0 件で終わった数）、`events`、`bytes`、`latency_ms` |
 
-問い合わせの形では、`errors` に `query_unanswered`、`query_mismatched`、`query_over_limit` が足される。
-問い合わせの接続が受けた `CLOSED`、`NOTICE`、切断は、`errors.closed`、`errors.notice`、`errors.connection` に入る。
+クエリの計測では、`errors` に `query_unanswered`、`query_mismatched`、`query_over_limit` が足される。
+クエリの接続が受けた `CLOSED`、`NOTICE`、切断は、`errors.closed`、`errors.notice`、`errors.connection` に入る。
 
 #### 測るときの注意
 
@@ -742,7 +760,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
   ```
 
 - 接続 1 本が同時に持てる購読は、既定で 20 個である。`--query-in-flight` はそれ以下にする。
-- 生成側の 1 プロセスが受けられるのは、Windows で優先度を通常以下にした目安で、毎秒 8 万件ほどのイベントか、0 件の問い合わせで毎秒 8,000 件ほどである。
+- 生成側の 1 プロセスが受けられるのは、Windows で優先度を通常以下にした目安で、毎秒 8 万件ほどのイベントか、0 件のクエリで毎秒 8,000 件ほどである。
   `timeline` は、フィルターを作るのに 1 回 0.3 ms ほどかかる。
 - `--query-rate 0` の時間には、生成側で順番を待つ時間が入る。
   `--processes` を増やしても毎秒の件数が伸びないことを確認してから、相手の上限とみなす。
@@ -757,11 +775,11 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 
 割り振りは次のとおり。
 
-- 購読する接続 i はプロセス i mod N、投稿する接続 j はプロセス j mod N が受け持つ。端数は、番号の小さいプロセスから 1 つずつ多くなる。問い合わせる接続も同じである。
-- N が、使う接続の数（購読、投稿、問い合わせのうち大きいもの）を超えたら、その数まで減らす。
+- 購読する接続 i はプロセス i mod N、投稿する接続 j はプロセス j mod N が受け持つ。端数は、番号の小さいプロセスから 1 つずつ多くなる。クエリを送る接続も同じである。
+- N が、使う接続の数（購読、投稿、クエリのうち大きいもの）を超えたら、その数まで減らす。
 - イベントは親がまとめて 1 回だけ作る。通し番号 n のイベントは、投稿する接続 n mod `--publishers` だけが送る。同じイベントや鍵が、プロセスの間で 2 回使われることは無い。
 - `--events` は、この通し番号で分かれる。端数は、番号の小さい投稿する接続から 1 件ずつ多くなる。
-- 通し番号 n を送る予定の時刻は、開始から n / `--rate` 秒後である。1 つのプロセスの頻度は受け持つ投稿する接続の数に比例し、合計は `--rate` になる。
+- 通し番号 n を送る予定の時刻は、開始から n / `--rate` 秒後である。1 つのプロセスの送信レートは受け持つ投稿する接続の数に比例し、合計は `--rate` になる。
 
 投稿も N 個に分けたいときは、`--publishers` を N 以上にする。
 `--in-flight` は、今までどおり投稿する接続 1 本あたりの値である。
@@ -798,6 +816,9 @@ Python が Unix ドメインソケットに接続できない環境（Windows �
 - `test_hll.py` は、NIP-45 の本文の例と、固定シードで生成した公開鍵を使う。推定値は標準誤差（約 6.5%）の 3 倍まで許す。
 - `test_http_auth.py` は、NIP-98 の本文の例と、NIP-98 のヘッダーを検証する小さな HTTP サーバーを使う。
 - `test_refrelay.py` は、起動オプションを変えた参照実装リレーを対象に、認証、消去の依頼、同期を検証する。
+- `test_search_page.py` は、リレー本体の検索ページ（`crates/relay/assets/search.html`）から DOM を使用しない関数を取り出し、`node` で実行して検証する。
+  Bech32 の値は NIP-19 と NIP-21 の本文の例である。タイムゾーンは `Asia/Tokyo` に固定する。`node` が無い環境ではスキップする。
+  画面の動作は対象外のため、変更したときはブラウザーで確認する。
 - `test_store.py` は、ID と署名を持たないモックイベントで参照実装リレーのルールだけを検証する。
 - `test_loadgen.py` は参照実装リレーを起動し、小規模負荷を単一プロセスと複数プロセスで実際に流す。割り振りと結果集計も検証する。Unix ドメインソケットを実際に使うテストは利用可能な環境でのみ動作する。
 - `test_loadgen_queries.py` は、埋めるモードとクエリモードを、参照実装リレーと固定応答を返すモックリレーを対象に検証する。フィルター生成、割合、サンプリング確認も検証する。

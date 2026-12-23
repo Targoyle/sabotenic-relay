@@ -1,3 +1,4 @@
+mod auth;
 mod event;
 mod query;
 
@@ -10,6 +11,8 @@ use sabotenic_proto::{
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
+use self::auth::Authentication;
+pub use self::auth::Denial;
 use self::query::Subscription;
 use crate::access_log::Received;
 use crate::config::Limits;
@@ -19,11 +22,12 @@ use crate::memory::MemoryTotal;
 use crate::outbox::Outbox;
 use crate::policy;
 use crate::query::QueryJob;
-use crate::rate::{RateLimit, TokenBucket};
+use crate::rate::{RateLimit, TokenBucket, WaitMillis};
 use crate::worker::Worker;
 
 const MAX_UNREAD_REPLY_BYTES: usize = 64 * 1024;
 const RECEIPT_BYTES_ESTIMATE: usize = 256;
+const TOO_MANY_REQUESTS: &str = "rate-limited: too many requests";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -53,6 +57,7 @@ pub struct Session {
     held_bytes: usize,
     receipts_expected: usize,
     received: Received,
+    authentication: Authentication,
     event_rate: TokenBucket,
     req_rate: TokenBucket,
     phase: Phase,
@@ -89,6 +94,7 @@ impl Session {
             held_bytes: 0,
             receipts_expected: 0,
             received: Received::default(),
+            authentication: Authentication::default(),
             event_rate: TokenBucket::new(event_rate, now),
             req_rate: TokenBucket::new(req_rate, now),
             phase: Phase::Open,
@@ -144,26 +150,27 @@ impl Session {
             Ok(ClientMessage::Req(request)) => self.on_req(worker, request),
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
             Ok(ClientMessage::Close(id)) => self.on_close(worker, &id),
-            Ok(ClientMessage::Auth(event)) => self.refuse_auth(&event),
+            Ok(ClientMessage::Auth(event)) => self.on_auth(worker, &event),
             Err(error) => self.on_unreadable(worker, text, &error),
         }
         None
     }
 
-    fn refuse_auth(&mut self, event: &Event) {
-        if self.passes_request_rate() {
-            self.reply_ok(event, false, "error: authentication is not supported");
-        }
-    }
-
     fn on_unreadable(&mut self, worker: &Worker, text: &str, error: &ClientMessageError) {
         self.note_malformed(worker, text, &error.reply);
-        if self.passes_request_rate() {
-            if let Some(id) = policy::subscription_ended_by(error) {
-                self.end_subscription(worker, id);
-            }
-            self.outbox.push_text(|out| error.write_reply(out));
+        let (reply, reason, params) = match self.req_rate.take(Instant::now()) {
+            Ok(()) => (&error.reply, error.reason(), None),
+            Err(WaitMillis(wait)) => (
+                policy::reply_over_rate(&error.reply),
+                TOO_MANY_REQUESTS.to_owned(),
+                Some(wait.to_string()),
+            ),
+        };
+        if let Some(id) = policy::subscription_ended_by(reply) {
+            self.end_subscription(worker, id);
         }
+        self.outbox
+            .push_text(|out| reply.write_to(&reason, params.as_deref(), out));
     }
 
     fn note_malformed(&mut self, worker: &Worker, text: &str, reply: &ErrorReply) {
@@ -171,6 +178,7 @@ impl Session {
         match label {
             Some("EVENT") => self.received.events += 1,
             Some("REQ" | "COUNT") => self.received.queries += 1,
+            Some("AUTH") => self.note_malformed_auth(worker),
             _ => {}
         }
         match reply {
@@ -196,7 +204,7 @@ impl Session {
     fn passes_request_rate(&mut self) -> bool {
         let is_within_rate = self.req_rate.take(Instant::now()).is_ok();
         if !is_within_rate {
-            self.reply_notice("rate-limited: too many requests");
+            self.reply_notice(TOO_MANY_REQUESTS);
         }
         is_within_rate
     }

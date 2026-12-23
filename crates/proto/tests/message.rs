@@ -2,9 +2,9 @@ use std::collections::HashMap;
 
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{
-    ClientMessage, ClientMessageError, ErrorReply, Event, EventError, EventField, EventLimits,
-    Filter, FilterError, FilterField, InvalidSubscriptionId, MessageErrorKind, MessageLimits,
-    RelayMessage, Request, RequestKind, SubscriptionId, hex,
+    ClientMessage, ClientMessageError, EoseHint, ErrorReply, Event, EventError, EventField,
+    EventLimits, Filter, FilterError, FilterField, InvalidSubscriptionId, MessageErrorKind,
+    MessageLimits, RelayMessage, Request, RequestKind, SubscriptionId, hex,
 };
 
 fn parse(message: &str) -> Result<ClientMessage, ClientMessageError> {
@@ -496,6 +496,27 @@ fn 失敗への応答を組み立てる() {
 }
 
 #[test]
+fn 失敗の理由とは別の文言と追加要素でも_同じ宛先に応答できる() {
+    let id = "ab".repeat(32);
+    for (message, expected) in [
+        (r#"["HELLO"]"#, r#"["NOTICE","slow: down"]"#.to_owned()),
+        (
+            r#"["REQ","a\"b",{"limit":-1}]"#,
+            r#"["CLOSED","a\"b","slow: down","20"]"#.to_owned(),
+        ),
+        (
+            &format!(r#"["EVENT",{{"id":"{id}"}}]"#),
+            format!(r#"["OK","{id}",false,"slow: down","20"]"#),
+        ),
+    ] {
+        let mut out = Vec::new();
+        let (_, reply) = error(message);
+        reply.write_to("slow: down", Some("20"), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+}
+
+#[test]
 fn リレーからのメッセージ() {
     let id = [0xab; 32];
     let hex = "ab".repeat(32);
@@ -545,8 +566,30 @@ fn リレーからのメッセージ() {
         (
             RelayMessage::Eose {
                 subscription_id: "あ",
+                hints: &[],
             },
             r#"["EOSE","あ"]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::Finish],
+            },
+            r#"["EOSE","s",["finish"]]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::More],
+            },
+            r#"["EOSE","s",["more"]]"#.to_owned(),
+        ),
+        (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::More, EoseHint::Finish],
+            },
+            r#"["EOSE","s",["more","finish"]]"#.to_owned(),
         ),
         (
             RelayMessage::Closed {

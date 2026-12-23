@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 
 use sabotenic_geoip::CountryCode;
-use sabotenic_proto::{Event, Id, VerifyError, hex};
+use sabotenic_proto::{Event, Id, Pubkey, VerifyError, hex};
 use sabotenic_store::WriteOutcome;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -106,11 +106,15 @@ impl From<WriteResult> for EventResult {
 
 impl From<VerifyError> for EventResult {
     fn from(error: VerifyError) -> Self {
-        Self::Refused(match error {
-            VerifyError::IdMismatch => "id_mismatch",
-            VerifyError::InvalidPubkey => "invalid_pubkey",
-            VerifyError::InvalidSignature => "invalid_signature",
-        })
+        Self::Refused(name_of_verify_error(error))
+    }
+}
+
+pub fn name_of_verify_error(error: VerifyError) -> &'static str {
+    match error {
+        VerifyError::IdMismatch => "id_mismatch",
+        VerifyError::InvalidPubkey => "invalid_pubkey",
+        VerifyError::InvalidSignature => "invalid_signature",
     }
 }
 
@@ -197,6 +201,15 @@ struct EventDetails {
     pubkey: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kind: Option<u16>,
+    result: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+}
+
+#[derive(Debug, Serialize)]
+struct Auth {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pubkey: Option<String>,
     result: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<&'static str>,
@@ -401,6 +414,18 @@ impl AccessLog {
         self.record_of_connection("event", client, details);
     }
 
+    pub fn auth(&self, client: Client, pubkey: Option<&Pubkey>, result: Result<(), &'static str>) {
+        let details = Auth {
+            pubkey: pubkey.map(|pubkey| hex::encode(pubkey)),
+            result: match result {
+                Ok(()) => "accepted",
+                Err(_) => "refused",
+            },
+            reason: result.err(),
+        };
+        self.record_of_connection("auth", client, details);
+    }
+
     pub fn query(&self, client: Client, verb: QueryVerb, sub: &str, filters: Option<usize>) {
         if !self.records_queries {
             return;
@@ -547,6 +572,9 @@ mod tests {
             log.event(client(), &event(), EventResult::Stored);
             log.event(client(), &event(), refused);
             log.malformed_event(client(), &event().id);
+            log.auth(client(), Some(&event().pubkey), Ok(()));
+            log.auth(client(), Some(&event().pubkey), Err("wrong_challenge"));
+            log.auth(client(), None, Err("malformed"));
             log.query(client(), QueryVerb::Req, "sub", Some(2));
             log.query(client(), QueryVerb::Close, "sub", None);
             log.closed(client(), "closed", 12, received);
@@ -554,6 +582,8 @@ mod tests {
             log.changed(source(), &change);
         });
 
+        let target = lines.last().unwrap()["target"].as_str().unwrap();
+        assert!((200..=256).contains(&target.len()), "{target}");
         let (t, src) = ("2026-12-23T12:00:00.000Z", "192.0.2.1");
         let (id, pubkey) = ("ab".repeat(32), "cd".repeat(32));
         let (ua, origin) = ("test", "https://client.example");
@@ -571,6 +601,12 @@ mod tests {
                 "reason": "content_too_long"}),
             json!({"t": t, "e": "event", "src": src, "conn": 7, "worker": 1,
                 "id": id, "result": "refused", "reason": "malformed"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "pubkey": pubkey, "result": "accepted"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "pubkey": pubkey, "result": "refused", "reason": "wrong_challenge"}),
+            json!({"t": t, "e": "auth", "src": src, "conn": 7, "worker": 1,
+                "result": "refused", "reason": "malformed"}),
             json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,
                 "verb": "REQ", "sub": "sub", "filters": 2}),
             json!({"t": t, "e": "query", "src": src, "conn": 7, "worker": 1,
@@ -580,11 +616,9 @@ mod tests {
             json!({"t": t, "e": "http", "src": src, "method": "POST", "status": 401,
                 "path": "/", "ua": ua, "origin": origin, "country": "JP"}),
             json!({"t": t, "e": "change", "src": src, "admin": "ef".repeat(32),
-                "method": "changerelayname", "target": lines[11]["target"], "result": "failed"}),
+                "method": "changerelayname", "target": target, "result": "failed"}),
         ];
         assert_eq!(lines, expected);
-        let target = lines[11]["target"].as_str().unwrap();
-        assert!((200..=256).contains(&target.len()), "{target}");
     }
 
     #[test]
