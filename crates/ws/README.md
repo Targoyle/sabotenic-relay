@@ -33,10 +33,14 @@ WebSocket（RFC 6455）のエンコードとデコード。
 | `Request::last_x_forwarded_for() -> SingleHeader<'_>` | `X-Forwarded-For` の最後の行のいちばん右の値。`Duplicate` は返さない |
 | `Request::accept()`、`x_forwarded_for()`、`forwarded()` | `header_values` と同じ検索方法 |
 | `Request::accepts(media_type)` | `Accept` にそのメディアタイプが含まれるか。NIP-11 では `application/nostr+json` を渡す |
+| `Request::has_media_type(media_type)` | `Content-Type` が 1 つだけあり、そのメディアタイプを示しているか。パラメーター（`;` 以降）は見ない |
+| `Request::body_length() -> Result<u64, BodyLengthError>` | `Content-Length` の値。ボディを読む前に呼び、上限と比較する |
+| `Request::expects_continue()` | HTTP/1.1 以降で `Expect: 100-continue` が付いているか |
 | `Request::subprotocols()` | `Sec-WebSocket-Protocol` の提案を希望順に返す |
 | `Request::deflate_offers()` | permessage-deflate の提案（`deflate::DeflateOffer`）を希望順に返す |
 | `Request::upgrade() -> Result<Option<Upgrade>, UpgradeError>` | アップグレード判定 |
 | `RequestError`、`UpgradeError` の `status()` と `headers()` | 拒否時のステータスコードとヘッダー。`write_response` にそのまま渡せる |
+| `BodyLengthError::status()` | 拒否時のステータスコード。`Content-Length` が無ければ 411、不正か重複なら 400、`Transfer-Encoding` があれば 501 |
 | `accept_key(key: &[u8]) -> [u8; 28]` | `Sec-WebSocket-Accept` の計算 |
 
 ### HTTP レスポンス
@@ -271,6 +275,8 @@ fn client_address(request: &Request<'_>, header: &str) -> Option<IpAddr> {
 
 - アップグレード以外のリクエストに応答したら必ず接続を閉じる。
   このクレートはリクエストボディを読まない。
+  ボディを受け取る場合は、`body_length` が返した長さだけを呼び出し側で読む。
+  `body_length` は、境界の解釈がリバースプロキシと食い違う余地を残さないよう、`Transfer-Encoding` のあるリクエストと、`Content-Length` が複数あるリクエストをエラーにする。
   閉じずに続きを読むとボディを次のリクエストとして解釈してしまい、リバースプロキシとリレーでリクエスト境界が食い違う。
   `RequestError` と `UpgradeError` の `headers()` は `Connection: close` を含む。
   自前で組み立てるレスポンスにも付与する。
