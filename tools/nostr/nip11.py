@@ -23,15 +23,25 @@ def http_url(relay_url: str) -> str:
     return urlunsplit((scheme, parts.netloc, parts.path or "/", parts.query, ""))
 
 
-def http_get(url: str, headers: dict[str, str], timeout: float = 5.0) -> HttpResponse:
+def http_request(
+    url: str,
+    method: str,
+    headers: dict[str, str],
+    body: bytes | None = None,
+    timeout: float = 5.0,
+) -> HttpResponse:
     opener_without_proxy = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    request = urllib.request.Request(url, headers=headers)
+    request = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with opener_without_proxy.open(request, timeout=timeout) as response:
             return HttpResponse(response.status, response.headers, response.read())
     except urllib.error.HTTPError as error:
         with error:
             return HttpResponse(error.code, error.headers, error.read())
+
+
+def http_get(url: str, headers: dict[str, str], timeout: float = 5.0) -> HttpResponse:
+    return http_request(url, "GET", headers, timeout=timeout)
 
 
 def request_relay_info(relay_url: str, timeout: float = 5.0) -> HttpResponse:

@@ -13,6 +13,7 @@ publish = false
 # ここに無い依存を追加するときは、まず該当クレートの Cargo.toml に書き、複数クレートで使用する時点でここへ移す。
 [workspace.dependencies]
 sabotenic-geoip = { path = "crates/geoip" }
+sabotenic-negentropy = { path = "crates/negentropy" }
 sabotenic-proto = { path = "crates/proto" }
 sabotenic-search = { path = "crates/search" }
 sabotenic-store = { path = "crates/store" }
