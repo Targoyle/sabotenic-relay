@@ -42,7 +42,7 @@ impl WriteOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[must_use = "渡した件数より少ないことがある。残りは、もう一度渡す"]
+#[must_use = "may cover fewer items than given; pass the rest again"]
 pub struct Written {
     pub outcomes: Vec<WriteOutcome>,
     pub cleaned: Cleaned,
@@ -275,7 +275,8 @@ impl<'s> Writer<'s> {
         let Some(bytes) = self.dbs.deleted.get(&self.txn, key)? else {
             return Ok(None);
         };
-        let mark = Mark::parse(bytes).ok_or(StoreError::Corrupt("削除の印の値の形が合わない"))?;
+        let mark =
+            Mark::parse(bytes).ok_or(StoreError::Corrupt("malformed deletion mark value"))?;
         Ok((mark.requester == short(requester)).then_some(mark))
     }
 
@@ -383,7 +384,9 @@ fn read_record<'t>(dbs: &Dbs, txn: &'t RoTxn<'_>, slot: Slot) -> Result<Record<'
     let bytes = dbs
         .events
         .get(txn, &slot.serial_key())?
-        .ok_or(StoreError::Corrupt("索引の指す記録が無い"))?;
+        .ok_or(StoreError::Corrupt(
+            "index entry points to a missing record",
+        ))?;
     Record::parse(bytes)
 }
 

@@ -167,7 +167,7 @@ impl<'a> Merger<'a> {
         let id = (input.segment.id(ordinal))
             .filter(|id| *id >= input.first_id && Some(*id) <= input.segment.last_id())
             .filter(|id| writer.last_id().is_none_or(|last| *id > last))
-            .ok_or_else(|| input.broken(SegmentError::Corrupt("文書の番号")))?;
+            .ok_or_else(|| input.broken(SegmentError::Corrupt("document id")))?;
         let is_kept = is_kept(id);
         input.kept.push(is_kept);
         if is_kept {

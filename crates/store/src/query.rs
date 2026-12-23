@@ -16,7 +16,7 @@ use crate::{Result, StoreError};
 const MAX_AUTHOR_KIND_SOURCES: usize = 4096;
 const COMPARISONS_PER_UNIT: usize = 16;
 const MIN_ADDED_HEADS: usize = 4;
-const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("索引の項目の形が合わない");
+const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("malformed index entry");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {

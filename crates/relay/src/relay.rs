@@ -33,23 +33,23 @@ pub enum StartError {
     Config(#[from] ConfigError),
     #[error(transparent)]
     CountryDatabase(#[from] LoadError),
-    #[error("データベースを開けない: {0}")]
+    #[error("cannot open the database: {0}")]
     Store(#[from] StoreError),
     #[error(transparent)]
     Search(#[from] IndexerError),
-    #[error("{address} で待ち受けられない: {source}")]
+    #[error("cannot listen on {address}: {source}")]
     Listen {
         address: ListenAddress,
         source: io::Error,
     },
-    #[error("リレーの情報を組み立てられない: {0}")]
+    #[error("cannot build the relay information: {0}")]
     Information(#[from] serde_json::Error),
-    #[error("スレッドを始められない: {0}")]
+    #[error("cannot start a thread: {0}")]
     Thread(#[from] io::Error),
 }
 
 #[derive(Debug, thiserror::Error)]
-#[error("途中で止まったスレッドがある: {names:?}")]
+#[error("some threads stopped unexpectedly: {names:?}")]
 pub struct StopError {
     names: Vec<String>,
 }
@@ -143,7 +143,7 @@ impl Relay {
             && let Some(database) = countries.database()
         {
             let build_epoch = database.build_epoch();
-            tracing::info!(build_epoch, "国のデータベースを読み込んだ");
+            tracing::info!(build_epoch, "loaded the country database");
             let database = Arc::clone(database);
             let (stop, stopped) = std::sync::mpsc::channel();
             relay.stop_updating_countries = Some(stop);
@@ -286,6 +286,6 @@ fn writer_options(config: &Config) -> WriterOptions {
 
 fn warn_if_pinning_is_unavailable(config: &Config) {
     if config.server.pin_workers && !cfg!(target_os = "linux") {
-        tracing::warn!("server.pin_workers は Linux でだけ効く");
+        tracing::warn!("server.pin_workers only works on Linux");
     }
 }

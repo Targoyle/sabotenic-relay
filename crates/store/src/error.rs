@@ -1,17 +1,17 @@
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum StoreError {
-    #[error("ファイルの操作に失敗した: {0}")]
+    #[error("file operation failed: {0}")]
     Io(#[from] std::io::Error),
-    #[error("LMDB のエラー: {0}")]
+    #[error("LMDB error: {0}")]
     Lmdb(heed::Error),
-    #[error("データベースがマップの大きさの上限に達した")]
+    #[error("database has reached the map size limit")]
     MapFull,
-    #[error("スキーマのバージョンが違う（ファイルは {found}、このプログラムは {expected}）")]
+    #[error("schema version does not match (file: {found}, this program: {expected})")]
     SchemaVersion { found: u32, expected: u32 },
-    #[error("データベースの内容が壊れている: {0}")]
+    #[error("database is corrupt: {0}")]
     Corrupt(&'static str),
-    #[error("イベントが大きすぎて保存できない")]
+    #[error("event is too large to store")]
     TooLarge,
 }
 

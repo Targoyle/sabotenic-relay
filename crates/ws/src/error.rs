@@ -2,33 +2,33 @@ use crate::close::CloseCode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProtocolError {
-    #[error("マスクの無いフレームをクライアントから受け取った")]
+    #[error("received an unmasked frame from a client")]
     UnmaskedFrame,
-    #[error("マスクのあるフレームをサーバーから受け取った")]
+    #[error("received a masked frame from a server")]
     MaskedFrame,
-    #[error("予約ビットが立っている")]
+    #[error("reserved bits are set")]
     ReservedBits,
-    #[error("定義されていないオペコード: {0:#x}")]
+    #[error("undefined opcode: {0:#x}")]
     UnknownOpcode(u8),
-    #[error("制御フレームが分割されている")]
+    #[error("control frame is fragmented")]
     FragmentedControl,
-    #[error("制御フレームが 125 バイトを超えている")]
+    #[error("control frame exceeds 125 bytes")]
     ControlTooLong,
-    #[error("長さが最短の形で書かれていない")]
+    #[error("length is not in the shortest form")]
     NonMinimalLength,
-    #[error("64 ビットの長さの最上位ビットが立っている")]
+    #[error("most significant bit of the 64-bit length is set")]
     LengthOverflow,
-    #[error("メッセージの途中ではないのに、続きのフレームを受け取った")]
+    #[error("received a continuation frame outside a message")]
     UnexpectedContinuation,
-    #[error("分割されたメッセージの途中で、別のメッセージが始まった")]
+    #[error("another message started in the middle of a fragmented message")]
     ExpectedContinuation,
-    #[error("正しい UTF-8 ではない")]
+    #[error("invalid UTF-8")]
     InvalidUtf8,
-    #[error("close フレームのペイロードが 1 バイトしかない")]
+    #[error("close frame payload is only 1 byte")]
     ClosePayloadLength,
-    #[error("使えない close の符号: {0}")]
+    #[error("invalid close code: {0}")]
     CloseCode(u16),
-    #[error("メッセージが大きすぎる")]
+    #[error("message is too large")]
     MessageTooLarge,
 }
 
@@ -43,5 +43,5 @@ impl ProtocolError {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("制御フレームのペイロードは 125 バイトまで")]
+#[error("control frame payload must be at most 125 bytes")]
 pub struct ControlTooLong;

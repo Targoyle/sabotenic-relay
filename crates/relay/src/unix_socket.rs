@@ -50,7 +50,7 @@ impl Drop for SocketFile {
         if self.is_still_in_place()
             && let Err(error) = fs::remove_file(&self.path)
         {
-            tracing::warn!(%error, path = %self.path.display(), "待ち受けに使ったソケットのファイルを消せない");
+            tracing::warn!(%error, path = %self.path.display(), "cannot remove the socket file used for listening");
         }
     }
 }
@@ -76,12 +76,12 @@ fn remove_socket_nobody_listens_on(path: &Path, address: &SockAddr) -> io::Resul
     if !existing.file_type().is_socket() {
         return Err(io::Error::new(
             ErrorKind::AlreadyExists,
-            "同じ名前の、ソケットでないファイルがある",
+            "a file with the same name exists and is not a socket",
         ));
     }
     let probe = Socket::new(Domain::UNIX, Type::STREAM, None)?;
     probe.set_nonblocking(true)?;
-    let in_use = || io::Error::new(ErrorKind::AddrInUse, "別のプロセスが待ち受けている");
+    let in_use = || io::Error::new(ErrorKind::AddrInUse, "another process is listening");
     match probe.connect(address) {
         Ok(()) => Err(in_use()),
         Err(error) => match error.kind() {
@@ -89,7 +89,7 @@ fn remove_socket_nobody_listens_on(path: &Path, address: &SockAddr) -> io::Resul
             ErrorKind::NotFound => Ok(()),
             ErrorKind::ConnectionRefused => {
                 fs::remove_file(path)?;
-                tracing::info!(path = %path.display(), "誰も待ち受けていないソケットのファイルを消した");
+                tracing::info!(path = %path.display(), "removed a socket file that nobody was listening on");
                 Ok(())
             }
             _ => Err(error),

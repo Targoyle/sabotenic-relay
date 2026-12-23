@@ -143,7 +143,7 @@ impl<'a> Reception<'a> {
                 if !is_about_one_connection(&error) {
                     let due = self.failures.due(error.raw_os_error(), Instant::now());
                     if let Some(unreported) = due {
-                        tracing::error!(%error, unreported, "接続を受け付けられない");
+                        tracing::error!(%error, unreported, "cannot accept connections");
                     }
                     sleep(PAUSE_AFTER_ACCEPT_ERROR).await;
                 }
@@ -151,12 +151,12 @@ impl<'a> Reception<'a> {
             }
         };
         let Some(mut permit) = self.admission.enter() else {
-            tracing::debug!(%peer, "全体の上限を超えた接続を断った");
+            tracing::debug!(%peer, "refused a connection over the total limit");
             self.refuse(stream, REFUSAL_WHEN_FULL);
             return None;
         };
         if self.addresses.trusted_header(peer).is_none() && !permit.count_against(peer) {
-            tracing::debug!(%peer, "接続元ごとの上限を超えた接続を断った");
+            tracing::debug!(%peer, "refused a connection over the per-source limit");
             self.refuse(stream, REFUSAL_FOR_SOURCE);
             return None;
         }
@@ -315,7 +315,7 @@ async fn accept_for(worker: &Rc<Worker>, listener: BoundListener) {
     let shared = worker.shared();
     let mut reception = match Reception::new(listener, &shared.admission, &shared.rules.addresses) {
         Ok(reception) => reception,
-        Err(error) => return tracing::error!(%error, "待ち受けを始められない"),
+        Err(error) => return tracing::error!(%error, "cannot start listening"),
     };
     loop {
         if let Some(Accepted {
@@ -345,7 +345,7 @@ async fn take_over_for(worker: &Rc<Worker>, mut handed_over: mpsc::UnboundedRece
                     drop(place);
                 });
             }
-            Err(error) => tracing::error!(%error, "受け付けた接続を扱えない"),
+            Err(error) => tracing::error!(%error, "cannot handle an accepted connection"),
         }
     }
 }
@@ -402,7 +402,7 @@ impl Destinations {
         let stream = match stream.detach() {
             Ok(stream) => stream,
             Err(error) => {
-                return tracing::error!(%error, "受け付けた接続をワーカーへ渡せない");
+                return tracing::error!(%error, "cannot hand an accepted connection to a worker");
             }
         };
         let Some(worker) = self.least_busy() else {
@@ -415,7 +415,7 @@ impl Destinations {
             place: worker.place.clone(),
         };
         if worker.sender.send(handed_over).is_err() {
-            tracing::debug!(%peer, "ワーカーが止まっているので、接続を断った");
+            tracing::debug!(%peer, "refused a connection because the worker has stopped");
         }
     }
 }
@@ -435,7 +435,7 @@ impl Acceptor {
     ) {
         let mut reception = match Reception::new(self.listener, &admission, &addresses) {
             Ok(reception) => reception,
-            Err(error) => return tracing::error!(%error, "待ち受けを始められない"),
+            Err(error) => return tracing::error!(%error, "cannot start listening"),
         };
         let hand_out = async {
             loop {

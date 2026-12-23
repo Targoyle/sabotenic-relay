@@ -2,30 +2,32 @@ use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum SegmentError {
-    #[error("区分のバイト列ではない")]
+    #[error("not a segment")]
     NotASegment,
-    #[error("対応していない形式のバージョン {0}")]
+    #[error("unsupported format version: {0}")]
     UnsupportedFormat(u32),
-    #[error("正規化と語の切り出しの決まりが、作ったときと違う")]
+    #[error(
+        "rules for normalizing text and extracting grams differ from those used to build the segment"
+    )]
     DifferentTextRules,
-    #[error("区分が壊れている（{0}）")]
+    #[error("segment is corrupt ({0})")]
     Corrupt(&'static str),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum Error {
-    #[error("番号 {first_id} から始まる区分を読めない: {reason}")]
+    #[error("cannot read the segment starting at document id {first_id}: {reason}")]
     BrokenSegment { first_id: u64, reason: SegmentError },
-    #[error("文書の番号の範囲が、ほかと重なっている")]
+    #[error("range of document ids overlaps another")]
     OverlappingSources,
-    #[error("1 つの区分に入る文書の数を超えている")]
+    #[error("too many documents for one segment")]
     TooManyDocuments,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum AddError {
-    #[error("文書の番号 {id} が、最後に足した番号 {last} より大きくない")]
+    #[error("document id {id} is not greater than the last added id {last}")]
     NotNewer { id: u64, last: u64 },
-    #[error("メモリの中の索引がいっぱいになっている")]
+    #[error("in-memory index is full")]
     Full,
 }

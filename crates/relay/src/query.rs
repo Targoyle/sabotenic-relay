@@ -221,11 +221,11 @@ fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
         Ok(Progress::More) => unfinished,
         Ok(Progress::Done) => SliceEnd::Done,
         Err(SearchError::Store(StoreError::Corrupt(reason))) => {
-            tracing::error!(reason, "壊れた記録を飛ばして問い合わせを続ける");
+            tracing::error!(reason, "skipping a corrupt record and continuing the query");
             unfinished
         }
         Err(error) => {
-            tracing::error!(%error, "問い合わせに失敗した");
+            tracing::error!(%error, "query failed");
             SliceEnd::Failed
         }
     };

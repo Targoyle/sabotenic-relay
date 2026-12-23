@@ -57,16 +57,16 @@ impl<'a> Segment<'a> {
         if !bytes.starts_with(&MAGIC) {
             return Err(SegmentError::NotASegment);
         }
-        let version = or_corrupt(u32_at(bytes, MAGIC.len()), "ヘッダー")?;
+        let version = or_corrupt(u32_at(bytes, MAGIC.len()), "header")?;
         if version != FORMAT_VERSION {
             return Err(SegmentError::UnsupportedFormat(version));
         }
-        let rules = or_corrupt(bytes.get(MAGIC.len() + 4..HEADER_BYTES), "ヘッダー")?;
+        let rules = or_corrupt(bytes.get(MAGIC.len() + 4..HEADER_BYTES), "header")?;
         if rules != text_rules() {
             return Err(SegmentError::DifferentTextRules);
         }
-        let segment = or_corrupt(Self::read_footer(bytes), "末尾の記録")?;
-        or_corrupt(segment.ids_match_footer(), "文書の番号の範囲")?;
+        let segment = or_corrupt(Self::read_footer(bytes), "footer")?;
+        or_corrupt(segment.ids_match_footer(), "range of document ids")?;
         Ok(segment)
     }
 
@@ -117,9 +117,9 @@ impl<'a> Segment<'a> {
 
     pub fn verify(&self) -> Result<(), SegmentError> {
         let body = self.bytes.len().checked_sub(FOOTER_BYTES);
-        let body = or_corrupt(body.and_then(|len| self.bytes.get(..len)), "長さ")?;
+        let body = or_corrupt(body.and_then(|len| self.bytes.get(..len)), "length")?;
         if Checksum::of(body) != self.checksum {
-            return Err(SegmentError::Corrupt("検査の値"));
+            return Err(SegmentError::Corrupt("checksum"));
         }
         Ok(())
     }
@@ -184,7 +184,7 @@ impl<'a> Segment<'a> {
                 let first = u64_at(self.dictionary, group * DICTIONARY_ENTRY_BYTES)?;
                 Some(first <= gram.bits())
             }),
-            "語の一覧",
+            "dictionary",
         )?;
         let Some(group) = groups_up_to.checked_sub(1) else {
             return Ok(None);
@@ -199,7 +199,7 @@ impl<'a> Segment<'a> {
     }
 
     fn lists_of_group(&self, group: usize) -> Result<GroupLists<'a>, SegmentError> {
-        or_corrupt(self.read_group(group), "語の一覧")
+        or_corrupt(self.read_group(group), "dictionary")
     }
 
     fn read_group(&self, group: usize) -> Option<GroupLists<'a>> {
@@ -256,7 +256,7 @@ impl<'a> GroupLists<'a> {
         if self.entries.is_empty() {
             return Ok(None);
         }
-        or_corrupt(self.read_entry(), "語の記録").map(Some)
+        or_corrupt(self.read_entry(), "gram entry").map(Some)
     }
 
     fn read_entry(&mut self) -> Option<(Gram, SegmentList<'a>)> {
@@ -303,7 +303,7 @@ impl<'a> AllLists<'a> {
             if let Some(group) = &mut self.group {
                 if let Some((gram, list)) = group.next()? {
                     if self.last.is_some_and(|last| gram <= last) {
-                        return Err(SegmentError::Corrupt("語の順序"));
+                        return Err(SegmentError::Corrupt("order of grams"));
                     }
                     self.last = Some(gram);
                     return Ok(Some((gram, list)));
@@ -377,7 +377,7 @@ impl<'a> SegmentList<'a> {
     }
 
     pub(crate) fn load_block(&self, n: usize, block: &mut Block) -> Result<(), SegmentError> {
-        or_corrupt(self.decode_block(n, block), "番号の列")
+        or_corrupt(self.decode_block(n, block), "posting list")
     }
 
     fn decode_block(&self, n: usize, block: &mut Block) -> Option<()> {
@@ -400,7 +400,7 @@ impl<'a> SegmentList<'a> {
     pub(crate) fn load_up_to(&self, max: u32, block: &mut Block) -> Result<bool, SegmentError> {
         let blocks_up_to =
             partition_point(self.block_count(), |n| Some(self.first_of_block(n)? <= max));
-        match or_corrupt(blocks_up_to, "番号の列")?.checked_sub(1) {
+        match or_corrupt(blocks_up_to, "posting list")?.checked_sub(1) {
             Some(n) => self.load_block(n, block).map(|()| true),
             None => Ok(false),
         }

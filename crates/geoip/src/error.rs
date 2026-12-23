@@ -1,31 +1,31 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DatabaseError {
-    #[error("MMDB 形式のメタデータが見つからない")]
+    #[error("no MMDB metadata found")]
     MissingMetadata,
-    #[error("メタデータの {0} が、無いか、重なっているか、数でない")]
+    #[error("metadata field {0} is missing, duplicated or not a number")]
     MetadataValue(&'static str),
-    #[error("対応していない形式のバージョン: {0}")]
+    #[error("unsupported format version: {0}")]
     FormatVersion(u64),
-    #[error("対応していないレコードの大きさ: {0} ビット")]
+    #[error("unsupported record size: {0} bits")]
     RecordSize(u64),
-    #[error("対応していない IP のバージョン: {0}")]
+    #[error("unsupported IP version: {0}")]
     IpVersion(u64),
-    #[error("探索木が、メタデータの示す大きさに足りない")]
+    #[error("search tree is shorter than the metadata says")]
     TreeTooShort,
-    #[error("探索木とデータの間の区切りが無い")]
+    #[error("no separator between the search tree and the data")]
     MissingSeparator,
-    #[error("探索木が、データの範囲の外を指している")]
+    #[error("search tree points outside the data")]
     RecordOutOfRange,
-    #[error("アドレスの最後のビットまでたどっても、探索木が終わらない")]
+    #[error("search tree does not end within the bits of an address")]
     TreeTooDeep,
-    #[error("データの項目が、範囲の外にある")]
+    #[error("data field is out of range")]
     FieldOutOfRange,
-    #[error("データの項目の型か大きさが、形式に合わない")]
+    #[error("type or size of a data field does not match the format")]
     MalformedField,
-    #[error("ポインターが、別のポインターを指している")]
+    #[error("pointer points to another pointer")]
     PointerToPointer,
-    #[error("国の情報が、決まった型で入っていない")]
+    #[error("country information does not have the expected type")]
     UnexpectedType,
-    #[error("データを読む手間が上限を超えた")]
+    #[error("work needed to read the data exceeds the limit")]
     TooMuchWork,
 }

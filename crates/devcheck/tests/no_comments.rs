@@ -1,54 +1,14 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use sabotenic_devcheck::{
     css_comment_lines, html_comment_lines, javascript_comment_lines, rust_comment_lines,
     shell_comment_lines,
 };
 
-const SKIPPED_DIRS: &[&str] = &[
-    ".git",
-    ".build",
-    ".tools",
-    ".venv",
-    ".uv-cache",
-    ".claude",
-    ".codegraph",
-    ".pytest_cache",
-    ".ruff_cache",
-    "__pycache__",
-    "target",
-    "data",
-    "node_modules",
-];
-
-fn repository_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .expect("リポジトリの直下を開ける")
-}
-
-fn collect_files(dir: &Path, files: &mut Vec<PathBuf>) {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .expect("フォルダを読める")
-        .map(|entry| entry.expect("項目を読める").path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("");
-        if path.is_dir() {
-            if !SKIPPED_DIRS.contains(&name) {
-                collect_files(&path, files);
-            }
-        } else {
-            files.push(path);
-        }
-    }
-}
+use crate::common::{files_under, repository_root};
 
 fn is_shell_script(path: &Path) -> bool {
     let in_hooks = path
@@ -75,12 +35,9 @@ fn comment_finder(path: &Path) -> Option<fn(&str) -> Vec<usize>> {
 #[test]
 fn コードとスクリプトにコメントが無い() {
     let root = repository_root();
-    let mut files = Vec::new();
-    collect_files(&root, &mut files);
-
     let mut checked = 0;
     let mut offenders = Vec::new();
-    for path in files {
+    for path in files_under(&root) {
         let Some(find_comments) = comment_finder(&path) else {
             continue;
         };

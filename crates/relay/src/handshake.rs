@@ -107,7 +107,7 @@ impl HandshakeRules {
         let source = match self.addresses.resolve(peer, request) {
             Ok(source) => source,
             Err(error) => {
-                tracing::debug!(%peer, %error, "接続元が決まらない要求を断った");
+                tracing::debug!(%peer, %error, "refused a request whose source cannot be determined");
                 return finished(write_refusal(out, 400, &[CLOSE]));
             }
         };
@@ -123,7 +123,7 @@ impl HandshakeRules {
             _ => return finished(write_refusal(out, 404, &[CLOSE])),
         };
         if !admit(source) {
-            tracing::debug!(%source, "接続元ごとの上限を超えた接続を断った");
+            tracing::debug!(%source, "refused a connection over the per-source limit");
             return finished(write_refusal(out, 429, &[CLOSE]));
         }
         if let Some(icon) = icon {

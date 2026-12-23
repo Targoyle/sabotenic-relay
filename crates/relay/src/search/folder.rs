@@ -11,9 +11,9 @@ const LEAST_WRITE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum FolderError {
-    #[error("検索の索引のフォルダを使えない（{path}）: {source}")]
+    #[error("cannot use the search index folder ({path}): {source}")]
     Io { path: PathBuf, source: io::Error },
-    #[error("検索の索引のフォルダを、ほかのプロセスが使っている（{0}）")]
+    #[error("another process is using the search index folder ({0})")]
     InUse(PathBuf),
 }
 

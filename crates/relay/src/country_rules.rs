@@ -11,13 +11,13 @@ use crate::repeated::RepeatedReports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum CountryRefusal {
-    #[error("前段のヘッダーの国が、受け入れる国でない")]
+    #[error("country in the proxy header is not allowed")]
     HeaderSaysElsewhere,
-    #[error("前段のヘッダーから、国が分からない")]
+    #[error("country is unknown from the proxy header")]
     HeaderDoesNotTell,
-    #[error("データベースで引いた国が、受け入れる国でない")]
+    #[error("country in the database is not allowed")]
     DatabaseSaysElsewhere,
-    #[error("データベースで引いても、国が分からない")]
+    #[error("country is unknown from the database")]
     DatabaseDoesNotTell,
 }
 
@@ -94,14 +94,14 @@ impl CountryRules {
     }
 
     pub fn report(&self, refusal: CountryRefusal, source: Source) {
-        tracing::debug!(%source, reason = %refusal, "国による制限で、要求を断った");
+        tracing::debug!(%source, reason = %refusal, "refused a request because of the country restriction");
         let due = self
             .refusals
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .due(refusal, Instant::now());
         if let Some(unreported) = due {
-            tracing::info!(reason = %refusal, unreported, "国による制限で断っている");
+            tracing::info!(reason = %refusal, unreported, "refusing requests because of the country restriction");
         }
     }
 }
@@ -117,7 +117,7 @@ fn country_written_by_proxy(request: &Request<'_>, header: &str) -> Option<Count
 
 fn country_in_database(database: &CountryDatabaseFile, source: Source) -> Option<CountryCode> {
     database.country(source.address()?).unwrap_or_else(|error| {
-        tracing::debug!(%source, %error, "国のデータベースの、この接続元の記録が壊れている");
+        tracing::debug!(%source, %error, "record for this source in the country database is corrupt");
         None
     })
 }

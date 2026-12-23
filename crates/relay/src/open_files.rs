@@ -26,7 +26,7 @@ pub fn raise_limit(config: &Config) {
         tracing::warn!(
             needed,
             limit,
-            "ファイル記述子の上限が足りず、limits.max_connections まで接続を受けられない"
+            "file descriptor limit is too low to accept limits.max_connections connections"
         );
     }
 }
@@ -56,7 +56,7 @@ fn raise_soft_limit_to_hard_limit() -> Option<u64> {
     match setrlimit(Resource::Nofile, raised) {
         Ok(()) => raised.current,
         Err(error) => {
-            tracing::warn!(%error, "ファイル記述子の上限を引き上げられない");
+            tracing::warn!(%error, "cannot raise the file descriptor limit");
             before.current
         }
     }
