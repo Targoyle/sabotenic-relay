@@ -649,6 +649,43 @@ fn メンバーを禁止すると_一覧から外れて投稿も消え_リレー
 }
 
 #[test]
+fn リレーが署名したイベントは禁止できず_保存していない_id_と利用者のイベントは禁止できる() {
+    let (mut relay, mut admin) = start(|_| {});
+    let role = json!(["28b7e50f", "king"]);
+    assert_eq!(admin.call(&relay, "createrole", &role), TRUE);
+    let alice = json!([pubkey(ALICE)]);
+    assert_eq!(admin.call(&relay, "allowpubkey", &alice), TRUE);
+    let list = json!([["member", pubkey(ALICE)]]);
+    wait_for_members(&relay, &list);
+    let published = |relay: &TestRelay| [LIST, ROLE, ADDED].map(|kind| stored(relay, kind));
+    wait_until("ロールの定義と増減が保存される", || {
+        published(&relay).iter().all(|events| events.len() == 1)
+    });
+    let before = published(&relay);
+    for event in before.iter().flatten() {
+        let request = admin.request("banevent", &json!([event["id"]]));
+        let response = send(&relay, &request);
+        let expected = "this event is signed by the key of this relay itself";
+        assert!(response.contains(expected), "{response}");
+    }
+    let banned = admin.call(&relay, "listbannedevents", &json!([]));
+    assert_eq!(banned, json!([]));
+    assert_eq!(published(&relay), before);
+
+    let note = signed(BOB, now(), 1, &[]);
+    let mut client = relay.connect();
+    assert_eq!(client.recv()[0], "AUTH");
+    client.publish_accepted(&note);
+    for id in [hex::encode(&note.id), "0a".repeat(32)] {
+        assert_eq!(admin.call(&relay, "banevent", &json!([id])), TRUE);
+    }
+    assert!(stored(&relay, 1).is_empty());
+    drop(client);
+    relay.restart();
+    assert_eq!(published(&relay), before);
+}
+
+#[test]
 fn リレーの鍵を設定していても_機能の組み合わせによらず_停止は時間内に終わる() {
     for (nip43, nip86) in [(false, false), (false, true), (true, false), (true, true)] {
         let (relay, mut admin) = start(|config| {

@@ -149,6 +149,7 @@ read_ahead = true
 query_threads = 2
 # 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計に 1 を加えた値以上にする。
 # 次の設定を使う場合は、それぞれ 1 を加える：nips.nip50、[metrics] の出力（既定で有効）、server.secret_key_file。
+# server.secret_key_file と nips.nip86 を両方使う場合は、さらに 1 を加える。
 # 内訳は crates/relay/README.md の「読み取りトランザクションの数」を参照。
 max_readers = 126
 # 1 回のトランザクションに費やすコスト上限。書き込みとクリーンアップの両方に適用する。

@@ -15,7 +15,7 @@ use super::*;
 use crate::flow::WriterTask;
 use crate::moderation::{Decision, Identity, State};
 use crate::publisher::{Draft, Publisher};
-use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
+use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir, temporary_store};
 
 const NOW: u64 = 1_798_000_000;
 const ADMIN: u64 = 1;
@@ -30,7 +30,9 @@ struct Stage {
     management: Management,
     eraser: Eraser,
     ordered: Ordered,
+    store: Store,
     _dir: TemporaryDir,
+    _store_dir: TemporaryDir,
 }
 
 type Ordered = Arc<Mutex<Vec<Banned>>>;
@@ -71,12 +73,15 @@ impl Stage {
         adjust(&mut config);
         config.validate().unwrap();
         let (writer, ordered) = writer_reporting(Some(true));
+        let (store, store_dir) = temporary_store(8 << 20);
         Self {
             management: open(&config),
             config,
             eraser: Eraser::new(writer),
             ordered,
+            store,
             _dir: dir,
+            _store_dir: store_dir,
         }
     }
 
@@ -105,7 +110,7 @@ impl Stage {
 
     fn answer(&self, call: &IncomingCall, body: &[u8]) -> Outcome {
         self.management
-            .answer(call, body, caller(), NOW, &self.eraser)
+            .answer(call, body, caller(), NOW, &self.eraser, &self.store)
     }
 
     fn take_ordered(&self) -> Vec<Banned> {
