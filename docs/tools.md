@@ -408,7 +408,9 @@ NIP-11 の `supported_nips` に 42 が無いリレーではすべてスキップ
 | `test_count_zero` | 45 | 定義 | 一致が無ければ 0。 |
 | `test_count_with_multiple_filters` | 45 | 定義 | 複数のフィルターは OR で、1 つの件数にまとめる。重なりは 1 回。 |
 | `test_count_with_tag_filter` | 45 | 定義 | フィルターは NIP-01 と同じ。 |
-| `test_hll_is_registers_of_counted_pubkeys_if_present` | 45 | 定義 | `hll` は 256 個のレジスタを並べた 512 文字の 16 進数で、数えたイベントの公開鍵から決まる。`hll` は任意の項目なので、付かないリレーでは件数だけを確認する。位置は 0 から数える（`docs/interop.md`）。 |
+| `test_hll_equals_independent_implementation` | 45 | 定義 | `hll` が、本文だけから独立に書いた計算（`tools/nostr/hll.py`）と完全に一致する。本文が挙げる代表的なフィルターと、アドレス、文字列の値を、16 通りの `offset` すべてで調べる。`hll` は任意の項目なので、付けないリレーでは件数だけを確認してスキップする（下の 2 つも同じ）。 |
+| `test_hll_offset_comes_from_the_first_tag_condition` | 45 | 定義 | タグ条件が 2 つあるとき、先に書かれた条件の値で `offset` が決まる。 |
+| `test_hll_of_nothing_is_all_zero` | 45 | 定義 | 一致が無ければ、レジスタはすべて 0。 |
 | `test_count_ignores_limit` | 45 | 決まらない | `limit` は件数に効かせない。 |
 | `test_count_excludes_replaced_and_deleted` | 09、45 | 決まらない | 置き換えや削除で公開をやめたイベントは数えない。NIP-45 は置き換えと削除に触れていない。 |
 | `test_count_does_not_subscribe` | 45 | 決まらない | `COUNT` は購読を作らない。 |

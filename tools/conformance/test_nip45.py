@@ -1,10 +1,10 @@
-import re
 import secrets
 
 import pytest
 
 from ..nostr.client import Closed
 from ..nostr.event import Key, make_event
+from ..nostr.hll import decode_hll, offset_of_filter, sketch_of
 from .helpers import open_relay, publish_accepted, recent_past_timestamp, unique_text
 
 
@@ -16,20 +16,6 @@ def _note(key, offset=0, kind=1, tags=()):
         content=unique_text(),
         created_at=recent_past_timestamp() + offset,
     )
-
-
-HLL = re.compile(r"[0-9a-fA-F]{512}")
-
-
-def _registers(target, pubkeys):
-    offset = int(target[32], 16) + 8
-    registers = [0] * 256
-    for pubkey in map(bytes.fromhex, pubkeys):
-        bits = "".join(f"{byte:08b}" for byte in pubkey[offset + 1 :])
-        leading_zeros = len(bits) - len(bits.lstrip("0"))
-        index = pubkey[offset]
-        registers[index] = max(registers[index], leading_zeros + 1)
-    return bytes(registers)
 
 
 async def _count(client, *filters):
@@ -80,22 +66,70 @@ async def test_count_with_tag_filter(relay_url, key):
         assert await _count(client, {"#t": [value]}) == 1
 
 
+async def _check_hll(client, filter_, pubkeys):
+    result = await client.count(f"hll-{unique_text()}", filter_)
+    assert result["count"] == len(pubkeys)
+    if "hll" not in result:
+        pytest.skip("対象リレーは hll を返さない")
+    expected = sketch_of(pubkeys, offset_of_filter(filter_))
+    assert decode_hll(result["hll"]) == expected, filter_
+
+
+def _targets_with_every_offset(form):
+    return [
+        form.format(f"{secrets.token_hex(16)}{digit:x}{secrets.token_hex(16)[1:]}")
+        for digit in range(16)
+    ]
+
+
 @pytest.mark.nip("45", level="DEFINITION")
-async def test_hll_is_registers_of_counted_pubkeys_if_present(relay_url, key, other_key):
-    target = secrets.token_hex(32)
-    tags = [["e", target]]
-    reactions = [_note(author, kind=7, tags=tags) for author in (key, other_key)]
-    another_kind = _note(Key.random(), tags=tags)
+@pytest.mark.parametrize(
+    ("tag", "kind", "form"),
+    [
+        ("e", 7, "{}"),
+        ("e", 6, "{}"),
+        ("q", 1111, "{}"),
+        ("e", 1, "{}"),
+        ("E", 1111, "{}"),
+        ("p", 3, "{}"),
+        ("a", 7, "30023:{}:post"),
+        ("a", 7, "10002:{}:"),
+        ("t", 1, "topic-{}"),
+    ],
+)
+async def test_hll_equals_independent_implementation(relay_url, tag, kind, form):
+    targets = _targets_with_every_offset(form)
+    pubkeys_of = {target: [] for target in targets}
+    events = []
+    for author in range(8):
+        key = Key.random()
+        chosen = [target for at, target in enumerate(targets) if (author + at) % 3]
+        events.append(_note(key, kind=kind, tags=[[tag, target] for target in chosen]))
+        for target in chosen:
+            pubkeys_of[target].append(key.pubkey)
     async with await open_relay(relay_url) as client:
-        await publish_accepted(client, *reactions, another_kind)
-        result = await client.count("reactions", {"#e": [target], "kinds": [7]})
-        empty = await client.count("empty", {"#e": [secrets.token_hex(32)], "kinds": [7]})
-    assert (result["count"], empty["count"]) == (2, 0)
-    if "hll" in result:
-        assert HLL.fullmatch(result["hll"])
-        assert bytes.fromhex(result["hll"]) == _registers(target, [key.pubkey, other_key.pubkey])
-    if "hll" in empty:
-        assert empty["hll"] == "00" * 256
+        await publish_accepted(client, *events)
+        for target, pubkeys in pubkeys_of.items():
+            await _check_hll(client, {f"#{tag}": [target], "kinds": [kind]}, pubkeys)
+
+
+@pytest.mark.nip("45", level="DEFINITION")
+async def test_hll_offset_comes_from_the_first_tag_condition(relay_url):
+    low, high = "0" * 32, "f" * 32
+    event_id, pubkey = secrets.token_hex(16) + low, secrets.token_hex(16) + high
+    keys = [Key.random() for _ in range(8)]
+    tags = [["e", event_id], ["p", pubkey]]
+    async with await open_relay(relay_url) as client:
+        await publish_accepted(client, *(_note(key, kind=7, tags=tags) for key in keys))
+        pubkeys = [key.pubkey for key in keys]
+        await _check_hll(client, {"#e": [event_id], "#p": [pubkey]}, pubkeys)
+        await _check_hll(client, {"#p": [pubkey], "#e": [event_id]}, pubkeys)
+
+
+@pytest.mark.nip("45", level="DEFINITION")
+async def test_hll_of_nothing_is_all_zero(relay_url):
+    async with await open_relay(relay_url) as client:
+        await _check_hll(client, {"#e": [secrets.token_hex(32)], "kinds": [7]}, [])
 
 
 @pytest.mark.nip("45")
