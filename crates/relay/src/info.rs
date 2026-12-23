@@ -53,7 +53,9 @@ fn requires_work(limits: &Limits) -> bool {
 }
 
 fn restricts_writes(config: &Config) -> bool {
-    config.info.restricted_writes || requires_work(&config.limits)
+    config.info.restricted_writes
+        || config.management.only_allowed_pubkeys_can_write
+        || requires_work(&config.limits)
 }
 
 pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> {
@@ -173,6 +175,15 @@ mod tests {
             assert_eq!(limitation["restricted_writes"], true);
             assert_eq!(limitation["min_pow_difficulty"], 0);
         }
+    }
+
+    #[test]
+    fn 許可した公開鍵だけが書き込めるときは_書き込みに条件があると示す() {
+        let mut config = Config::default();
+        config.management.only_allowed_pubkeys_can_write = true;
+        assert!(!config.info.restricted_writes);
+        let limitation = &document(&config)["limitation"];
+        assert_eq!(limitation["restricted_writes"], true);
     }
 
     #[test]

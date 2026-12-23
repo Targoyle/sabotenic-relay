@@ -10,7 +10,7 @@ use crate::common::*;
 
 type Switch = fn(&mut Config, bool);
 
-const SWITCHES: [(u16, Switch); 6] = [
+const SWITCHES: [(u16, Switch); 8] = [
     (9, |config, is_enabled| config.nips.nip09 = is_enabled),
     (13, |config, is_enabled| {
         config.nips.nip13 = is_enabled;
@@ -20,7 +20,16 @@ const SWITCHES: [(u16, Switch); 6] = [
     (45, |config, is_enabled| config.nips.nip45 = is_enabled),
     (50, |config, is_enabled| config.nips.nip50 = is_enabled),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),
+    (86, switch_management),
+    (98, switch_management),
 ];
+
+fn switch_management(config: &mut Config, is_enabled: bool) {
+    config.nips.nip86 = is_enabled;
+    config.server.public_url = Some("wss://relay.example".to_owned().try_into().unwrap());
+    config.management.admins = vec![[1; 32]];
+    config.management.state_file = config.storage.path.with_file_name("management.json");
+}
 
 fn event_of(seed: u64, kind: u16, tags: &[[&str; 2]]) -> Event {
     let tags = tags

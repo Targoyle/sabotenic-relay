@@ -29,8 +29,14 @@ impl Session {
             });
             return None;
         }
-        if let Some(refusal) = policy::refuse_event(&self.limits, worker.nips(), &event, unix_now())
-        {
+        let refusal = policy::refuse_event(
+            &self.limits,
+            worker.nips(),
+            worker.moderation(),
+            &event,
+            unix_now(),
+        );
+        if let Some(refusal) = refusal {
             worker.shared().refused_events.report(&refusal, event.kind);
             self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
             self.reply_ok(&event, false, &refusal.to_string());

@@ -24,6 +24,7 @@ use crate::clock::Clock;
 use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
+use crate::management::{ChangeRecord, ChangeResult};
 
 const QUEUE_LINES: usize = 8192;
 const USUAL_LINE_BYTES: usize = 384;
@@ -210,6 +211,14 @@ struct Query {
 }
 
 #[derive(Debug, Serialize)]
+struct Change {
+    admin: String,
+    method: &'static str,
+    target: String,
+    result: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct Lost {
     count: u64,
 }
@@ -329,6 +338,29 @@ impl AccessLog {
             visitor: visit.into(),
         };
         self.record("http", visit.source, &details);
+    }
+
+    pub fn answered_call(&self, source: Source, visitor: Visitor, status: u16) {
+        let details = Http {
+            method: Some("POST".to_owned()),
+            status,
+            visitor,
+        };
+        self.record("http", source, &details);
+    }
+
+    pub fn changed(&self, source: Source, change: &ChangeRecord) {
+        let details = Change {
+            admin: change.admin.to_string(),
+            method: change.method,
+            target: shortened(change.target.as_bytes()),
+            result: match change.result {
+                ChangeResult::Done => "done",
+                ChangeResult::Refused => "refused",
+                ChangeResult::NotSaved => "failed",
+            },
+        };
+        self.record("change", source, &details);
     }
 
     pub fn opened(&self, client: Client, visitor: &Visitor) {

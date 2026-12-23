@@ -7,6 +7,7 @@ use sabotenic_subs::count_values;
 
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
+use crate::moderation::Moderation;
 use crate::refused_events::EventRefusal;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -62,7 +63,13 @@ pub fn message_limits(config: &Config) -> MessageLimits {
     }
 }
 
-pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Option<EventRefusal> {
+pub fn refuse_event(
+    limits: &Limits,
+    nips: &Nips,
+    moderation: &Moderation,
+    event: &Event,
+    now: u64,
+) -> Option<EventRefusal> {
     let past = limits.created_at_past_secs;
     let future = limits.created_at_future_secs;
     if past != 0 && event.created_at < now.saturating_sub(past) {
@@ -71,8 +78,8 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
     if future != 0 && event.created_at > now.saturating_add(future) {
         return Some(EventRefusal::TooNew);
     }
-    if !limits.allowed_kinds.is_empty() && !limits.allowed_kinds.contains(&event.kind) {
-        return Some(EventRefusal::KindNotAllowed);
+    if let Some(refusal) = moderation.refuse(&limits.allowed_kinds, event) {
+        return Some(refusal);
     }
     if event.is_protected() {
         return Some(EventRefusal::Protected);
@@ -149,7 +156,8 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
 
     fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
-        super::refuse_event(limits, &Nips::default(), event, now)
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        super::refuse_event(limits, &Nips::default(), &moderation, event, now)
     }
 
     fn event_at(created_at: u64, tags: Vec<Vec<String>>) -> Event {
@@ -197,7 +205,9 @@ mod tests {
             ..Nips::default()
         };
         let expired = event_at(NOW, vec![vec!["expiration".to_owned(), "1".to_owned()]]);
-        let refusal = |nips: &Nips| super::refuse_event(&Limits::default(), nips, &expired, NOW);
+        let moderation = Moderation::open(&Config::default()).unwrap();
+        let refusal =
+            |nips: &Nips| super::refuse_event(&Limits::default(), nips, &moderation, &expired, NOW);
         assert_eq!(refusal(&Nips::default()), Some(EventRefusal::Expired));
         assert_eq!(refusal(&nips), None);
     }

@@ -11,6 +11,12 @@ pub enum EventRefusal {
     TooOld,
     #[error("invalid: event creation date is too far in the future")]
     TooNew,
+    #[error("blocked: this event is banned from this relay")]
+    EventBanned,
+    #[error("blocked: this public key is banned from this relay")]
+    PubkeyBanned,
+    #[error("restricted: only allowed public keys can write to this relay")]
+    PubkeyNotAllowed,
     #[error("blocked: this relay does not accept events of this kind")]
     KindNotAllowed,
     #[error("blocked: this relay does not accept protected events")]
@@ -31,6 +37,9 @@ impl EventRefusal {
         match self {
             Self::TooOld => "created_at_too_old",
             Self::TooNew => "created_at_too_new",
+            Self::EventBanned => "event_banned",
+            Self::PubkeyBanned => "pubkey_banned",
+            Self::PubkeyNotAllowed => "pubkey_not_allowed",
             Self::KindNotAllowed => "kind_not_allowed",
             Self::Protected => "protected",
             Self::ContentTooLong { .. } => "content_too_long",
@@ -85,9 +94,12 @@ mod tests {
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 7] = [
+    const ALL: [EventRefusal; 10] = [
         EventRefusal::TooOld,
         EventRefusal::TooNew,
+        EventRefusal::EventBanned,
+        EventRefusal::PubkeyBanned,
+        EventRefusal::PubkeyNotAllowed,
         EventRefusal::KindNotAllowed,
         EventRefusal::Protected,
         too_long(11),
@@ -174,7 +186,9 @@ mod tests {
         for refusal in ALL {
             let reply = refusal.to_string();
             assert!(
-                reply.starts_with("invalid: ") || reply.starts_with("blocked: "),
+                ["invalid: ", "blocked: ", "restricted: "]
+                    .iter()
+                    .any(|prefix| reply.starts_with(prefix)),
                 "{reply}"
             );
         }

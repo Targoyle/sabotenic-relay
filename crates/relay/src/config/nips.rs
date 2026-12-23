@@ -31,7 +31,7 @@ impl Need {
 
 macro_rules! define_nips {
     ($(
-        $key:ident: $number:literal = $default:literal
+        $key:ident: $number:literal $(and $also:literal)* = $default:literal
         $(, needs $section:ident.$item:ident)?;
     )+) => {
         #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -48,12 +48,17 @@ macro_rules! define_nips {
 
         impl Nips {
             pub fn supported(&self) -> Vec<u16> {
-                let optional = [$(self.$key.then_some($number),)+];
-                let mut numbers: Vec<u16> = ALWAYS_SUPPORTED
+                let optional: [(bool, &[u16]); _] =
+                    [$((self.$key, &[$number, $($also,)*]),)+];
+                let mut numbers: Vec<u16> = optional
                     .into_iter()
-                    .chain(optional.into_iter().flatten())
+                    .filter(|(is_enabled, _)| *is_enabled)
+                    .flat_map(|(_, numbers)| numbers)
+                    .chain(&ALWAYS_SUPPORTED)
+                    .copied()
                     .collect();
                 numbers.sort_unstable();
+                numbers.dedup();
                 numbers
             }
         }
@@ -78,6 +83,7 @@ define_nips! {
     nip45: 45 = true;
     nip50: 50 = false;
     nip70: 70 = true;
+    nip86: 86 and 98 = false, needs server.public_url;
 }
 
 impl Config {
@@ -112,6 +118,19 @@ mod tests {
                 assert!(supported.contains(&1) && supported.contains(&11));
             }
         }
+    }
+
+    #[test]
+    fn 管理_api_を有効にすると_認証に使う_nip_98_も載る() {
+        let supported = |nip86| {
+            let nips = Nips {
+                nip86,
+                ..Nips::default()
+            };
+            nips.supported()
+        };
+        assert!(supported(true).ends_with(&[86, 98]));
+        assert!(!supported(false).contains(&98));
     }
 
     #[test]
