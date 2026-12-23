@@ -188,6 +188,9 @@ write_budget = 128
 max_connections = 60
 max_connections_per_ip = 0
 max_filter_values_per_ip = 0
+write_cost_per_sec_per_ip = 0
+write_cost_burst_per_ip = 0
+max_stored_mib_per_day_per_ip = 0
 "#;
 
     struct LimitedRelay {
