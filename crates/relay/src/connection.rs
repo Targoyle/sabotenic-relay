@@ -208,7 +208,9 @@ async fn answer_call(worker: &Worker, mut stream: Stream, called: Called, write_
         source,
         visitor,
     } = called;
-    let answering = spawn_blocking(move || management.answer(&call, &body, source, unix_now()));
+    let eraser = worker.eraser();
+    let answering =
+        spawn_blocking(move || management.answer(&call, &body, source, unix_now(), &eraser));
     let outcome = match answering.await {
         Ok(outcome) => outcome,
         Err(error) => {

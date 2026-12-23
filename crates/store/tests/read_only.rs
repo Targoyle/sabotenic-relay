@@ -128,8 +128,9 @@ fn 消去用の表が無い古いデータベースを_表が空のものとし�
         stats.vanish_marks,
         stats.vanishing,
         stats.vanished_wraps,
+        stats.erasing_banned,
     );
-    assert_eq!(counts, (3, 0, 0, 0));
+    assert_eq!(counts, (3, 0, 0, 0, 0));
     let absent = stats
         .databases
         .iter()
@@ -177,6 +178,24 @@ fn 消去の途中のイベントは_書き出しにも件数にも含めない(
     assert_eq!(t.store.kind_counts().unwrap(), expected);
     let store = open_read_only(close(t).path()).unwrap();
     assert_eq!(ids_in(&store), [32, 33, 40]);
+    assert_eq!(store.kind_counts().unwrap(), expected);
+    assert!(!store.snapshot().unwrap().contains(1).unwrap());
+    store.verify().unwrap();
+}
+
+#[test]
+fn 禁止による消去の途中のイベントも_書き出しと件数に含めない() {
+    let t = TestStore::new();
+    t.write_many(&events_to_erase());
+    t.store.erase_author(&[1; 32], &[id(30)]).unwrap();
+    assert!(t.store.clean_up(NOW, 1).unwrap().has_backlog);
+    let stats = t.store.stats().unwrap();
+    assert_eq!(stats.erasing_banned, 1);
+    assert!(stats.events > 30, "{stats:?}");
+    let expected = BTreeMap::from([(1, 2), (1059, 1)]);
+    assert_eq!(t.store.kind_counts().unwrap(), expected);
+    let store = open_read_only(close(t).path()).unwrap();
+    assert_eq!(ids_in(&store), [30, 31, 33]);
     assert_eq!(store.kind_counts().unwrap(), expected);
     assert!(!store.snapshot().unwrap().contains(1).unwrap());
     store.verify().unwrap();

@@ -17,9 +17,10 @@ use crate::access_log::{AccessLog, Visitor};
 use crate::admission::Admission;
 use crate::client_address::Source;
 use crate::config::{Auth, Config, Limits, Nips};
+use crate::erasure::Eraser;
 use crate::flow::{
     Client, ConnId, Delivery, EventBudget, EventReservation, Inbox, IncomingEvent, LiveEvent,
-    Submitter, WorkerIndex,
+    Submitter, WorkerIndex, WriterTask,
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
@@ -102,7 +103,7 @@ pub struct Seat {
     pub shared: Arc<Shared>,
     pub inbox: mpsc::Receiver<Inbox>,
     pub source: ConnectionSource,
-    pub writer: std::sync::mpsc::Sender<IncomingEvent>,
+    pub writer: std::sync::mpsc::Sender<WriterTask>,
     pub queries: JobSender<QueryJob>,
 }
 
@@ -115,7 +116,7 @@ struct Turn {
 pub struct Worker {
     index: WorkerIndex,
     shared: Arc<Shared>,
-    writer: std::sync::mpsc::Sender<IncomingEvent>,
+    writer: std::sync::mpsc::Sender<WriterTask>,
     queries: JobSender<QueryJob>,
     read_buffer: RefCell<Box<[u8]>>,
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
@@ -180,7 +181,7 @@ impl Worker {
     fn new(
         index: WorkerIndex,
         shared: Arc<Shared>,
-        writer: std::sync::mpsc::Sender<IncomingEvent>,
+        writer: std::sync::mpsc::Sender<WriterTask>,
         queries: JobSender<QueryJob>,
     ) -> Self {
         Self {
@@ -231,6 +232,10 @@ impl Worker {
 
     pub fn moderation(&self) -> &Moderation {
         &self.shared.rules.moderation
+    }
+
+    pub fn eraser(&self) -> Eraser {
+        Eraser::new(self.writer.clone())
     }
 
     pub fn close_if_blocked(&self, conn: &Conn) {
@@ -575,7 +580,7 @@ impl Worker {
                     asks_to_vanish,
                     reservation,
                 };
-                match self.writer.send(incoming) {
+                match self.writer.send(incoming.into()) {
                     Ok(()) => metrics::count_requested_write(),
                     Err(_) => {
                         tracing::error!("cannot store an event because the writer has stopped");
@@ -719,7 +724,7 @@ mod tests {
     struct Stage {
         worker: Rc<Worker>,
         inbox: mpsc::Receiver<Inbox>,
-        writer: std::sync::mpsc::Receiver<IncomingEvent>,
+        writer: std::sync::mpsc::Receiver<WriterTask>,
         queries: JobReceiver<QueryJob>,
         budget_of_others: EventBudget,
         _dir: TemporaryDir,
@@ -837,10 +842,17 @@ mod tests {
                 .unwrap();
         }
 
-        async fn next_for_writer(&self) -> IncomingEvent {
+        fn received_by_writer(&self) -> Option<Box<IncomingEvent>> {
+            match self.writer.try_recv().ok()? {
+                WriterTask::Store(incoming) => Some(incoming),
+                WriterTask::Erase(order) => panic!("消去の依頼は届かないはず: {order:?}"),
+            }
+        }
+
+        async fn next_for_writer(&self) -> Box<IncomingEvent> {
             let mut arrived = None;
             self.until("ライターへ届く", |stage| {
-                arrived = stage.writer.try_recv().ok();
+                arrived = stage.received_by_writer();
                 arrived.is_some()
             })
             .await;
@@ -1239,14 +1251,8 @@ mod tests {
             }
             assert!(stage.writer.try_recv().is_err());
             drop(taken);
-            let mut arrived = None;
-            stage
-                .until("ライターへ届く", |stage| {
-                    arrived = stage.writer.try_recv().ok();
-                    arrived.is_some()
-                })
-                .await;
-            assert_eq!(arrived.unwrap().live.event.id, mine.id);
+            let arrived = stage.next_for_writer().await;
+            assert_eq!(arrived.live.event.id, mine.id);
         });
     }
 
@@ -1277,7 +1283,7 @@ mod tests {
             for (n, event) in mine.iter().enumerate() {
                 busy[n % 2].publish(event).await;
                 sleep(Duration::from_millis(50)).await;
-                queued.extend(stage.writer.try_recv());
+                queued.extend(stage.received_by_writer());
             }
             assert_eq!(queued.len(), 1);
 

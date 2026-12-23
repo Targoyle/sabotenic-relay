@@ -17,6 +17,7 @@ use self::methods::{Call, Change, List, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
+use crate::erasure::{Banned, Eraser};
 use crate::metrics::ManagementResult;
 use crate::moderation::{ChangeError, Key, Moderation, State};
 use crate::repeated::RepeatedReports;
@@ -24,7 +25,9 @@ use crate::repeated::RepeatedReports;
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
 const NOT_A_REQUEST: &str = "body is not a management request";
 const BLOCKS_THE_CALLER: &str = "this address is the one you are calling from";
+const BANS_THE_RELAY: &str = "this public key is the one of this relay itself";
 const NOT_SAVED: &str = "cannot save the change, so nothing was changed; see the log of the relay";
+const NOT_ERASED: &str = "the ban is in effect, but the relay cannot confirm that the stored events were erased; call this method again";
 const USE_NOT_SAVED: &str = "cannot save the use of this authorization, so the list is not returned; see the log of the relay";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -63,6 +66,7 @@ pub enum ChangeResult {
     Done,
     Refused,
     NotSaved,
+    NotErased,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +112,7 @@ pub struct Management {
     moderation: Arc<Moderation>,
     verifier: Verifier,
     max_body_bytes: usize,
+    erases_banned_events: bool,
     used: Mutex<UsedAuthorizations>,
     refusals: Mutex<RepeatedReports<AuthorizationError>>,
 }
@@ -118,6 +123,7 @@ impl Management {
         config.nips.nip86.then(|| Self {
             verifier: Verifier::new(config.management.admins.clone(), url.spellings().to_vec()),
             max_body_bytes: config.management.max_body_bytes,
+            erases_banned_events: config.management.erase_banned_events,
             used: Mutex::new(UsedAuthorizations::refusing_until(
                 moderation.last_authorized_at(),
             )),
@@ -151,7 +157,14 @@ impl Management {
         })
     }
 
-    pub fn answer(&self, call: &IncomingCall, body: &[u8], source: Source, now: u64) -> Outcome {
+    pub fn answer(
+        &self,
+        call: &IncomingCall,
+        body: &[u8],
+        source: Source,
+        now: u64,
+        eraser: &Eraser,
+    ) -> Outcome {
         let authorization = &call.authorization;
         if let Err(error) = self.use_authorization(authorization, body, now) {
             let refusal = self.refuse(error, source);
@@ -174,7 +187,9 @@ impl Management {
                     Outcome::error(500, ManagementResult::ChangeNotSaved, USE_NOT_SAVED)
                 }
             },
-            Ok(Call::Change(method, change)) => self.change(method, change, authorization, source),
+            Ok(Call::Change(method, change)) => {
+                self.change(method, change, authorization, source, eraser)
+            }
             Err(error) => Outcome::error(200, ManagementResult::Invalid, &error.to_string()),
         }
     }
@@ -215,16 +230,16 @@ impl Management {
         change: Change,
         authorization: &Authorization,
         source: Source,
+        eraser: &Eraser,
     ) -> Outcome {
         let target = change.to_string();
-        let blocks_the_caller = source
-            .address()
-            .is_some_and(|address| change.blocks(address));
+        let refusal = self.refuse_harming_the_relay(&change, source);
         let blocks_a_source = matches!(change, Change::BlockIp(..));
+        let to_erase = change.newly_banned().filter(|_| self.erases_banned_events);
         let saved = self.moderation.change(|state| {
             note_use(state, authorization);
-            if blocks_the_caller {
-                return Ok::<_, Infallible>(Err(BLOCKS_THE_CALLER.to_owned()));
+            if let Some(refusal) = refusal {
+                return Ok::<_, Infallible>(Err(refusal.to_owned()));
             }
             let mut changed = state.clone();
             let applied = change.apply(&mut changed);
@@ -233,7 +248,13 @@ impl Management {
                 .map_err(|error| error.to_string()))
         });
         let (result, answer) = match saved {
-            Ok(Ok(())) => (ChangeResult::Done, Ok(Value::Bool(true))),
+            Ok(Ok(())) => match to_erase.map_or(Ok(()), |banned| eraser.erase(banned)) {
+                Ok(()) => (ChangeResult::Done, Ok(Value::Bool(true))),
+                Err(error) => {
+                    tracing::error!(method, %error, "cannot confirm that the banned events were erased");
+                    (ChangeResult::NotErased, Err((500, NOT_ERASED.to_owned())))
+                }
+            },
             Ok(Err(message)) => (ChangeResult::Refused, Err((200, message))),
             Err(error) => {
                 tracing::error!(method, %error, "cannot save a change by the management API");
@@ -254,6 +275,19 @@ impl Management {
             result,
         });
         outcome
+    }
+
+    fn refuse_harming_the_relay(&self, change: &Change, source: Source) -> Option<&'static str> {
+        let blocks = |address| change.blocks(address);
+        if source.address().is_some_and(blocks) {
+            return Some(BLOCKS_THE_CALLER);
+        }
+        match change.newly_banned() {
+            Some(Banned::Author(pubkey)) if self.moderation.is_relay(&pubkey) => {
+                Some(BANS_THE_RELAY)
+            }
+            _ => None,
+        }
     }
 
     fn refuse(&self, error: AuthorizationError, source: Source) -> CallRefusal {

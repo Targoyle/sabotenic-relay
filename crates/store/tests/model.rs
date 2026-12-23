@@ -169,6 +169,15 @@ impl Model {
         WriteOutcome::Stored
     }
 
+    fn erase_author(&mut self, pubkey: &Pubkey, kept: &[Id]) {
+        self.events
+            .retain(|ev| ev.pubkey != *pubkey || kept.contains(&ev.id));
+    }
+
+    fn erase_event(&mut self, id: &Id) {
+        self.events.retain(|ev| ev.id != *id);
+    }
+
     fn select(&self, filter: &Filter, now: u64) -> Vec<Id> {
         let mut found: Vec<&Event> = self
             .events
@@ -362,6 +371,8 @@ fn build_tag(tag: &RawTag, ids: &[Id], addresses: &[Option<String>]) -> Vec<Stri
 enum Op {
     Write(Vec<Index>, usize),
     Vanish(Index, usize),
+    BanAuthor(Pubkey, Vec<Index>),
+    BanEvent(Index),
     CleanUp(usize),
     Tick,
 }
@@ -373,6 +384,9 @@ fn ops() -> impl Strategy<Value = Vec<Op>> {
                 .prop_map(|(batch, budget)| Op::Write(batch, budget)),
             1 => (any::<Index>(), select(vec![0, 5, 20, 60, BUDGET]))
                 .prop_map(|(request, budget)| Op::Vanish(request, budget)),
+            1 => (authors(), vec(any::<Index>(), 0..4))
+                .prop_map(|(author, kept)| Op::BanAuthor(author, kept)),
+            1 => any::<Index>().prop_map(Op::BanEvent),
             2 => (0..30usize).prop_map(Op::CleanUp),
             1 => Just(Op::Tick),
         ],
@@ -488,11 +502,24 @@ proptest! {
                 }
                 Op::Vanish(request, budget) => {
                     let request = pick_vanish_request(&request, &events);
+                    if t.store.stats().unwrap().erasing_banned > 0 {
+                        t.clean_all(now);
+                    }
                     let expected = model.vanish(&request, now);
                     let written = request_vanish(&t.store, &request, &json(&request), now, budget);
                     let (outcome, cleaned) = written.unwrap();
                     prop_assert_eq!(outcome, expected);
                     prop_assert_eq!(cleaned.damaged, 0);
+                }
+                Op::BanAuthor(author, kept) => {
+                    let kept: Vec<Id> = kept.iter().map(|n| n.get(&events).id).collect();
+                    model.erase_author(&author, &kept);
+                    t.store.erase_author(&author, &kept).unwrap();
+                }
+                Op::BanEvent(n) => {
+                    let id = n.get(&events).id;
+                    model.erase_event(&id);
+                    t.store.erase_event(&id).unwrap();
                 }
                 Op::CleanUp(budget) => {
                     let cleaned = t.store.clean_up(now, budget).unwrap();
@@ -546,6 +573,7 @@ proptest! {
         let stats = t.store.stats().unwrap();
         prop_assert_eq!(stats.events, model.count(&[Filter::default()], 2_000));
         prop_assert_eq!((stats.removing, stats.vanishing), (0, 0));
+        prop_assert_eq!(stats.erasing_banned, 0);
         prop_assert_eq!(stats.vanish_marks, model.vanished_until.len() as u64);
         prop_assert!(!refuses_wraps_by_time || stats.vanished_wraps == 0);
         prop_assert_eq!(t.entries("events"), stats.events);

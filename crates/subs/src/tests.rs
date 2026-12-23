@@ -533,6 +533,7 @@ impl Load {
 }
 
 const SMALL_FIXED_COST: usize = 4096;
+const CHUNK_DIRECTORY_BYTES_PER_THOUSAND_VALUES: usize = 55;
 const SMALL_BACKLOG: usize = 64 * 1024;
 const TIMES_THE_GUIDE_WHEN_TIDY: usize = 2;
 const TIMES_THE_GUIDE_IN_ANY_ORDER: usize = 5;
@@ -1310,6 +1311,61 @@ fn 値の多い購読を分割登録で置き換えても最後の呼び出し�
         index.tidy_up();
         assert!(index.memory_usage() < 2 * Pace::USUAL.tolerated_free_bytes);
     }
+}
+
+#[test]
+fn 多数の分割登録が同時に進んだあとも残った購読に見合う量だけを使用中に数える() {
+    const STARTED: usize = 1000;
+    let filters = distinct_values(0, 1);
+    let one = Load::of(&filters);
+    for finishes in [false, true] {
+        let mut index = SubIndex::new();
+        let mut load = Load::default();
+        for key in 0..STARTED {
+            assert_eq!(index.insert_some(key, &filters, 2), None);
+            load.add(one);
+        }
+        for key in 1..STARTED {
+            if finishes {
+                while index.insert_some(key, &filters, 100).is_none() {}
+            }
+            assert_eq!(index.remove(&key).is_some(), finishes);
+            load.subtract(one);
+            let (in_use, guide) = (index.memory_of_live_subs(), load.guide() + SMALL_FIXED_COST);
+            assert!(in_use <= guide, "{finishes} {key}: {in_use} > {guide}");
+        }
+        index.tidy_up();
+        index.check();
+        let (in_use, guide) = (index.memory_in_use(), load.guide() + SMALL_FIXED_COST);
+        assert!(in_use <= guide, "{finishes}: {in_use} > {guide}");
+        let (used, most) = (index.memory_usage(), load.most_when_tidy(Pace::USUAL));
+        assert!(used <= most, "{finishes}: {used} > {most}");
+    }
+}
+
+#[test]
+fn 値の多い購読を削除した直後でも空いた語のビットテーブルを使用中に数えない() {
+    const SUBS: usize = 400;
+    const VALUES: usize = 500;
+    let kept = distinct_values(SUBS * VALUES, 1);
+    let mut index = SubIndex::tidied_by_caller();
+    index.insert(SUBS, &kept);
+    for key in 0..SUBS {
+        index.insert(key, &distinct_values(key, VALUES));
+    }
+    for key in 0..SUBS {
+        index.remove(&key);
+    }
+    while index.current.has_dying_subs() {
+        index.tidy(1);
+    }
+    index.check();
+    let tolerated = Pace::USUAL.tolerated_free_bytes;
+    assert!(index.current.is_worth_vacating(tolerated));
+    let of_chunks = SUBS * VALUES / 1000 * CHUNK_DIRECTORY_BYTES_PER_THOUSAND_VALUES;
+    let guide = Load::of(&kept).guide() + SMALL_FIXED_COST + of_chunks;
+    let in_use = index.memory_in_use();
+    assert!(in_use <= guide, "{in_use} > {guide}");
 }
 
 #[test]

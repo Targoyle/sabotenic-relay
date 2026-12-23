@@ -121,6 +121,7 @@ impl From<WriteResult> for EventResult {
                 WriteOutcome::Expired => Self::Refused(RefusalReason::Expired),
                 WriteOutcome::Full => Self::Refused(RefusalReason::StorageFull),
             },
+            WriteResult::Refused(refusal) => Self::Refused((&refusal).into()),
             WriteResult::Membership(answer) => answer.into(),
             WriteResult::Failed => Self::Failed,
         }
@@ -445,6 +446,7 @@ impl AccessLog {
                 ChangeResult::Done => "done",
                 ChangeResult::Refused => "refused",
                 ChangeResult::NotSaved => "failed",
+                ChangeResult::NotErased => "not_erased",
             },
         };
         self.record("change", source, &details);

@@ -1,4 +1,6 @@
 use std::net::IpAddr;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE};
@@ -9,21 +11,28 @@ use sabotenic_ws::parse_request;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
+use crate::flow::WriterTask;
 use crate::moderation::{Decision, Identity, State};
-use crate::publisher::Publisher;
+use crate::publisher::{Draft, Publisher};
 use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
 const NOW: u64 = 1_798_000_000;
 const ADMIN: u64 = 1;
 const STRANGER: u64 = 2;
+const RELAY: u64 = 9;
 const URL: &str = "wss://relay.example/";
 const LIST: &[u8] = br#"{"method":"listbannedpubkeys","params":[]}"#;
+const TRUE: Value = Value::Bool(true);
 
 struct Stage {
     config: Config,
     management: Management,
+    eraser: Eraser,
+    ordered: Ordered,
     _dir: TemporaryDir,
 }
+
+type Ordered = Arc<Mutex<Vec<Banned>>>;
 
 impl Stage {
     fn new() -> Self {
@@ -39,6 +48,18 @@ impl Stage {
         })
     }
 
+    fn with_membership_and_publisher() -> (Self, Receiver<Draft>) {
+        let mut stage = Self::with_membership();
+        let (publisher, recorded) = Publisher::recording();
+        let identity = Identity {
+            pubkey: SigningKey::from_seed(RELAY).pubkey(),
+            publisher,
+        };
+        let moderation = Moderation::open(&stage.config, Some(identity)).unwrap();
+        stage.management = Management::new(&stage.config, Arc::new(moderation)).unwrap();
+        (stage, recorded)
+    }
+
     fn adjusted(adjust: impl FnOnce(&mut Config)) -> Self {
         let dir = temporary_dir();
         let mut config = Config::default();
@@ -48,9 +69,12 @@ impl Stage {
         config.management.state_file = dir.path().join("management.json");
         adjust(&mut config);
         config.validate().unwrap();
+        let (writer, ordered) = writer_reporting(Some(true));
         Self {
             management: open(&config),
             config,
+            eraser: Eraser::new(writer),
+            ordered,
             _dir: dir,
         }
     }
@@ -75,9 +99,39 @@ impl Stage {
                 .as_bytes(),
         );
         signed.created_at = created_at;
-        let call = self.accept(&signed).unwrap();
-        self.management.answer(&call, &signed.body, caller(), NOW)
+        self.answer(&self.accept(&signed).unwrap(), &signed.body)
     }
+
+    fn answer(&self, call: &IncomingCall, body: &[u8]) -> Outcome {
+        self.management
+            .answer(call, body, caller(), NOW, &self.eraser)
+    }
+
+    fn take_ordered(&self) -> Vec<Banned> {
+        std::mem::take(&mut *self.ordered.lock().unwrap())
+    }
+}
+
+fn writer_reporting(has_erased: Option<bool>) -> (Sender<WriterTask>, Ordered) {
+    let (writer, tasks) = channel();
+    let ordered = Ordered::default();
+    std::thread::spawn({
+        let ordered = Arc::clone(&ordered);
+        move || {
+            let mut unanswered = Vec::new();
+            for task in tasks {
+                let WriterTask::Erase(order) = task else {
+                    panic!("消去の依頼が届くはず: {task:?}");
+                };
+                ordered.lock().unwrap().push(order.banned);
+                match has_erased {
+                    Some(has_erased) => order.report(has_erased),
+                    None => unanswered.push(order),
+                }
+            }
+        }
+    });
+    (writer, ordered)
 }
 
 fn open(config: &Config) -> Management {
@@ -157,6 +211,21 @@ fn authorization_of(event: &Event) -> String {
     )
 }
 
+fn fill_until_refused(mut add: impl FnMut(Key) -> bool) {
+    let added = (0_u64..).take_while(|n| {
+        let mut key = [0; 32];
+        key[..8].copy_from_slice(&n.to_be_bytes());
+        add(key.into())
+    });
+    assert!(added.count() > 0);
+}
+
+fn kinds_published(recorded: &Receiver<Draft>) -> Vec<u16> {
+    let mut kinds: Vec<_> = recorded.try_iter().map(|draft| draft.kind).collect();
+    kinds.sort_unstable();
+    kinds
+}
+
 fn reason_of(refusals: impl FnOnce()) -> String {
     let lines = lines_logged_by(refusals);
     assert_eq!(lines.len(), 1, "{lines:?}");
@@ -169,7 +238,7 @@ fn 正しく認証した要求を受け付ける() {
     let signed = Signed::for_body(LIST);
     let call = stage.accept(&signed).unwrap();
     assert_eq!(call.body_len, LIST.len());
-    let outcome = stage.management.answer(&call, LIST, caller(), NOW);
+    let outcome = stage.answer(&call, LIST);
     let json = br#"{"result":[]}"#.to_vec();
     assert_eq!(outcome, Outcome::new(200, ManagementResult::Answered, json));
 }
@@ -357,11 +426,11 @@ fn 署名した本文と違う本文を拒否する() {
     let mut changed = LIST.to_vec();
     changed[12] ^= 1;
     for body in [&changed[..], &LIST[1..], b""] {
-        let outcome = stage.management.answer(&call, body, caller(), NOW);
+        let outcome = stage.answer(&call, body);
         assert_eq!(outcome.status, 401);
         assert_eq!(outcome.json, br#"{"error":"unauthorized","result":null}"#);
     }
-    let outcome = stage.management.answer(&call, LIST, caller(), NOW);
+    let outcome = stage.answer(&call, LIST);
     assert_eq!(outcome.status, 200);
 }
 
@@ -371,7 +440,7 @@ fn 同じ認証イベントは_1_回しか使えない() {
     let signed = Signed::for_body(LIST);
     let (first, second) = (stage.accept(&signed), stage.accept(&signed));
     let answer = |call: Result<IncomingCall, CallRefusal>| {
-        let outcome = stage.management.answer(&call.unwrap(), LIST, caller(), NOW);
+        let outcome = stage.answer(&call.unwrap(), LIST);
         outcome.status
     };
     assert_eq!(answer(first), 200);
@@ -429,17 +498,11 @@ fn 許可の一覧が上限に達して拒否した変更は_禁止の一覧も�
     let banned = json!([{"pubkey": target[0]}]);
     assert_eq!(stage.call_at(NOW, "banpubkey", &target).status, 200);
     let fill = |state: &mut State| {
-        let is_full = (0_u64..).any(|n| {
-            let mut key = [0; 32];
-            key[..8].copy_from_slice(&n.to_be_bytes());
-            let added = state
-                .pubkeys
-                .decide(Decision::Allow, key.into(), String::new());
-            added.is_err()
-        });
-        Ok::<_, Infallible>(is_full)
+        let pubkeys = &mut state.pubkeys;
+        fill_until_refused(|key| pubkeys.decide(Decision::Allow, key, String::new()).is_ok());
+        Ok::<_, Infallible>(())
     };
-    assert!(stage.management.moderation.change(fill).unwrap());
+    stage.management.moderation.change(fill).unwrap();
     let refused = stage.call_at(NOW + 1, "allowpubkey", &target);
     assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
     let listed = |created_at, stage: &Stage| {
@@ -689,21 +752,10 @@ fn ロールを作成し_メンバーに割り当て_消すと割り当ても消
 
 #[test]
 fn 拒否した変更と保存できない変更では_メンバーの一覧を発行しない() {
-    let mut stage = Stage::with_membership();
-    let (publisher, recorded) = Publisher::recording();
-    let identity = Identity {
-        pubkey: SigningKey::from_seed(9).pubkey(),
-        publisher,
-    };
-    let moderation = Moderation::open(&stage.config, Some(identity)).unwrap();
-    stage.management = Management::new(&stage.config, Arc::new(moderation)).unwrap();
+    let (stage, recorded) = Stage::with_membership_and_publisher();
     let state_file = stage.config.management.state_file.clone();
     let api = Sequence::new(stage);
-    let published = || {
-        let mut kinds: Vec<_> = recorded.try_iter().map(|draft| draft.kind).collect();
-        kinds.sort_unstable();
-        kinds
-    };
+    let published = || kinds_published(&recorded);
     let member = "0a".repeat(32);
     api.result("allowpubkey", &json!([member]));
     assert_eq!(published(), [8000, 13534]);
@@ -812,9 +864,7 @@ fn 本文が要求の形でなければ_400_を返す() {
         let mut signed = Signed::for_body(body.as_bytes());
         signed.created_at = NOW - 60 + u64::try_from(i).unwrap();
         let call = stage.accept(&signed).unwrap();
-        let outcome = stage
-            .management
-            .answer(&call, body.as_bytes(), caller(), NOW);
+        let outcome = stage.answer(&call, body.as_bytes());
         assert_eq!(outcome.status, 400, "{body}");
         assert_eq!(error_of(&outcome), NOT_A_REQUEST);
     }
@@ -825,7 +875,7 @@ fn params_の省略と_知らない項目は許す() {
     let stage = Stage::new();
     let body = br#"{"jsonrpc":"2.0","id":1,"method":"listbannedpubkeys"}"#;
     let call = stage.accept(&Signed::for_body(body)).unwrap();
-    let outcome = stage.management.answer(&call, body, caller(), NOW);
+    let outcome = stage.answer(&call, body);
     assert_eq!(result_of(&outcome), json!([]));
 }
 
@@ -848,19 +898,155 @@ fn 変更は_管理者と対象と結果を記録する() {
     assert!(lines[0].contains("banpubkey") && lines[0].contains(&key));
 }
 
-#[test]
-fn 保存できない変更は_500_を返して取り消す() {
-    let api = Sequence::new(Stage::new());
-    let path = &api.stage.config.management.state_file;
+fn make_unwritable(path: &std::path::Path) {
     std::fs::remove_file(path).unwrap();
     std::fs::create_dir(path).unwrap();
     std::fs::write(path.join("occupied"), "").unwrap();
+}
+
+#[test]
+fn 保存できない変更は_500_を返して取り消す() {
+    let api = Sequence::new(Stage::new());
+    make_unwritable(&api.stage.config.management.state_file);
     let outcome = api.call("blockip", &json!(["192.0.2.1"]));
     assert_eq!(outcome.status, 500);
     assert_eq!(error_of(&outcome), NOT_SAVED);
     assert!(!outcome.has_blocked_a_source);
     assert_eq!(outcome.change.unwrap().result, ChangeResult::NotSaved);
     assert_eq!(api.result("listblockedips", &json!([])), json!([]));
+}
+
+#[test]
+fn 禁止したときだけ_保存済みのイベントの消去を依頼する() {
+    let api = Sequence::new(Stage::new());
+    let key = [0x0a; 32];
+    let params = json!([hex::encode(&key)]);
+    for (method, expected) in [
+        ("banpubkey", Some(Banned::Author(key.into()))),
+        ("banpubkey", Some(Banned::Author(key.into()))),
+        ("unbanpubkey", None),
+        ("allowpubkey", None),
+        ("unallowpubkey", None),
+        ("banevent", Some(Banned::Event(key.into()))),
+        ("unbanevent", None),
+        ("allowevent", None),
+        ("unallowevent", None),
+    ] {
+        assert_eq!(api.result(method, &params), TRUE, "{method}");
+        assert_eq!(api.stage.take_ordered(), Vec::from_iter(expected));
+    }
+    api.result("disallowkind", &json!([1]));
+    api.result("blockip", &json!(["192.0.2.1"]));
+    api.call("banpubkey", &json!(["0A"]));
+    assert_eq!(api.stage.take_ordered(), []);
+}
+
+#[test]
+fn 保存できなかった禁止では_消去を依頼しない() {
+    let api = Sequence::new(Stage::new());
+    make_unwritable(&api.stage.config.management.state_file);
+    let outcome = api.call("banpubkey", &json!(["0a".repeat(32)]));
+    assert_eq!(outcome.change.unwrap().result, ChangeResult::NotSaved);
+    assert_eq!(api.stage.take_ordered(), []);
+}
+
+#[test]
+fn 一覧が上限に達して拒否した禁止では_消去を依頼しない() {
+    let api = Sequence::new(Stage::new());
+    let fill = |state: &mut State| {
+        for decisions in [&mut state.pubkeys, &mut state.events] {
+            fill_until_refused(|key| decisions.decide(Decision::Ban, key, String::new()).is_ok());
+        }
+        Ok::<_, Infallible>(())
+    };
+    api.stage.management.moderation.change(fill).unwrap();
+    for method in ["banpubkey", "banevent"] {
+        let outcome = api.call(method, &json!(["0a".repeat(32)]));
+        assert_eq!(outcome.status, 200);
+        assert_eq!(outcome.change.unwrap().result, ChangeResult::Refused);
+        assert_eq!(api.stage.take_ordered(), [], "{method}");
+    }
+}
+
+#[test]
+fn メンバーを禁止すると_一覧から外して発行し_保存済みのイベントの消去も依頼する() {
+    let (mut stage, recorded) = Stage::with_membership_and_publisher();
+    let working = stage.eraser.clone();
+    let (failing, _) = writer_reporting(Some(false));
+    stage.eraser = Eraser::new(failing);
+    let mut api = Sequence::new(stage);
+    let member = json!(["0a".repeat(32)]);
+    assert_eq!(api.result("allowpubkey", &member), TRUE);
+    assert_eq!(kinds_published(&recorded), [8000, 13534]);
+
+    let not_erased = api.call("banpubkey", &member);
+    assert_eq!(not_erased.status, 500);
+    assert_eq!(error_of(&not_erased), NOT_ERASED);
+    assert_eq!(kinds_published(&recorded), [8001, 13534]);
+    assert_eq!(api.result("listallowedpubkeys", &json!([])), json!([]));
+
+    api.stage.eraser = working;
+    assert_eq!(api.result("banpubkey", &member), TRUE);
+    let author = Banned::Author([0x0a; 32].into());
+    assert_eq!(api.stage.take_ordered(), [author]);
+    assert_eq!(kinds_published(&recorded), [0_u16; 0]);
+
+    api.result("allowpubkey", &member);
+    assert_eq!(api.result("banpubkey", &member), TRUE);
+    assert_eq!(api.stage.take_ordered(), [author]);
+    assert_eq!(kinds_published(&recorded), [8000, 8001, 13534, 13534]);
+}
+
+#[test]
+fn リレー自身の公開鍵は禁止できず_イベントも消さない() {
+    let (stage, recorded) = Stage::with_membership_and_publisher();
+    let api = Sequence::new(stage);
+    let relay = json!([hex::encode(&SigningKey::from_seed(RELAY).pubkey())]);
+    let refused = api.call("banpubkey", &relay);
+    assert_eq!(refused.status, 200);
+    assert_eq!(error_of(&refused), BANS_THE_RELAY);
+    assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+    assert_eq!(api.result("listbannedpubkeys", &json!([])), json!([]));
+    assert_eq!(api.stage.take_ordered(), []);
+    assert_eq!(kinds_published(&recorded), [0_u16; 0]);
+    assert_eq!(api.result("unbanpubkey", &relay), TRUE);
+
+    let without_key = Sequence::new(Stage::new());
+    assert_eq!(without_key.result("banpubkey", &relay), TRUE);
+}
+
+#[test]
+fn 設定で無効にすれば_禁止しても消去を依頼しない() {
+    let mut stage = Stage::new();
+    stage.config.management.erase_banned_events = false;
+    stage.restart();
+    let api = Sequence::new(stage);
+    for method in ["banpubkey", "banevent"] {
+        assert_eq!(api.result(method, &json!(["0a".repeat(32)])), TRUE);
+    }
+    assert_eq!(api.stage.take_ordered(), []);
+}
+
+#[test]
+fn 消去を確認できなければ_500_を返して禁止は残し_呼び直せば依頼し直す() {
+    let (stopped, _) = channel();
+    let (failing, _) = writer_reporting(Some(false));
+    let (silent, _) = writer_reporting(None);
+    let mut api = Sequence::new(Stage::new());
+    let params = json!(["0a".repeat(32)]);
+    let working = api.stage.eraser.clone();
+    for writer in [stopped, failing, silent] {
+        api.stage.eraser = Eraser::with_patience(writer, Duration::from_millis(100));
+        let outcome = api.call("banpubkey", &params);
+        assert_eq!(outcome.status, 500);
+        assert_eq!(error_of(&outcome), NOT_ERASED);
+        assert_eq!(outcome.change.unwrap().result, ChangeResult::NotErased);
+        let banned = api.result("listbannedpubkeys", &json!([]));
+        assert_eq!(banned.as_array().unwrap().len(), 1);
+    }
+    api.stage.eraser = working;
+    assert_eq!(api.result("banpubkey", &params), TRUE);
+    assert_eq!(api.stage.take_ordered().len(), 1);
 }
 
 #[test]

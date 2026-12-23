@@ -5,6 +5,7 @@ use std::net::IpAddr;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use crate::erasure::Banned;
 use crate::moderation::{
     Claim, Decision, Key, MAX_ICON_BYTES, MAX_NAME_BYTES, MAX_REASON_BYTES, Reasons, Role, State,
     StateChangeError, blocked_as, is_description, is_one_line, is_role_id,
@@ -225,6 +226,14 @@ impl Change {
             Self::DeleteClaim(claim) => state.membership.delete_claim(&claim),
         }
         Ok(())
+    }
+
+    pub fn newly_banned(&self) -> Option<Banned> {
+        match self {
+            Self::Pubkey(Decision::Ban, key, _) => Some(Banned::Author(*key)),
+            Self::Event(Decision::Ban, key, _) => Some(Banned::Event(*key)),
+            _ => None,
+        }
     }
 
     pub fn blocks(&self, address: IpAddr) -> bool {

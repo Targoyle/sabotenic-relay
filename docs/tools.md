@@ -26,6 +26,15 @@ uv run ruff format --check tools
 `tools/tests/test_no_comments.py` がこれを検証する。
 説明は名前、型注釈、テスト名で表現し、不足分はこの文書に書く。
 
+`tools/tests/test_docs.py` は、文書どうしの参照と、文書に書いた設定項目を検証する。
+
+- ファイル名（省略すると同じ文書）と、かぎ括弧で囲んだ節名で参照している節が存在する。節名は一部だけでもよい。
+- 設定の節と項目名をつないだ表記（`limits.allowed_kinds` など）の項目が、`config/relay.example.toml` に存在する。廃止した項目を説明するときは、テストの `REMOVED_KEYS` に加える。
+- 項目名の直後に書いた既定値が、`config/relay.example.toml` の値と一致する。
+
+`HANDOFF.md` は対象に含めない。作業の途中の記録であり、節名が変わるたびに書き換える文書ではないためである。
+設定サンプルとコードの既定値の照合と、NIP の表の照合は、`sabotenic-relay` の `config` のテストが行う。
+
 ## 共通部品
 
 署名と検証（`schnorr.py`）には、libsecp256k1 のバインディングである `btclib-libsecp256k1` を使う。
@@ -388,7 +397,7 @@ NIP-42、62、77 のテストでは、対象リレーが推奨される動作（
 | `test_cors_allows_any_origin` | 11 | 決まらない | `Access-Control-Allow-Origin` を `*` にする。本文は値を決めていない。 |
 | `test_content_type` | 11 | 決まらない | 応答の `Content-Type` を `application/nostr+json` にする。 |
 | `test_field_types` | 11 | 定義 | どの項目も省ける。あるものは決められた型にする。`self` は 32 バイトの 16 進数（MUST）、`software` は URL（MUST）。 |
-| `test_supported_nips` | 11 | 決まらない | フェーズ 2 の NIP を公表する（`docs/architecture.md` の「対応する NIP」）。 |
+| `test_supported_nips` | 11 | 決まらない | 既定で有効な NIP のうち、01、09、11、40、45 を公表する（`docs/architecture.md` の「対応する NIP」）。 |
 | `test_same_uri_serves_websocket` | 11 | 定義 | 情報の文書と WebSocket は、同じ URI で受ける。 |
 
 ### `tools/conformance/test_nip40.py`

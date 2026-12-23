@@ -367,6 +367,9 @@ state_file = ""
 only_allowed_pubkeys_can_write = false
 # 管理 API が受け取る本文の最大バイト数（1024 から 1048576）。超えた場合は本文を読まずに 413 で拒否する。
 max_body_bytes = 65536
+# 管理 API の banpubkey と banevent で、保存済みのイベントも消すかどうか。消したイベントは、禁止を取り消しても戻らない。
+# banpubkey はその公開鍵が署名したイベントを、banevent はその ID のイベントを消す。false の場合は消さずに、問い合わせにも返し続ける。
+erase_banned_events = true
 
 [web]
 # リレーの URL をブラウザーで開いたとき（`Accept` に `text/html` を含む `GET /`）に検索ページを返す。

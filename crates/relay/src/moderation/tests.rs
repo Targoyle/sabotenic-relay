@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
 
 use proptest::prelude::*;
 use sabotenic_proto::signing::SigningKey;
@@ -72,7 +73,7 @@ fn 何も変更していない間は_設定した_kind_だけで判定する() {
     assert_eq!(moderation.refuse(&[1, 7], &note), None);
     let refused = Some(EventRefusal::KindNotAllowed);
     assert_eq!(moderation.refuse(&[7], &note), refused);
-    assert!(!moderation.judges_events.load(Ordering::Acquire));
+    assert!(!moderation.rules.judges_events.load(Ordering::Acquire));
 }
 
 #[test]
@@ -357,6 +358,23 @@ fn メンバーの一覧と合わない割り当てや_不正なロールのフ�
     ] {
         assert!(stage.is_refused(&broken), "{broken}");
     }
+}
+
+#[test]
+fn 判定の規則だけを使い続けても_発行のスレッドへの送信側は残らない() {
+    let stage = stage();
+    let (publisher, recorded) = Publisher::recording();
+    let identity = Identity {
+        pubkey: [9; 32],
+        publisher,
+    };
+    let moderation = Moderation::open(&stage.config, Some(identity)).unwrap();
+    let rules = moderation.rules();
+    let banned = event(1, 1);
+    decide_pubkey(&moderation, Decision::Ban, &banned);
+    drop(moderation);
+    assert_eq!(recorded.try_recv(), Err(TryRecvError::Disconnected));
+    assert_eq!(rules.refuse(&[], &banned), Some(EventRefusal::PubkeyBanned));
 }
 
 #[test]

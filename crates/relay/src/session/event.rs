@@ -179,6 +179,7 @@ impl Session {
     }
 
     fn reply_outcome(&mut self, event_id: &Id, result: WriteResult) {
+        let refusal_message;
         let mut wait = None;
         let (accepted, message) = match result {
             WriteResult::Membership(answer) => {
@@ -206,6 +207,10 @@ impl Session {
                 WriteOutcome::Expired => (false, "invalid: event has expired"),
                 WriteOutcome::Full => (false, "error: the relay is out of storage space"),
             },
+            WriteResult::Refused(refusal) => {
+                refusal_message = refusal.to_string();
+                (false, refusal_message.as_str())
+            }
             WriteResult::Failed => (false, "error: could not store the event"),
         };
         self.outbox.push_message(RelayMessage::Ok {

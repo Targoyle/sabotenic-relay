@@ -241,6 +241,7 @@ fn 統計は_kind_ごとの件数とファイルのサイズを表示する() {
         "events: 3",
         "events waiting for removal: 0",
         "deletion marks: 1",
+        "banned public keys whose events are being erased: 0",
         "events of kind 1: 2",
         "events of kind 5: 1",
         "largest file bytes allowed: 16777216",
