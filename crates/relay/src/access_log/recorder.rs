@@ -5,9 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use super::Line;
-use super::day_files::DayFiles;
+use super::day_files::{DayFile, DayFiles};
 use super::utc::Day;
+use super::{Line, limit_noted_at_end, lines_lost_with};
 use crate::clock::Clock;
 use crate::repeated::RepeatedReports;
 
@@ -15,13 +15,45 @@ const WRITE_EVERY: Duration = Duration::from_secs(1);
 const WRITE_AT_BYTES: usize = 64 * 1024;
 const MAX_UNWRITTEN_BYTES: usize = 1024 * 1024;
 const CHECK_DATE_EVERY: Duration = Duration::from_secs(60);
+const MIB: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Trouble {
     LinesLost,
+    FileFull,
     CannotWrite,
     CannotSync,
     CannotRemove,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SizeLimit {
+    mib: u64,
+}
+
+impl SizeLimit {
+    pub(super) fn of_mib(mib: u64) -> Self {
+        Self { mib }
+    }
+
+    fn is_unlimited(self) -> bool {
+        self.mib == 0
+    }
+
+    fn allows(self, bytes: u64) -> bool {
+        self.is_unlimited() || bytes <= self.mib.saturating_mul(MIB)
+    }
+
+    fn was_reached_at(self, noted_mib: u64) -> bool {
+        !self.is_unlimited() && noted_mib >= self.mib
+    }
+}
+
+#[derive(Debug)]
+struct Today {
+    file: File,
+    len: u64,
+    is_full: bool,
 }
 
 #[derive(Debug)]
@@ -30,8 +62,9 @@ pub struct Recorder {
     lost: Arc<AtomicU64>,
     clock: Clock,
     files: DayFiles,
+    limit: SizeLimit,
     day: Day,
-    file: Option<File>,
+    file: Option<Today>,
     unwritten: Vec<u8>,
     write_at: Option<Instant>,
     is_failing: bool,
@@ -44,20 +77,22 @@ impl Recorder {
         lost: Arc<AtomicU64>,
         clock: Clock,
         files: DayFiles,
+        limit: SizeLimit,
     ) -> io::Result<Self> {
-        let day = Day::of(clock.unix_millis());
         let mut recorder = Self {
             lines,
             lost,
+            day: Day::of(clock.unix_millis()),
             clock,
-            day,
-            file: Some(files.open(day)?),
             files,
+            limit,
+            file: None,
             unwritten: Vec::new(),
             write_at: None,
             is_failing: false,
             reports: RepeatedReports::default(),
         };
+        recorder.open_file()?;
         recorder.remove_older_files();
         Ok(recorder)
     }
@@ -97,15 +132,48 @@ impl Recorder {
     }
 
     fn take(&mut self, line: &Line) {
+        if !self.accept(line) {
+            self.lost.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn accept(&mut self, line: &Line) -> bool {
         if line.day != self.day {
             self.move_to(line.day);
         }
+        self.keep_to_write(&line.json)
+    }
+
+    fn keep_to_write(&mut self, json: &[u8]) -> bool {
         if self.unwritten.len() >= MAX_UNWRITTEN_BYTES {
-            self.lost.fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         }
-        self.unwritten.extend_from_slice(&line.json);
+        let added = self.unwritten.len().saturating_add(json.len());
+        if let Some(today) = &mut self.file {
+            if today.is_full {
+                return false;
+            }
+            if !self.limit.allows(today.len.saturating_add(as_u64(added))) {
+                today.is_full = true;
+                self.note_full_file();
+                return false;
+            }
+        }
+        self.unwritten.extend_from_slice(json);
         self.write_soon();
+        true
+    }
+
+    fn note_full_file(&mut self) {
+        if let Some(line) = Line::of_full_file(self.clock.unix_millis(), self.limit.mib) {
+            self.unwritten.extend_from_slice(&line.json);
+            self.write_soon();
+        }
+        self.report_full_file();
+    }
+
+    fn is_full(&self) -> bool {
+        self.file.as_ref().is_some_and(|today| today.is_full)
     }
 
     fn write_soon(&mut self) {
@@ -120,14 +188,25 @@ impl Recorder {
         }
         self.sync();
         self.day = day;
-        self.file = match self.files.open(day) {
-            Ok(file) => Some(file),
-            Err(error) => {
-                self.report_failed_write(&error);
-                None
-            }
-        };
+        if let Err(error) = self.open_file() {
+            self.report_failed_write(&error);
+        }
         self.remove_older_files();
+        if self.lost.load(Ordering::Relaxed) > 0 {
+            self.write_soon();
+        }
+    }
+
+    fn open_file(&mut self) -> io::Result<()> {
+        self.file = None;
+        let DayFile { file, len, end } = self.files.open(self.day)?;
+        let is_full =
+            limit_noted_at_end(&end).is_some_and(|noted| self.limit.was_reached_at(noted));
+        self.file = Some(Today { file, len, is_full });
+        if is_full {
+            self.report_full_file();
+        }
+        Ok(())
     }
 
     fn write_out(&mut self) {
@@ -149,33 +228,47 @@ impl Recorder {
         if self.unwritten.is_empty() {
             return Ok(());
         }
-        let file = match &mut self.file {
-            Some(file) => file,
-            None => self.file.insert(self.files.open(self.day)?),
+        if self.file.is_none() {
+            self.open_file()?;
+            self.fit_unwritten_to_file();
+        }
+        let Some(today) = &mut self.file else {
+            return Ok(());
         };
-        let (written, result) = write_as_much_as_possible(file, &self.unwritten);
+        let (written, result) = write_as_much_as_possible(&mut today.file, &self.unwritten);
+        today.len = today.len.saturating_add(as_u64(written));
         self.unwritten.drain(..written.min(self.unwritten.len()));
         result
     }
 
+    fn fit_unwritten_to_file(&mut self) {
+        for line in lines_of(&std::mem::take(&mut self.unwritten)) {
+            if !self.keep_to_write(line) {
+                self.lost
+                    .fetch_add(lines_lost_with(line), Ordering::Relaxed);
+            }
+        }
+    }
+
     fn give_up_unwritten(&mut self) {
-        let lines = self.unwritten.iter().filter(|byte| **byte == b'\n').count();
+        let lines = lines_of(&self.unwritten).map(lines_lost_with).sum();
         self.unwritten.clear();
-        self.lost
-            .fetch_add(u64::try_from(lines).unwrap_or(u64::MAX), Ordering::Relaxed);
-        self.write_soon();
+        self.lost.fetch_add(lines, Ordering::Relaxed);
     }
 
     fn note_lost_lines(&mut self) {
+        if self.is_full() {
+            return;
+        }
         let count = self.lost.swap(0, Ordering::Relaxed);
         if count == 0 {
             return;
         }
-        if let Some(unreported) = self.due(Trouble::LinesLost) {
+        let line = Line::of_lost_lines(self.clock.unix_millis(), count);
+        if !line.is_some_and(|line| self.accept(&line)) {
+            self.lost.fetch_add(count, Ordering::Relaxed);
+        } else if let Some(unreported) = self.due(Trouble::LinesLost) {
             tracing::warn!(count, unreported, "dropped lines of the access log");
-        }
-        if let Some(line) = Line::of_lost_lines(self.clock.unix_millis(), count) {
-            self.take(&line);
         }
     }
 
@@ -185,19 +278,25 @@ impl Recorder {
             self.write_out();
         }
         self.sync();
-        if !self.unwritten.is_empty() {
-            self.give_up_unwritten();
-            let lines = self.lost.load(Ordering::Relaxed);
+        let is_cut_short = !self.unwritten.is_empty();
+        self.give_up_unwritten();
+        let lines = self.lost.load(Ordering::Relaxed);
+        if is_cut_short {
             tracing::error!(
                 lines,
                 "stopping without writing the last lines of the access log"
+            );
+        } else if lines > 0 {
+            tracing::warn!(
+                lines,
+                "stopping with dropped lines that the access log does not mention"
             );
         }
     }
 
     fn sync(&mut self) {
-        if let Some(file) = &self.file
-            && let Err(error) = file.sync_data()
+        if let Some(today) = &self.file
+            && let Err(error) = today.file.sync_data()
             && let Some(unreported) = self.due(Trouble::CannotSync)
         {
             tracing::error!(%error, unreported, "cannot sync the access log to the disk");
@@ -212,6 +311,16 @@ impl Recorder {
         }
     }
 
+    fn report_full_file(&mut self) {
+        if let Some(unreported) = self.due(Trouble::FileFull) {
+            tracing::warn!(
+                max_mib = self.limit.mib,
+                unreported,
+                "access log file of the day is full; dropping lines until the next day"
+            );
+        }
+    }
+
     fn report_failed_write(&mut self, error: &io::Error) {
         if let Some(unreported) = self.due(Trouble::CannotWrite) {
             tracing::error!(%error, unreported, "cannot write the access log; retrying");
@@ -221,6 +330,14 @@ impl Recorder {
     fn due(&mut self, trouble: Trouble) -> Option<u64> {
         self.reports.due(trouble, tokio::time::Instant::now())
     }
+}
+
+fn as_u64(len: usize) -> u64 {
+    u64::try_from(len).unwrap_or(u64::MAX)
+}
+
+fn lines_of(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split_inclusive(|byte| *byte == b'\n')
 }
 
 fn write_as_much_as_possible(file: &mut impl Write, bytes: &[u8]) -> (usize, io::Result<()>) {
@@ -242,7 +359,7 @@ mod tests {
     use std::sync::mpsc::{SyncSender, sync_channel};
 
     use super::*;
-    use crate::test_support::{TemporaryDir, temporary_dir};
+    use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
     const LAST_MOMENT: u64 = 1_798_070_399_999;
     const DAY: u64 = 86_400_000;
@@ -257,13 +374,24 @@ mod tests {
     }
 
     fn bench_in(dir: TemporaryDir, keep_days: u32) -> Bench {
+        bench_with_limit(dir, keep_days, 0)
+    }
+
+    fn bench_with_limit(dir: TemporaryDir, keep_days: u32, max_mib: u64) -> Bench {
         let now = Arc::new(AtomicU64::new(LAST_MOMENT));
         let lost = Arc::new(AtomicU64::new(0));
         let (lines, incoming) = sync_channel(100_000);
         let files = DayFiles::in_folder(dir.path(), keep_days).unwrap();
         let clock = Clock::showing(Arc::clone(&now));
         Bench {
-            recorder: Recorder::new(incoming, Arc::clone(&lost), clock, files).unwrap(),
+            recorder: Recorder::new(
+                incoming,
+                Arc::clone(&lost),
+                clock,
+                files,
+                SizeLimit::of_mib(max_mib),
+            )
+            .unwrap(),
             lines,
             lost,
             now,
@@ -370,7 +498,7 @@ mod tests {
     fn 書き込み失敗中は上限まで保持して超過分を計上し_復旧後に記録を続ける() {
         let mut bench = bench_in(temporary_dir(), 0);
         let path = bench.dir.path().join("access-2026-12-23.jsonl");
-        bench.recorder.file = Some(File::open(&path).unwrap());
+        bench.recorder.file.as_mut().unwrap().file = File::open(&path).unwrap();
         let one = line(LAST_MOMENT, 1);
         let fitting = MAX_UNWRITTEN_BYTES.div_ceil(one.json.len());
         for _ in 0..fitting + 5 {
@@ -396,7 +524,7 @@ mod tests {
     fn 書き込み失敗のまま日付が変わったら_書けなかった行を破棄件数として計上する() {
         let mut bench = bench_in(temporary_dir(), 0);
         let path = bench.dir.path().join("access-2026-12-23.jsonl");
-        bench.recorder.file = Some(File::open(&path).unwrap());
+        bench.recorder.file.as_mut().unwrap().file = File::open(&path).unwrap();
         for _ in 0..3 {
             bench.recorder.take(&line(LAST_MOMENT, 1));
         }
@@ -406,6 +534,190 @@ mod tests {
         bench.recorder.write_out();
         bench.recorder.finish();
         assert_eq!(counts_in(bench.dir.path(), "2026-12-24"), [3]);
+    }
+
+    const PER_MIB: usize = 1024 * 1024;
+    const TODAY: &str = "2026-12-23";
+    const TOMORROW: &str = "2026-12-24";
+
+    fn path_of_today(dir: &TemporaryDir) -> std::path::PathBuf {
+        dir.path().join(format!("access-{TODAY}.jsonl"))
+    }
+
+    fn folder_with_file_of(len: usize) -> TemporaryDir {
+        let dir = temporary_dir();
+        let text = format!("{}\n", "x".repeat(len - 1));
+        std::fs::write(path_of_today(&dir), text).unwrap();
+        dir
+    }
+
+    fn mark(max_mib: u64) -> String {
+        let line = Line::of_full_file(LAST_MOMENT, max_mib).unwrap();
+        String::from_utf8(line.json).unwrap()
+    }
+
+    fn added_to(dir: &TemporaryDir, len: usize) -> String {
+        std::fs::read_to_string(path_of_today(dir)).unwrap()[len..].to_owned()
+    }
+
+    fn run_with_lines(bench: Bench, lines: usize) -> (TemporaryDir, u64) {
+        for _ in 0..lines {
+            bench.lines.send(line(LAST_MOMENT, 1)).unwrap();
+        }
+        drop(bench.lines);
+        bench.recorder.run();
+        (bench.dir, bench.lost.load(Ordering::Relaxed))
+    }
+
+    #[test]
+    fn 上限に達すると_マーカー行を_1_行だけ書いて残りを破棄し_再起動しても重ねて書かない() {
+        const SENT: usize = 20_000;
+        let one = line(LAST_MOMENT, 1).json.len();
+        let fitting = PER_MIB / one;
+        assert!(fitting + 100 < SENT);
+
+        let (dir, lost) = run_with_lines(bench_with_limit(temporary_dir(), 0, 1), SENT);
+        assert_eq!(lost, u64::try_from(SENT - fitting).unwrap());
+        let first = std::fs::read_to_string(path_of_today(&dir)).unwrap();
+        assert_eq!(first.len(), fitting * one + mark(1).len());
+        assert!(first.ends_with(&mark(1)));
+        assert_eq!(first.matches("\"full\"").count(), 1);
+
+        let (dir, lost) = run_with_lines(bench_with_limit(dir, 0, 1), 5);
+        assert_eq!(lost, 5);
+        assert_eq!(added_to(&dir, 0), first);
+
+        let (dir, lost) = run_with_lines(bench_with_limit(dir, 0, 2), 5);
+        assert_eq!(lost, 0);
+        assert_eq!(added_to(&dir, first.len()).lines().count(), 5);
+    }
+
+    #[test]
+    fn 上限を_0_にすると_無制限に書き込む() {
+        let (dir, lost) = run_with_lines(bench_with_limit(temporary_dir(), 0, 0), 20_000);
+        assert_eq!(lost, 0);
+        assert_eq!(counts_in(dir.path(), TODAY).len(), 20_000);
+
+        let dir = folder_with_file_of(3 * PER_MIB);
+        std::fs::write(path_of_today(&dir), mark(1)).unwrap();
+        let (dir, lost) = run_with_lines(bench_with_limit(dir, 0, 0), 5);
+        assert_eq!(lost, 0);
+        assert_eq!(added_to(&dir, mark(1).len()).lines().count(), 5);
+    }
+
+    #[test]
+    fn 上限ちょうどまで書き込み_1_バイトでも超えるなら書き込まない() {
+        let one = line(LAST_MOMENT, 1).json.len();
+        let written = String::from_utf8(line(LAST_MOMENT, 1).json).unwrap();
+        for (len, expected, expected_lost) in [
+            (PER_MIB - one, written, 0),
+            (PER_MIB - one + 1, mark(1), 1),
+            (PER_MIB, mark(1), 1),
+            (PER_MIB + 1000, mark(1), 1),
+        ] {
+            let dir = folder_with_file_of(len);
+            let (dir, lost) = run_with_lines(bench_with_limit(dir, 0, 1), 1);
+            assert_eq!((added_to(&dir, len), lost), (expected, expected_lost));
+        }
+    }
+
+    #[test]
+    fn 途中で切れたマーカー行は_行を終端してから書き直す() {
+        let cut_short = &mark(1)[..20];
+        let dir = temporary_dir();
+        let text = format!("{}\n{cut_short}", "x".repeat(PER_MIB));
+        std::fs::write(path_of_today(&dir), &text).unwrap();
+        let (dir, _) = run_with_lines(bench_with_limit(dir, 0, 1), 1);
+        assert_eq!(added_to(&dir, text.len()), format!("\n{}", mark(1)));
+    }
+
+    #[test]
+    fn 日付が変わると書き込みを再開し_破棄件数を持ち越して記録する() {
+        for a_line_comes in [true, false] {
+            let dir = folder_with_file_of(PER_MIB);
+            let mut bench = bench_with_limit(dir, 0, 1);
+            for _ in 0..7 {
+                bench.recorder.take(&line(LAST_MOMENT, 1));
+                bench.recorder.write_out();
+            }
+            assert_eq!(added_to(&bench.dir, PER_MIB), mark(1));
+            assert_eq!(bench.lost.load(Ordering::Relaxed), 7);
+
+            bench.now.store(LAST_MOMENT + 1, Ordering::Relaxed);
+            if a_line_comes {
+                bench.recorder.take(&line(LAST_MOMENT + 1, 100));
+            } else {
+                bench.recorder.follow_the_clock();
+            }
+            let later = Instant::now() + WRITE_EVERY * 2;
+            assert!(bench.recorder.is_time_to_write(later));
+            bench.recorder.write_out();
+            bench.recorder.finish();
+            let expected: &[u64] = if a_line_comes { &[100, 7] } else { &[7] };
+            assert_eq!(counts_in(bench.dir.path(), TOMORROW), expected);
+            assert_eq!(bench.lost.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn 破棄件数の行が上限に収まらなければ_マーカー行を書いて_件数を持ち越す() {
+        let mut bench = bench_with_limit(folder_with_file_of(PER_MIB), 0, 1);
+        bench.lost.store(7, Ordering::Relaxed);
+        bench.recorder.write_out();
+        bench.recorder.write_out();
+        assert_eq!(added_to(&bench.dir, PER_MIB), mark(1));
+        assert_eq!(bench.lost.load(Ordering::Relaxed), 7);
+    }
+
+    #[test]
+    fn 後から開けたファイルにも上限を適用する() {
+        let one = line(LAST_MOMENT, 1).json.len();
+        let len = PER_MIB - one * 2;
+        let mut bench = bench_with_limit(folder_with_file_of(len), 0, 1);
+        bench.recorder.file = None;
+        for _ in 0..5 {
+            bench.recorder.take(&line(LAST_MOMENT, 1));
+        }
+        bench.recorder.write_out();
+        let added = added_to(&bench.dir, len);
+        assert_eq!(added.lines().count(), 3);
+        assert!(added.ends_with(&mark(1)));
+        assert_eq!(bench.lost.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn 書き込めずに破棄するとき_破棄件数の行の中の件数も_持ち越す() {
+        let mut bench = bench_with_limit(folder_with_file_of(PER_MIB - 100), 0, 1);
+        let read_only = File::open(path_of_today(&bench.dir)).unwrap();
+        bench.recorder.file.as_mut().unwrap().file = read_only;
+        bench.recorder.take(&line(LAST_MOMENT, 40));
+        bench.recorder.take(&line(LAST_MOMENT, 1));
+        assert!(bench.recorder.is_full());
+        bench.now.store(LAST_MOMENT + 1, Ordering::Relaxed);
+        bench.recorder.follow_the_clock();
+        bench.recorder.write_out();
+        bench.recorder.finish();
+        assert_eq!(counts_in(bench.dir.path(), TOMORROW), [41]);
+    }
+
+    #[test]
+    fn 上限に達したことと_記録できなかった件数を_ログに_1_回だけ出力する() {
+        const FULL: &str = "WARN access log file of the day is full; dropping lines until the next day max_mib=1 unreported=0";
+        const LEFT: &str =
+            "WARN stopping with dropped lines that the access log does not mention lines=5";
+        let mut dir = folder_with_file_of(PER_MIB);
+        for _ in 0..2 {
+            let mut left = None;
+            let logged = lines_logged_by(|| {
+                left = Some(run_with_lines(bench_with_limit(dir, 0, 1), 5).0);
+            });
+            assert_eq!(logged, [FULL, LEFT]);
+            dir = left.unwrap();
+        }
+        let logged = lines_logged_by(|| {
+            run_with_lines(bench_with_limit(temporary_dir(), 0, 1), 5);
+        });
+        assert_eq!(logged, [""; 0]);
     }
 
     struct Stingy {

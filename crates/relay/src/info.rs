@@ -56,8 +56,8 @@ fn requires_work(limits: &Limits) -> bool {
     limits.min_pow_difficulty > 0
 }
 
-fn restricts_writes(limits: &Limits) -> bool {
-    requires_work(limits) || !limits.allowed_kinds.is_empty()
+fn restricts_writes(config: &Config) -> bool {
+    config.info.restricted_writes || requires_work(&config.limits)
 }
 
 fn supported_nips(config: &Config) -> Vec<u16> {
@@ -92,7 +92,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
             min_pow_difficulty: limits.min_pow_difficulty,
             auth_required: false,
             payment_required: false,
-            restricted_writes: restricts_writes(limits),
+            restricted_writes: restricts_writes(config),
             created_at_lower_limit: limits.created_at_past_secs,
             created_at_upper_limit: limits.created_at_future_secs,
         },
@@ -164,6 +164,7 @@ mod tests {
     fn 下限を決めたときだけ_proof_of_work_に対応していると示す() {
         let mut config = Config::default();
         config.limits.min_pow_difficulty = 20;
+        assert!(!config.info.restricted_writes);
         let document = document(&config);
         assert_eq!(
             document["supported_nips"],
@@ -174,12 +175,23 @@ mod tests {
     }
 
     #[test]
-    fn 許可する_kind_を決めたときも_書き込みに条件があると示す() {
+    fn 許可する_kind_を指定しただけでは_書き込みに条件があると示さない() {
         let mut config = Config::default();
         config.limits.allowed_kinds = vec![1];
         let limitation = &document(&config)["limitation"];
-        assert_eq!(limitation["restricted_writes"], true);
-        assert_eq!(limitation["min_pow_difficulty"], 0);
+        assert_eq!(limitation["restricted_writes"], false);
+    }
+
+    #[test]
+    fn 書き込みに条件があると設定すれば_他の上限によらず示す() {
+        let mut config = Config::default();
+        config.info.restricted_writes = true;
+        for allowed_kinds in [vec![], vec![1]] {
+            config.limits.allowed_kinds = allowed_kinds;
+            let limitation = &document(&config)["limitation"];
+            assert_eq!(limitation["restricted_writes"], true);
+            assert_eq!(limitation["min_pow_difficulty"], 0);
+        }
     }
 
     #[test]

@@ -12,10 +12,11 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 use sabotenic_geoip::CountryCode;
 use sabotenic_proto::{Event, Id, VerifyError, hex};
 use sabotenic_store::WriteOutcome;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 use self::day_files::DayFiles;
 pub use self::recorder::Recorder;
+use self::recorder::SizeLimit;
 use self::text::{OneLine, shortened};
 use self::utc::{Day, UtcTime};
 use crate::client_address::Source;
@@ -26,6 +27,8 @@ use crate::handshake::Visit;
 
 const QUEUE_LINES: usize = 8192;
 const USUAL_LINE_BYTES: usize = 384;
+const DROPPED: &str = "dropped";
+const FULL: &str = "full";
 
 #[derive(Debug, thiserror::Error)]
 #[error("cannot use the access log folder ({path}): {source}")]
@@ -211,6 +214,41 @@ struct Lost {
     count: u64,
 }
 
+#[derive(Debug, Serialize)]
+struct FullFile {
+    max_mib: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Note<'l> {
+    e: &'l str,
+    count: Option<u64>,
+    max_mib: Option<u64>,
+}
+
+fn lines_lost_with(json: &[u8]) -> u64 {
+    match serde_json::from_slice(json) {
+        Ok(Note { e: FULL, .. }) => 0,
+        Ok(Note {
+            e: DROPPED,
+            count: Some(count),
+            ..
+        }) => count,
+        _ => 1,
+    }
+}
+
+fn limit_noted_at_end(text: &[u8]) -> Option<u64> {
+    let text = text.strip_suffix(b"\n").unwrap_or(text);
+    let last_line = text.rsplit(|byte| *byte == b'\n').next()?;
+    match serde_json::from_slice(last_line) {
+        Ok(Note {
+            e: FULL, max_mib, ..
+        }) => max_mib,
+        _ => None,
+    }
+}
+
 fn as_text<S: Serializer>(value: &impl ToString, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(&value.to_string())
 }
@@ -242,7 +280,11 @@ impl Line {
     }
 
     fn of_lost_lines(unix_millis: u64, count: u64) -> Option<Self> {
-        Self::new(unix_millis, "dropped", None, &Lost { count })
+        Self::new(unix_millis, DROPPED, None, &Lost { count })
+    }
+
+    fn of_full_file(unix_millis: u64, max_mib: u64) -> Option<Self> {
+        Self::new(unix_millis, FULL, None, &FullFile { max_mib })
     }
 }
 
@@ -266,8 +308,9 @@ impl AccessLog {
         let files = DayFiles::in_folder(&config.dir, config.keep_days).map_err(failed)?;
         let (lines, incoming) = sync_channel(lines);
         let lost = Arc::new(AtomicU64::new(0));
-        let recorder =
-            Recorder::new(incoming, Arc::clone(&lost), clock.clone(), files).map_err(failed)?;
+        let limit = SizeLimit::of_mib(config.max_file_size_mib);
+        let recorder = Recorder::new(incoming, Arc::clone(&lost), clock.clone(), files, limit)
+            .map_err(failed)?;
         let log = Self {
             lines,
             lost,
@@ -382,6 +425,7 @@ mod tests {
             enabled: true,
             dir: dir.to_owned(),
             keep_days: 0,
+            max_file_size_mib: 1,
             queries: true,
         }
     }
@@ -552,6 +596,62 @@ mod tests {
             lines[3],
             json!({"t": "2026-12-23T12:00:00.000Z", "e": "dropped", "count": 7})
         );
+    }
+
+    #[test]
+    fn 設定したサイズ上限を書き込みに適用する() {
+        let dir = temporary_dir();
+        let path = dir.path().join(FILE_OF_NOON);
+        let almost_full = format!("{}\n", "x".repeat(1024 * 1024 - 100));
+        std::fs::write(&path, &almost_full).unwrap();
+        let clock = Clock::showing(Arc::new(AtomicU64::new(NOON)));
+        let (log, recorder) = AccessLog::open(&config_for(dir.path()), clock).unwrap();
+        log.event(client(), &event(), EventResult::Stored);
+        drop(log);
+        recorder.run();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.strip_prefix(&almost_full).unwrap(),
+            "{\"t\":\"2026-12-23T12:00:00.000Z\",\"e\":\"full\",\"max_mib\":1}\n"
+        );
+    }
+
+    #[test]
+    fn マーカー行は最終行にあるときだけ読み取る() {
+        let mark = Line::of_full_file(NOON, 1024).unwrap().json;
+        let mark = String::from_utf8(mark).unwrap();
+        let without_newline = mark.trim_end();
+        let dropped = String::from_utf8(Line::of_lost_lines(NOON, 7).unwrap().json).unwrap();
+        for (text, expected) in [
+            (mark.clone(), Some(1024)),
+            (format!("{dropped}{mark}"), Some(1024)),
+            (format!("cut short\n{without_newline}"), Some(1024)),
+            (format!("{mark}{dropped}"), None),
+            (format!("{mark}\n"), None),
+            (format!("x{mark}"), None),
+            (
+                without_newline[..without_newline.len() - 1].to_owned(),
+                None,
+            ),
+            (String::new(), None),
+        ] {
+            assert_eq!(limit_noted_at_end(text.as_bytes()), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn 書き込めなかった行を数えるとき_破棄件数の行は中の件数を_マーカー行は_0_と数える() {
+        let json = |line: Option<Line>| line.unwrap().json;
+        assert_eq!(lines_lost_with(&json(Line::of_lost_lines(NOON, 7))), 7);
+        assert_eq!(lines_lost_with(&json(Line::of_full_file(NOON, 1))), 0);
+        let query = Query {
+            verb: QueryVerb::Req,
+            sub: "{\"e\":\"full\"}".to_owned(),
+            filters: Some(3),
+        };
+        let query = Line::new(NOON, "query", Some(source()), &query);
+        assert_eq!(lines_lost_with(&json(query)), 1);
+        assert_eq!(lines_lost_with(b"cut short"), 1);
     }
 
     #[test]
