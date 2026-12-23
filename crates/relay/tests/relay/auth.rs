@@ -303,6 +303,25 @@ fn 認証イベントは_event_で届いても保存も配信もしない() {
 }
 
 #[test]
+fn 認証イベントが_event_で届いても_書き込みの認証と日時の範囲の理由を先に返す() {
+    let relay = start(|config| {
+        config.auth.required_to_write = true;
+        config.limits.created_at_future_secs = 900;
+    });
+    let (mut client, challenge) = challenged(&relay);
+    assert_eq!(client.publish(&answer(1, "x")), refused(WRITING_REFUSED));
+
+    let auth = answer(1, &challenge);
+    assert_eq!(authenticate(&mut client, &auth), accepted());
+    let (is_accepted, reason) = client.publish(&signed(1, now() + 3600, KIND_AUTHENTICATION, &[]));
+    assert!(!is_accepted && reason.starts_with("invalid:"), "{reason}");
+    assert_eq!(
+        client.publish(&answer(1, "x")),
+        refused("blocked: authentication events are neither stored nor broadcast")
+    );
+}
+
+#[test]
 fn 書き込みに認証を求めると_認証するまで投稿だけを拒否し_ほかの人の投稿も認証後は受け付ける() {
     let relay = start(|config| config.auth.required_to_write = true);
     let limitation = relay.information()["limitation"].clone();

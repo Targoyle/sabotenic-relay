@@ -331,6 +331,7 @@ NIP-67 は、`EOSE` の 3 番目の要素で保存済みイベントを送り切
 - **認証が無効な場合**：`AUTH` に `OK` の false で答える。challenge は送らない。
 - **`challenge` と `relay` のタグが複数ある場合**：それぞれ最初の 1 つだけを照合する。仕様本文は、それぞれ 1 つのタグを想定している。
 - **認証イベント（kind 22242）が `EVENT` で届いた場合**：認証の有効・無効によらず `blocked:` で拒否する。仕様本文は配信を禁じている（MUST）が、拒否の仕方は定めていない。
+  先に当てはまる理由があれば、そちらを返す。`auth.required_to_write` が有効で認証していなければ `auth-required:`、`created_at` が許容範囲の外なら `invalid:` になる。
 - **`created_at` の許容範囲**：仕様本文の例（約 10 分）を既定とし、`auth.max_clock_skew_secs` で変更できる。`limits.created_at_past_secs` と `limits.created_at_future_secs` は適用しない。
 
 NIP-11 の項目は次のように決める。
