@@ -6,8 +6,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::day_files::{DayFile, DayFiles};
+use super::omission::{LineLimiter, Omission};
 use super::utc::Day;
 use super::{Line, limit_noted_at_end, lines_lost_with};
+use crate::admission::SourceKey;
 use crate::clock::Clock;
 use crate::repeated::RepeatedReports;
 
@@ -60,6 +62,7 @@ struct Today {
 pub struct Recorder {
     lines: Receiver<Line>,
     lost: Arc<AtomicU64>,
+    limiter: LineLimiter,
     clock: Clock,
     files: DayFiles,
     limit: SizeLimit,
@@ -75,6 +78,7 @@ impl Recorder {
     pub(super) fn new(
         lines: Receiver<Line>,
         lost: Arc<AtomicU64>,
+        limiter: LineLimiter,
         clock: Clock,
         files: DayFiles,
         limit: SizeLimit,
@@ -82,6 +86,7 @@ impl Recorder {
         let mut recorder = Self {
             lines,
             lost,
+            limiter,
             day: Day::of(clock.unix_millis()),
             clock,
             files,
@@ -192,7 +197,7 @@ impl Recorder {
             self.report_failed_write(&error);
         }
         self.remove_older_files();
-        if self.lost.load(Ordering::Relaxed) > 0 {
+        if self.lost.load(Ordering::Relaxed) > 0 || self.limiter.has_omissions() {
             self.write_soon();
         }
     }
@@ -215,6 +220,7 @@ impl Recorder {
                 self.is_failing = false;
                 self.write_at = None;
                 self.note_lost_lines();
+                self.note_omitted_lines();
             }
             Err(error) => {
                 self.is_failing = true;
@@ -272,7 +278,31 @@ impl Recorder {
         }
     }
 
+    fn note_omitted_lines(&mut self) {
+        let now = tokio::time::Instant::now();
+        self.limiter.forget_quiet_sources(now);
+        if self.is_full() {
+            return;
+        }
+        let due = self.limiter.take_due(now);
+        self.record_omissions(due);
+        if self.limiter.has_omissions() {
+            self.write_soon();
+        }
+    }
+
+    fn record_omissions(&mut self, omissions: Vec<(SourceKey, Omission)>) {
+        for (source, omission) in omissions {
+            let line = Line::of_omitted_lines(self.clock.unix_millis(), source, omission);
+            if !line.is_some_and(|line| self.accept(&line)) {
+                self.lost.fetch_add(omission.count, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn finish(mut self) {
+        let omissions = self.limiter.take_all();
+        self.record_omissions(omissions);
         self.write_out();
         if !self.unwritten.is_empty() {
             self.write_out();
@@ -359,6 +389,8 @@ mod tests {
     use std::sync::mpsc::{SyncSender, sync_channel};
 
     use super::*;
+    use crate::client_address::Source;
+    use crate::rate::RateLimit;
     use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
     const LAST_MOMENT: u64 = 1_798_070_399_999;
@@ -369,6 +401,7 @@ mod tests {
         recorder: Recorder,
         lines: SyncSender<Line>,
         lost: Arc<AtomicU64>,
+        limiter: LineLimiter,
         now: Arc<AtomicU64>,
         dir: TemporaryDir,
     }
@@ -383,10 +416,15 @@ mod tests {
         let (lines, incoming) = sync_channel(100_000);
         let files = DayFiles::in_folder(dir.path(), keep_days).unwrap();
         let clock = Clock::showing(Arc::clone(&now));
+        let limiter = LineLimiter::new(RateLimit {
+            per_sec: 1,
+            burst: 1,
+        });
         Bench {
             recorder: Recorder::new(
                 incoming,
                 Arc::clone(&lost),
+                limiter.clone(),
                 clock,
                 files,
                 SizeLimit::of_mib(max_mib),
@@ -394,6 +432,7 @@ mod tests {
             .unwrap(),
             lines,
             lost,
+            limiter,
             now,
             dir,
         }
@@ -698,6 +737,39 @@ mod tests {
         bench.recorder.write_out();
         bench.recorder.finish();
         assert_eq!(counts_in(bench.dir.path(), TOMORROW), [41]);
+    }
+
+    fn omit_lines(limiter: &LineLimiter, count: usize) {
+        let source = Source::from(std::net::IpAddr::from([192, 0, 2, 1]));
+        let now = tokio::time::Instant::now();
+        let omitted = (0..=count).filter(|_| !limiter.allows_line(source, now, LAST_MOMENT));
+        assert_eq!(omitted.count(), count);
+    }
+
+    #[test]
+    fn 上限に達した日に省略した件数は_翌日のファイルに書き出す() {
+        let bench = bench_with_limit(folder_with_file_of(1024 * 1024), 0, 1);
+        omit_lines(&bench.limiter, 3);
+        let mut recorder = bench.recorder;
+        recorder.take(&line(LAST_MOMENT, 1));
+        recorder.write_out();
+        assert!(recorder.is_full());
+        assert!(bench.limiter.has_omissions());
+        bench.now.store(LAST_MOMENT + 1, Ordering::Relaxed);
+        recorder.follow_the_clock();
+        assert!(recorder.write_at.is_some());
+        drop(bench.lines);
+        recorder.run();
+        assert_eq!(counts_in(bench.dir.path(), "2026-12-24"), [3, 1]);
+        assert!(!bench.limiter.has_omissions());
+    }
+
+    #[test]
+    fn 省略した件数の行を書けなければ_破棄件数に加える() {
+        let bench = bench_with_limit(folder_with_file_of(1024 * 1024), 0, 1);
+        omit_lines(&bench.limiter, 3);
+        let (_dir, lost) = run_with_lines(bench, 1);
+        assert_eq!(lost, 4);
     }
 
     #[test]

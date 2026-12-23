@@ -1,5 +1,9 @@
 const CHAR_BITS: u32 = 21;
 const CHAR_MASK: u64 = (1 << CHAR_BITS) - 1;
+const LONGEST_GRAM: usize = 3;
+const LEAST_ROOM_AFTER_DEDUP: usize = 1024;
+
+pub const MAX_GRAMS_PER_DOCUMENT: usize = 16_384;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Gram(u64);
@@ -51,7 +55,7 @@ impl Class {
             Self::Space => 0,
             Self::Symbol => 1,
             Self::Wide => 2,
-            Self::Narrow => 3,
+            Self::Narrow => LONGEST_GRAM,
         }
     }
 }
@@ -102,9 +106,19 @@ pub(crate) fn collect_document_grams(text: &str, grams: &mut Vec<Gram>) {
     grams.clear();
     let mut run = Run::new();
     for c in text.chars() {
+        if grams.len() > MAX_GRAMS_PER_DOCUMENT - LONGEST_GRAM {
+            sort_and_dedup(grams);
+            if grams.len() > MAX_GRAMS_PER_DOCUMENT - LEAST_ROOM_AFTER_DEDUP {
+                return;
+            }
+        }
         run.push(Class::of(c), c);
         grams.extend((1..=run.longest_gram()).map(|len| run.last_gram(len)));
     }
+    sort_and_dedup(grams);
+}
+
+fn sort_and_dedup(grams: &mut Vec<Gram>) {
     grams.sort_unstable();
     grams.dedup();
 }

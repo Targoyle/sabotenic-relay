@@ -328,6 +328,7 @@ kind ごとに誰が読めるかを決め、読めないイベントを問い合
 | `Visibility` | フィルターに一致するイベントを `Viewer` がどこまで読めるか。`Full`、`Partial`、`Hidden` |
 
 - `Viewer::can_read(&event)` はイベント 1 件を読めるかを返す。`EventView` を受け取るため、保存済みの `Record` にも、受信した `Event` にも使える。
+- `Viewer::memory_usage()` は、公開鍵の一覧のバイト数を返す。規則は含まない。
 - `Viewer::visibility_of(&filter)` は、データベースを読まずにフィルターだけから判定する。
   - `Full`：一致するイベントは必ずすべて読める。制限のある kind を含まない場合のほか、`authors` か `#p` が自分の公開鍵だけの場合も当たる。
   - `Hidden`：一致するイベントは 1 件も読めないと確定している。

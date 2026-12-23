@@ -19,6 +19,7 @@ mod restricted_reads;
 mod search;
 mod search_page;
 mod source_limits;
+mod subscription_memory;
 mod sync;
 #[cfg(unix)]
 mod unix_socket;
