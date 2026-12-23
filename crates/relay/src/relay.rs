@@ -40,6 +40,7 @@ use crate::writer::{Writer, WriterOptions};
 const INBOX_MESSAGES: usize = 256;
 const QUERY_QUEUE_JOBS: usize = 1024;
 const SERIALS_PER_SEARCH_SEGMENT: u64 = 250_000;
+const MAX_CLEANING_BUDGET: usize = 1_024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -99,7 +100,11 @@ impl Relay {
         let icon = Icon::load(&config.web).map_err(ConfigError::from)?;
         let countries = CountryRules::load(&config.access)?;
         let key = relay_key::load(&config.server).map_err(ConfigError::from)?;
-        let store = Store::open(&config.storage.path, &store_options(&config))?;
+        let store_options = StoreOptions {
+            max_cleaning_budget: MAX_CLEANING_BUDGET,
+            ..store_options(&config)
+        };
+        let store = Store::open(&config.storage.path, &store_options)?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
         let (access_log, recorder) = config

@@ -65,7 +65,7 @@ impl Writer<'_> {
 
     pub(crate) fn clean(&mut self, now: u64, budget: usize) -> Result<Cleaned> {
         let mut cleaned = Cleaned::default();
-        let mut left = budget;
+        let mut left = budget.min(self.limits.cleaning_budget);
         loop {
             let Some(task) = self.next_task(now)? else {
                 return Ok(cleaned);
