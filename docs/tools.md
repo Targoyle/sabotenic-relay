@@ -384,6 +384,7 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --connections 100 --rat
 | `--output`         | 標準出力    | 結果を書くファイル                                            |
 | `--allow-remote`   | 無し        | ループバックでない相手を許す                                  |
 | `--created-at-spread` | 0        | `created_at` を、今から何秒前までの範囲に一様に散らすか       |
+| `--created-at-order`  | `random` | `created_at` の割り当て順。`random` は範囲内に無作為に分散し、`ascending` は送信順に古い時刻から新しい時刻へ割り当てる（`--fill` と 1 以上の `--created-at-spread` が必要） |
 
 埋める形と問い合わせの形の引数は、下の節にある。
 
@@ -444,17 +445,20 @@ uv run python -m tools.loadgen --url ws://127.0.0.1:7000 --queries mix --dataset
 署名と送信をバッチごとに進めるため、件数が増えても生成側のメモリ消費はほとんど増加しない。
 `OK` が `--drain-timeout` 秒進まなければ打ち切る。
 
-完了後、`--dataset` のファイルに同じイベントを再生成するための条件（シードになる実行 ID、公開鍵とタグの値数、kind、`content` の長さ、`created_at` の基準と分散幅、件数）を書き出す。
+完了後、`--dataset` のファイルに同じイベントを再生成するための条件（シードになる実行 ID、公開鍵とタグの値数、kind、`content` の長さ、`created_at` の基準と分散幅と割り当て順、件数）を書き出す。
 クエリ実行時はこのファイルから著者、タグ、ID を再生成する。秘密鍵は書き出さない。
 同じファイルに 2 回埋めると後の条件で上書きする。
 データベースに残っている既存イベントは、時刻範囲のクエリにだけ混入する。
 
-- 使う引数は `--events`、`--authors`、`--tags`、`--kinds`、`--content-bytes`、`--created-at-spread`、`--publishers`、`--in-flight` である。
+- 使う引数は `--events`、`--authors`、`--tags`、`--kinds`、`--content-bytes`、`--created-at-spread`、`--created-at-order`、`--publishers`、`--in-flight` である。
 - `--processes 1` では、署名を `--sign-processes` 個の子プロセスに分ける。
   `--processes` が 2 以上では、各プロセスが自分の分を署名して送り、`--sign-processes` は使わない。
   `--processes` は `--publishers` までに減るので、そろえて増やす。
 - 保存しない kind（20000 台）と、置き換えできる kind は、埋めても残らないので使わない。
 - 時刻の範囲の問い合わせを測るなら、`--created-at-spread` を指定する。0 では、全件の `created_at` が同じになる。
+- 時刻順のデータベースを作るなら、`--created-at-spread` に 1 以上を指定し、`--created-at-order ascending` を付ける。
+  既定の `random` は保存順と時刻順に相関が無いが、`ascending` は実運用に近く、保存順と時刻順がほぼ一致する。
+  接続を複数使うため厳密な順にはならない（`--processes` が 2 以上では、プロセス間の進み方の差もずれになる）。
 - 結果の `errors.total` が 0 でなければ、件数がそろっていないので、埋め直す。
 
 `--fill` でなくても、`--rate 0 --events N` でイベントは保存されるが、全件をメモリに持ち、条件のファイルを書かない。

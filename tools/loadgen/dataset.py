@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import SetupError
-from .events import Spec
+from .events import CREATED_AT_ORDERS, Spec
 
 FORMAT = 1
 
@@ -19,6 +19,7 @@ class Dataset:
     created_at: int
     created_at_spread: int
     events: int
+    created_at_order: str = "random"
 
     def spec(self) -> Spec:
         return Spec(
@@ -29,6 +30,8 @@ class Dataset:
             content_bytes=self.content_bytes,
             created_at=self.created_at,
             created_at_spread=self.created_at_spread,
+            created_at_order=self.created_at_order,
+            events=self.events,
         )
 
     def save(self, path: Path) -> None:
@@ -47,6 +50,7 @@ class Dataset:
             raise SetupError(f"データセット定義の読み込みに失敗した: {error}") from error
         if not isinstance(raw, dict) or raw.get("format") != FORMAT:
             raise SetupError(f"データセット定義の形式が不正: {path}")
+        raw = {"created_at_order": "random", **raw}
         try:
             values = {field.name: raw[field.name] for field in fields(cls)}
             values["kinds"] = tuple(values["kinds"])
@@ -70,6 +74,7 @@ def _is_valid(values: dict[str, Any]) -> bool:
         isinstance(values["run_id"], str)
         and all(_is_int(values[name], 1) for name in positive)
         and all(_is_int(values[name], 0) for name in not_negative)
+        and values["created_at_order"] in CREATED_AT_ORDERS
         and bool(values["kinds"])
         and all(_is_int(kind, 0) and kind <= 65535 for kind in values["kinds"])
     )

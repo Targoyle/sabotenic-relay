@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 from ..nostr.net import UNIX_SOCKET_UNSUPPORTED, is_loopback_url, unix_sockets_supported
+from .events import CREATED_AT_ORDERS
 from .queries import parse_weights
 from .run import run
 from .worker import FILTER_TYPES, Config, SetupError
@@ -102,6 +103,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="created_at を現在時刻から遡って分散させる範囲（秒）",
     )
     add(
+        "--created-at-order",
+        choices=CREATED_AT_ORDERS,
+        default=defaults.created_at_order,
+        help=(
+            "created_at の割り当て順（random は範囲内に無作為に分散、"
+            "ascending は送信順に古い時刻から新しい時刻へ割り当てる）"
+        ),
+    )
+    add(
         "--fill",
         action="store_true",
         help="事前投入モードでイベントを送信する（全件をメモリに保持しない）",
@@ -165,6 +175,10 @@ def _conflict(args: dict) -> str | None:
         return "--fill と --queries には --dataset の指定が必要"
     if args["dataset"] and not args["fill"] and args["queries"] is None:
         return "--dataset は --fill または --queries と併用する必要がある"
+    if args["created_at_order"] == "ascending" and not args["fill"]:
+        return "--created-at-order ascending は --fill と併用する必要がある"
+    if args["created_at_order"] == "ascending" and not args["created_at_spread"]:
+        return "--created-at-order ascending には 1 以上の --created-at-spread の指定が必要"
     return None
 
 

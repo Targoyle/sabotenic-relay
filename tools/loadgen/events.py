@@ -10,6 +10,7 @@ from typing import Any
 from ..nostr.event import Key, compute_id, make_event, to_json
 
 PARALLEL_SIGNING_THRESHOLD = 5000
+CREATED_AT_ORDERS = ("random", "ascending")
 
 
 @cache
@@ -27,6 +28,8 @@ class Spec:
     created_at: int
     created_at_spread: int = 0
     batch: str = ""
+    created_at_order: str = "random"
+    events: int = 0
 
     def key(self, index: int) -> Key:
         return _key(self.run_id, index)
@@ -44,6 +47,17 @@ class Prepared:
     message: str
 
 
+def _age(spec: Spec, number: int, rng: random.Random) -> int:
+    if not spec.created_at_spread:
+        return 0
+    if spec.created_at_order == "ascending" and spec.events > 0:
+        newest = spec.events - 1
+        if number >= newest:
+            return 0
+        return spec.created_at_spread - spec.created_at_spread * number // newest
+    return rng.randrange(spec.created_at_spread + 1)
+
+
 def _fields(spec: Spec, number: int) -> tuple[int, dict[str, Any]]:
     name = f"{spec.run_id}-{spec.batch}" if spec.batch else spec.run_id
     rng = random.Random(f"{name}-{number}")
@@ -52,7 +66,7 @@ def _fields(spec: Spec, number: int) -> tuple[int, dict[str, Any]]:
     tag = spec.tag(rng.randrange(spec.tags))
     head = f"{name} {number} "
     filler = rng.choices(string.ascii_letters + " ", k=max(0, spec.content_bytes - len(head)))
-    age = rng.randrange(spec.created_at_spread + 1) if spec.created_at_spread else 0
+    age = _age(spec, number, rng)
     return author, {
         "kind": kind,
         "content": head + "".join(filler),

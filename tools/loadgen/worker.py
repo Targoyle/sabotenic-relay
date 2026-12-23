@@ -50,6 +50,7 @@ class Config:
     processes: int = 1
     unix_socket: str | None = None
     created_at_spread: int = 0
+    created_at_order: str = "random"
     fill: bool = False
     dataset: str | None = None
     queries: tuple[tuple[str, float], ...] | None = None

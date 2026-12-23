@@ -10,7 +10,7 @@ from websockets.asyncio.server import serve
 
 from ..loadgen import fill as fill_module
 from ..loadgen.dataset import Dataset
-from ..loadgen.events import Spec, build_events, event_id
+from ..loadgen.events import CREATED_AT_ORDERS, Spec, build_events, event_id
 from ..loadgen.fill import numbers_of_shard
 from ..loadgen.queries import (
     DEFAULT_WEIGHTS,
@@ -29,6 +29,26 @@ from ..refrelay.spawn import ROOT, spawn_refrelay
 
 CREATED_AT = 1_700_000_000
 SPREAD = 86_400
+
+RANDOM_ORDER_NUMBERS = (0, 1, 2, 17, 299, 1_000_000)
+RANDOM_ORDER_IDS = {
+    0: [
+        "8133a1286a95c70029dda3ae9e233cc900f22a6ccc6c476e5c9cafdf4f36f021",
+        "ee7a5df343581810a679a5a8be230ad0e00ad68297155bb5b120ccac18e8160b",
+        "0c3da447733d8820fed01112969cf66eea8e08bef397033ba54704b7757420d6",
+        "fbded63cd4d4bbb14854559b040755ca5e57bd5327b0ab2c0739b97d1e989c0a",
+        "45735b4f4a75d72b9d61e47fbcd605a945bf2cf55f4df52dbcf7cc839461b45e",
+        "07498e1a75d055a235ae672bfefd5ce5692f3c2c41543f2eab73401c37b33293",
+    ],
+    SPREAD: [
+        "e9398fd7e9078608d654987386ffe0a9d805a9fd5bb3998e5310c797872716dd",
+        "93136fa0a5d8974afc8d133789a3ab058a08a96dbebee3970153adca980fb4d3",
+        "1569f9099a5826b1c9f15f85363396bb0e522246e1a4a56250e2e9f0afebff4d",
+        "d96da8de73c2c2ebb25245134883b7ee11ea3f9d59de9e224c36b9549256ff3e",
+        "d3b33744e216cb8ca59e64068058fbe935febf3d5c6b886ecab98da2517efb40",
+        "92e3b78ba3802c2b67cdc7800df26191b78e74dafc58c5d81a7fe685c582ceb0",
+    ],
+}
 
 
 def _dataset(**overrides):
@@ -153,6 +173,58 @@ def test_spread_moves_created_at_into_the_past_and_keeps_the_other_fields():
             assert before[name] == after[name]
 
 
+@pytest.mark.parametrize("events", [0, 300])
+@pytest.mark.parametrize("spread", [0, SPREAD])
+def test_random_の順序では固定した_id_を生成する(spread, events):
+    spec = Spec(
+        "fixed",
+        authors=5,
+        tags=4,
+        kinds=(1, 6, 7),
+        content_bytes=60,
+        created_at=CREATED_AT,
+        created_at_spread=spread,
+        events=events,
+    )
+    assert [event_id(spec, number) for number in RANDOM_ORDER_NUMBERS] == RANDOM_ORDER_IDS[spread]
+
+
+def _signed(spec, numbers):
+    return [json.loads(event.message)[1] for event in build_events(spec, numbers)]
+
+
+@pytest.mark.parametrize(("events", "spread"), [(300, SPREAD), (300, 7), (2, SPREAD)])
+def test_ascending_では番号順に_created_at_が単調非減少になる(events, spread):
+    spec = _dataset(created_at_order="ascending", events=events, created_at_spread=spread).spec()
+    times = [event["created_at"] for event in _signed(spec, range(events))]
+    assert times == sorted(times)
+    assert times[0] == CREATED_AT - spread and times[-1] == CREATED_AT
+
+
+def test_ascending_の総件数以上の番号と総件数_1_は最も新しい時刻になる():
+    spec = _dataset(created_at_order="ascending", events=10).spec()
+    assert {event["created_at"] for event in _signed(spec, range(10, 13))} == {CREATED_AT}
+    single = _dataset(created_at_order="ascending", events=1).spec()
+    assert [event["created_at"] for event in _signed(single, range(2))] == [CREATED_AT] * 2
+
+
+def test_ascending_でも_created_at_以外のフィールドは_random_と同じになる():
+    random_order = _signed(_dataset().spec(), range(200))
+    ascending = _signed(_dataset(created_at_order="ascending").spec(), range(200))
+    for before, after in zip(random_order, ascending, strict=True):
+        for name in ("pubkey", "kind", "tags", "content"):
+            assert before[name] == after[name]
+
+
+def test_ascending_のデータセットの_id_は署名したイベントの_id_と一致する():
+    dataset = _dataset(created_at_order="ascending")
+    spec = dataset.spec()
+    built = [event.id for event in build_events(spec, range(300))]
+    assert [event_id(spec, number) for number in range(300)] == built
+    factory = QueryFactory.from_dataset(dataset, DEFAULT_WEIGHTS, seed=7)
+    assert sorted(factory.ids) == sorted(built)
+
+
 def test_events_added_during_queries_do_not_repeat_the_dataset():
     spec = _dataset().spec()
     more = Spec(**{**vars(spec), "batch": "later"})
@@ -178,6 +250,9 @@ def test_dataset_survives_a_round_trip(tmp_path):
         {"kinds": [70000]},
         {"tags": None},
         {"created_at": -1},
+        {"created_at_order": "descending"},
+        {"created_at_order": None},
+        {"created_at_order": ["ascending"]},
     ],
 )
 def test_a_bad_dataset_is_refused(tmp_path, change):
@@ -187,6 +262,26 @@ def test_a_bad_dataset_is_refused(tmp_path, change):
     path.write_text(json.dumps({**raw, **change}), encoding="utf-8")
     with pytest.raises(SetupError):
         Dataset.load(path)
+
+
+@pytest.mark.parametrize("order", CREATED_AT_ORDERS)
+def test_データセット定義の保存と読み込みで_created_at_order_を保持する(tmp_path, order):
+    path = tmp_path / "dataset.json"
+    _dataset(created_at_order=order).save(path)
+    assert json.loads(path.read_text(encoding="utf-8"))["created_at_order"] == order
+    loaded = Dataset.load(path)
+    assert loaded == _dataset(created_at_order=order)
+    assert (loaded.spec().created_at_order, loaded.spec().events) == (order, 300)
+
+
+def test_created_at_order_の無いデータセット定義は_random_として読み込む(tmp_path):
+    path = tmp_path / "dataset.json"
+    _dataset().save(path)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    del raw["created_at_order"]
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    assert raw["format"] == 1
+    assert Dataset.load(path) == _dataset(created_at_order="random")
 
 
 @pytest.mark.parametrize("text", [None, "", "[]", "{}", '{"format": 1}'])
@@ -321,11 +416,12 @@ def _assert_queries_found_what_they_should(report, config):
     assert queries["per_second"]["queries"] > 0 and queries["per_second"]["events"] > 0
 
 
+@pytest.mark.parametrize("order", CREATED_AT_ORDERS)
 @pytest.mark.parametrize("processes", [1, 3])
-async def test_fill_then_query(tmp_path, processes):
+async def test_fill_then_query(tmp_path, processes, order):
     path = tmp_path / "dataset.json"
     with spawn_refrelay() as url:
-        filled = await run(_fill(url, path, processes=processes))
+        filled = await run(_fill(url, path, processes=processes, created_at_order=order))
         assert filled["errors"]["total"] == 0, filled["errors"]
         assert filled["processes"] == processes
         assert filled["events"]["sent"] == filled["events"]["accepted"] == 2000
@@ -335,6 +431,7 @@ async def test_fill_then_query(tmp_path, processes):
         report = await run(config)
     dataset = Dataset.load(path)
     assert dataset.events == 2000 and dataset.created_at_spread == SPREAD
+    assert dataset.created_at_order == order
     assert report["processes"] == processes
     assert report["queries"]["dataset_events"] == 2000
     assert report["events"]["prepared"] == report["deliveries"]["expected"] == 0
@@ -604,6 +701,31 @@ def test_command_line_fills_and_then_queries(tmp_path):
         (["--dataset", "d.json"], "--fill または --queries と併用する必要がある"),
         (["--queries", "search", "--dataset", "d.json"], "未知のクエリ種別"),
         (["--created-at-spread", "-1"], "0 以上の整数を指定する"),
+        (["--created-at-order", "descending"], "invalid choice"),
+        (
+            ["--created-at-order", "ascending", "--created-at-spread", "10"],
+            "ascending は --fill と併用する必要がある",
+        ),
+        (
+            ["--queries", "mix", "--dataset", "d.json", "--created-at-order", "ascending"],
+            "ascending は --fill と併用する必要がある",
+        ),
+        (
+            ["--fill", "--dataset", "d.json", "--created-at-order", "ascending"],
+            "1 以上の --created-at-spread の指定が必要",
+        ),
+        (
+            [
+                "--fill",
+                "--dataset",
+                "d.json",
+                "--created-at-order",
+                "ascending",
+                "--created-at-spread",
+                "0",
+            ],
+            "1 以上の --created-at-spread の指定が必要",
+        ),
     ],
 )
 def test_command_line_refuses_arguments_that_do_not_fit(arguments, explanation):
