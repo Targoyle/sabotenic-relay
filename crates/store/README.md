@@ -775,7 +775,8 @@ gift wrap は、時刻が前回の依頼以前のものが後から届いてい�
 その公開鍵を `p` タグに含むほかの kind のイベントも、インデックス項目だけは読む（8 件につきコスト 1）。
 
 **完了するまでの見え方。**
-`write_batch` が依頼に `Stored` を返した時点から、残っている対象を `query_step`、`count_step`、`contains`、`Snapshot` は返さない。
+`write_batch` が依頼に `Stored` を返した時点から、残っている対象を `query_step`、`count_step`（`hll` を含む）、`completeness`、`contains`、`Snapshot` のどれも返さず、数えない。
+閲覧の制限（`Query::for_viewer`、`Count::for_viewer`）を併用しても同じである。
 対象の多い依頼では消去の完了まで時間がかかり、その間にイベントを返し続けることは依頼の趣旨に反するためである。
 
 - 消去が完了していない公開鍵の一覧を、`Store` の複製の間で共有するメモリに持つ（コード上では `SharedErasingKeys`）。
