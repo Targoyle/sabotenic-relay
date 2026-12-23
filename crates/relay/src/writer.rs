@@ -1,18 +1,23 @@
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-use sabotenic_store::{Cleaned, Store, WriteOutcome};
+use sabotenic_store::{Cleaned, Store, StoreError, WriteOutcome};
 use tokio::sync::mpsc;
 
 use crate::access_log::AccessLog;
 use crate::admission::SourceKey;
 use crate::clock::unix_now;
+use crate::erasure::EraseOrder;
 use crate::fair_queue::FairQueue;
 use crate::flow::{
     Delivery, EventReservation, Inbox, IncomingEvent, LiveEvent, Receipt, Submitter, WriteResult,
+    WriterTask,
 };
 use crate::free_space::{FreeSpace, SpaceWarnings};
 use crate::metrics;
+use crate::moderation::Rules;
+use crate::refused_events::EventRefusal;
 use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
@@ -29,11 +34,12 @@ pub struct WriterOptions {
 pub struct Writer {
     store: Store,
     options: WriterOptions,
-    incoming: Receiver<IncomingEvent>,
+    tasks: Receiver<WriterTask>,
     inboxes: Vec<mpsc::Sender<Inbox>>,
     free_space: FreeSpace,
     access_log: Option<AccessLog>,
-    waiting: FairQueue<QueuedFor, IncomingEvent>,
+    rules: Arc<Rules>,
+    waiting: FairQueue<QueuedFor, Box<IncomingEvent>>,
     pace: CommitPace,
     is_refusing: bool,
     vanish_limit_reports: RepeatedReports<()>,
@@ -56,6 +62,7 @@ enum Backlog {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Write,
+    Erased,
     CleanUp,
     Stop,
 }
@@ -97,22 +104,38 @@ fn next_step(until_write: Option<Duration>, until_clean_up: Duration) -> (Step, 
     }
 }
 
+fn in_order_of_arrival(
+    refusals: Vec<Option<EventRefusal>>,
+    written: Vec<WriteResult>,
+) -> Vec<WriteResult> {
+    let mut written = written.into_iter();
+    refusals
+        .into_iter()
+        .map_while(|refusal| match refusal {
+            Some(refusal) => Some(WriteResult::Refused(refusal)),
+            None => written.next(),
+        })
+        .collect()
+}
+
 impl Writer {
     pub fn new(
         store: Store,
         options: WriterOptions,
-        incoming: Receiver<IncomingEvent>,
+        tasks: Receiver<WriterTask>,
         inboxes: Vec<mpsc::Sender<Inbox>>,
         free_space: FreeSpace,
         access_log: Option<AccessLog>,
+        rules: Arc<Rules>,
     ) -> Self {
         Self {
             store,
             options,
-            incoming,
+            tasks,
             inboxes,
             free_space,
             access_log,
+            rules,
             waiting: FairQueue::default(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
@@ -128,6 +151,7 @@ impl Writer {
         loop {
             let after_writing = match self.receive_until_next_step(next_clean_up) {
                 Step::Write => self.write_waiting(unix_now()),
+                Step::Erased => Backlog::Remains,
                 Step::CleanUp => Backlog::Cleared,
                 Step::Stop => break,
             };
@@ -156,7 +180,7 @@ impl Writer {
         }
     }
 
-    fn enqueue(&mut self, incoming: IncomingEvent) {
+    fn enqueue(&mut self, incoming: Box<IncomingEvent>) {
         let (queued_for, cost) = match &incoming.submitter {
             Submitter::Client { client, charge } => {
                 (QueuedFor::Client(client.source.into()), charge.units())
@@ -175,8 +199,12 @@ impl Writer {
             if step == Step::Write && wait.is_zero() {
                 return step;
             }
-            match self.incoming.recv_timeout(wait) {
-                Ok(incoming) => self.enqueue(incoming),
+            match self.tasks.recv_timeout(wait) {
+                Ok(WriterTask::Store(incoming)) => self.enqueue(incoming),
+                Ok(WriterTask::Erase(order)) => {
+                    self.erase(order);
+                    return Step::Erased;
+                }
                 Err(RecvTimeoutError::Timeout) => return step,
                 Err(RecvTimeoutError::Disconnected) if self.waiting.is_empty() => {
                     return Step::Stop;
@@ -187,19 +215,24 @@ impl Writer {
     }
 
     fn write_waiting(&mut self, now: u64) -> Backlog {
-        let started_at = Instant::now();
-        while let Ok(incoming) = self.incoming.try_recv() {
-            self.enqueue(incoming);
+        while let Ok(task) = self.tasks.try_recv() {
+            match task {
+                WriterTask::Store(incoming) => self.enqueue(incoming),
+                WriterTask::Erase(order) => self.erase(order),
+            }
         }
-        let items = self
-            .waiting
-            .iter()
-            .take(MAX_WAITING_EVENTS)
-            .map(IncomingEvent::to_write);
-        let (results, backlog) = match self.store.write_batch(items, now, self.options.budget) {
+        let started_at = Instant::now();
+        let batch = || self.waiting.iter().take(MAX_WAITING_EVENTS);
+        let refusals: Vec<Option<EventRefusal>> =
+            batch().map(|incoming| self.refuse(incoming)).collect();
+        let items = batch()
+            .zip(&refusals)
+            .filter(|(_, refusal)| refusal.is_none())
+            .map(|(incoming, _)| incoming.to_write());
+        let (written, backlog) = match self.store.write_batch(items, now, self.options.budget) {
             Ok(written) => {
                 self.note_outcomes(&written.outcomes);
-                let results = written
+                let results: Vec<_> = written
                     .outcomes
                     .into_iter()
                     .map(WriteResult::Decided)
@@ -211,10 +244,34 @@ impl Writer {
                 (vec![WriteResult::Failed], Backlog::Cleared)
             }
         };
+        let results = in_order_of_arrival(refusals, written);
         metrics::observe_commit(started_at.elapsed(), results.len());
         self.announce(results);
         self.pace.note_write(started_at, self.waiting.len());
         backlog
+    }
+
+    fn refuse(&self, incoming: &IncomingEvent) -> Option<EventRefusal> {
+        match incoming.submitter {
+            Submitter::Client { .. } if incoming.asks_to_vanish => None,
+            Submitter::Client { .. } => {
+                let configured_kinds = self.rules.configured_kinds();
+                self.rules.refuse(configured_kinds, &incoming.live.event)
+            }
+            Submitter::Relay => None,
+        }
+    }
+
+    fn erase(&self, order: EraseOrder) {
+        let banned = order.banned;
+        let erased = banned
+            .erase_unless_unbanned(&self.store, &self.rules)
+            .and_then(|has_erased| self.sync_if_deferred().map(|()| has_erased));
+        match &erased {
+            Ok(has_erased) => tracing::info!(?banned, has_erased, "erasing banned events"),
+            Err(error) => tracing::error!(?banned, %error, "cannot erase banned events"),
+        }
+        order.report(erased.is_ok());
     }
 
     fn announce(&mut self, results: Vec<WriteResult>) {
@@ -300,10 +357,15 @@ impl Writer {
         }
     }
 
+    fn sync_if_deferred(&self) -> Result<(), StoreError> {
+        if self.options.commits_may_be_unsynced {
+            self.store.sync()?;
+        }
+        Ok(())
+    }
+
     fn sync_deferred_commits(&self) {
-        if self.options.commits_may_be_unsynced
-            && let Err(error) = self.store.sync()
-        {
+        if let Err(error) = self.sync_if_deferred() {
             tracing::error!(%error, "cannot sync writes to the disk");
         }
     }
@@ -349,7 +411,6 @@ fn has_used_quota(outcome: WriteOutcome) -> bool {
 #[cfg(test)]
 mod tests {
     use std::net::IpAddr;
-    use std::sync::Arc;
     use std::thread::JoinHandle;
 
     use sabotenic_proto::Event;
@@ -357,9 +418,12 @@ mod tests {
     use tokio::sync::mpsc::error::TryRecvError;
 
     use super::*;
-    use crate::config::Limits;
+    use crate::config::{Config, Limits};
+    use crate::erasure::{Banned, Eraser};
     use crate::flow::{Client, EventBody, EventBudget};
     use crate::memory::MemoryTotal;
+    use crate::metrics::{Metrics, RefusalReason};
+    use crate::moderation::{Decision, Moderation};
     use crate::quota::{Quota, StorageCost, Usage, UsageLimits};
     use crate::test_support::{TemporaryDir, temporary_store};
 
@@ -375,7 +439,9 @@ mod tests {
         budget: EventBudget,
         inboxes: Vec<mpsc::Receiver<Inbox>>,
         writer: Writer,
-        incoming: std::sync::mpsc::Sender<IncomingEvent>,
+        tasks: std::sync::mpsc::Sender<WriterTask>,
+        moderation: Arc<Moderation>,
+        metrics: Metrics,
     }
 
     struct Running {
@@ -383,7 +449,8 @@ mod tests {
         _dir: TemporaryDir,
         budget: EventBudget,
         inbox: mpsc::Receiver<Inbox>,
-        incoming: std::sync::mpsc::Sender<IncomingEvent>,
+        tasks: std::sync::mpsc::Sender<WriterTask>,
+        moderation: Arc<Moderation>,
         writer: JoinHandle<()>,
         other_worker: JoinHandle<()>,
     }
@@ -403,7 +470,8 @@ mod tests {
 
     fn bench_with(map_size: usize, options: WriterOptions) -> Bench {
         let (store, dir) = temporary_store(map_size);
-        let (incoming, receiver) = std::sync::mpsc::channel();
+        let (tasks, receiver) = std::sync::mpsc::channel();
+        let moderation = Arc::new(Moderation::open(&Config::default(), None).unwrap());
         let (senders, inboxes) = (0..2).map(|_| mpsc::channel(16)).unzip();
         Bench {
             writer: Writer::new(
@@ -413,12 +481,15 @@ mod tests {
                 senders,
                 FreeSpace::default(),
                 None,
+                moderation.rules(),
             ),
             store,
             _dir: dir,
             budget: EventBudget::new(64 * 1024 * 1024),
             inboxes,
-            incoming,
+            tasks,
+            moderation,
+            metrics: Metrics::default(),
         }
     }
 
@@ -468,7 +539,7 @@ mod tests {
     impl Bench {
         fn send(&self, worker: usize, conn: u64, event: Event) {
             let incoming = incoming_event(&self.budget, worker, conn, event);
-            self.incoming.send(incoming).unwrap();
+            self.tasks.send(incoming.into()).unwrap();
         }
 
         fn start(self) -> Running {
@@ -478,16 +549,23 @@ mod tests {
                 budget,
                 mut inboxes,
                 writer,
-                incoming,
+                tasks,
+                moderation,
+                metrics,
             } = self;
+            let recorder = metrics.recorder();
             let mut others = inboxes.pop().unwrap();
             Running {
                 store,
                 _dir,
                 budget,
                 inbox: inboxes.pop().unwrap(),
-                incoming,
-                writer: std::thread::spawn(move || writer.run()),
+                tasks,
+                moderation,
+                writer: std::thread::spawn(move || {
+                    recorder.count_on_this_thread();
+                    writer.run();
+                }),
                 other_worker: std::thread::spawn(move || while others.blocking_recv().is_some() {}),
             }
         }
@@ -501,7 +579,7 @@ mod tests {
     impl Running {
         fn send(&self, event: &Event) {
             let incoming = incoming_event(&self.budget, 0, 1, event.clone());
-            self.incoming.send(incoming).unwrap();
+            self.tasks.send(incoming.into()).unwrap();
         }
 
         fn next_message_within(&mut self, limit: Duration) -> Option<Vec<WriteResult>> {
@@ -511,13 +589,13 @@ mod tests {
         fn close(self) -> (Vec<Vec<WriteResult>>, TemporaryDir) {
             let Self {
                 mut inbox,
-                incoming,
+                tasks,
                 writer,
                 other_worker,
                 _dir,
                 ..
             } = self;
-            drop(incoming);
+            drop(tasks);
             let next_message = || next_message_within(&mut inbox, PATIENCE);
             let messages = std::iter::from_fn(next_message).collect();
             assert!(
@@ -729,12 +807,12 @@ mod tests {
         let Bench {
             store,
             writer,
-            incoming,
+            tasks,
             mut inboxes,
             _dir,
             ..
         } = bench;
-        drop(incoming);
+        drop(tasks);
         writer.run();
         assert!(store.contains(&first.id).unwrap() && store.contains(&second.id).unwrap());
 
@@ -835,12 +913,12 @@ mod tests {
     fn receipts_in_order(bench: Bench) -> Vec<Receipt> {
         let Running {
             mut inbox,
-            incoming,
+            tasks,
             writer,
             other_worker,
             ..
         } = bench.start();
-        drop(incoming);
+        drop(tasks);
         let mut all = Vec::new();
         while let Some(message) = inbox.blocking_recv() {
             let Inbox::Written { receipts, .. } = message else {
@@ -874,7 +952,7 @@ mod tests {
         }
         for event in [&post, &deletion] {
             let incoming = incoming_event_from([192, 0, 2, 2], &bench.budget, 0, 2, event.clone());
-            bench.incoming.send(incoming).unwrap();
+            bench.tasks.send(incoming.into()).unwrap();
         }
         let store = bench.store.clone();
         let receipts = receipts_in_order(bench);
@@ -900,9 +978,9 @@ mod tests {
         for event in &of_relay {
             let mut incoming = incoming_event(&bench.budget, 0, 1, event.clone());
             incoming.submitter = Submitter::Relay;
-            bench.incoming.send(incoming).unwrap();
+            bench.tasks.send(incoming.into()).unwrap();
         }
-        while let Ok(incoming) = bench.writer.incoming.try_recv() {
+        while let Ok(WriterTask::Store(incoming)) = bench.writer.tasks.try_recv() {
             bench.writer.enqueue(incoming);
         }
         let waiting = bench.writer.waiting.iter().take(of_relay.len());
@@ -935,7 +1013,7 @@ mod tests {
                 panic!("利用者のイベントのはず");
             };
             *charge = quota.charge(cost, None, now).unwrap();
-            bench.incoming.send(incoming).unwrap();
+            bench.tasks.send(incoming.into()).unwrap();
         }
         assert_eq!(receipts_in_order(bench).len(), 100);
         let mut left = 0;
@@ -959,6 +1037,151 @@ mod tests {
         assert!(results.contains(&WriteResult::Decided(WriteOutcome::Full)));
         let left = free_space.if_scarce().unwrap().left;
         assert!(left < 150_000, "{left}");
+    }
+
+    fn ban(moderation: &Moderation, decision: Decision, banned: Banned) {
+        let changed = moderation.change(|state| match banned {
+            Banned::Event(id) => state.events.decide(decision, id, String::new()),
+            Banned::Author(pubkey) => state.pubkeys.decide(decision, pubkey, String::new()),
+        });
+        changed.unwrap();
+    }
+
+    fn note_by(seed: u64, content: &str) -> Event {
+        SigningKey::from_seed(seed).sign_event(1, 1, vec![], content)
+    }
+
+    #[test]
+    fn 消去の依頼には_消し終える前でも_見えなくなった時点で応答する() {
+        let running = bench(8 * 1024 * 1024, 4096).start();
+        let events = [note_by(1, "a"), note_by(1, "b"), note_by(2, "c")];
+        for event in &events {
+            store_before_it_expires(&running.store, event);
+        }
+        let eraser = Eraser::new(running.tasks.clone());
+        let store = running.store.clone();
+        let stored = || {
+            events
+                .each_ref()
+                .map(|event| store.contains(&event.id).unwrap())
+        };
+        let event = Banned::Event(events[2].id.into());
+        ban(&running.moderation, Decision::Ban, event);
+        assert_eq!(eraser.erase(event), Ok(()));
+        assert_eq!(stored(), [true, true, false]);
+        let author = Banned::Author(events[0].pubkey.into());
+        ban(&running.moderation, Decision::Ban, author);
+        assert_eq!(eraser.erase(author), Ok(()));
+        assert_eq!(stored(), [false; 3]);
+        assert!(events.iter().all(|event| is_removed_in_time(&store, event)));
+        drop(eraser);
+        running.close();
+    }
+
+    #[test]
+    fn 依頼が届くまでに禁止が取り消されていれば_消さない() {
+        let running = bench(8 * 1024 * 1024, 4096).start();
+        let event = note_by(1, "a");
+        store_before_it_expires(&running.store, &event);
+        let eraser = Eraser::new(running.tasks.clone());
+        let id = Banned::Event(event.id.into());
+        let author = Banned::Author(event.pubkey.into());
+        for banned in [id, author] {
+            ban(&running.moderation, Decision::Ban, banned);
+            ban(&running.moderation, Decision::Unban, banned);
+            assert_eq!(eraser.erase(banned), Ok(()));
+        }
+        assert!(running.store.contains(&event.id).unwrap());
+        drop(eraser);
+        running.close();
+    }
+
+    #[test]
+    fn 許可したイベントは_投稿した公開鍵を禁止しても残す() {
+        let running = bench(8 * 1024 * 1024, 4096).start();
+        let (allowed, other) = (note_by(1, "a"), note_by(1, "b"));
+        for event in [&allowed, &other] {
+            store_before_it_expires(&running.store, event);
+        }
+        let id = Banned::Event(allowed.id.into());
+        let author = Banned::Author(allowed.pubkey.into());
+        ban(&running.moderation, Decision::Allow, id);
+        ban(&running.moderation, Decision::Ban, author);
+        let eraser = Eraser::new(running.tasks.clone());
+        assert_eq!(eraser.erase(author), Ok(()));
+        assert!(running.store.contains(&allowed.id).unwrap());
+        assert!(!running.store.contains(&other.id).unwrap());
+        drop(eraser);
+        running.close();
+    }
+
+    #[test]
+    fn 受け付けた後に禁止されたイベントは_書き込まずに拒否を返す() {
+        let bench = bench(8 * 1024 * 1024, 4096);
+        let events = [
+            note_by(1, "a"),
+            note_by(2, "b"),
+            note_by(3, "c"),
+            note_by(2, "d"),
+        ];
+        for event in &events {
+            bench.send(0, 1, event.clone());
+        }
+        ban(
+            &bench.moderation,
+            Decision::Ban,
+            Banned::Author(events[1].pubkey.into()),
+        );
+        ban(
+            &bench.moderation,
+            Decision::Ban,
+            Banned::Event(events[0].id.into()),
+        );
+        let mut of_relay = incoming_event(&bench.budget, 0, 1, note_by(2, "e"));
+        of_relay.submitter = Submitter::Relay;
+        let id_of_relay = of_relay.live.event.id;
+        bench.tasks.send(of_relay.into()).unwrap();
+        let (store, metrics) = (bench.store.clone(), bench.metrics.clone());
+        let (results, _dir) = bench.run_to_end();
+        assert_eq!(
+            results,
+            [
+                WriteResult::Refused(EventRefusal::EventBanned),
+                WriteResult::Refused(EventRefusal::PubkeyBanned),
+                STORED,
+                WriteResult::Refused(EventRefusal::PubkeyBanned),
+            ]
+        );
+        let stored = events.map(|event| store.contains(&event.id).unwrap());
+        assert_eq!(stored, [false, false, true, false]);
+        assert!(store.contains(&id_of_relay).unwrap());
+        let totals = metrics.totals();
+        let refused = |reason: RefusalReason| totals.refused_events[reason as usize];
+        assert_eq!(refused(RefusalReason::EventBanned), 1);
+        assert_eq!(refused(RefusalReason::PubkeyBanned), 2);
+        assert_eq!(totals.writes_decided, [5]);
+    }
+
+    #[test]
+    fn 書き込みの結果は_拒否したイベントを飛ばさずに_届いた順に対応させる() {
+        let refused = Some(EventRefusal::EventBanned);
+        let refusal = WriteResult::Refused(EventRefusal::EventBanned);
+        for (refusals, written, expected) in [
+            (vec![], vec![], vec![]),
+            (vec![refused, refused], vec![], vec![refusal, refusal]),
+            (
+                vec![None, refused, None, refused, None],
+                vec![STORED, DUPLICATE],
+                vec![STORED, refusal, DUPLICATE, refusal],
+            ),
+            (
+                vec![refused, None, None],
+                vec![WriteResult::Failed],
+                vec![refusal, WriteResult::Failed],
+            ),
+        ] {
+            assert_eq!(in_order_of_arrival(refusals, written), expected);
+        }
     }
 
     #[test]

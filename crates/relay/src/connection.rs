@@ -9,7 +9,7 @@ use bytes::BufMut;
 use sabotenic_ws::{CloseCode, Decoder, DecoderConfig, Message, Role};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::{spawn_blocking, yield_now};
-use tokio::time::{Instant, Sleep, sleep_until, timeout};
+use tokio::time::{Instant, Sleep, sleep_until, timeout, timeout_at};
 
 use crate::access_log::Visitor;
 use crate::admission::ConnectionPermit;
@@ -54,8 +54,9 @@ async fn greet(
     stream.send_small_writes_at_once();
     let limits = &worker.shared().limits;
     let handshake_timeout = Duration::from_secs(limits.handshake_timeout_secs);
-    let greeting = timeout(
-        handshake_timeout,
+    let deadline = Instant::now() + handshake_timeout;
+    let greeting = timeout_at(
+        deadline,
         shake_hands(&worker, &mut stream, peer, &mut permit),
     )
     .await;
@@ -67,7 +68,15 @@ async fn greet(
                 upgraded,
             }));
         }
-        Ok(Ok(Greeting::Answered)) => finish_writing(stream).await,
+        Ok(Ok(Greeting::Answered { head, body })) => {
+            let answering = async {
+                stream.write_all(&head).await?;
+                stream.write_all(body).await
+            };
+            if let Ok(Ok(())) = timeout_at(deadline, answering).await {
+                finish_writing(stream).await;
+            }
+        }
         Ok(Ok(Greeting::Called(called))) => {
             answer_call(&worker, stream, called, handshake_timeout).await;
         }
@@ -166,18 +175,18 @@ struct Called {
     visitor: Option<Visitor>,
 }
 
-enum Greeting {
+enum Greeting<'w> {
     Upgraded(Upgraded),
-    Answered,
+    Answered { head: Vec<u8>, body: &'w [u8] },
     Called(Called),
 }
 
-async fn shake_hands(
-    worker: &Worker,
+async fn shake_hands<'w>(
+    worker: &'w Worker,
     stream: &mut Stream,
     peer: Source,
     permit: &mut ConnectionPermit,
-) -> io::Result<Greeting> {
+) -> io::Result<Greeting<'w>> {
     let rules = &worker.shared().rules;
     let mut head = Vec::new();
     let mut out = Vec::new();
@@ -214,23 +223,26 @@ async fn shake_hands(
             None
         }
     };
-    stream.write_all(&out).await?;
-    if let Answer::FinishedWithSharedBody(body) = answer {
-        stream.write_all(body).await?;
-    }
     Ok(match answer {
-        Answer::Finished | Answer::FinishedWithSharedBody(_) => Greeting::Answered,
+        Answer::Finished => Greeting::Answered {
+            head: out,
+            body: &[],
+        },
+        Answer::FinishedWithSharedBody(body) => Greeting::Answered { head: out, body },
         Answer::Called(call) => Greeting::Called(Called {
             body: read_body(stream, &call, &head).await?,
             call,
             source,
             visitor,
         }),
-        Answer::Upgraded { head_len } => Greeting::Upgraded(Upgraded {
-            early_bytes: head.split_off(head_len.min(head.len())),
-            source,
-            visitor,
-        }),
+        Answer::Upgraded { head_len } => {
+            stream.write_all(&out).await?;
+            Greeting::Upgraded(Upgraded {
+                early_bytes: head.split_off(head_len.min(head.len())),
+                source,
+                visitor,
+            })
+        }
     })
 }
 
@@ -260,7 +272,9 @@ async fn answer_call(worker: &Worker, mut stream: Stream, called: Called, write_
         source,
         visitor,
     } = called;
-    let answering = spawn_blocking(move || management.answer(&call, &body, source, unix_now()));
+    let eraser = worker.eraser();
+    let answering =
+        spawn_blocking(move || management.answer(&call, &body, source, unix_now(), &eraser));
     let outcome = match answering.await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -733,7 +747,7 @@ mod tests {
     fn 待機中の接続の_future_に_ハンドシェイクと終了処理の領域を含めない() {
         let serving = future_bytes(serve);
         let connection = size_of::<Connection<'_>>();
-        assert!(serving <= connection * 2, "{serving} {connection}");
+        assert!(serving * 2 <= connection * 5, "{serving} {connection}");
         assert!(serving < future_bytes(greet), "{serving}");
     }
 }

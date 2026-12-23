@@ -37,11 +37,13 @@ impl From<Source> for SourceKey {
 }
 
 impl SourceKey {
-    fn of_network(source: Source) -> Option<Self> {
-        match source {
-            Source::Address(IpAddr::V6(address)) => {
-                Some(Self::V6First48Bits((address.to_bits() >> 80) as u64))
-            }
+    pub fn of_network(source: Source) -> Option<Self> {
+        Self::from(source).network()
+    }
+
+    pub fn network(self) -> Option<Self> {
+        match self {
+            Self::V6First64Bits(bits) => Some(Self::V6First48Bits(bits >> 16)),
             _ => None,
         }
     }
@@ -55,6 +57,14 @@ struct SourceUse {
 }
 
 impl SourceUse {
+    fn new(max_load: Load, usage: &Arc<UsageLimits>, now: Instant) -> Self {
+        Self {
+            connections: 0,
+            load: SourceLoad::with_limit(max_load),
+            usage: Arc::new(Usage::new(Arc::clone(usage), now)),
+        }
+    }
+
     fn is_in_use(&self) -> bool {
         self.connections > 0 || self.usage.has_queued_events()
     }
@@ -123,6 +133,7 @@ pub struct Admission {
     max_per_source: usize,
     max_per_network: Option<usize>,
     max_load_per_source: Load,
+    max_load_per_network: Load,
     usage_per_source: Arc<UsageLimits>,
     usage_per_network: Arc<UsageLimits>,
     total: AtomicUsize,
@@ -143,15 +154,16 @@ impl Admission {
             0 => usize::MAX,
             max => max,
         };
-        let max_per_network = usize::try_from(limits.ipv6_48_limit_multiple)
-            .ok()
-            .filter(|multiple| *multiple != 0)
-            .map(|multiple| max_per_source.saturating_mul(multiple));
+        let max_per_network = limits.sums_up_ipv6_networks().then(|| {
+            let multiple = usize::try_from(limits.ipv6_48_limit_multiple).unwrap_or(usize::MAX);
+            max_per_source.saturating_mul(multiple)
+        });
         Arc::new(Self {
             max_total: limits.max_connections,
             max_per_source,
             max_per_network,
             max_load_per_source: limits.max_load_per_source(),
+            max_load_per_network: limits.max_load_per_network(),
             usage_per_source: Arc::new(UsageLimits::per_source(limits, write_queue_bytes)),
             usage_per_network: Arc::new(UsageLimits::per_network(limits, write_queue_bytes)),
             total: AtomicUsize::new(0),
@@ -172,12 +184,12 @@ impl Admission {
         (before < self.max_total).then_some(permit)
     }
 
-    fn new_use(&self, limits: &Arc<UsageLimits>, now: Instant) -> SourceUse {
-        SourceUse {
-            connections: 0,
-            load: SourceLoad::with_limit(self.max_load_per_source),
-            usage: Arc::new(Usage::new(Arc::clone(limits), now)),
-        }
+    fn new_source(&self, now: Instant) -> SourceUse {
+        SourceUse::new(self.max_load_per_source, &self.usage_per_source, now)
+    }
+
+    fn new_network(&self, now: Instant) -> SourceUse {
+        SourceUse::new(self.max_load_per_network, &self.usage_per_network, now)
     }
 
     fn sources(&self) -> MutexGuard<'_, Sources> {
@@ -217,20 +229,18 @@ impl ConnectionPermit {
             return false;
         }
         sources.forget_idle_ones_when_crowded(now);
-        let network = network.map(|(network, _)| {
-            let new = || admission.new_use(&admission.usage_per_network, now);
-            let of_network = sources.enter(network, new);
-            (network, Arc::clone(&of_network.usage))
+        let network = network.map(|(network, _)| network);
+        let of_network = network.map(|network| {
+            let of_network = sources.enter(network, || admission.new_network(now));
+            (of_network.load.clone(), Arc::clone(&of_network.usage))
         });
-        let of_source = sources.enter(key, || admission.new_use(&admission.usage_per_source, now));
-        let load = of_source.load.clone();
-        let usage = Arc::clone(&of_source.usage);
-        let (network, usage_of_network) = network.unzip();
+        let (load_of_network, usage_of_network) = of_network.unzip();
+        let of_source = sources.enter(key, || admission.new_source(now));
         self.counted = Some(Counted {
             source: key,
             network,
-            load,
-            quota: Quota::new(usage, usage_of_network),
+            load: of_source.load.clone().within(load_of_network.as_ref()),
+            quota: Quota::new(Arc::clone(&of_source.usage), usage_of_network),
         });
         true
     }
@@ -245,11 +255,7 @@ impl ConnectionPermit {
     pub fn quota(&self) -> Quota {
         match &self.counted {
             Some(counted) => counted.quota.clone(),
-            None => {
-                let limits = &self.admission.usage_per_source;
-                let usage = self.admission.new_use(limits, Instant::now()).usage;
-                Quota::new(usage, None)
-            }
+            None => Quota::new(self.admission.new_source(Instant::now()).usage, None),
         }
     }
 }
@@ -273,11 +279,13 @@ impl Drop for ConnectionPermit {
 
 #[cfg(test)]
 mod tests {
+    use sabotenic_proto::Filter;
     use sabotenic_proto::signing::SigningKey;
+    use sabotenic_subs::estimate_memory;
 
     use super::*;
     use crate::flow::{EventBody, EventBudget, LiveEvent};
-    use crate::load::ConnectionLoad;
+    use crate::load::{ConnectionLoad, OverLimit};
     use crate::memory::MemoryTotal;
 
     const WRITE_QUEUE: usize = 16 * 1024 * 1024;
@@ -442,6 +450,70 @@ mod tests {
         drop(permits);
         assert!(limited.sources().uses.is_empty());
         assert_eq!(accepted(&admission(0), "2001:db8:1").len(), 20);
+    }
+
+    fn load_from(
+        admission: &Arc<Admission>,
+        address: &str,
+    ) -> Option<(ConnectionLoad, ConnectionPermit)> {
+        let permit = permit_from(admission, address)?;
+        Some((ConnectionLoad::new(permit.source_load()), permit))
+    }
+
+    #[test]
+    fn 購読のメモリは_ipv6_の先頭_48_ビットの合計で_接続元_1_つの_2_倍まで() {
+        let of_one_source = Load::of_bytes(Limits::default().max_load_per_source().bytes);
+        let fill = |ipv6_48_limit_multiple, addresses: [&str; 3]| {
+            let limits = Limits {
+                ipv6_48_limit_multiple,
+                ..Limits::default()
+            };
+            let admission = Admission::new(&limits, WRITE_QUEUE);
+            let mut open = addresses.map(|address| load_from(&admission, address).unwrap());
+            let accepted = open
+                .each_mut()
+                .map(|(load, _)| load.try_add(of_one_source).is_ok());
+            (accepted, open)
+        };
+        let same_network = ["2001:db8:1:1::1", "2001:db8:1:2::1", "2001:db8:1:3::1"];
+        let (accepted, open) = fill(8, same_network);
+        assert_eq!(accepted, [true, true, false]);
+        let [first, _second, (mut third, _permit)] = open;
+        assert_eq!(
+            third.try_add(Load::of_bytes(1)),
+            Err(OverLimit::BytesOfNetwork)
+        );
+        drop(first);
+        assert_eq!(third.try_add(of_one_source), Ok(()));
+        for (multiple, addresses) in [
+            (0, same_network),
+            (8, ["2001:db8:1:1::1", "2001:db8:1:2::1", "2001:db8:2:1::1"]),
+            (8, ["192.0.2.1", "192.0.2.2", "192.0.2.3"]),
+        ] {
+            assert_eq!(fill(multiple, addresses).0, [true; 3], "{addresses:?}");
+        }
+    }
+
+    #[test]
+    fn 既定の設定で_同じ_48_ビットからの接続は_数の上限まで_フォロー_1000_人のタイムラインを開ける()
+    {
+        const FOLLOWS: usize = 1000;
+        let admission = Admission::new(&Limits::default(), WRITE_QUEUE);
+        let follows = Filter {
+            authors: Some((0..FOLLOWS).map(|n| [(n % 251) as u8; 32]).collect()),
+            ..Filter::default()
+        };
+        let timeline = Load {
+            values: FOLLOWS,
+            bytes: estimate_memory(&[follows]),
+        };
+        let mut open: Vec<_> = (0..1000)
+            .map_while(|home| load_from(&admission, &format!("2001:db8:1:{home:x}::1")))
+            .collect();
+        assert_eq!(open.len(), 256);
+        for (load, _) in &mut open {
+            assert_eq!(load.try_add(timeline), Ok(()));
+        }
     }
 
     #[test]

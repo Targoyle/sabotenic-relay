@@ -150,6 +150,7 @@ impl Config {
             self.limits_warnings(),
             self.info_warnings(),
             self.access_log_warnings(),
+            self.membership_warnings(),
             self.metrics_warnings(),
         ]
         .concat()
@@ -214,7 +215,7 @@ mod tests {
 
     use super::*;
 
-    const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
+    pub const EXAMPLE: &str = include_str!("../../../config/relay.example.toml");
 
     #[test]
     fn 設定サンプルファイルは既定値と一致する() {
