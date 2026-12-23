@@ -4,8 +4,8 @@ use common::*;
 use sabotenic_proto::{Event, EventView, Filter, KIND_VANISH};
 use sabotenic_store::WriteOutcome::*;
 use sabotenic_store::{
-    Addition, Consequences, Judge, LedgerEntry, Progress, Removal, Store, StoreError, StoreOptions,
-    Stored, TagSweep, WriteItem, WriteOutcome,
+    Addition, Consequences, Fate, Judge, LedgerEntry, Progress, Removal, Store, StoreError,
+    StoreOptions, Stored, TagSweep, WriteItem, WriteOutcome,
 };
 
 const TOPIC: u8 = b'h';
@@ -340,6 +340,54 @@ fn 容量が足りなければ_判定をやり直せる状態に戻して_full_�
     t.verify();
 }
 
+fn except_9008(record: &sabotenic_store::Record<'_>) -> Fate {
+    match record.kind() {
+        9008 => Fate::Kept,
+        _ => Fate::Removed,
+    }
+}
+
+#[test]
+fn タグで選んで消したイベントのうち_指定したものは_再送も以前の内容も受け付けない() {
+    let t = TestStore::new();
+    let tags: &[&[&str]] = &[&["h", "a"], &["d", "x"]];
+    let [early, late, request] = [(1, 1, 100), (2, 1, 201), (3, 5, 202)]
+        .map(|(n, kind, created_at)| event(n, 1, kind, created_at, tags));
+    let [former, latest, newer] =
+        [(4, 203), (5, 204), (6, 205)].map(|(n, created_at)| event(n, 1, 30_000, created_at, tags));
+    assert_eq!(t.write(&former), Stored);
+    assert_eq!(t.write(&latest), Replaced);
+    t.write_many(&[early.clone(), late.clone(), request.clone()]);
+    let mut sweep = TagSweep::new(TOPIC, b"a");
+    let fate_of = |record: &sabotenic_store::Record<'_>| match record.created_at() > 200 {
+        true => Fate::RemovedForGood,
+        false => Fate::Removed,
+    };
+    while t.store.discard_tagged(&mut sweep, 1, fate_of).unwrap() == Progress::More {}
+    assert!(t.all().is_empty());
+    for cleans in [false, true] {
+        if cleans {
+            t.clean_all(NOW);
+        }
+        for refused in [&late, &request, &former, &latest] {
+            assert_eq!(t.write(refused), Deleted, "{}", refused.id[0]);
+        }
+    }
+    assert_eq!([t.write(&early), t.write(&newer)], [Stored; 2]);
+    t.verify();
+}
+
+#[test]
+fn 作者が削除依頼を削除しようとしても_届いていない依頼を拒否しない() {
+    let t = TestStore::new();
+    let request = event(1, 1, 5, 100, &[]);
+    assert_eq!(
+        t.write(&request_for(2, 1, std::slice::from_ref(&request))),
+        Stored
+    );
+    assert_eq!(t.write(&request), Stored);
+}
+
 #[test]
 fn タグで選んだイベントを_残すものを除いて_少しずつ消せる() {
     let t = TestStore::new();
@@ -350,10 +398,7 @@ fn タグで選んだイベントを_残すものを除いて_少しずつ消せ
     events.push(event(31, 1, 1, 100, &[&["h", "b"]]));
     t.write_many(&events);
     let mut sweep = TagSweep::new(TOPIC, b"a");
-    let mut step = || {
-        let is_kept = |record: &sabotenic_store::Record<'_>| record.kind() == 9008;
-        t.store.discard_tagged(&mut sweep, 8, is_kept).unwrap()
-    };
+    let mut step = || t.store.discard_tagged(&mut sweep, 8, except_9008).unwrap();
     assert_eq!([step(), step()], [Progress::More; 2]);
     assert_eq!(t.all().len(), 6);
     assert_eq!(step(), Progress::Done);
@@ -372,8 +417,7 @@ fn 残すイベントが多くても_1_回に読む件数には上限がある()
     let mut sweep = TagSweep::new(TOPIC, b"a");
     let mut left = Vec::new();
     loop {
-        let is_kept = |record: &sabotenic_store::Record<'_>| record.kind() == 9008;
-        let progress = t.store.discard_tagged(&mut sweep, 2, is_kept).unwrap();
+        let progress = t.store.discard_tagged(&mut sweep, 2, except_9008).unwrap();
         left.push(t.all().len());
         if progress == Progress::Done {
             break;

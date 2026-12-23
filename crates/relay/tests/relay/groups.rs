@@ -527,6 +527,14 @@ fn 削除したグループの古い管理イベントを_ほかの人が再送�
     operator.wait_for_members(TECH, &[OPERATOR]);
 }
 
+fn delete_and_found_again(admin: &mut Person, group: &str, founder: u64) {
+    admin.send(9008, group, &[]);
+    wait_until("同じ ID で作り直せる", || {
+        let founding = event(founder, 9007, group, &[]);
+        admin.client.publish(&founding).0
+    });
+}
+
 #[test]
 fn 作り直したグループに_以前の投稿を再送しても_受け付けない() {
     for max_event_age_secs in [3600, 0] {
@@ -551,6 +559,21 @@ fn 作り直したグループに_以前の投稿を再送しても_受け付け
         }
         assert!(outsider.sees(json!({"kinds": [1]})).is_empty());
     }
+}
+
+#[test]
+fn 作り直したグループに_時刻が先の以前の投稿を再送しても_受け付けない() {
+    let relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["private"]);
+    let ahead = event_at(now() + 600, OPERATOR, 1, TECH, &[]);
+    operator.client.publish_accepted(&ahead);
+    delete_and_found_again(&mut operator, TECH, OPERATOR);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    let (accepted, reason) = outsider.client.publish(&ahead);
+    assert!(!accepted);
+    assert!(reason.starts_with("blocked: "), "{reason}");
+    assert!(outsider.sees(json!({"kinds": [1]})).is_empty());
 }
 
 #[test]

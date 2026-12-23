@@ -3,8 +3,8 @@ use std::sync::Arc;
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, EventView, Id, Pubkey};
 use sabotenic_store::{
-    Addition, Consequences, Judge, Progress, Record, Removal, Store, StoreError, Stored, TagSweep,
-    WriteItem,
+    Addition, Consequences, Fate, Judge, Progress, Record, Removal, Store, StoreError, Stored,
+    TagSweep, WriteItem,
 };
 
 use super::ledger::{self, GROUP_TAG};
@@ -125,9 +125,14 @@ impl GroupKeeper {
             None => return Ok(Progress::Done),
         };
         let tag = (GROUP_TAG, removal.id.as_str().as_bytes());
-        let is_kept = |record: &Record<'_>| record.kind() == KIND_DELETE_GROUP;
+        let deleted_at = self.working.deleted_at(&removal.id);
+        let fate_of = |record: &Record<'_>| match record.kind() {
+            KIND_DELETE_GROUP => Fate::Kept,
+            _ if deleted_at.is_some_and(|at| record.created_at() <= at) => Fate::Removed,
+            _ => Fate::RemovedForGood,
+        };
         if let Some(events) = &mut removal.events {
-            if store.discard_tagged(events, most, is_kept)? == Progress::Done {
+            if store.discard_tagged(events, most, fate_of)? == Progress::Done {
                 removal.events = None;
             }
         } else if store.forget_ledger(tag, most)? == Progress::Done {

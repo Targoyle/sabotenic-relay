@@ -419,6 +419,48 @@ fn 削除したグループの投稿は_削除の途中でも終わった後で�
 }
 
 #[test]
+fn 片付けの途中で停止しても_時刻が先の以前の投稿は_作り直したグループへ再送できない() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    bench.send(2, KIND_EDIT_METADATA, &[&["private"]]);
+    let now_and_ahead: Vec<_> = [0, 600]
+        .into_iter()
+        .flat_map(|lead| [9, 5, 9, 30_000, 9].map(|kind| (lead, kind)))
+        .map(|(lead, kind)| {
+            bench.now = NOW + lead;
+            bench.event(2, kind, &[&["d", "x"]])
+        })
+        .collect();
+    bench.now = NOW;
+    for event in &now_and_ahead {
+        assert!(bench.write(event).0.unwrap().is_stored(), "{}", event.kind);
+    }
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    while bench.keeper.is_removing() {
+        bench.keeper.remove_some(&bench.store, 1).unwrap();
+        bench.keeper.remove_some(&bench.store, 2).unwrap();
+        bench.store.clean_up(NOW, BUDGET).unwrap();
+        bench.restart();
+        for event in &now_and_ahead {
+            let refused = bench.write(event).0;
+            assert_eq!(refused, Err(GroupRefusal::UnknownGroup));
+        }
+    }
+    bench.now = NOW + 1;
+    bench.send(4, KIND_CREATE_GROUP, &[]);
+    for event in &now_and_ahead {
+        let expected = match event.created_at > NOW {
+            true => Ok(WriteOutcome::Deleted),
+            false => Err(GroupRefusal::OlderThanGroup),
+        };
+        assert_eq!(bench.write(event).0, expected, "{}", event.kind);
+    }
+    bench.now = NOW + 700;
+    bench.send(4, 30_000, &[&["d", "x"]]);
+    bench.send(2, 30_000, &[&["d", "x"]]);
+}
+
+#[test]
 fn 古くなった削除の記録は_台帳からも消す() {
     let mut bench = Bench::new(MAP_SIZE / 4);
     bench.send(2, KIND_CREATE_GROUP, &[]);

@@ -80,6 +80,10 @@ impl Registry {
         self.being_removed.keys()
     }
 
+    pub fn deleted_at(&self, id: &GroupId) -> Option<u64> {
+        self.deletions.get(id).copied()
+    }
+
     pub fn finish_removal(&mut self, id: &str) -> bool {
         self.being_removed.remove(id).is_some()
     }

@@ -381,6 +381,17 @@ impl<'s> Writer<'s> {
         Ok(())
     }
 
+    pub(crate) fn refuse_from_now_on(&mut self, slot: Slot) -> Result<()> {
+        let record = read_record(&self.dbs, &self.txn, slot)?;
+        let (id, author) = (*record.id(), *record.pubkey());
+        let (created_at, address) = (record.created_at(), record.address().copied());
+        self.mark(&id_mark_key(&id, &author), true, created_at, &author)?;
+        if let Some(address) = address {
+            self.mark(&address_mark_key(&address), true, created_at, &author)?;
+        }
+        Ok(())
+    }
+
     fn write(&mut self, ev: &Event, json: &[u8], cost: usize, now: u64) -> Result<WriteOutcome> {
         let expiration = ev.expiration().filter(|_| self.rules.apply_expirations);
         if expiration.is_some_and(|at| at <= now) {
@@ -405,10 +416,7 @@ impl<'s> Writer<'s> {
         let address = address_key(ev.kind, &ev.pubkey, ev.d_tag());
         let applies_deletions = self.rules.apply_deletion_requests;
         let requests_deletion = applies_deletions && ev.kind == KIND_DELETION;
-        if applies_deletions
-            && can_be_deleted(ev.kind)
-            && self.has_deletion_request(ev, address.as_ref())?
-        {
+        if applies_deletions && self.was_deleted(ev, address.as_ref())? {
             return Ok(WriteOutcome::Deleted);
         }
 
@@ -498,6 +506,17 @@ impl<'s> Writer<'s> {
         let slot = parse_slot(bytes)?;
         let is_removed = self.dbs.is_removed(&self.txn, slot)?;
         Ok((!is_removed).then_some(slot))
+    }
+
+    fn was_deleted(&self, ev: &Event, address: Option<&Short>) -> Result<bool> {
+        match ev.kind {
+            KIND_VANISH => Ok(false),
+            KIND_DELETION => {
+                let mark = self.deletion_mark(&id_mark_key(&ev.id, &ev.pubkey), &ev.pubkey)?;
+                Ok(mark.is_some_and(|mark| mark.has_removed))
+            }
+            _ => self.has_deletion_request(ev, address),
+        }
     }
 
     fn has_deletion_request(&self, ev: &Event, address: Option<&Short>) -> Result<bool> {
