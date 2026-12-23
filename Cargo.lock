@@ -1127,6 +1127,7 @@ dependencies = [
 name = "sabotenic-relay"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "bytes",
  "rustix",
  "sabotenic-geoip",
@@ -1136,6 +1137,7 @@ dependencies = [
  "sabotenic-ws",
  "serde",
  "serde_json",
+ "sha2",
  "socket2",
  "tempfile",
  "thiserror",

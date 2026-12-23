@@ -56,3 +56,40 @@ JSON の標準の書き出しは、残りの制御文字（U+0000 から U+001F�
 - nostrdb：<https://github.com/damus-io/nostrdb>（`src/nostrdb.c`）
 - Quartz：<https://github.com/vitorpamplona/quartz>
 - NIP-01 の規則の経緯：<https://github.com/nostr-protocol/nips/pull/635>、<https://github.com/nostr-protocol/nips/issues/354>、<https://github.com/nostr-protocol/nips/issues/1403>
+
+## 同じ URL が返す 3 通りの答え（2026-12-23 に調査）
+
+NIP-11 は、リレーの情報を、WebSocket と同じ URI で返すと定める。
+検索のページを有効にすると（`web.search_page`）、このリレーは、同じ `GET /` に、ヘッダーによって 3 通りの答えを返す。
+
+| 要求                                | 答え                         |
+| ----------------------------------- | ---------------------------- |
+| `Upgrade: websocket`                | 101、WebSocket               |
+| `Accept: application/nostr+json`    | 200、NIP-11 の文書（JSON）   |
+| `Accept` に `text/html` がある      | 200、検索のページ（HTML）    |
+
+どれでもない要求には、426 を返す。ページが無効なら、3 つ目も 426 になる。
+
+気を付けること：
+
+- `Accept` を付けずに NIP-11 の文書を取ろうとするクライアントには、ページの有無によらず、JSON を返さない。
+- 応答には `Vary: Accept, Upgrade` を付けるが、`Vary` を見ないキャッシュもある。前段で `/` をキャッシュする設定にはしない。
+- ブラウザーのスクリプトがページと同じ URL から NIP-11 の文書を取ると、ブラウザーのキャッシュで、ページと入れ替わることがある。
+  このリレーのページは、`cache: "no-store"` を付けて取る。
+
+### CSP の `'self'` と WebSocket
+
+CSP Level 3 は、`'self'` が、同じホストとポートの `ws:` と `wss:` にも当たると定める（`http:` のページでは両方、`https:` のページでは `wss:`）。
+すべてのブラウザーがそうなっているわけではない。
+
+- WebKit（Safari）は、`connect-src 'self'` で、同じホストの `wss:` を止めていた。Safari 15.3 でも止まるという報告がある。
+  修正は 2022 年 4 月に WebKit に入った。どのバージョンの Safari から入っているかは、確認できていない。
+- MDN も、`'self'` が WebSocket に当たらないブラウザーがあると注意している。
+
+このリレーは、`'self'` に加えて、`Host` から作った `ws://` と `wss://` を書く（`docs/architecture.md` の「検索のページ」）。
+
+出典：
+
+- CSP Level 3：<https://www.w3.org/TR/CSP3/>（「Does url match expression in origin with redirect count?」）
+- WebKit：<https://bugs.webkit.org/show_bug.cgi?id=201591>、<https://bugs.webkit.org/show_bug.cgi?id=235873>
+- MDN：<https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Content-Security-Policy/connect-src>

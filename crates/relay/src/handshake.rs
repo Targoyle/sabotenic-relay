@@ -4,9 +4,12 @@ use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::Config;
 use crate::country_rules::CountryRules;
 use crate::info::relay_information;
+use crate::search_page::SearchPage;
 
 const NOSTR_JSON: &str = "application/nostr+json";
+const HTML: &str = "text/html";
 const CLOSE: (&str, &str) = ("Connection", "close");
+const VARY: (&str, &str) = ("Vary", "Accept, Upgrade");
 const PLAIN_TEXT: (&str, &str) = ("Content-Type", "text/plain; charset=utf-8");
 const CORS: [(&str, &str); 3] = [
     ("Access-Control-Allow-Origin", "*"),
@@ -37,6 +40,7 @@ pub struct HandshakeRules {
     pub countries: Option<CountryRules>,
     max_head_bytes: usize,
     information: Vec<u8>,
+    search_page: Option<SearchPage>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +62,7 @@ impl HandshakeRules {
             countries,
             max_head_bytes: config.limits.max_http_head_bytes,
             information: relay_information(config)?,
+            search_page: config.web.search_page.then(SearchPage::new),
         })
     }
 
@@ -132,7 +137,7 @@ impl HandshakeRules {
         out: &mut Vec<u8>,
     ) -> Result<(), ResponseError> {
         let information = &self.information;
-        let document_headers = with_cors(&[("Content-Type", NOSTR_JSON), CLOSE]);
+        let document_headers = with_cors(&[("Content-Type", NOSTR_JSON), VARY, CLOSE]);
         match request.method() {
             "GET" if request.accepts(NOSTR_JSON) => {
                 write_response(out, 200, &document_headers, information)
@@ -141,12 +146,19 @@ impl HandshakeRules {
                 write_response_head(out, 200, &document_headers, information.len())
             }
             "OPTIONS" => write_response(out, 204, &with_cors(&[CLOSE]), b""),
+            "GET" | "HEAD"
+                if let Some(page) = &self.search_page
+                    && request.accepts(HTML) =>
+            {
+                write_search_page(page, request, out)
+            }
             "GET" | "HEAD" => {
                 let body = b"This is a Nostr relay. Connect with a WebSocket client.\n";
                 let headers = with_cors(&[
                     PLAIN_TEXT,
                     ("Upgrade", "websocket"),
                     ("Connection", "Upgrade, close"),
+                    VARY,
                 ]);
                 write_response_head(out, 426, &headers, body.len())?;
                 if request.method() == "GET" {
@@ -157,6 +169,21 @@ impl HandshakeRules {
             _ => write_refusal(out, 405, &[("Allow", "GET, HEAD, OPTIONS"), CLOSE]),
         }
     }
+}
+
+fn write_search_page(
+    page: &SearchPage,
+    request: &Request<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), ResponseError> {
+    let policy = page.content_security_policy(request.host());
+    let mut headers = with_cors(&SearchPage::HEADERS);
+    headers.extend([("Content-Security-Policy", policy.as_str()), VARY, CLOSE]);
+    write_response_head(out, 200, &headers, SearchPage::BODY.len())?;
+    if request.method() == "GET" {
+        out.extend_from_slice(SearchPage::BODY);
+    }
+    Ok(())
 }
 
 fn with_cors<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -300,6 +327,96 @@ mod tests {
         assert_eq!(status("GET / HTTP/3.0\r\n\r\n"), "505");
     }
 
+    const FROM_A_BROWSER: &str =
+        "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n";
+
+    fn with_search_page() -> Config {
+        let mut config = Config::default();
+        config.web.search_page = true;
+        config
+    }
+
+    fn content_type(response: &str) -> &str {
+        let (head, _) = response.split_once("\r\n\r\n").unwrap();
+        head.split("\r\n")
+            .find_map(|line| line.strip_prefix("Content-Type: "))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn 検索のページは_有効にしたときに_html_を受け入れる要求にだけ返す() {
+        const PAGE: (&str, &str) = ("200", "text/html; charset=utf-8");
+        const DOCUMENT: (&str, &str) = ("200", NOSTR_JSON);
+        const REFUSAL: (&str, &str) = ("426", "text/plain; charset=utf-8");
+        for (headers, expected) in [
+            (FROM_A_BROWSER, PAGE),
+            ("Accept: text/html\r\n", PAGE),
+            ("Accept: */*\r\nAccept: TEXT/HTML;q=0.5\r\n", PAGE),
+            ("Accept: application/nostr+json\r\n", DOCUMENT),
+            ("Accept: text/html, application/nostr+json\r\n", DOCUMENT),
+            (
+                "Accept: application/nostr+json;q=0.1\r\nAccept: text/html\r\n",
+                DOCUMENT,
+            ),
+            ("", REFUSAL),
+            ("Accept: */*\r\n", REFUSAL),
+            ("Accept: text/*\r\n", REFUSAL),
+            ("Accept: application/json, text/html-like\r\n", REFUSAL),
+        ] {
+            for method in ["GET", "HEAD"] {
+                let request =
+                    format!("{method} / HTTP/1.1\r\nHost: relay.example\r\n{headers}\r\n");
+                for (config, expected) in [
+                    (with_search_page(), expected),
+                    (
+                        Config::default(),
+                        if expected == PAGE { REFUSAL } else { expected },
+                    ),
+                ] {
+                    let (answer, response) = exchange(&config, &request);
+                    assert_eq!(answer, Some(Answer::Finished));
+                    let status = response.split(' ').nth(1).unwrap();
+                    assert_eq!((status, content_type(&response)), expected, "{request}");
+                    assert!(response.contains("\r\nVary: Accept, Upgrade\r\n"));
+                    assert_readable_from_browsers(&response);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn 検索のページを有効にしても_ほかの要求への答えは変わらない() {
+        let config = with_search_page();
+        for (line, more, expected) in [
+            ("GET /", UPGRADE, "101"),
+            ("GET /?q=nostr", UPGRADE, "101"),
+            ("GET /?q=nostr", "", "200"),
+            ("GET /search", "", "404"),
+            ("GET /favicon.ico", "", "404"),
+            ("HEAD /index.html", "", "404"),
+            ("OPTIONS /", "", "204"),
+            ("POST /", "", "405"),
+            ("GET /", "Sec-WebSocket-Key: x\r\n", "426"),
+        ] {
+            let request =
+                format!("{line} HTTP/1.1\r\nHost: relay.example\r\n{FROM_A_BROWSER}{more}\r\n");
+            let (_, response) = exchange(&config, &request);
+            assert_eq!(response.split(' ').nth(1), Some(expected), "{line} {more}");
+        }
+    }
+
+    #[test]
+    fn head_には_検索のページの先頭だけを返す() {
+        let request = format!("GET / HTTP/1.1\r\nHost: relay.example\r\n{FROM_A_BROWSER}\r\n");
+        let (_, response) = exchange(&with_search_page(), &request);
+        let (head, body) = response.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body.as_bytes(), SearchPage::BODY);
+        assert!(head.contains(&format!("\r\nContent-Length: {}", body.len())));
+        assert!(head.contains("\r\nConnection: close"));
+        let (_, head_only) = exchange(&with_search_page(), &request.replace("GET", "HEAD"));
+        assert_eq!(head_only.strip_suffix("\r\n\r\n"), Some(head));
+    }
+
     #[test]
     fn 要求を読む前に断る応答は_読んだあとに断る応答と同じ形にする() {
         for (status, before_reading) in [(503, REFUSAL_WHEN_FULL), (429, REFUSAL_FOR_SOURCE)] {
@@ -351,6 +468,7 @@ mod tests {
         config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
         config.access.allowed_countries = vec![country("JP")];
         config.access.country_header = "x-country".to_owned();
+        config.web.search_page = true;
         config
     }
 
@@ -377,6 +495,8 @@ mod tests {
             ("GET /", nostr_json, "200"),
             ("HEAD /", nostr_json, "200"),
             ("GET /", "", "426"),
+            ("GET /", FROM_A_BROWSER, "200"),
+            ("HEAD /", FROM_A_BROWSER, "200"),
             ("GET /other", "", "404"),
             ("GET /other", UPGRADE, "404"),
             ("OPTIONS /", "", "204"),

@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod web;
+
+pub use web::{css_comment_lines, html_comment_lines, javascript_comment_lines};
+
 pub fn rust_comment_lines(source: &str) -> Vec<usize> {
     let bytes = source.as_bytes();
     let mut found = Vec::new();
