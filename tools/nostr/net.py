@@ -8,6 +8,9 @@ UNIX_SOCKET_UNSUPPORTED = (
 )
 
 
+DEFAULT_PORTS = {"ws": 80, "wss": 443}
+
+
 def unix_sockets_supported() -> bool:
     return hasattr(asyncio, "open_unix_connection")
 
@@ -20,3 +23,17 @@ def is_loopback_url(url: str) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def normalize_relay_url(url: str) -> str | None:
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in DEFAULT_PORTS or not parts.hostname:
+        return None
+    host = f"[{parts.hostname}]" if ":" in parts.hostname else parts.hostname
+    query = f"?{parts.query}" if parts.query else ""
+    port = DEFAULT_PORTS[parts.scheme] if port is None else port
+    return f"{parts.scheme}://{host}:{port}{parts.path.rstrip('/')}{query}"
