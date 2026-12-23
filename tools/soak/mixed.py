@@ -182,6 +182,9 @@ def run_mixed(binary: Path, folder: Path, seconds: float, seed: int) -> dict[str
         stopping_since = time.monotonic()
         exit_code = relay.terminate(STOP_SECONDS)
         report["stopped_in_seconds"] = round(time.monotonic() - stopping_since, 2)
+    except (RelayFailed, OSError) as error:
+        failure = f"the relay stopped working: {type(error).__name__}: {error}"
+        return {"failures": [failure, *problem_lines(relay.log())]}
     finally:
         relay.kill()
     if exit_code != 0:

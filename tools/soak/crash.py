@@ -3,6 +3,7 @@ import re
 import time
 from collections import Counter
 from collections.abc import Awaitable
+from http.client import HTTPException
 from pathlib import Path
 from random import Random
 from typing import Any
@@ -36,7 +37,8 @@ DOOMED_EVENTS = 150
 TAGS_OF_DOOMED_EVENTS = 40
 SEARCHED_NOTES = 40
 IDS_PER_REQUEST = 400
-LOST_CONNECTION = (ConnectionClosed, InvalidHandshake, OSError, EOFError)
+SECONDS_UNTIL_NEW_AUTHORIZATION = 1.1
+LOST_CONNECTION = (ConnectionClosed, InvalidHandshake, HTTPException, OSError, EOFError)
 
 
 class Crasher:
@@ -71,7 +73,7 @@ class Crasher:
                 plans = [plan for plan, _ in notes]
                 plans.append(author.replacement(self.rng.choice(REPLACEABLE_KINDS)))
                 plans.append(author.replacement(KIND_ARTICLE, f"article{self.rng.randint(0, 9)}"))
-                plans.append(author.expiring(self.rng.randint(1, 4)))
+                plans.append(author.expiring(self.rng.randint(3, 6)))
                 plans.append(author.deletion_of_recent_notes(5))
                 answers = await publish_plans(client, plans, self.ledger)
                 self.check_accepted(answers)
@@ -180,10 +182,10 @@ class Crasher:
             sorted(self.ledger.gone), min(IDS_PER_REQUEST, len(self.ledger.gone))
         )
         async with await self.client("192.0.2.4") as client:
-            returned = {event["id"] for event in await client.req("kept", {"ids": ids})}
+            kept = await client.req("kept", {"ids": ids}) if ids else []
             revived = await client.req("gone", {"ids": gone}) if gone else []
         restricted = {id_ for id_ in ids if self.ledger.kept[id_]["kind"] == 1059}
-        missing = set(ids) - returned - restricted
+        missing = set(ids) - {event["id"] for event in kept} - restricted
         if missing:
             self.failures.append(f"accepted events were not returned: {sorted(missing)[:3]}")
         if revived:
@@ -218,6 +220,7 @@ class Crasher:
         return time.monotonic() - started_at
 
     async def check_banned(self) -> None:
+        await asyncio.sleep(SECONDS_UNTIL_NEW_AUTHORIZATION)
         admin = Admin(self.relay.url, self.admin_key, "192.0.2.6")
         listed = {entry["pubkey"] for entry in await admin.call("listbannedpubkeys")}
         lost = self.banned - listed
