@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use sabotenic_proto::hex;
 use sabotenic_relay::commands::{self, Command};
 use sabotenic_relay::config::{Config, LogLevel};
-use sabotenic_relay::signal::wait_for_stop_request;
+use sabotenic_relay::signal::StopRequests;
 use sabotenic_relay::{Relay, generate_key, version};
 
 const USAGE: &str = "\
@@ -132,6 +132,7 @@ fn make_key(path: &Path) -> ExitCode {
 }
 
 fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
+    let stop_requests = StopRequests::listen()?;
     let workers = config.worker_count();
     for warning in config.warnings() {
         tracing::warn!("{warning}");
@@ -140,7 +141,7 @@ fn run(config: Config) -> Result<(), Box<dyn std::error::Error>> {
     let relay = Relay::start(config)?;
     tracing::info!(nips = ?supported_nips, "supported NIPs");
     tracing::info!(address = %relay.local_addr(), workers, "started listening");
-    wait_for_stop_request()?;
+    stop_requests.wait();
     tracing::info!("received a stop request; finishing pending writes before stopping");
     relay.stop()?;
     tracing::info!("stopped");

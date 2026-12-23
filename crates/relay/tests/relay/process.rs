@@ -116,3 +116,28 @@ fn 標準エラーに書けなくても_投稿と問い合わせに応答し_sig
         assert!(relay.0.wait().unwrap().success());
     }
 }
+
+#[test]
+fn 起動の途中や待ち受けを始めた直後に_sigterm_が届いても_正常終了する() {
+    for sent_after in ["server.client_ip_header is empty", "started listening"] {
+        for _ in 0..5 {
+            let dir = temporary_dir();
+            std::fs::write(dir.path().join("relay.toml"), SETTINGS).unwrap();
+            let relay = Command::new(env!("CARGO_BIN_EXE_sabotenic-relay"))
+                .args(["--config", "relay.toml"])
+                .current_dir(dir.path())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut relay = Running(relay);
+            let log = BufReader::new(relay.0.stderr.take().unwrap()).lines();
+            let mut log = log.map(Result::unwrap);
+            assert!(log.any(|line| line.contains(sent_after)));
+            ask_to_stop(&relay.0);
+            let last = log.last().unwrap_or_default();
+            let status = relay.0.wait().unwrap();
+            assert_eq!(status.code(), Some(0), "{sent_after}: {status}: {last}");
+            assert!(last.ends_with("stopped"), "{sent_after}: {last}");
+        }
+    }
+}

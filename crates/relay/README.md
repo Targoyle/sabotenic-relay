@@ -36,7 +36,7 @@ SHA 拡張命令は、指定しなくても実行時に検出して使用する�
 
 設定項目と既定値は `config/relay.example.toml` にある。
 
-Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
+Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。起動の途中に届いた場合は、起動が終わってから同じ手順で終了する。
 受信済みのイベントを書き込み終え、結果を返却してから接続を閉じる。
 終了コードは正常終了が 0、起動失敗が 1、引数エラーまたは設定エラーが 2 である。
 `--check-config`、`--version`、`--help`、`generate-key` の結果を標準出力に書けないときも 1 になる。
