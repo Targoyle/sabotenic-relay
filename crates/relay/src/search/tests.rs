@@ -261,6 +261,23 @@ fn 受付時に求める検索のメモリの見積もりは_実行時に計上�
 }
 
 #[test]
+fn 語の種類が多い長文は_登録した先頭の範囲に一致するときだけ見つかる() {
+    let mut stage = Stage::new(IndexerOptions {
+        memory_bytes: 16 * 1024 * 1024,
+        ..small_segments()
+    });
+    stage.settle();
+    let kanji: String = (0..30_000)
+        .filter_map(|n| char::from_u32(0x4E00 + n * 7919 % 20_000))
+        .collect();
+    stage.write_notes(&[&format!("はじめ{kanji}おわり"), "おわり"]);
+    stage.settle_without_loading();
+    assert_eq!(stage.find("はじめ").len(), 1);
+    assert_eq!(stage.find("おわり"), ["おわり"]);
+    assert_eq!(stage.expected(&search_for("おわり")).len(), 2);
+}
+
+#[test]
 fn 書き出しとマージと再構築を繰り返しても総当たり結果と一致する() {
     for seed in 1..=4 {
         let mut random = Random(seed);
