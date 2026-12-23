@@ -248,6 +248,7 @@ NIP-01 が範囲を定めていない kind は `Regular` として扱う。
 | `ErrorReply::Notice` | `NOTICE` | 対象を特定できない |
 
 - `write_reply` はこの表のとおりのメッセージを組み立てる。
+  レート制限のように、解析の失敗とは別の理由で拒否する場合は、`ErrorReply::write_to` に理由文と追加要素を渡す。`NOTICE` には追加要素を書かない。
 - 壊れていたのが `EVENT` か `AUTH` かのように `reply` だけでは分からない種別は `ClientMessage::label_of` で調べる。
 - `request` は拒否対象が `REQ` か `COUNT` かを表す。
   `RequestKind::Req` なら、リレーは同じ ID の古い購読を削除する。

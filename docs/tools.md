@@ -244,6 +244,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_invalid_subscription_id_is_refused` | 01 | 決まらない | 空や長すぎる購読 ID の `REQ` は `CLOSED` で拒否する。拒否するかどうかは本文から決まらない。NIP-11 の `max_subid_length` があればそれを超える長さで調べる。 |
 | `test_bad_filter_gets_eose_or_closed` | 01、45 | MUST | `REQ` や `COUNT` を拒否するときは `CLOSED` を返す。型の異なるフィルターを拒否するかは問わない。 |
 | `test_bad_filter_is_refused` | 01 | 決まらない | 型や範囲の異なるフィルターと、64 文字の小文字 16 進数でない `ids`、`authors`、`#e`、`#p` の値は `CLOSED` で拒否し、購読を作成しない。 |
+| `test_burst_of_unreadable_messages_is_answered_with_their_ids` | 01、45 | MUST | `REQ` と `COUNT` の拒否には `CLOSED`、`EVENT` には `OK` を返す。解析できないものを続けて 180 件送っても、購読 ID かイベント ID を付けて応答する。レート制限の理由で拒否する場合も同じである。 |
 | `test_refused_req_ends_previous_subscription` | 01 | 決まらない | 拒否した `REQ` と同じ ID の以前の購読は終了する。`CLOSED` を受け取った側が閉じたと扱うため。 |
 | `test_unknown_filter_element_is_refused` | 01 | 決まらない | 未知のフィルター条件（未知の項目、`search`、2 文字以上のタグ名）を含むフィルターは `CLOSED` で拒否する（`docs/architecture.md` の「問い合わせの流れ」）。`search` は `supported_nips` に 50 があるリレーではスキップする。 |
 | `test_uppercase_hex_in_filter_is_refused` | 01 | 決まらない | フィルター値は小文字の 16 進数と定められている。大文字の値は `CLOSED` で拒否する（`docs/architecture.md` の「問い合わせの流れ」）。 |

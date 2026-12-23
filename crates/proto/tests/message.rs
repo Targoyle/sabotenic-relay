@@ -496,6 +496,27 @@ fn 失敗への応答を組み立てる() {
 }
 
 #[test]
+fn 失敗の理由とは別の文言と追加要素でも_同じ宛先に応答できる() {
+    let id = "ab".repeat(32);
+    for (message, expected) in [
+        (r#"["HELLO"]"#, r#"["NOTICE","slow: down"]"#.to_owned()),
+        (
+            r#"["REQ","a\"b",{"limit":-1}]"#,
+            r#"["CLOSED","a\"b","slow: down","20"]"#.to_owned(),
+        ),
+        (
+            &format!(r#"["EVENT",{{"id":"{id}"}}]"#),
+            format!(r#"["OK","{id}",false,"slow: down","20"]"#),
+        ),
+    ] {
+        let mut out = Vec::new();
+        let (_, reply) = error(message);
+        reply.write_to("slow: down", Some("20"), &mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+}
+
+#[test]
 fn リレーからのメッセージ() {
     let id = [0xab; 32];
     let hex = "ab".repeat(32);

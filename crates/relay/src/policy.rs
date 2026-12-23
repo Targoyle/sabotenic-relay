@@ -1,5 +1,5 @@
 use sabotenic_proto::{
-    ClientMessageError, ErrorReply, Event, EventLimits, Filter, FilterLimits, MessageLimits,
+    ClientMessage, ErrorReply, Event, EventLimits, Filter, FilterLimits, MessageLimits,
     RequestKind, SubscriptionId,
 };
 use sabotenic_store::{Count, Query};
@@ -129,8 +129,22 @@ pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
     }
 }
 
-pub fn subscription_ended_by(error: &ClientMessageError) -> Option<&str> {
-    match &error.reply {
+pub fn reply_over_rate<'r>(message: &str, reply: &'r ErrorReply) -> &'r ErrorReply {
+    let has_id_to_echo = match reply {
+        ErrorReply::Notice => false,
+        ErrorReply::Ok(_) => ClientMessage::label_of(message) == Some("EVENT"),
+        ErrorReply::Closed {
+            subscription_id, ..
+        } => SubscriptionId::new(subscription_id).is_ok(),
+    };
+    match has_id_to_echo {
+        true => reply,
+        false => &ErrorReply::Notice,
+    }
+}
+
+pub fn subscription_ended_by(reply: &ErrorReply) -> Option<&str> {
+    match reply {
         ErrorReply::Closed {
             request: RequestKind::Req,
             subscription_id,
@@ -141,8 +155,8 @@ pub fn subscription_ended_by(error: &ClientMessageError) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
+    use sabotenic_proto::Request;
     use sabotenic_proto::signing::SigningKey;
-    use sabotenic_proto::{ClientMessage, Request};
 
     use super::*;
 
@@ -387,13 +401,55 @@ mod tests {
         assert_eq!(clamped, [Some(20), Some(0), Some(30), Some(50)]);
     }
 
+    fn reply_to_unreadable(message: &str) -> ErrorReply {
+        ClientMessage::parse_str(message, &message_limits(&Config::default()))
+            .expect_err("解析に失敗するはず")
+            .reply
+    }
+
+    #[test]
+    fn レート制限の超過時は_規定の長さの購読_id_か_event_の_id_を読めたときだけ_その_id_で答える() {
+        let written = |reply: &ErrorReply| {
+            let mut out = Vec::new();
+            reply.write_to("rate-limited: too many requests", Some("1000"), &mut out);
+            out.len()
+        };
+        let longest = "あ".repeat(64);
+        let id = "ab".repeat(32);
+        for message in [
+            r#"["REQ","s",{"limit":-1}]"#.to_owned(),
+            r#"["COUNT","s"]"#.to_owned(),
+            format!(r#"["REQ","{longest}",{{"limit":-1}}]"#),
+            format!(r#"["EVENT",{{"id":"{id}"}}]"#),
+        ] {
+            let reply = reply_to_unreadable(&message);
+            assert_ne!(reply, ErrorReply::Notice, "{message}");
+            assert_eq!(reply_over_rate(&message, &reply), &reply, "{message}");
+            assert!(written(&reply) <= message.len() + 48, "{message}");
+        }
+        for message in [
+            "x".to_owned(),
+            r#"["EVENT",{}]"#.to_owned(),
+            r#"["REQ",1,{}]"#.to_owned(),
+            r#"["REQ","",{}]"#.to_owned(),
+            r#"["CLOSE","s","x"]"#.to_owned(),
+            format!(r#"["REQ","{longest}x",{{}}]"#),
+            format!(r#"["COUNT","{}",{{}}]"#, "x".repeat(10_000)),
+            format!(r#"["AUTH",{{"id":"{id}"}}]"#),
+        ] {
+            let reply = reply_to_unreadable(&message);
+            assert_eq!(
+                reply_over_rate(&message, &reply),
+                &ErrorReply::Notice,
+                "{message}"
+            );
+        }
+    }
+
     #[test]
     fn 解析に失敗した_req_だけが_購読を終わらせる() {
-        let ended = |message: &str| {
-            let error = ClientMessage::parse_str(message, &message_limits(&Config::default()))
-                .expect_err("解析に失敗するはず");
-            subscription_ended_by(&error).map(str::to_owned)
-        };
+        let ended =
+            |message: &str| subscription_ended_by(&reply_to_unreadable(message)).map(str::to_owned);
         assert_eq!(ended(r#"["REQ","s",{"limit":-1}]"#).as_deref(), Some("s"));
         assert_eq!(ended(r#"["REQ","s",{"search":"x"}]"#).as_deref(), Some("s"));
         assert_eq!(ended(r#"["COUNT","s",{"limit":-1}]"#), None);

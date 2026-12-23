@@ -2,7 +2,7 @@ use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, Request, RequestKind, SubscriptionId};
 use tokio::time::Instant;
 
-use super::{Phase, Session};
+use super::{Phase, Session, TOO_MANY_REQUESTS};
 use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
 use crate::flow::EventBody;
@@ -162,7 +162,7 @@ impl Session {
         };
         self.outbox.push_message(RelayMessage::Closed {
             subscription_id: id.as_str(),
-            message: "rate-limited: too many requests",
+            message: TOO_MANY_REQUESTS,
             params: Some(&wait.to_string()),
         });
         false
