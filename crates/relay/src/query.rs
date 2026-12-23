@@ -3,13 +3,14 @@ use std::sync::{Mutex, PoisonError};
 
 use bytes::Bytes;
 use sabotenic_proto::{Filter, RelayMessage, SubscriptionId};
-use sabotenic_store::{Count, Progress, Query, Store, StoreError};
+use sabotenic_store::{Count, Progress, Query, Record, Store, StoreError};
 use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
 
 use crate::flow::{ConnId, Inbox, WorkerIndex};
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::policy::Weight;
+use crate::search::{SearchError, SearchQuery};
 
 const QUERY_BYTES: usize = 2048;
 const FILTER_BYTES: usize = 1024;
@@ -34,6 +35,7 @@ pub struct StoredQuery {
     pub subscription_serial: u64,
     event_prefix: Box<[u8]>,
     query: Query,
+    search: Option<SearchQuery>,
     _memory: MemoryShare,
 }
 
@@ -42,6 +44,7 @@ impl StoredQuery {
         subscription_serial: u64,
         event_prefix: Box<[u8]>,
         filters: Vec<Filter>,
+        search: Option<SearchQuery>,
         weight: Weight,
         now: u64,
         memory: &MemoryTotal,
@@ -49,13 +52,49 @@ impl StoredQuery {
         Self {
             subscription_serial,
             event_prefix,
-            _memory: memory.share_of(memory_estimate(&filters, weight)),
+            _memory: memory.share_of(
+                memory_estimate(&filters, weight)
+                    + search.as_ref().map_or(0, search_memory_estimate),
+            ),
             query: Query::new(filters, now),
+            search,
         }
     }
 
     pub fn is_done(&self) -> bool {
-        self.query.is_done()
+        self.query.is_done() && self.search.as_ref().is_none_or(SearchQuery::is_done)
+    }
+
+    fn effort(&self) -> u64 {
+        let of_search = self.search.as_ref().map_or(0, SearchQuery::effort);
+        self.query.effort().saturating_add(of_search)
+    }
+
+    fn advance(
+        &mut self,
+        store: &Store,
+        limits: SliceLimits,
+        frames: &mut Vec<u8>,
+    ) -> Result<Progress, SearchError> {
+        let prefix = &self.event_prefix;
+        let on_event = |record: &Record<'_>| {
+            write_event_frame(prefix, record.json(), frames);
+            if frames.len() < limits.bytes {
+                ControlFlow::Continue(())
+            } else {
+                ControlFlow::Break(())
+            }
+        };
+        if !self.query.is_done() {
+            store.query_step(&mut self.query, limits.budget, on_event)?;
+        } else if let Some(search) = &mut self.search {
+            search.step(store, &self.query, limits.budget, on_event)?;
+        }
+        Ok(if self.is_done() {
+            Progress::Done
+        } else {
+            Progress::More
+        })
     }
 }
 
@@ -91,6 +130,14 @@ impl CountQuery {
 fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
     let values: usize = filters.iter().map(value_bytes).sum();
     QUERY_BYTES + filters.len() * FILTER_BYTES + values + weight.sources * SOURCE_BYTES
+}
+
+fn search_memory_estimate(search: &SearchQuery) -> usize {
+    let filters: usize = search
+        .filters()
+        .map(|filter| FILTER_BYTES + value_bytes(filter))
+        .sum();
+    filters + search.memory_estimate()
 }
 
 fn value_bytes(filter: &Filter) -> usize {
@@ -156,21 +203,13 @@ fn next_job(jobs: &Mutex<mpsc::Receiver<QueryJob>>) -> Option<QueryJob> {
 fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
     let mut frames = Vec::new();
     let progress = match &mut job.work {
-        Work::Stored(stored) => {
-            let prefix = &stored.event_prefix;
-            store.query_step(&mut stored.query, limits.budget, |record| {
-                write_event_frame(prefix, record.json(), &mut frames);
-                if frames.len() < limits.bytes {
-                    ControlFlow::Continue(())
-                } else {
-                    ControlFlow::Break(())
-                }
-            })
-        }
-        Work::Count(count) => store.count_step(&mut count.count, limits.budget),
+        Work::Stored(stored) => stored.advance(store, limits, &mut frames),
+        Work::Count(count) => store
+            .count_step(&mut count.count, limits.budget)
+            .map_err(SearchError::from),
     };
     let effort = match &job.work {
-        Work::Stored(stored) => stored.query.effort(),
+        Work::Stored(stored) => stored.effort(),
         Work::Count(count) => count.count.effort(),
     };
     let unfinished = if effort > limits.max_effort {
@@ -181,7 +220,7 @@ fn run_slice(store: &Store, limits: SliceLimits, mut job: QueryJob) -> Slice {
     let end = match progress {
         Ok(Progress::More) => unfinished,
         Ok(Progress::Done) => SliceEnd::Done,
-        Err(StoreError::Corrupt(reason)) => {
+        Err(SearchError::Store(StoreError::Corrupt(reason))) => {
             tracing::error!(reason, "壊れた記録を飛ばして問い合わせを続ける");
             unfinished
         }
@@ -242,7 +281,7 @@ mod tests {
         let filters = vec![Filter::default()];
         let weight = Weight::of_req(&filters);
         let memory = MemoryTotal::default();
-        let stored = StoredQuery::new(1, prefix.into(), filters, weight, 2000, &memory);
+        let stored = StoredQuery::new(1, prefix.into(), filters, None, weight, 2000, &memory);
         QueryJob {
             worker: 0,
             conn: 0,
@@ -382,7 +421,7 @@ mod tests {
         let memory = MemoryTotal::default();
         let used_by = |filters: Vec<Filter>| {
             let weight = Weight::of_req(&filters);
-            let stored = StoredQuery::new(1, Box::default(), filters, weight, 2000, &memory);
+            let stored = StoredQuery::new(1, Box::default(), filters, None, weight, 2000, &memory);
             let used = memory.used();
             drop(stored);
             assert_eq!(memory.used(), 0);

@@ -18,11 +18,13 @@ use crate::listen::Listening;
 use crate::memory::MemoryTotal;
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
+use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
 use crate::worker::{Seat, Shared, run_worker};
 use crate::writer::{Writer, WriterOptions};
 
 const INBOX_MESSAGES: usize = 256;
 const QUERY_QUEUE_JOBS: usize = 1024;
+const SERIALS_PER_SEARCH_SEGMENT: u64 = 250_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
@@ -32,6 +34,8 @@ pub enum StartError {
     CountryDatabase(#[from] LoadError),
     #[error("データベースを開けない: {0}")]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Search(#[from] IndexerError),
     #[error("{address} で待ち受けられない: {source}")]
     Listen {
         address: ListenAddress,
@@ -56,6 +60,7 @@ pub struct Relay {
     threads: Vec<JoinHandle<()>>,
     stop_accepting: Option<oneshot::Sender<()>>,
     stop_updating_countries: Option<std::sync::mpsc::Sender<()>>,
+    stop_indexing: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl Relay {
@@ -66,6 +71,8 @@ impl Relay {
         let workers = config.worker_count();
         let countries = CountryRules::load(&config.access)?;
         let store = Store::open(&config.storage.path, &store_options(&config))?;
+        let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
+        let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
         let Listening {
             address: local_addr,
             sources,
@@ -83,14 +90,16 @@ impl Relay {
             threads: Vec::new(),
             stop_accepting: None,
             stop_updating_countries: None,
+            stop_indexing: Some(stop_indexing),
         };
         let (writer_sender, incoming) = std::sync::mpsc::channel();
         let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
-            message_limits: policy::message_limits(&config.limits),
+            message_limits: policy::message_limits(&config),
             rules: HandshakeRules::new(&config, countries)?,
             store: store.clone(),
+            search,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             send_memory: MemoryTotal::default(),
@@ -107,6 +116,10 @@ impl Relay {
             inboxes.clone(),
         );
         relay.spawn("writer".to_owned(), move || writer.run())?;
+
+        if let Some(indexer) = indexer {
+            relay.spawn("search-index".to_owned(), move || indexer.run())?;
+        }
 
         let jobs = Arc::new(Mutex::new(jobs));
         let slice_limits = SliceLimits {
@@ -194,6 +207,7 @@ impl Relay {
             let _ = stop.send(());
         }
         self.stop_updating_countries = None;
+        self.stop_indexing = None;
         for inbox in std::mem::take(&mut self.inboxes) {
             let _ = inbox.blocking_send(Inbox::Shutdown);
         }
@@ -212,6 +226,29 @@ impl Drop for Relay {
     fn drop(&mut self) {
         self.stop_and_join();
     }
+}
+
+fn open_search(
+    config: &Config,
+    store: &Store,
+    stop: std::sync::mpsc::Receiver<()>,
+) -> Result<Option<(Arc<SearchIndex>, Indexer)>, IndexerError> {
+    let search = &config.search;
+    if !search.enabled {
+        return Ok(None);
+    }
+    let index = Arc::new(SearchIndex::new(
+        search.kinds.clone(),
+        search.max_candidates,
+    ));
+    let folder = Folder::open(&config.search_path(), index.kinds())?;
+    let options = IndexerOptions {
+        memory_bytes: config.search_memory(),
+        serials_per_segment: SERIALS_PER_SEARCH_SEGMENT,
+        sync_store_first: config.storage.durability != Durability::Full,
+    };
+    let indexer = Indexer::new(store.clone(), Arc::clone(&index), folder, options, stop)?;
+    Ok(Some((index, indexer)))
 }
 
 fn new_runtime() -> io::Result<Runtime> {

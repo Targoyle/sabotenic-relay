@@ -5,7 +5,7 @@ use sabotenic_proto::{
 use sabotenic_store::{Count, Query};
 use sabotenic_subs::count_values;
 
-use crate::config::Limits;
+use crate::config::{Config, Limits};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weight {
@@ -42,7 +42,8 @@ impl Weight {
     }
 }
 
-pub fn message_limits(limits: &Limits) -> MessageLimits {
+pub fn message_limits(config: &Config) -> MessageLimits {
+    let limits = &config.limits;
     MessageLimits {
         max_bytes: limits.max_message_bytes,
         max_filters: limits.max_filters,
@@ -54,6 +55,7 @@ pub fn message_limits(limits: &Limits) -> MessageLimits {
         },
         filter: FilterLimits {
             max_values: limits.max_filter_values,
+            max_search_bytes: (config.search.enabled).then_some(config.search.max_query_bytes),
         },
     }
 }
@@ -119,7 +121,7 @@ mod tests {
     }
 
     fn request(message: &str) -> Request {
-        match ClientMessage::parse_str(message, &message_limits(&Limits::default())) {
+        match ClientMessage::parse_str(message, &message_limits(&Config::default())) {
             Ok(ClientMessage::Req(request)) => request,
             other => panic!("REQ として読めるはず: {other:?}"),
         }
@@ -180,7 +182,7 @@ mod tests {
     #[test]
     fn 解析に失敗した_req_だけが_購読を終わらせる() {
         let ended = |message: &str| {
-            let error = ClientMessage::parse_str(message, &message_limits(&Limits::default()))
+            let error = ClientMessage::parse_str(message, &message_limits(&Config::default()))
                 .expect_err("解析に失敗するはず");
             subscription_ended_by(&error).map(str::to_owned)
         };

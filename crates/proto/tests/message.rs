@@ -469,6 +469,16 @@ fn 失敗への応答を組み立てる() {
         reply(r#"["REQ","s1",{"search":"x"}]"#),
         r#"["CLOSED","s1","unsupported: filter contains `search`"]"#
     );
+    let mut limits = MessageLimits::default();
+    limits.filter.max_search_bytes = Some(3);
+    let mut out = Vec::new();
+    ClientMessage::parse(br#"["REQ","s1",{"search":"long"}]"#, &limits)
+        .unwrap_err()
+        .write_reply(&mut out);
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        r#"["CLOSED","s1","invalid: filter has a `search` longer than 3 bytes"]"#
+    );
 }
 
 #[test]

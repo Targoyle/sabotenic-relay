@@ -1,0 +1,134 @@
+mod common;
+
+use std::ops::Range;
+
+use common::*;
+use sabotenic_proto::{EventView, Filter};
+use sabotenic_store::{Query, Snapshot, StoreError};
+
+fn serials(snapshot: &Snapshot<'_>, range: Range<u64>) -> Vec<u64> {
+    let found = snapshot.serials(range).unwrap();
+    found.map(|serial| serial.unwrap()).collect()
+}
+
+#[test]
+fn 保存した順に番号が付き_その順にたどれる() {
+    let t = TestStore::new();
+    assert_eq!(t.store.snapshot().unwrap().next_serial().unwrap(), 1);
+    t.write_many(&[event(1, 1, 1, 300, &[]), event(2, 1, 1, 100, &[])]);
+    t.write(&event(3, 1, 1, 200, &[]));
+
+    let snapshot = t.store.snapshot().unwrap();
+    assert_eq!(snapshot.next_serial().unwrap(), 4);
+    assert_eq!(serials(&snapshot, 0..u64::MAX), [1, 2, 3]);
+    assert_eq!(serials(&snapshot, 2..3), [2]);
+    for empty in [3..3, Range { start: 3, end: 1 }, 4..9] {
+        assert!(serials(&snapshot, empty.clone()).is_empty(), "{empty:?}");
+    }
+    for serial in 1..=3 {
+        let record = snapshot.record(serial).unwrap().unwrap();
+        assert_eq!(record.id(), &id(serial as u8));
+        assert!(snapshot.contains(serial).unwrap());
+    }
+    for unknown in [0, 4, u64::MAX] {
+        assert!(snapshot.record(unknown).unwrap().is_none(), "{unknown}");
+        assert!(!snapshot.contains(unknown).unwrap(), "{unknown}");
+    }
+}
+
+#[test]
+fn 作ったあとの書き込みは見えない() {
+    let t = TestStore::new();
+    t.write(&event(1, 1, 1, 1, &[]));
+    let before = t.store.snapshot().unwrap();
+    t.write(&event(2, 1, 1, 2, &[]));
+    assert_eq!(before.next_serial().unwrap(), 2);
+    assert_eq!(serials(&before, 0..u64::MAX), [1]);
+    assert!(before.record(2).unwrap().is_none());
+    let after = t.store.snapshot().unwrap();
+    assert_eq!(after.next_serial().unwrap(), 3);
+    assert!(after.contains(2).unwrap());
+}
+
+#[test]
+fn 消すと決めたイベントは_消し終える前から見えない() {
+    let t = TestStore::new();
+    let many_tags = with_many_tags(event(1, 1, 1, 1, &[]), 300);
+    let with_expiration = event(2, 1, 1, 2, &[&["expiration", "5000"]]);
+    let targets = [many_tags, with_expiration, event(3, 1, 1, 3, &[])];
+    t.write_many(&targets);
+    write_in_steps(&t.store, &[request_for(9, 1, &targets[..2])], NOW, 1);
+    assert_eq!(t.entries("events"), 4);
+
+    let snapshot = t.store.snapshot().unwrap();
+    for removed in [1, 2] {
+        assert!(!snapshot.contains(removed).unwrap(), "{removed}");
+        assert!(snapshot.record(removed).unwrap().is_none(), "{removed}");
+    }
+    assert!(snapshot.contains(3).unwrap());
+    assert!(snapshot.record(3).unwrap().is_some());
+    drop(snapshot);
+
+    t.clean_all(NOW);
+    let snapshot = t.store.snapshot().unwrap();
+    assert_eq!(serials(&snapshot, 0..u64::MAX), [3, 4]);
+    assert_eq!(snapshot.next_serial().unwrap(), 5);
+}
+
+#[test]
+fn 期限切れは_時刻を渡して呼び出す側が見分ける() {
+    let t = TestStore::new();
+    t.write(&event(1, 1, 1, 1, &[&["expiration", "5000"]]));
+    let snapshot = t.store.snapshot().unwrap();
+    let record = snapshot.record(1).unwrap().unwrap();
+    assert!(!record.is_expired(4999));
+    assert!(record.is_expired(5000));
+}
+
+#[test]
+fn 壊れた記録は_番号をたどる邪魔をせず_読むときにエラーになる() {
+    let t = TestStore::new();
+    t.write_many(&[event(1, 1, 1, 1, &[]), event(2, 1, 1, 2, &[])]);
+    let t = t.edit(|dir| put_raw(dir, "events", &1u64.to_be_bytes(), b"broken"));
+    let snapshot = t.store.snapshot().unwrap();
+    assert_eq!(serials(&snapshot, 0..u64::MAX), [1, 2]);
+    assert!(matches!(snapshot.record(1), Err(StoreError::Corrupt(_))));
+    assert!(snapshot.record(2).unwrap().is_some());
+}
+
+#[test]
+fn 問い合わせがすでに返したイベントを見分ける() {
+    let t = TestStore::new();
+    let events: Vec<_> = (1..=4u8)
+        .map(|n| event(n, n % 2, 1, u64::from(n), &[]))
+        .collect();
+    t.write_many(&events);
+    let filters = vec![
+        Filter {
+            authors: Some(vec![[1; 32]]),
+            limit: Some(1),
+            ..Filter::default()
+        },
+        Filter {
+            ids: Some(vec![id(2)]),
+            ..Filter::default()
+        },
+    ];
+    let mut query = Query::new(filters, NOW);
+    let mut returned = Vec::new();
+    let has_returned = |query: &Query| -> Vec<u8> {
+        let snapshot = t.store.snapshot().unwrap();
+        (1..=4u8)
+            .filter(|n| query.has_returned(&snapshot.record(u64::from(*n)).unwrap().unwrap()))
+            .collect()
+    };
+    assert!(has_returned(&query).is_empty());
+    let progress = t.store.query_step(&mut query, usize::MAX, |record| {
+        returned.push(record.id()[0]);
+        std::ops::ControlFlow::Continue(())
+    });
+    progress.unwrap();
+    returned.sort_unstable();
+    assert_eq!(returned, [2, 3]);
+    assert_eq!(has_returned(&query), returned);
+}

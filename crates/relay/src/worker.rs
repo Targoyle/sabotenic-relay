@@ -20,6 +20,7 @@ use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::QueryJob;
+use crate::search::SearchIndex;
 use crate::session::{Session, Submission};
 
 const READ_BUFFER_BYTES: usize = 64 * 1024;
@@ -38,6 +39,7 @@ pub struct Shared {
     pub message_limits: MessageLimits,
     pub rules: HandshakeRules,
     pub store: Store,
+    pub search: Option<Arc<SearchIndex>>,
     pub admission: Arc<Admission>,
     pub event_budget: EventBudget,
     pub send_memory: MemoryTotal,
@@ -185,6 +187,10 @@ impl Worker {
 
     pub fn store(&self) -> &Store {
         &self.shared.store
+    }
+
+    pub fn search(&self) -> Option<&Arc<SearchIndex>> {
+        self.shared.search.as_ref()
     }
 
     pub fn send_memory(&self) -> &MemoryTotal {
@@ -585,10 +591,11 @@ mod tests {
         let (query_sender, queries) = mpsc::channel(1);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
-            message_limits: policy::message_limits(&config.limits),
+            message_limits: policy::message_limits(&config),
             rules: HandshakeRules::new(&config, CountryRules::load(&config.access).unwrap())
                 .unwrap(),
             store,
+            search: None,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
             send_memory: MemoryTotal::default(),
