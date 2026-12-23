@@ -1,5 +1,5 @@
 use std::net::IpAddr;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Sender, channel};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -13,7 +13,7 @@ use sha2::{Digest as _, Sha256};
 use super::*;
 use crate::flow::WriterTask;
 use crate::moderation::{Decision, Identity, State};
-use crate::publisher::{Draft, Publisher};
+use crate::publisher::{Publisher, Recorded};
 use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
 const NOW: u64 = 1_798_000_000;
