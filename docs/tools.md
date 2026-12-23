@@ -303,6 +303,7 @@ uv run pytest tools/conformance --relay-url ws://127.0.0.1:7000
 | `test_count_zero` | 45 | 定義 | 一致が無ければ 0。 |
 | `test_count_with_multiple_filters` | 45 | 定義 | 複数のフィルターは OR で、1 つの件数にまとめる。重なりは 1 回。 |
 | `test_count_with_tag_filter` | 45 | 定義 | フィルターは NIP-01 と同じ。 |
+| `test_hll_is_registers_of_counted_pubkeys_if_present` | 45 | 定義 | `hll` は 256 個のレジスタを並べた 512 文字の 16 進数で、数えたイベントの公開鍵から決まる。`hll` は任意の項目なので、付かないリレーでは件数だけを確認する。位置は 0 から数える（`docs/interop.md`）。 |
 | `test_count_ignores_limit` | 45 | 決まらない | `limit` は件数に効かせない。 |
 | `test_count_excludes_replaced_and_deleted` | 09、45 | 決まらない | 置き換えや削除で公開をやめたイベントは数えない。NIP-45 は置き換えと削除に触れていない。 |
 | `test_count_does_not_subscribe` | 45 | 決まらない | `COUNT` は購読を作らない。 |

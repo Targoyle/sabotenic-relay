@@ -1,7 +1,10 @@
+import re
+import secrets
+
 import pytest
 
 from ..nostr.client import Closed
-from ..nostr.event import make_event
+from ..nostr.event import Key, make_event
 from .helpers import open_relay, publish_accepted, recent_past_timestamp, unique_text
 
 
@@ -13,6 +16,20 @@ def _note(key, offset=0, kind=1, tags=()):
         content=unique_text(),
         created_at=recent_past_timestamp() + offset,
     )
+
+
+HLL = re.compile(r"[0-9a-fA-F]{512}")
+
+
+def _registers(target, pubkeys):
+    offset = int(target[32], 16) + 8
+    registers = [0] * 256
+    for pubkey in map(bytes.fromhex, pubkeys):
+        bits = "".join(f"{byte:08b}" for byte in pubkey[offset + 1 :])
+        leading_zeros = len(bits) - len(bits.lstrip("0"))
+        index = pubkey[offset]
+        registers[index] = max(registers[index], leading_zeros + 1)
+    return bytes(registers)
 
 
 async def _count(client, *filters):
@@ -61,6 +78,24 @@ async def test_count_with_tag_filter(relay_url, key):
             client, _note(key, tags=[["t", value]]), _note(key, tags=[["t", "x"]])
         )
         assert await _count(client, {"#t": [value]}) == 1
+
+
+@pytest.mark.nip("45", level="DEFINITION")
+async def test_hll_is_registers_of_counted_pubkeys_if_present(relay_url, key, other_key):
+    target = secrets.token_hex(32)
+    tags = [["e", target]]
+    reactions = [_note(author, kind=7, tags=tags) for author in (key, other_key)]
+    another_kind = _note(Key.random(), tags=tags)
+    async with await open_relay(relay_url) as client:
+        await publish_accepted(client, *reactions, another_kind)
+        result = await client.count("reactions", {"#e": [target], "kinds": [7]})
+        empty = await client.count("empty", {"#e": [secrets.token_hex(32)], "kinds": [7]})
+    assert (result["count"], empty["count"]) == (2, 0)
+    if "hll" in result:
+        assert HLL.fullmatch(result["hll"])
+        assert bytes.fromhex(result["hll"]) == _registers(target, [key.pubkey, other_key.pubkey])
+    if "hll" in empty:
+        assert empty["hll"] == "00" * 256
 
 
 @pytest.mark.nip("45")
