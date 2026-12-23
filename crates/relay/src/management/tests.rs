@@ -375,6 +375,18 @@ fn 変更に使った認証イベントは再起動しても使えない() {
 }
 
 #[test]
+fn 拒否した変更に使った認証イベントも再起動しても使えない() {
+    let mut stage = Stage::new();
+    let own_address = json!([caller().address().unwrap().to_string()]);
+    let refused = stage.call_at(NOW, "blockip", &own_address);
+    assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+    stage.restart();
+    assert_eq!(stage.call_at(NOW, "blockip", &own_address).status, 401);
+    let listed = stage.call_at(NOW + 1, "listblockedips", &json!([]));
+    assert_eq!(result_of(&listed), json!([]));
+}
+
+#[test]
 fn 使った認証イベントを忘れるときは_それより古いものをすべて拒否する() {
     let authorization = |created_at: u64, id: u8| {
         let mut signed = Signed::for_body(LIST);
