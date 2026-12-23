@@ -348,6 +348,7 @@ struct Scan {
     filter: Filter,
     plan: Plan,
     is_restricted: bool,
+    may_list_unreadable: bool,
     counts_by_source: bool,
     comparisons_per_tag: usize,
     remaining: Option<u64>,
@@ -520,6 +521,11 @@ impl Scan {
             Some((plan, probe)) => (plan, Some(Box::new(probe))),
             None => (without_probe, None),
         };
+        let lists_unreadable = |plan: &Plan| viewer.may_be_denied_in(plan.listed_range(&filter));
+        let may_list_unreadable = lists_unreadable(&plan)
+            || probe
+                .as_ref()
+                .is_some_and(|probe| lists_unreadable(&probe.fallback));
         let comparisons = |values: usize| 1 + values.checked_ilog2().unwrap_or(0) as usize;
         Self {
             counts_by_source: !returns_events
@@ -537,6 +543,7 @@ impl Scan {
             },
             plan,
             is_restricted,
+            may_list_unreadable,
             remaining: filter.limit,
             probe,
             resume_after: None,
@@ -578,52 +585,22 @@ impl Scan {
             } else if self.leaves_unpromising_probe() {
                 cursors.clear();
             } else if !self.take_next_group(ctx, &mut cursors, meter)? {
-                self.finish(End::All, ctx.viewer);
+                self.finish(End::All);
             }
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    fn finish(&mut self, end: End, viewer: &Viewer) {
+    fn finish(&mut self, end: End) {
         self.end = Some(end);
         self.unread = match end {
-            End::At { .. } if viewer.may_be_denied_in(self.listed_range()) => Unread::Unknown,
+            End::At { .. } if self.may_list_unreadable => Unread::Unknown,
             _ => self.next_unread(),
         };
         self.probe = None;
         self.tag_keys = Vec::new();
         self.heads = BinaryHeap::new();
         self.pending = VecDeque::new();
-    }
-
-    fn listed_range(&self) -> Range<'_> {
-        let Range {
-            kinds,
-            authors,
-            tags,
-        } = Range::of(&self.filter);
-        let everything = Range::default();
-        match self.plan.sources {
-            Sources::Ids => Range::of(&self.filter),
-            Sources::AuthorKinds => Range {
-                kinds,
-                authors,
-                ..everything
-            },
-            Sources::Authors => Range {
-                authors,
-                ..everything
-            },
-            Sources::TagValues { condition } => Range {
-                tags: tags.get(condition..=condition).unwrap_or_default(),
-                ..everything
-            },
-            Sources::Kinds => Range {
-                kinds,
-                ..everything
-            },
-            Sources::Everything => everything,
-        }
     }
 
     fn next_unread(&self) -> Unread {
@@ -959,7 +936,7 @@ impl Scan {
                     created_at: rec.created_at(),
                     id: *rec.id(),
                 };
-                self.finish(end, ctx.viewer);
+                self.finish(end);
             }
         }
         let comparisons: usize = ctx.earlier.iter().map(|scan| scan.comparisons(&rec)).sum();
@@ -1057,6 +1034,37 @@ impl Plan {
             return plan(Sources::TagValues { condition }, values, is_only_tag);
         }
         Self::by_kinds_or_time(kinds)
+    }
+
+    fn listed_range<'f>(&self, filter: &'f Filter) -> Range<'f> {
+        let whole = Range::of(filter);
+        let Range {
+            kinds,
+            authors,
+            tags,
+        } = whole;
+        let everything = Range::default();
+        match self.sources {
+            Sources::Ids => whole,
+            Sources::AuthorKinds => Range {
+                kinds,
+                authors,
+                ..everything
+            },
+            Sources::Authors => Range {
+                authors,
+                ..everything
+            },
+            Sources::TagValues { condition } => Range {
+                tags: tags.get(condition..=condition).unwrap_or_default(),
+                ..everything
+            },
+            Sources::Kinds => Range {
+                kinds,
+                ..everything
+            },
+            Sources::Everything => everything,
+        }
     }
 
     fn by_kinds_or_time(distinct_kinds: Option<usize>) -> Self {

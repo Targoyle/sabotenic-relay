@@ -51,6 +51,10 @@ impl Session {
             self.reply_ok(&event, false, &reason);
             return None;
         }
+        let is_readable = self.viewer.can_read(&event);
+        if !is_readable && self.refuse_wrong_signature(worker, &event) {
+            return None;
+        }
         match worker.store().contains(&event.id) {
             Ok(false) => {}
             Ok(true) => {
@@ -65,9 +69,7 @@ impl Session {
                 return None;
             }
         }
-        if let Err(error) = event.verify_signature_of_claimed_id() {
-            self.note_event(worker, &event, error.into());
-            self.reply_ok(&event, false, &format!("invalid: {error}"));
+        if is_readable && self.refuse_wrong_signature(worker, &event) {
             return None;
         }
 
@@ -80,6 +82,15 @@ impl Session {
         let charge = self.charge_for_storing(worker, &event, body.json())?;
         self.receipts_expected += 1;
         Some(Submission::Write(LiveEvent { event, body }, charge))
+    }
+
+    fn refuse_wrong_signature(&mut self, worker: &Worker, event: &Event) -> bool {
+        let Err(error) = event.verify_signature_of_claimed_id() else {
+            return false;
+        };
+        self.note_event(worker, event, error.into());
+        self.reply_ok(event, false, &format!("invalid: {error}"));
+        true
     }
 
     fn charge_for_storing(
