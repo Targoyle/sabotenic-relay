@@ -20,7 +20,7 @@ const PROBE_MIN_SOURCES: usize = 8;
 const REPLACED_SOURCES_PER_PROBED_SOURCE: usize = 4;
 const PROBED_ENTRIES_PER_SOURCE: usize = 2;
 const PROBED_ENTRIES_PER_UNIT: usize = 2;
-const PROBE_FIRST_JUDGEMENT_DIVISOR: usize = 8;
+const PROBE_JUDGEMENT_INTERVAL: usize = 16;
 const DAMAGED_ENTRY: StoreError = StoreError::Corrupt("malformed index entry");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,7 +309,7 @@ impl Probe {
             fallback,
             examined: 0,
             matched: 0,
-            next_judgement: (fallback.source_count / PROBE_FIRST_JUDGEMENT_DIVISOR).max(1),
+            next_judgement: PROBE_JUDGEMENT_INTERVAL,
             passed: None,
         };
         let replaced = fallback.source_count;
@@ -357,9 +357,8 @@ impl Probe {
         if self.examined < self.next_judgement {
             return true;
         }
-        while self.next_judgement <= self.examined {
-            self.next_judgement = self.next_judgement.saturating_mul(2);
-        }
+        let judged_intervals = self.examined / PROBE_JUDGEMENT_INTERVAL;
+        self.next_judgement = (judged_intervals + 1).saturating_mul(PROBE_JUDGEMENT_INTERVAL);
         let secs_before = |at| passed.started_at.saturating_sub(at);
         Outlook {
             examined: self.examined,
@@ -1194,10 +1193,11 @@ mod tests {
     }
 
     #[test]
-    fn 見込みは範囲数の_8_分の_1_から_2_倍ごとに_1_回だけ判定する() {
+    fn 見込みは_16_件ごとに_1_回だけ判定し上限件数では必ず打ち切る() {
         for (authors, expected) in [
-            (40, vec![5, 10, 20, 40, 80, 80]),
-            (9, vec![1, 2, 4, 8, 16, 18, 18]),
+            (40, vec![16, 32, 48, 64, 80, 80]),
+            (9, vec![16, 18, 18]),
+            (8, vec![16, 16]),
         ] {
             let mut probe = passed_from_100_to_50(authors);
             let mut stopped_at = Vec::new();
@@ -1214,17 +1214,19 @@ mod tests {
     }
 
     #[test]
-    fn 複数の区切りを一度に越えたら判定は_1_回だけで次の区切りは調べた件数より後になる() {
+    fn 複数の境界を一度に越えたら判定は_1_回だけで次の境界は調べた件数より後になる() {
         let mut probe = passed_from_100_to_50(40);
         let mut stops_at = |examined| {
             probe.examined = examined;
             !probe.should_continue(None, None)
         };
-        assert!(!stops_at(4));
+        assert!(!stops_at(15));
         assert!(stops_at(23));
         assert!(!stops_at(23));
-        assert!(!stops_at(39));
-        assert!(stops_at(41));
+        assert!(!stops_at(31));
+        assert!(stops_at(50));
+        assert!(!stops_at(63));
+        assert!(stops_at(64));
         assert!(!stops_at(79));
         assert!(stops_at(85));
     }

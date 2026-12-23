@@ -184,10 +184,9 @@ fn 先行走査が保持するメモリは_kind_の数で決まり切り替え�
         "{held}"
     );
 
-    let examined = sources / 8;
-    let by_known = examined / 2;
-    let held = held_after(to_open + examined / 2 + by_known + sources);
-    let with_entries_left = (sources - examined) / 2;
+    let examined_before_known_authors = 16;
+    let held = held_after(to_open + examined_before_known_authors / 2 + sources);
+    let with_entries_left = sources / 2;
     assert!(held >= with_entries_left * BYTES_PER_SOURCE, "{held}");
     assert!(
         held <= sources * BYTES_PER_SOURCE + BYTES_PER_QUERY,

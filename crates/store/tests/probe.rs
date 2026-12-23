@@ -228,50 +228,50 @@ fn 見込みがあっても上限件数に達したら従来の方法で続き�
 }
 
 #[test]
-fn 見込みが無いフィルターは範囲数の_8_分の_1_を調べた時点で従来の方法に切り替わる() {
-    let author = |created_at| if created_at % 20 == 10 { 3 } else { STRANGER };
+fn limit_が大きく一致が無いフィルターは_16_件で従来の方法に切り替わる() {
+    let author = |created_at| if created_at % 20 == 3 { 3 } else { STRANGER };
     let events = timeline((941..=1_000).map(|created_at| (created_at, author(created_at))));
-    let sources = 40;
-    let authors = || followed(1..=sources, &[KIND]);
-    let nobody = || followed(sources + 1..=sources * 2, &[KIND]);
-    let sources = u64::from(sources);
-    let by_switching =
-        |examined, found_later: u64| cost_of_probing(examined, 0) + sources + 2 * found_later;
+    let authors = || followed(1..=40, &[KIND]);
+    let nobody = || followed(41..=80, &[KIND]);
+    let by_switching_after_16 = |found_later: u64| cost_of_probing(16, 0) + 40 + 2 * found_later;
 
-    let first = sources / 8;
     assert_eq!(
         effort(&events, limit(authors(), 80)),
-        by_switching(first, 3)
+        by_switching_after_16(3)
     );
-    assert_eq!(effort(&events, since(authors(), 1)), by_switching(first, 3));
-    let both = since(limit(nobody(), 80), 1);
-    assert_eq!(effort(&events, both), by_switching(first, 0));
-
-    assert_eq!(effort(&events, limit(nobody(), 31)), by_switching(first, 0));
-    let second = 2 * first;
     assert_eq!(
-        effort(&events, limit(nobody(), 30)),
-        by_switching(second, 0)
+        effort(&events, since(authors(), 1)),
+        by_switching_after_16(3)
+    );
+    let both = since(limit(nobody(), 80), 1);
+    assert_eq!(effort(&events, both), by_switching_after_16(0));
+    assert_eq!(
+        effort(&events, limit(nobody(), 9)),
+        by_switching_after_16(0)
     );
 }
 
 #[test]
-fn 最初の区切りまでに一致が無くても残り件数が少なければ先行走査を続けて完了する() {
-    let author = |created_at| if created_at <= 52 { 3 } else { STRANGER };
+fn limit_が小さいフィルターは一致が_0_件でも_16_件では切り替わらない() {
+    let author = |created_at| if created_at <= 40 { 3 } else { STRANGER };
     let events = timeline((1..=60).map(|created_at| (created_at, author(created_at))));
     let latest_3 = limit(followed(1..=40, &[KIND]), 3);
-    assert_eq!(effort(&events, latest_3), cost_of_probing(11, 3));
+    assert_eq!(effort(&events, latest_3), cost_of_probing(23, 3));
+
+    let nobody = |most| limit(followed(41..=80, &[KIND]), most);
+    assert_eq!(effort(&events, nobody(8)), cost_of_probing(32, 0) + 40);
+    assert_eq!(effort(&events, nobody(1)), cost_of_probing(60, 0));
 }
 
 #[test]
-fn 件数の見込みがあれば最初の区切りの後も先行走査を続けて完了する() {
+fn 件数の見込みがあれば最初の判定の後も先行走査を続けて完了する() {
     let events = timeline((1..=60).map(|n| (n, if n % 2 == 0 { 3 } else { STRANGER })));
     let latest_15 = limit(followed(1..=20, &[KIND]), 15);
     assert_eq!(effort(&events, latest_15), cost_of_probing(29, 15));
 }
 
 #[test]
-fn 期間の見込みがあれば最初の区切りの後も先行走査を続けて読み切る() {
+fn 期間の見込みがあれば最初の判定の後も先行走査を続けて読み切る() {
     let events = timeline((1..=60).map(|n| (n, STRANGER)));
     let last_35 = since(followed(1..=20, &[KIND]), 26);
     assert_eq!(effort(&events, last_35.clone()), cost_of_probing(35, 0));
@@ -334,9 +334,9 @@ fn 複数の_kind_と_kind_の無いフィルターでも切り替えの前後�
 
 #[test]
 fn 切り替えの境界に同じ時刻と同じ_id_先頭のイベントがあっても重複も欠落もしない() {
-    for before in 0..6 {
+    for before in 8..=14 {
         let mut events =
-            timeline((0..before).map(|n| (510 - n, if n == 1 { 1 } else { STRANGER })));
+            timeline((0..before).map(|n| (530 - n, if n == 1 { 1 } else { STRANGER })));
         for n in 0..5u8 {
             let author = if n % 2 == 0 { n + 1 } else { STRANGER };
             let mut same_head = event(100, author, KIND, 500, &[]);
@@ -356,9 +356,10 @@ fn 切り替えの境界に同じ時刻と同じ_id_先頭のイベントがあ�
         let ids: HashSet<Id> = events.iter().map(|ev| ev.id).collect();
         assert_eq!(ids.len(), events.len());
 
-        let filter = since(followed(1..=8, &[KIND]), 1);
+        let sources = 12;
+        let filter = since(followed(1..=sources, &[KIND]), 1);
         let same_order = 6;
-        let examined = 8.max(before as usize + 1 + same_order);
+        let examined = 16.max(before as usize + 1 + same_order);
         let mut newest_first: Vec<&Event> = events.iter().collect();
         newest_first.sort_by_key(|ev| order(ev));
         let (probed, later) = newest_first.split_at(examined);
@@ -368,7 +369,7 @@ fn 切り替えの境界に同じ時刻と同じ_id_先頭のイベントがあ�
         };
         let to_sort = same_order as u64;
         let probing = cost_of_probing(examined as u64, found(probed)) + to_sort;
-        let expected = probing + 8 + 2 * found(later);
+        let expected = probing + u64::from(sources) + 2 * found(later);
         assert_eq!(effort(&events, filter.clone()), expected);
         for most in 1..=16 {
             effort(&events, limit(filter.clone(), most));
@@ -495,7 +496,7 @@ fn ステップの間に書き込みがあっても同じイベントを_2_回�
 
 #[test]
 fn 切り替えの直前に返したイベントを同じ_id_で保存し直しても_2_回返さない() {
-    const EXAMINED: u64 = 8;
+    const EXAMINED: u64 = 16;
     let t = TestStore::new();
     for n in 1..EXAMINED as u8 {
         t.write(&event(
