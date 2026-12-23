@@ -19,6 +19,7 @@ pub(crate) const SCHEMA_VERSION: u32 = 2;
 
 pub(crate) const META_SCHEMA: &[u8] = b"schema";
 pub(crate) const META_NEXT_SERIAL: &[u8] = b"next_serial";
+pub(crate) const FIRST_SERIAL: u64 = 1;
 
 pub(crate) const BYTES_PER_UNIT: usize = 4096;
 
@@ -519,7 +520,7 @@ pub(crate) fn read_next_serial(dbs: &Dbs, txn: &RoTxn<'_>) -> Result<u64> {
             .try_into()
             .map(u64::from_be_bytes)
             .map_err(|_| StoreError::Corrupt("unreadable next serial"))?,
-        None => 1,
+        None => FIRST_SERIAL,
     };
     if let Some((last, _)) = dbs.events.last(txn)? {
         let last = last

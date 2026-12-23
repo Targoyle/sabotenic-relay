@@ -1,11 +1,12 @@
 mod authorization;
+mod failures;
 mod methods;
 mod replay;
 #[cfg(test)]
 mod tests;
 
 use std::convert::Infallible;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sabotenic_ws::{BodyLengthError, Request as HttpRequest};
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use tokio::time::Instant;
 
 pub use self::authorization::Authorization;
 use self::authorization::{AuthorizationError, Verifier};
+use self::failures::FailedAuthorizations;
 use self::methods::{Call, Change, List, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
@@ -20,6 +22,7 @@ use crate::config::Config;
 use crate::erasure::{Banned, Eraser};
 use crate::metrics::ManagementResult;
 use crate::moderation::{ChangeError, Key, Moderation, State};
+use crate::rate::WaitMillis;
 use crate::repeated::RepeatedReports;
 
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
@@ -40,6 +43,8 @@ pub enum CallRefusal {
     TooLarge,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("too many failed authorizations; try again in {} seconds", retry_after_secs(*.0))]
+    TooManyFailures(WaitMillis),
 }
 
 impl CallRefusal {
@@ -49,8 +54,20 @@ impl CallRefusal {
             Self::BodyLength(error) => error.status(),
             Self::TooLarge => 413,
             Self::Unauthorized => 401,
+            Self::TooManyFailures(_) => 429,
         }
     }
+
+    pub fn retry_after_secs(self) -> Option<u64> {
+        match self {
+            Self::TooManyFailures(wait) => Some(retry_after_secs(wait)),
+            _ => None,
+        }
+    }
+}
+
+fn retry_after_secs(WaitMillis(wait): WaitMillis) -> u64 {
+    wait.div_ceil(1000)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +131,7 @@ pub struct Management {
     max_body_bytes: usize,
     erases_banned_events: bool,
     used: Mutex<UsedAuthorizations>,
+    failures: Mutex<FailedAuthorizations>,
     refusals: Mutex<RepeatedReports<AuthorizationError>>,
 }
 
@@ -127,6 +145,7 @@ impl Management {
             used: Mutex::new(UsedAuthorizations::refusing_until(
                 moderation.last_authorized_at(),
             )),
+            failures: Mutex::default(),
             refusals: Mutex::default(),
             moderation,
         })
@@ -145,6 +164,10 @@ impl Management {
             .ok()
             .filter(|len| *len <= self.max_body_bytes)
             .ok_or(CallRefusal::TooLarge)?;
+        if let Err(wait) = self.failures().check(source, Instant::now()) {
+            self.report(AuthorizationError::TooManyFailures, source);
+            return Err(CallRefusal::TooManyFailures(wait));
+        }
         let authorization = self
             .verifier
             .verify(request, now)
@@ -290,7 +313,19 @@ impl Management {
         }
     }
 
+    fn failures(&self) -> MutexGuard<'_, FailedAuthorizations> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn refuse(&self, error: AuthorizationError, source: Source) -> CallRefusal {
+        if error.is_found_by_hashing_or_verifying() {
+            self.failures().count(source, Instant::now());
+        }
+        self.report(error, source);
+        CallRefusal::Unauthorized
+    }
+
+    fn report(&self, error: AuthorizationError, source: Source) {
         tracing::debug!(%source, reason = %error, "refused a call of the management API");
         let due = self
             .refusals
@@ -305,7 +340,6 @@ impl Management {
                 "refusing calls of the management API without valid authorization"
             );
         }
-        CallRefusal::Unauthorized
     }
 }
 
