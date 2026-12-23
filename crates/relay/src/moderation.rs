@@ -83,11 +83,7 @@ impl Moderation {
         }
     }
 
-    pub fn open(config: &Config) -> Result<Self, ModerationError> {
-        Self::open_as(config, None)
-    }
-
-    pub fn open_as(config: &Config, relay_pubkey: Option<Pubkey>) -> Result<Self, ModerationError> {
+    pub fn open(config: &Config, relay_pubkey: Option<Pubkey>) -> Result<Self, ModerationError> {
         let file = state_file(config);
         let mut state = State::default();
         if let Some(file) = &file {

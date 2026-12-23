@@ -1,5 +1,7 @@
 use tokio::time::Instant;
 
+use crate::quota::Quota;
+
 const MILLI: u64 = 1000;
 
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +56,36 @@ impl TokenBucket {
         let full = u64::from(self.limit.burst) * MILLI;
         self.milli_tokens = self.milli_tokens.saturating_add(gained).min(full);
         self.refilled_at += std::time::Duration::from_millis(millis);
+    }
+}
+
+#[derive(Debug)]
+pub struct ClientRate {
+    connection: TokenBucket,
+    quota: Quota,
+    take_from_quota: fn(&Quota, Instant) -> Result<(), WaitMillis>,
+}
+
+impl ClientRate {
+    pub fn of_events(limit: RateLimit, quota: Quota, now: Instant) -> Self {
+        Self {
+            connection: TokenBucket::new(limit, now),
+            quota,
+            take_from_quota: Quota::take_event,
+        }
+    }
+
+    pub fn of_requests(limit: RateLimit, quota: Quota, now: Instant) -> Self {
+        Self {
+            connection: TokenBucket::new(limit, now),
+            quota,
+            take_from_quota: Quota::take_request,
+        }
+    }
+
+    pub fn take(&mut self, now: Instant) -> Result<(), WaitMillis> {
+        self.connection.take(now)?;
+        (self.take_from_quota)(&self.quota, now)
     }
 }
 

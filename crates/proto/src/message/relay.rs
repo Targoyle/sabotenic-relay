@@ -4,6 +4,7 @@ use crate::json::{Controls, write_hex, write_string, write_uint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EoseHint {
+    Auth,
     Finish,
     More,
 }
@@ -11,6 +12,7 @@ pub enum EoseHint {
 impl EoseHint {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auth => "auth",
             Self::Finish => "finish",
             Self::More => "more",
         }

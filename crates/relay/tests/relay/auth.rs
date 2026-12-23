@@ -21,7 +21,7 @@ const READING_REFUSED: &str = "auth-required: this relay only serves authenticat
 const WRITING_REFUSED: &str =
     "auth-required: this relay only accepts events from authenticated users";
 
-fn start(adjust: impl FnOnce(&mut Config)) -> TestRelay {
+pub fn start(adjust: impl FnOnce(&mut Config)) -> TestRelay {
     TestRelay::start(|config| {
         config.nips.nip42 = true;
         config.server.public_url = Some(PublicUrl::try_from(URL.to_owned()).unwrap());
@@ -69,10 +69,14 @@ fn refused(reason: &str) -> (bool, String) {
     (false, reason.to_owned())
 }
 
+pub fn authenticate_as(client: &mut Client, seed: u64, challenge: &str) {
+    let event = answer(seed, challenge);
+    assert_eq!(authenticate(client, &event), accepted());
+}
+
 fn authenticated_as(relay: &TestRelay, seed: u64) -> Client {
     let (mut client, challenge) = challenged(relay);
-    let event = answer(seed, &challenge);
-    assert_eq!(authenticate(&mut client, &event), accepted());
+    authenticate_as(&mut client, seed, &challenge);
     client
 }
 

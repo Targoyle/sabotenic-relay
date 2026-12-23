@@ -8,6 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use crate::client_address::Source;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::query::Slice;
+use crate::quota::StorageCharge;
 
 const EVENT_OVERHEAD_BYTES: usize = 512;
 const TAG_ELEMENT_OVERHEAD_BYTES: usize = 64;
@@ -114,9 +115,12 @@ impl EventBudget {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Submitter {
-    Client(Client),
+    Client {
+        client: Client,
+        charge: StorageCharge,
+    },
     Relay,
 }
 

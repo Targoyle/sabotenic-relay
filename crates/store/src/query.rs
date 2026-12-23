@@ -11,6 +11,7 @@ use sabotenic_proto::{EventView, Filter, HyperLogLog, Id};
 use crate::keys::{Index, Prefix, Short, Slot, Tail, short, tag_key};
 use crate::record::Record;
 use crate::store::{BYTES_PER_UNIT, Dbs, Store, parse_slot};
+use crate::viewer::{Range, Viewer};
 use crate::{Result, StoreError};
 
 const MAX_AUTHOR_KIND_SOURCES: usize = 4096;
@@ -41,7 +42,11 @@ pub struct Query(Engine);
 
 impl Query {
     pub fn new(filters: Vec<Filter>, now: u64) -> Self {
-        Self(Engine::new(filters, now))
+        Self::for_viewer(filters, now, Viewer::default())
+    }
+
+    pub fn for_viewer(filters: Vec<Filter>, now: u64, viewer: Viewer) -> Self {
+        Self(Engine::new(filters, now, viewer))
     }
 
     pub fn sources_needed(filters: &[Filter]) -> usize {
@@ -57,6 +62,10 @@ impl Query {
         self.0.effort
     }
 
+    pub fn may_have_withheld(&self) -> bool {
+        self.0.may_have_withheld
+    }
+
     pub fn has_returned(&self, record: &Record<'_>) -> bool {
         self.0.scans.iter().any(|scan| scan.has_returned(record))
     }
@@ -70,13 +79,17 @@ pub struct Count {
 }
 
 impl Count {
-    pub fn new(mut filters: Vec<Filter>, now: u64) -> Self {
+    pub fn new(filters: Vec<Filter>, now: u64) -> Self {
+        Self::for_viewer(filters, now, Viewer::default())
+    }
+
+    pub fn for_viewer(mut filters: Vec<Filter>, now: u64, viewer: Viewer) -> Self {
         for filter in &mut filters {
             filter.limit = None;
         }
         Self {
             hll: HyperLogLog::for_filters(&filters).map(Box::new),
-            engine: Engine::new(filters, now),
+            engine: Engine::new(filters, now, viewer),
             total: 0,
         }
     }
@@ -143,7 +156,7 @@ impl Store {
         let Some(rec) = snapshot.record(slot.serial())? else {
             return Ok(Completeness::Unknown);
         };
-        let is_left = scan.accepts(&rec, engine.now)? && !query.has_returned(&rec);
+        let is_left = scan.accepts(&rec, engine.now, &engine.viewer)? && !query.has_returned(&rec);
         Ok(if is_left {
             Completeness::HasMore
         } else {
@@ -207,17 +220,24 @@ struct Engine {
     waiting: vec::IntoIter<Filter>,
     scans: Vec<Scan>,
     now: u64,
+    viewer: Viewer,
     effort: u64,
     may_have_left_out: bool,
+    may_have_withheld: bool,
 }
 
 impl Engine {
-    fn new(filters: Vec<Filter>, now: u64) -> Self {
+    fn new(filters: Vec<Filter>, now: u64, viewer: Viewer) -> Self {
+        let is_withheld = |filter: &Filter| {
+            !returns_nothing(filter) && viewer.may_be_denied_in(Range::of(filter))
+        };
         Self {
             may_have_left_out: filters.iter().any(is_skipped_by_limit),
+            may_have_withheld: filters.iter().any(is_withheld),
             waiting: filters.into_iter(),
             scans: Vec::new(),
             now,
+            viewer,
             effort: 0,
         }
     }
@@ -276,7 +296,8 @@ impl Engine {
                     break;
                 };
                 let is_first = self.scans.is_empty();
-                self.scans.push(Scan::new(filter, purpose, is_first));
+                let scan = Scan::new(filter, &self.viewer, purpose, is_first);
+                self.scans.push(scan);
             }
             let Some((scan, earlier)) = self.scans.split_last_mut() else {
                 break;
@@ -285,6 +306,7 @@ impl Engine {
                 dbs: &store.dbs,
                 txn: &txn,
                 now: self.now,
+                viewer: &self.viewer,
                 has_removing,
                 purpose,
                 earlier,
@@ -301,6 +323,7 @@ struct Context<'a, 't, 'e> {
     dbs: &'a Dbs,
     txn: &'t RoTxn<'e>,
     now: u64,
+    viewer: &'a Viewer,
     has_removing: bool,
     purpose: Purpose,
     earlier: &'a [Scan],
@@ -324,6 +347,7 @@ impl<'t> Context<'_, 't, '_> {
 struct Scan {
     filter: Filter,
     plan: Plan,
+    is_restricted: bool,
     counts_by_source: bool,
     comparisons_per_tag: usize,
     remaining: Option<u64>,
@@ -481,9 +505,11 @@ struct Cursor<'t> {
 }
 
 impl Scan {
-    fn new(mut filter: Filter, purpose: Purpose, is_first: bool) -> Self {
+    fn new(mut filter: Filter, viewer: &Viewer, purpose: Purpose, is_first: bool) -> Self {
         sort_values(&mut filter);
-        let without_probe = Plan::new(&filter);
+        let is_restricted = viewer.may_be_denied_in(Range::of(&filter));
+        let mut without_probe = Plan::new(&filter);
+        without_probe.settled_by_index &= !is_restricted;
         let returns_events = purpose == Purpose::Return;
         let probing = if returns_events {
             Probe::new(&filter, without_probe)
@@ -510,6 +536,7 @@ impl Scan {
                 _ => Vec::new(),
             },
             plan,
+            is_restricted,
             remaining: filter.limit,
             probe,
             resume_after: None,
@@ -551,19 +578,52 @@ impl Scan {
             } else if self.leaves_unpromising_probe() {
                 cursors.clear();
             } else if !self.take_next_group(ctx, &mut cursors, meter)? {
-                self.finish(End::All);
+                self.finish(End::All, ctx.viewer);
             }
         }
         Ok(ControlFlow::Continue(()))
     }
 
-    fn finish(&mut self, end: End) {
+    fn finish(&mut self, end: End, viewer: &Viewer) {
         self.end = Some(end);
-        self.unread = self.next_unread();
+        self.unread = match end {
+            End::At { .. } if viewer.may_be_denied_in(self.listed_range()) => Unread::Unknown,
+            _ => self.next_unread(),
+        };
         self.probe = None;
         self.tag_keys = Vec::new();
         self.heads = BinaryHeap::new();
         self.pending = VecDeque::new();
+    }
+
+    fn listed_range(&self) -> Range<'_> {
+        let Range {
+            kinds,
+            authors,
+            tags,
+        } = Range::of(&self.filter);
+        let everything = Range::default();
+        match self.plan.sources {
+            Sources::Ids => Range::of(&self.filter),
+            Sources::AuthorKinds => Range {
+                kinds,
+                authors,
+                ..everything
+            },
+            Sources::Authors => Range {
+                authors,
+                ..everything
+            },
+            Sources::TagValues { condition } => Range {
+                tags: tags.get(condition..=condition).unwrap_or_default(),
+                ..everything
+            },
+            Sources::Kinds => Range {
+                kinds,
+                ..everything
+            },
+            Sources::Everything => everything,
+        }
     }
 
     fn next_unread(&self) -> Unread {
@@ -880,8 +940,12 @@ impl Scan {
             }
             meter.spend(1);
         }
-        meter.spend(self.comparisons(&rec) / COMPARISONS_PER_UNIT);
-        if !self.accepts(&rec, ctx.now)? {
+        let mut comparisons = self.comparisons(&rec);
+        if self.is_restricted {
+            comparisons = comparisons.saturating_add(ctx.viewer.comparisons(&rec));
+        }
+        meter.spend(comparisons / COMPARISONS_PER_UNIT);
+        if !self.accepts(&rec, ctx.now, ctx.viewer)? {
             return Ok(ControlFlow::Continue(()));
         }
 
@@ -891,10 +955,11 @@ impl Scan {
         if let Some(remaining) = &mut self.remaining {
             *remaining = remaining.saturating_sub(1);
             if *remaining == 0 {
-                self.finish(End::At {
+                let end = End::At {
                     created_at: rec.created_at(),
                     id: *rec.id(),
-                });
+                };
+                self.finish(end, ctx.viewer);
             }
         }
         let comparisons: usize = ctx.earlier.iter().map(|scan| scan.comparisons(&rec)).sum();
@@ -908,8 +973,10 @@ impl Scan {
         Ok(sink(Some(&rec)))
     }
 
-    fn accepts(&self, rec: &Record<'_>, now: u64) -> Result<bool> {
-        Ok(!rec.is_expired(now) && rec.matches(&self.filter)?)
+    fn accepts(&self, rec: &Record<'_>, now: u64, viewer: &Viewer) -> Result<bool> {
+        Ok(!rec.is_expired(now)
+            && rec.matches(&self.filter)?
+            && (!self.is_restricted || viewer.can_read(rec)))
     }
 
     fn lists_author_of(&self, rec: &Record<'_>) -> bool {
@@ -1073,7 +1140,7 @@ mod tests {
     }
 
     fn chosen(filter: &Filter) -> (Option<Index>, usize, bool) {
-        let scan = Scan::new(filter.clone(), Purpose::Count, true);
+        let scan = Scan::new(filter.clone(), &Viewer::default(), Purpose::Count, true);
         let Plan {
             sources,
             source_count,
@@ -1139,7 +1206,7 @@ mod tests {
 
     fn probed(filter: &Filter) -> Option<(Index, usize)> {
         let by_filter = Plan::new(filter);
-        let scan = Scan::new(filter.clone(), Purpose::Return, true);
+        let scan = Scan::new(filter.clone(), &Viewer::default(), Purpose::Return, true);
         let Some(probe) = scan.probe else {
             assert_eq!(scan.plan, by_filter);
             return None;
@@ -1148,7 +1215,7 @@ mod tests {
         assert_eq!(probe.most_entries(), by_filter.source_count * 2);
         assert!(!scan.plan.settled_by_index && !scan.counts_by_source);
         assert_eq!(
-            Scan::new(filter.clone(), Purpose::Count, true).plan,
+            Scan::new(filter.clone(), &Viewer::default(), Purpose::Count, true).plan,
             by_filter
         );
         Some((scan.plan.sources.index(), scan.plan.source_count))

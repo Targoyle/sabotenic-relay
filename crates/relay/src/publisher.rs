@@ -400,7 +400,7 @@ mod tests {
             let events: Vec<Event> = self
                 .written
                 .try_iter()
-                .inspect(|incoming| assert_eq!(incoming.submitter, Submitter::Relay))
+                .inspect(|incoming| assert!(matches!(incoming.submitter, Submitter::Relay)))
                 .map(|incoming| incoming.live.event)
                 .collect();
             for event in &events {

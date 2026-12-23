@@ -15,8 +15,10 @@ mod policy;
 mod process;
 mod rates;
 mod relay_key;
+mod restricted_reads;
 mod search;
 mod search_page;
+mod source_limits;
 #[cfg(unix)]
 mod unix_socket;
 mod version;

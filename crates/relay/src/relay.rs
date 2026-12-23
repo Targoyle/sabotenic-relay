@@ -17,6 +17,7 @@ use crate::config::{Config, ConfigError, Durability, ListenAddress};
 use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
+use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::listen::Listening;
@@ -25,6 +26,7 @@ use crate::moderation::{Moderation, ModerationError};
 use crate::policy;
 use crate::publisher::{Draft, Publisher, PublisherParts};
 use crate::query::{SliceLimits, run_query_thread};
+use crate::read_rules::read_rules;
 use crate::refused_events::RefusedEvents;
 use crate::relay_key;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
@@ -89,7 +91,7 @@ impl Relay {
         let countries = CountryRules::load(&config.access)?;
         let key = relay_key::load(&config.server).map_err(ConfigError::from)?;
         let pubkey = key.as_ref().map(SigningKey::pubkey);
-        let moderation = Arc::new(Moderation::open_as(&config, pubkey)?);
+        let moderation = Arc::new(Moderation::open(&config, pubkey)?);
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
@@ -124,11 +126,13 @@ impl Relay {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
+            read_rules: read_rules(&config.nips),
             rules: HandshakeRules::new(&config, moderation, countries, icon),
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
             refused_events: RefusedEvents::default(),
@@ -143,6 +147,7 @@ impl Relay {
             writer_options(config),
             incoming,
             inboxes.clone(),
+            shared.free_space.clone(),
             shared.access_log.clone(),
         );
         if let Some(recorder) = recorder {
