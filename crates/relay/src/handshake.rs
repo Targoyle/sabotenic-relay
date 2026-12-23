@@ -20,6 +20,7 @@ use crate::config::Config;
 use crate::country_rules::CountryRules;
 use crate::icon::{ICON_PATH, Icon};
 use crate::management::{IncomingCall, Management};
+use crate::metrics::{self, ConnectionRefusal};
 use crate::moderation::Moderation;
 
 #[derive(Debug)]
@@ -156,12 +157,14 @@ impl HandshakeRules {
             Ok(source) => source,
             Err(error) => {
                 tracing::debug!(%peer, %error, "refused a request whose source cannot be determined");
+                metrics::count_refused_connection(ConnectionRefusal::SourceUnknown);
                 return finished(write_refusal(out, 400, &[CLOSE]));
             }
         };
         visit.source = source;
         if self.moderation.blocks(source) {
             tracing::debug!(%source, "refused a request from a blocked address");
+            metrics::count_refused_connection(ConnectionRefusal::SourceBlocked);
             return finished(write_refusal(out, 403, &[CLOSE]));
         }
         if let Some(countries) = &self.countries {
@@ -169,6 +172,7 @@ impl HandshakeRules {
             visit.country = checked.country;
             if let Err(refusal) = checked.result {
                 countries.report(refusal, source);
+                metrics::count_refused_connection(ConnectionRefusal::Country);
                 return finished(write_refusal(out, 403, &[CLOSE]));
             }
         }
@@ -177,6 +181,7 @@ impl HandshakeRules {
         };
         if !admit(source) {
             tracing::debug!(%source, "refused a connection over the per-source limit");
+            metrics::count_refused_connection(ConnectionRefusal::SourceFull);
             return finished(write_refusal(out, 429, &[CLOSE]));
         }
         let root = match route {
@@ -194,7 +199,10 @@ impl HandshakeRules {
                 Some(management) if request.method() == "POST" => {
                     match management.accept(request, source, unix_now()) {
                         Ok(call) => Ok(Answer::Called(call)),
-                        Err(refusal) => finished(call::write_refusal(out, refusal)),
+                        Err(refusal) => {
+                            metrics::count_management_call(refusal.into());
+                            finished(call::write_refusal(out, refusal))
+                        }
                     }
                 }
                 _ => finished(root.answer(request, &self.moderation, out)),

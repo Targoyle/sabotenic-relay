@@ -6,17 +6,15 @@ use sabotenic_store::Viewer;
 use tokio::time::Instant;
 
 use super::Session;
-use crate::access_log::name_of_verify_error;
 use crate::clock::unix_now;
 use crate::config::Config;
+use crate::metrics::{self, AuthenticationFailure};
 use crate::rate::WaitMillis;
 use crate::worker::Worker;
 
 const CHALLENGE_BYTES: usize = 16;
 const CHALLENGE_TAG: &str = "challenge";
 const RELAY_TAG: &str = "relay";
-const RATE_LIMITED: &str = "rate_limited";
-const MALFORMED: &str = "malformed";
 
 #[derive(Debug, Default)]
 pub(super) struct Authentication {
@@ -74,16 +72,16 @@ enum AuthRefusal {
 }
 
 impl AuthRefusal {
-    fn name_in_log(self) -> &'static str {
+    fn label(self) -> AuthenticationFailure {
         match self {
-            Self::NotSupported => "not_supported",
-            Self::NoChallenge => "no_challenge",
-            Self::WrongKind => "wrong_kind",
-            Self::WrongTime { .. } => "wrong_time",
-            Self::WrongChallenge => "wrong_challenge",
-            Self::WrongRelay => "wrong_relay",
-            Self::TooManyPubkeys { .. } => "too_many_pubkeys",
-            Self::Unverified(error) => name_of_verify_error(error),
+            Self::NotSupported => AuthenticationFailure::NotSupported,
+            Self::NoChallenge => AuthenticationFailure::NoChallenge,
+            Self::WrongKind => AuthenticationFailure::WrongKind,
+            Self::WrongTime { .. } => AuthenticationFailure::WrongTime,
+            Self::WrongChallenge => AuthenticationFailure::WrongChallenge,
+            Self::WrongRelay => AuthenticationFailure::WrongRelay,
+            Self::TooManyPubkeys { .. } => AuthenticationFailure::TooManyPubkeys,
+            Self::Unverified(error) => error.into(),
         }
     }
 }
@@ -165,7 +163,11 @@ impl Session {
 
     pub(super) fn on_auth(&mut self, worker: &Worker, event: &Event) {
         if let Err(WaitMillis(wait)) = self.req_rate.take(Instant::now()) {
-            self.note_auth(worker, Some(&event.pubkey), Err(RATE_LIMITED));
+            self.note_auth(
+                worker,
+                Some(&event.pubkey),
+                Err(AuthenticationFailure::RateLimited),
+            );
             self.outbox.push_message(RelayMessage::Ok {
                 event_id: &event.id,
                 accepted: false,
@@ -176,8 +178,11 @@ impl Session {
         }
         let config = &worker.shared().config;
         let result = self.authentication.accept(config, event, unix_now());
-        let result_in_log = result.map_err(AuthRefusal::name_in_log);
-        self.note_auth(worker, Some(&event.pubkey), result_in_log);
+        self.note_auth(
+            worker,
+            Some(&event.pubkey),
+            result.map_err(AuthRefusal::label),
+        );
         match result {
             Ok(()) => {
                 self.viewer =
@@ -189,16 +194,18 @@ impl Session {
     }
 
     pub(super) fn note_malformed_auth(&self, worker: &Worker) {
-        self.note_auth(worker, None, Err(MALFORMED));
+        self.note_auth(worker, None, Err(AuthenticationFailure::Malformed));
     }
 
     fn note_auth(
         &self,
         worker: &Worker,
         pubkey: Option<&Pubkey>,
-        result: Result<(), &'static str>,
+        result: Result<(), AuthenticationFailure>,
     ) {
+        metrics::count_authentication(result);
         if let Some(log) = worker.access_log() {
+            let result = result.map_err(AuthenticationFailure::name);
             log.auth(self.client, pubkey, result);
         }
     }

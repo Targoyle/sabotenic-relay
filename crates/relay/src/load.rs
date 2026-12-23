@@ -52,7 +52,6 @@ impl SourceLoad {
         }
     }
 
-    #[cfg(test)]
     pub fn used(&self) -> Load {
         *self.lock()
     }

@@ -23,6 +23,7 @@ mod listen;
 mod load;
 mod management;
 mod memory;
+mod metrics;
 mod moderation;
 #[cfg(target_os = "linux")]
 mod open_files;

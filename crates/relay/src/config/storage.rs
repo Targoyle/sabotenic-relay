@@ -11,6 +11,7 @@ const WRITER_READERS: usize = 1;
 const MAX_WRITE_QUEUE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_COMMIT_INTERVAL_MS: u64 = 1000;
 const INDEXER_READERS: usize = 1;
+const METRICS_READERS: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -76,10 +77,13 @@ impl Config {
         if s.query_threads == 0 || s.query_threads > 256 {
             return invalid("storage.query_threads must be between 1 and 256");
         }
-        let other_readers = match self.nips.nip50 {
-            true => WRITER_READERS + INDEXER_READERS,
-            false => WRITER_READERS,
-        };
+        let mut other_readers = WRITER_READERS;
+        if self.nips.nip50 {
+            other_readers += INDEXER_READERS;
+        }
+        if self.metrics.are_reported() {
+            other_readers += METRICS_READERS;
+        }
         let readers_in_use = self.worker_count() + s.query_threads + other_readers;
         if usize::try_from(s.max_readers).is_ok_and(|max| max < readers_in_use) {
             return invalid(format!(
@@ -146,7 +150,7 @@ mod tests {
         assert_invalid(&[
             "[storage]\nmap_size_mib = 0\n",
             "[storage]\nquery_threads = 0\n",
-            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 6\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n",
             "[storage]\nquery_slice_bytes = 0\n",
             "[storage]\nwrite_budget = 0\n",
             "[storage]\nwrite_budget = 8193\n",
@@ -161,7 +165,7 @@ mod tests {
             "[storage]\ndurability = \"no-meta-sync\"\n",
             "[storage]\ncommit_interval_ms = 0\n",
             "[storage]\ncommit_interval_ms = 1000\n",
-            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n",
         ]);
     }
 }
