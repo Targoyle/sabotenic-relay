@@ -839,6 +839,7 @@ uv run python -m tools.soak crash --rounds 10
 | `--keep` | なし | 成功しても作業ディレクトリを残す |
 | `mixed --seconds <秒>` | 60 | 負荷をかける時間。起動、後片付け、検査に 10 秒から 30 秒を加えた時間がかかる |
 | `mixed --only <種類>` | すべて | 指定した種類のクライアントだけを動かす。繰り返し指定できる。原因の操作を絞るときに使う。種類の名前は `mixed --help` で確認する |
+| `mixed --set <表.項目=値>` | なし | リレーの設定を TOML の形式で変更する。繰り返し指定できる（例：`--set search.memory_mib=16`） |
 | `crash --rounds <回数>` | 10 | 強制終了の回数。1 回に 5 秒から 10 秒かかる |
 
 `--binary`、`--seed`、`--keep` は `mixed` と `crash` の前に書く。

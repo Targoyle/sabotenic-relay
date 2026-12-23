@@ -25,6 +25,7 @@ from ..soak.settings import (
     example_tables,
     memory_limit,
     mixed_load_tables,
+    parse_changes,
     to_toml,
     with_changes,
 )
@@ -74,7 +75,7 @@ def test_memory_limit_follows_the_configuration(tables):
     more_memory = with_changes(tables, {"limits": {"max_subscription_memory_mib": 9}})
     assert memory_limit(more_memory) == before + 3 * MIB
     without_search = with_changes(tables, {"nips": {"nip50": False}})
-    assert memory_limit(without_search) == before - 3 * tables["search"]["memory_mib"] * MIB
+    assert memory_limit(without_search) == before - 4 * tables["search"]["memory_mib"] * MIB
 
 
 def test_accepted_events_are_kept_until_their_removal_is_accepted():
@@ -177,6 +178,13 @@ def test_only_the_empty_subscription_index_may_remain():
     assert left_over(idle, allowed_subscription_bytes=99) == {subscriptions: 100}
     busy = {**idle, "connections_open": 1, sending: 1}
     assert left_over(busy, allowed_subscription_bytes=100) == {"connections_open": 1, sending: 1}
+
+
+def test_changes_are_read_from_toml():
+    changes = parse_changes(["search.memory_mib = 16", 'search.path = "x"', "nips.nip50 = false"])
+    assert changes == {"search": {"memory_mib": 16, "path": "x"}, "nips": {"nip50": False}}
+    with pytest.raises(TypeError, match=r"search\.memory_mib"):
+        parse_changes(["memory_mib = 16"])
 
 
 def test_a_gauge_missing_from_the_metrics_is_a_failure():

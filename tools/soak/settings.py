@@ -1,5 +1,6 @@
 import json
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,16 @@ def with_changes(tables: Tables, changes: Tables) -> Tables:
     if unknown:
         raise ValueError(f"this relay does not have these settings: {', '.join(unknown)}")
     return {name: {**values, **changes.get(name, {})} for name, values in tables.items()}
+
+
+def parse_changes(texts: Iterable[str]) -> Tables:
+    changes: Tables = {}
+    for text in texts:
+        for table, values in tomllib.loads(text).items():
+            if not isinstance(values, dict):
+                raise TypeError(f"write the table name too, like search.{text}")
+            changes.setdefault(table, {}).update(values)
+    return changes
 
 
 def to_toml(tables: Tables) -> str:
@@ -151,7 +162,7 @@ def memory_limit(tables: Tables) -> int:
         total += sync["max_memory_mib"] * MIB
         total += storage["query_threads"] * sync["max_records"] * SYNC_RECORD_BYTES
     if tables["nips"]["nip50"]:
-        total += tables["search"]["memory_mib"] * MIB * 3
+        total += tables["search"]["memory_mib"] * MIB * 4
     if tables["access_log"]["enabled"]:
         total += ACCESS_LOG_BYTES
     return total

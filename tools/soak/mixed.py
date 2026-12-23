@@ -23,11 +23,13 @@ from .settings import (
     memory_limit,
     mixed_load_tables,
     to_toml,
+    with_changes,
 )
 
 SAMPLE_SECONDS = 0.5
 SAMPLES_PER_REPORTED_POINT = 10
 MAPPINGS = "smaps.txt"
+SEGMENTS = "search/*.segment"
 SETTLE_SECONDS = 20.0
 STOP_SECONDS = 20.0
 GRACE_SECONDS = 25.0
@@ -49,6 +51,7 @@ class Peaks:
     memory: dict[str, int] = field(default_factory=dict)
     metrics: dict[str, float] = field(default_factory=dict)
     anonymous: list[int] = field(default_factory=list)
+    segments: list[int] = field(default_factory=list)
 
     def add(self, memory: dict[str, int], metrics: dict[str, float]) -> None:
         for name, value in memory.items():
@@ -77,10 +80,11 @@ def file_bytes(folder: Path) -> int:
     return sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
 
 
-async def watch(relay: RelayProcess, peaks: Peaks) -> None:
+async def watch(relay: RelayProcess, database: Path, peaks: Peaks) -> None:
     while True:
         metrics = await asyncio.to_thread(relay.metrics)
         peaks.add(relay.memory(), metrics)
+        peaks.segments.append(len(list(database.glob(SEGMENTS))))
         await asyncio.sleep(SAMPLE_SECONDS)
 
 
@@ -140,7 +144,8 @@ async def put_under_load(
     idle = relay.memory()
     allowed = memory_left_when_idle(tables)
     peaks = Peaks()
-    watching = asyncio.create_task(watch(relay, peaks))
+    database = Path(tables["storage"]["path"])
+    watching = asyncio.create_task(watch(relay, database, peaks))
     try:
         await run_load(load, GRACE_SECONDS, only)
     finally:
@@ -157,7 +162,7 @@ async def put_under_load(
     peaks.add(relay.memory(), {})
 
     counted = memory_limit(tables)
-    files = file_bytes(Path(tables["storage"]["path"]))
+    files = file_bytes(database)
     anonymous_limit = idle["RssAnon"] + counted
     resident_limit = idle["VmRSS"] + counted + files
     if peaks.memory["RssAnon"] > anonymous_limit:
@@ -181,6 +186,9 @@ async def put_under_load(
             ],
         },
         "peak_metrics": peaks.metrics,
+        "search_segments_every_5_seconds": peaks.segments[::SAMPLES_PER_REPORTED_POINT],
+        "search_segments_after_the_load": len(list(database.glob(SEGMENTS))),
+        "search_ms": summarize_ms(load.search_seconds),
         "probe_ms": summarize_ms(load.probe_seconds),
         "events_that_must_be_stored": len(load.ledger.kept),
         "events_that_must_be_gone": len(load.ledger.gone),
@@ -190,10 +198,18 @@ async def put_under_load(
 
 
 def run_mixed(
-    binary: Path, folder: Path, seconds: float, seed: int, only: Collection[str] = ()
+    binary: Path,
+    folder: Path,
+    seconds: float,
+    seed: int,
+    *,
+    only: Collection[str] = (),
+    changes: Tables | None = None,
 ) -> dict[str, Any]:
     admin_key = Key.from_label("soak administrator")
-    tables = mixed_load_tables(example_tables(), folder, admin_key.pubkey)
+    tables = with_changes(
+        mixed_load_tables(example_tables(), folder, admin_key.pubkey), changes or {}
+    )
     config = folder / "relay.toml"
     config.write_text(to_toml(tables), encoding="utf-8")
     relay = RelayProcess(binary, config, folder / "relay.log")

@@ -7,7 +7,7 @@ from pathlib import Path
 from .crash import run_crashes
 from .load import ACTORS
 from .mixed import run_mixed
-from .settings import ROOT
+from .settings import ROOT, parse_changes
 
 DEFAULT_BINARY = ROOT / ".build" / "cargo" / "debug" / "sabotenic-relay"
 WORK_FOLDER = ROOT / ".build" / "soak"
@@ -40,6 +40,13 @@ def build_parser() -> argparse.ArgumentParser:
         choices=[name for name, _, _ in ACTORS],
         help="run only this kind of client; may be repeated",
     )
+    mixed.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="TABLE.KEY=VALUE",
+        help="change a setting of the relay (TOML); may be repeated",
+    )
     crash = modes.add_parser("crash", help="kill the relay while it writes, again and again")
     crash.add_argument("--rounds", type=positive, default=10, help="number of kills")
     return parser
@@ -54,7 +61,14 @@ def main() -> int:
     folder = Path(tempfile.mkdtemp(prefix=f"{options.mode}-", dir=WORK_FOLDER))
     binary = options.binary.resolve()
     if options.mode == "mixed":
-        report = run_mixed(binary, folder, options.seconds, options.seed, options.only)
+        report = run_mixed(
+            binary,
+            folder,
+            options.seconds,
+            options.seed,
+            only=options.only,
+            changes=parse_changes(options.set),
+        )
     else:
         report = run_crashes(binary, folder, options.rounds, options.seed)
     print(json.dumps(report, ensure_ascii=False, indent=2))

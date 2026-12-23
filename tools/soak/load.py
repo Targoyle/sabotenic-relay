@@ -101,6 +101,7 @@ class Load:
         self.counts: Counter[str] = Counter()
         self.faults: list[str] = []
         self.probe_seconds: list[float] = []
+        self.search_seconds: list[float] = []
         self.readers = [Key.from_label(f"soak recipient {n}") for n in range(4)]
         self.recipients = [key.pubkey for key in self.readers]
         self.private_authors = [Author(key, self.rng, self.ledger) for key in self.readers]
@@ -289,7 +290,10 @@ async def searcher(load: Load, index: int) -> None:
         while load.is_running():
             word = load.rng.choice(WORDS)
             filter_ = {"search": word, "limit": load.rng.choice((20, 500))}
+            started_at = time.monotonic()
             events = await request(load, client, [filter_])
+            if events is not None:
+                load.search_seconds.append(time.monotonic() - started_at)
             for event in events or ():
                 if folded(word) not in folded(event["content"]):
                     load.fault(f"a search for {word} returned {event['id']}")

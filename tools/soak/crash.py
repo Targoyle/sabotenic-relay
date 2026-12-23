@@ -21,7 +21,7 @@ from .authors import (
 )
 from .clients import Admin, DiscardingClient, open_client, publish_plans
 from .ledger import Event, Ledger, Plan
-from .mixed import ledger_problems
+from .mixed import SEGMENTS, ledger_problems
 from .relay_process import RelayFailed, RelayProcess, count_warnings, problem_lines
 from .settings import Tables, crash_tables, example_tables, to_toml
 
@@ -31,7 +31,6 @@ SEARCH_READY = re.compile(r"opened the search index")
 WAITING_FOR_REMOVAL = "events waiting for removal"
 VANISHING = "public keys whose events are being erased"
 UNFINISHED_SEGMENTS = "search/*.unfinished"
-SEGMENTS = "search/*.segment"
 WRITERS = 4
 DOOMED_EVENTS = 150
 TAGS_OF_DOOMED_EVENTS = 40
