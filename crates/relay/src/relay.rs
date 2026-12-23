@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -21,6 +21,7 @@ use crate::flow::{EventBudget, Inbox};
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
+use crate::job_queue::job_queue;
 use crate::listen::{Listening, bind_alone};
 use crate::memory::MemoryTotal;
 use crate::metrics::{Exporter, Metrics, Readings};
@@ -147,7 +148,7 @@ impl Relay {
             publisher: None,
         };
         let (writer_sender, incoming) = std::sync::mpsc::channel();
-        let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
+        let (queries, jobs) = job_queue(QUERY_QUEUE_JOBS);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
@@ -198,7 +199,6 @@ impl Relay {
             relay.spawn("search-index".to_owned(), move || indexer.run())?;
         }
 
-        let jobs = Arc::new(Mutex::new(jobs));
         let slice_limits = SliceLimits {
             budget: config.storage.query_budget,
             bytes: config.storage.query_slice_bytes,
@@ -208,7 +208,7 @@ impl Relay {
             },
         };
         for index in 0..config.storage.query_threads {
-            let (store, jobs, inboxes) = (store.clone(), Arc::clone(&jobs), inboxes.clone());
+            let (store, jobs, inboxes) = (store.clone(), jobs.clone(), inboxes.clone());
             relay.spawn(format!("query-{index}"), move || {
                 run_query_thread(&store, slice_limits, &jobs, &inboxes);
             })?;
@@ -232,7 +232,7 @@ impl Relay {
                 readings: Readings {
                     metrics: relay.metrics.clone(),
                     store: store.clone(),
-                    queries: queries.downgrade(),
+                    queries: jobs.waiting_jobs(),
                     event_budget: shared.event_budget.clone(),
                     send_memory: shared.send_memory.clone(),
                     max_send_memory: config.max_send_memory(),
@@ -383,7 +383,7 @@ fn new_runtime() -> io::Result<Runtime> {
         .build()
 }
 
-fn store_options(config: &Config) -> StoreOptions {
+pub(crate) fn store_options(config: &Config) -> StoreOptions {
     let storage = &config.storage;
     StoreOptions {
         reserved_size: config.reserved_size(),
