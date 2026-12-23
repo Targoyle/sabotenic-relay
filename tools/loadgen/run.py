@@ -2,7 +2,7 @@ import os
 import secrets
 import time
 from collections import Counter
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -110,8 +110,8 @@ def _sign_processes(config: Config) -> int:
 
 
 async def fill(config: Config) -> dict[str, Any]:
-    spec = _new_spec(config)
     count = config.events
+    spec = replace(_new_spec(config), created_at_order=config.created_at_order, events=count)
     shards = split(config)
     if len(shards) == 1:
         parts = [await fill_shard(config, spec, count, shards[0], Solo(), _sign_processes(config))]
@@ -129,6 +129,7 @@ async def fill(config: Config) -> dict[str, Any]:
         created_at=spec.created_at,
         created_at_spread=spec.created_at_spread,
         events=count,
+        created_at_order=spec.created_at_order,
     ).save(Path(config.dataset))
     return build_fill_report(config, count, len(shards), total)
 
