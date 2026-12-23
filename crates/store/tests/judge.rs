@@ -5,7 +5,7 @@ use sabotenic_proto::{Event, EventView, Filter, KIND_VANISH};
 use sabotenic_store::WriteOutcome::*;
 use sabotenic_store::{
     Addition, Consequences, Fate, Judge, LedgerEntry, Progress, Removal, Store, StoreError,
-    StoreOptions, Stored, TagSweep, WriteItem, WriteOutcome,
+    StoreOptions, Stored, TagSweep, WriteItem, WriteOutcome, writing_cost,
 };
 
 const TOPIC: u8 = b'h';
@@ -132,6 +132,35 @@ fn named_after_events(events: &[u8]) -> Vec<(String, u8)> {
 
 fn recorded(n: u8, topic: &str) -> Event {
     event(n, 1, RECORDED, 100, &[&["h", topic]])
+}
+
+#[test]
+fn 使ったコストには_判定に伴って保存した分も含め_拒否したものは_1_と数える() {
+    let t = TestStore::new();
+    let addition = event(50, 2, 1, 100, &[&["t", "x"], &["t", "y"]]);
+    let mut judge = Notebook {
+        additions: vec![addition.clone()],
+        ..Notebook::default()
+    };
+    let plain = event(3, 1, 1, 100, &[]);
+    let events = [
+        recorded(10, "a"),
+        event(20, 1, REFUSED, 100, &[]),
+        plain.clone(),
+        plain.clone(),
+    ];
+    let jsons: Vec<_> = events.iter().map(json).collect();
+    let items = events.iter().zip(jsons.iter().map(Vec::as_slice));
+    let judged = t.store.write_judged_batch(items, NOW, BUDGET, &mut judge);
+    let judged = judged.unwrap();
+    assert_eq!(
+        judged.outcomes,
+        [Ok(Stored), Err("refused"), Ok(Stored), Ok(Duplicate)]
+    );
+    let cost_of = |event: &Event| writing_cost(event, &json(event));
+    let entry = 1;
+    let stored = cost_of(&events[0]) + cost_of(&addition) + entry + cost_of(&plain);
+    assert_eq!(judged.spent, stored + 2);
 }
 
 #[test]

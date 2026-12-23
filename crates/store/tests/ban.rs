@@ -2,8 +2,8 @@ mod common;
 
 use common::*;
 use sabotenic_proto::Event;
-use sabotenic_store::StoreError;
 use sabotenic_store::WriteOutcome::*;
+use sabotenic_store::{StoreError, StoreOptions};
 
 const BANNED: [u8; 32] = [1; 32];
 const STEP: usize = 7;
@@ -100,6 +100,27 @@ fn 大量のイベントも依頼した時点で見えなくなり_1_回の処�
         }
     }
     assert!(steps > COUNT as usize / STEP, "{steps} 回");
+    assert_eq!((t.entries("events"), unfinished(&t)), (1, 0));
+    t.verify();
+}
+
+#[test]
+fn 書き込みの余りで行うクリーンアップだけを_別の上限に制限できる() {
+    const COUNT: u32 = 100;
+    let t = TestStore::with(&StoreOptions {
+        max_cleaning_while_writing: STEP,
+        ..options()
+    });
+    assert_eq!(t.write_many(&notes(COUNT)), [Stored; COUNT as usize]);
+    t.store.erase_author(&BANNED, &[]).unwrap();
+    let later = event(255, 2, 1, 5_000, &[]);
+    let json = json(&later);
+    let written = t.store.write_batch([(&later, &json[..])], NOW, usize::MAX);
+    let written = written.unwrap();
+    assert_eq!(written.outcomes, [Stored]);
+    assert!(written.cleaned.has_backlog);
+    assert!(t.entries("events") > u64::from(COUNT) - STEP as u64);
+    assert!(!t.store.clean_up(NOW, usize::MAX).unwrap().has_backlog);
     assert_eq!((t.entries("events"), unfinished(&t)), (1, 0));
     t.verify();
 }
