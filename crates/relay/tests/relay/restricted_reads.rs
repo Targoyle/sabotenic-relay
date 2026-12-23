@@ -102,7 +102,7 @@ fn ids(events: &[&Event]) -> Vec<Value> {
 
 fn queried(client: &mut Client, filter: &Value) -> Vec<Value> {
     let events = client.query("queried", filter.clone());
-    client.send(json!(["CLOSE", "queried"]));
+    client.close_subscription("queried");
     events.iter().map(|event| event["id"].clone()).collect()
 }
 

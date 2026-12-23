@@ -27,9 +27,11 @@ impl LimitsOfRelay {
     fn load(config: &Config) -> Result<Self, ModerationError> {
         let mut config = config.clone();
         config.limits.created_at_past_secs = 0;
-        config.nips.nip86 = false;
+        let mut without_changes = config.clone();
+        without_changes.nips.nip86 = false;
+        without_changes.nips.nip43 = false;
         Ok(Self {
-            moderation: Arc::new(Moderation::open(&config, None)?),
+            moderation: Arc::new(Moderation::open(&without_changes, None)?),
             config,
         })
     }

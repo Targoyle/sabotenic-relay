@@ -272,6 +272,26 @@ fn 管理_api_で禁止した内容は_受け付けの制限を適用すると�
     assert_eq!(stored(Limits::least()), 2);
 }
 
+#[test]
+fn メンバーの一覧は_受け付けの制限を適用するときだけ取り込まず_状態のファイルも作らない() {
+    let dir = temporary_dir();
+    let mut config = Config::default();
+    config.nips.nip43 = true;
+    config.management.state_file = dir.path().join("management.json");
+    let events = [signed(1, 13534, 100, &[], ""), signed(1, 1, 101, &[], "")];
+    let stored = |limits| {
+        let (store, _dir) = new_store();
+        let import = Import {
+            limits,
+            ..default_import()
+        };
+        run_with(import, &store, lines(&events)).0.stored
+    };
+    assert_eq!(stored(Limits::of_relay(&config).unwrap()), 1);
+    assert_eq!(stored(Limits::least()), 2);
+    assert!(!config.management.state_file.exists());
+}
+
 const THIS_RELAY: &[&str] = &["relay", "wss://relay.example"];
 const OTHER_RELAY: &[&str] = &["relay", "wss://other.example"];
 

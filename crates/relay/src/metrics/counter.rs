@@ -176,7 +176,7 @@ mod tests {
         }
         let earlier = Totals::of(&threads);
         assert_eq!(earlier.deliveries, [111]);
-        assert_eq!(earlier.events, [222, 0, 0, 0, 0, 0]);
+        assert_eq!(earlier.events, [222, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(earlier.open_connections(), 111);
 
         threads[0].deliveries.add(0, 5);
@@ -186,7 +186,7 @@ mod tests {
         assert_eq!(now.open_connections(), 101);
         let difference = now.since(&earlier);
         assert_eq!(difference.deliveries, [5]);
-        assert_eq!(difference.events, [0; 6]);
+        assert_eq!(difference.events, [0; 8]);
         assert_eq!(difference.connections_closed, [4, 6, 0, 0, 0, 0]);
     }
 

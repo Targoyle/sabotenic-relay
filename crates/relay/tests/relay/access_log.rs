@@ -116,9 +116,9 @@ fn 要求と接続と投稿を_接続元と一緒に記録する() {
         &mut client,
         format!("[\"AUTH\",{{\"id\":\"{unreadable}\"}}]"),
     );
-    assert_eq!(client.query("s", json!({"kinds": [1]})).len(), 1);
     client.send(json!(["COUNT", "c", {"kinds": [1]}]));
     assert_eq!(client.recv()[0], "COUNT");
+    assert_eq!(client.query("s", json!({"kinds": [1]})).len(), 1);
     close(client);
 
     let lines = stop_and_read(relay);

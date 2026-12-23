@@ -5,7 +5,7 @@ use sabotenic_proto::signing::SigningKey;
 use serde_json::{Value, json};
 
 use super::file::StateFile;
-use super::state::MAX_ENTRIES_PER_LIST;
+use super::state::{ListIsFull, MAX_ENTRIES_PER_LIST};
 use super::*;
 use crate::test_support::{TemporaryDir, temporary_dir};
 
@@ -286,6 +286,128 @@ fn 管理_api_を有効にすると_起動時に状態のファイルを作れ�
     std::fs::write(&occupied, "").unwrap();
     stage.config.management.state_file = occupied.join("management.json");
     assert!(Moderation::open(&stage.config, None).is_err());
+}
+
+fn with_membership(stage: &mut Stage) {
+    stage.config.nips.nip43 = true;
+    stage.config.nips.nip42 = true;
+    stage.config.server.public_url = Some("wss://relay.example".to_owned().try_into().unwrap());
+}
+
+fn king() -> Role {
+    Role {
+        label: Some("king".to_owned()),
+        description: None,
+        color: Some(37),
+        order: Some(-1),
+    }
+}
+
+#[test]
+fn ロールと招待コードは保存され_無い間はファイルに項目を書かない() {
+    let stage = stage();
+    let moderation = stage.open();
+    let member = event(1, 1);
+    decide_pubkey(&moderation, Decision::Allow, &member);
+    let saved = std::fs::read_to_string(stage.path()).unwrap();
+    assert!(!saved.contains("membership"), "{saved}");
+    let claim = Claim::new("invite-code").unwrap();
+    moderation
+        .change(|state| {
+            state.membership.create_role("a".to_owned(), king())?;
+            state.assign_role(member.pubkey.into(), "a".to_owned())?;
+            state.membership.add_claim(claim.clone())
+        })
+        .unwrap();
+    let reopened = stage.open();
+    assert_eq!(reopened.read(State::clone), moderation.read(State::clone));
+    assert!(reopened.read(|state| state.membership.accepts("invite-code")));
+    let shown = format!("{:?}", reopened.read(State::clone));
+    assert!(!shown.contains("invite-code"), "{shown}");
+}
+
+#[test]
+fn メンバーの一覧と合わない割り当てや_不正なロールのファイルは読み込まない() {
+    let stage = stage();
+    let moderation = stage.open();
+    let member = event(1, 1);
+    let key = Key::from(member.pubkey).to_string();
+    decide_pubkey(&moderation, Decision::Allow, &member);
+    moderation
+        .change(|state| {
+            state.membership.create_role("a".to_owned(), king())?;
+            state.assign_role(member.pubkey.into(), "a".to_owned())
+        })
+        .unwrap();
+    let saved = std::fs::read_to_string(stage.path()).unwrap();
+    let edited = |edit: &dyn Fn(&mut Value)| {
+        let mut state: Value = serde_json::from_str(&saved).unwrap();
+        edit(&mut state);
+        state.to_string()
+    };
+    assert!(!stage.is_refused(&saved));
+    for broken in [
+        edited(&|state| state["pubkeys"]["allowed"] = json!({})),
+        edited(&|state| state["membership"]["roles"] = json!({})),
+        edited(&|state| state["membership"]["assigned"][&key] = json!(["b"])),
+        edited(&|state| state["membership"]["roles"]["a"]["color"] = json!(361)),
+        edited(&|state| state["membership"]["roles"]["a"]["label"] = json!("a\nb")),
+        edited(&|state| state["membership"]["claims"] = json!(["short"])),
+        edited(&|state| state["membership"]["unknown"] = json!([])),
+    ] {
+        assert!(stage.is_refused(&broken), "{broken}");
+    }
+}
+
+#[test]
+fn nip43_が無効なら_鍵があっても許可の一覧を発行しない() {
+    let stage = stage();
+    let (publisher, recorded) = Publisher::recording();
+    let identity = Identity {
+        pubkey: SigningKey::from_seed(9).pubkey(),
+        publisher,
+    };
+    let moderation = Moderation::open(&stage.config, Some(identity)).unwrap();
+    decide_pubkey(&moderation, Decision::Allow, &event(1, 1));
+    decide_pubkey(&moderation, Decision::Unallow, &event(1, 1));
+    assert!(recorded.try_recv().is_err());
+}
+
+#[test]
+fn 保存できた変更だけを_リレーのイベントとして発行する() {
+    let mut stage = stage();
+    with_membership(&mut stage);
+    let (publisher, recorded) = Publisher::recording();
+    let identity = Identity {
+        pubkey: SigningKey::from_seed(9).pubkey(),
+        publisher,
+    };
+    let moderation = Moderation::open(&stage.config, Some(identity)).unwrap();
+    assert!(stage.path().exists());
+    let kinds = || {
+        recorded
+            .try_iter()
+            .map(|draft| draft.kind)
+            .collect::<Vec<_>>()
+    };
+    decide_pubkey(&moderation, Decision::Allow, &event(1, 1));
+    let mut published = kinds();
+    published.sort_unstable();
+    assert_eq!(published, [8000, 13534]);
+    decide_kind(&moderation, Decision::Ban, 7);
+    assert_eq!(kinds(), [0u16; 0]);
+    let invalid = "a\nb".to_owned();
+    let result = moderation.change(|state| {
+        state
+            .pubkeys
+            .decide(Decision::Allow, [2; 32].into(), invalid)
+    });
+    assert!(matches!(result, Err(ChangeError::NotSaved(_))));
+    assert_eq!(kinds(), [0u16; 0]);
+    decide_pubkey(&moderation, Decision::Ban, &event(1, 1));
+    let mut published = kinds();
+    published.sort_unstable();
+    assert_eq!(published, [8001, 13534]);
 }
 
 #[test]

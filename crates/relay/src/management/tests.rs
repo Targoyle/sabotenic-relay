@@ -9,7 +9,8 @@ use sabotenic_ws::parse_request;
 use sha2::{Digest as _, Sha256};
 
 use super::*;
-use crate::moderation::{Decision, State};
+use crate::moderation::{Decision, Identity, State};
+use crate::publisher::Publisher;
 use crate::test_support::{TemporaryDir, lines_logged_by, temporary_dir};
 
 const NOW: u64 = 1_798_000_000;
@@ -26,12 +27,26 @@ struct Stage {
 
 impl Stage {
     fn new() -> Self {
+        Self::adjusted(|_| {})
+    }
+
+    fn with_membership() -> Self {
+        Self::adjusted(|config| {
+            config.nips.nip42 = true;
+            config.nips.nip43 = true;
+            let key = config.management.state_file.with_file_name("relay.key");
+            config.server.secret_key_file = key;
+        })
+    }
+
+    fn adjusted(adjust: impl FnOnce(&mut Config)) -> Self {
         let dir = temporary_dir();
         let mut config = Config::default();
         config.nips.nip86 = true;
         config.server.public_url = Some("wss://relay.example".to_owned().try_into().unwrap());
         config.management.admins = vec![SigningKey::from_seed(ADMIN).pubkey()];
         config.management.state_file = dir.path().join("management.json");
+        adjust(&mut config);
         config.validate().unwrap();
         Self {
             management: open(&config),
@@ -377,6 +392,25 @@ fn 変更に使った認証イベントは再起動しても使えない() {
 }
 
 #[test]
+fn 招待コードの一覧の取得に使った認証イベントは_再起動しても使えない() {
+    let mut stage = Stage::with_membership();
+    let none = json!([]);
+    assert_eq!(
+        stage.call_at(NOW - 1, "listbannedpubkeys", &none).status,
+        200
+    );
+    stage.restart();
+    assert_eq!(
+        stage.call_at(NOW - 1, "listbannedpubkeys", &none).status,
+        200
+    );
+    assert_eq!(stage.call_at(NOW, "listclaims", &none).status, 200);
+    stage.restart();
+    assert_eq!(stage.call_at(NOW, "listclaims", &none).status, 401);
+    assert_eq!(stage.call_at(NOW + 1, "listclaims", &none).status, 200);
+}
+
+#[test]
 fn 拒否した変更に使った認証イベントも再起動しても使えない() {
     let mut stage = Stage::new();
     let own_address = json!([caller().address().unwrap().to_string()]);
@@ -490,22 +524,23 @@ impl Sequence {
     }
 }
 
+fn supported(api: &Sequence) -> Vec<String> {
+    serde_json::from_value(api.result("supportedmethods", &json!([]))).unwrap()
+}
+
 #[test]
 fn 対応する一覧には_実際に呼べるほかのメソッドがすべて載る() {
     let api = Sequence::new(Stage::new());
-    let supported = api.result("supportedmethods", &json!([]));
-    let names: Vec<&str> = supported
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|name| name.as_str().unwrap())
-        .collect();
-    assert_eq!(names.len(), 22);
-    assert!(!names.contains(&"supportedmethods"));
-    for name in names {
-        let too_many = json!([1, 2, 3, 4]);
-        let error = error_of(&api.call(name, &too_many));
-        assert_eq!(error, "wrong number of parameters", "{name}");
+    let with_membership = Sequence::new(Stage::with_membership());
+    for (api, count) in [(&api, 22), (&with_membership, 30)] {
+        let names = supported(api);
+        assert_eq!(names.len(), count);
+        assert!(!names.contains(&"supportedmethods".to_owned()));
+        for name in names {
+            let too_many = json!([1, 2, 3, 4, 5, 6]);
+            let error = error_of(&api.call(&name, &too_many));
+            assert_eq!(error, "wrong number of parameters", "{name}");
+        }
     }
     for name in [
         "createrole",
@@ -616,6 +651,144 @@ fn 不正な引数はエラーにして_何も変更しない() {
         assert_eq!(outcome.change, None);
     }
     assert_eq!(api.stage.management.moderation.read(Clone::clone), before);
+}
+
+#[test]
+fn ロールを作成し_メンバーに割り当て_消すと割り当ても消える() {
+    let api = Sequence::new(Stage::with_membership());
+    let member = "0a".repeat(32);
+    let state = || api.stage.management.moderation.read(Clone::clone);
+    assert_eq!(api.result("createrole", &json!(["a"])), json!(true));
+    let full = json!(["b", "label", "description", "360", -1]);
+    assert_eq!(api.result("createrole", &full), json!(true));
+    let error = error_of(&api.call("createrole", &json!(["a", "again"])));
+    assert_eq!(error, "there is already a role with this id");
+    let error = error_of(&api.call("editrole", &json!(["c"])));
+    assert_eq!(error, "there is no role with this id");
+    let error = error_of(&api.call("assignrole", &json!([member, "a"])));
+    assert!(error.contains("is not a member"), "{error}");
+
+    api.result("allowpubkey", &json!([member]));
+    for id in ["a", "b"] {
+        assert_eq!(api.result("assignrole", &json!([member, id])), json!(true));
+    }
+    assert_eq!(
+        api.result("unassignrole", &json!([member, "a"])),
+        json!(true)
+    );
+    let edited = json!(["b", "changed", null, "", null]);
+    assert_eq!(api.result("editrole", &edited), json!(true));
+    let membership = serde_json::to_value(state().membership).unwrap();
+    assert_eq!(membership["assigned"], json!({&member: ["b"]}));
+    let role = json!({"label": "changed", "description": null, "color": null, "order": null});
+    assert_eq!(membership["roles"]["b"], role);
+    assert_eq!(api.result("deleterole", &json!(["b"])), json!(true));
+    assert!(state().membership.assigned.is_empty());
+    assert_eq!(state().membership.roles.len(), 1);
+}
+
+#[test]
+fn 拒否した変更と保存できない変更では_メンバーの一覧を発行しない() {
+    let mut stage = Stage::with_membership();
+    let (publisher, recorded) = Publisher::recording();
+    let identity = Identity {
+        pubkey: SigningKey::from_seed(9).pubkey(),
+        publisher,
+    };
+    let moderation = Moderation::open(&stage.config, Some(identity)).unwrap();
+    stage.management = Management::new(&stage.config, Arc::new(moderation)).unwrap();
+    let state_file = stage.config.management.state_file.clone();
+    let api = Sequence::new(stage);
+    let published = || {
+        let mut kinds: Vec<_> = recorded.try_iter().map(|draft| draft.kind).collect();
+        kinds.sort_unstable();
+        kinds
+    };
+    let member = "0a".repeat(32);
+    api.result("allowpubkey", &json!([member]));
+    assert_eq!(published(), [8000, 13534]);
+    api.result("createrole", &json!(["a"]));
+    assert_eq!(published(), [33534]);
+
+    let own_address = json!([caller().address().unwrap().to_string()]);
+    for (method, params) in [
+        ("createrole", json!(["a", "again"])),
+        ("editrole", json!(["missing"])),
+        ("assignrole", json!([member, "missing"])),
+        ("assignrole", json!(["0b".repeat(32), "a"])),
+        ("blockip", own_address),
+    ] {
+        let refused = api.call(method, &params);
+        assert_eq!(refused.change.unwrap().result, ChangeResult::Refused);
+        assert_eq!(published(), [0_u16; 0], "{method}");
+    }
+
+    std::fs::remove_dir_all(state_file.parent().unwrap()).unwrap();
+    let not_saved = api.call("unallowpubkey", &json!([member]));
+    assert_eq!(not_saved.change.unwrap().result, ChangeResult::NotSaved);
+    assert_eq!(published(), [0_u16; 0]);
+}
+
+#[test]
+fn 招待コードの一覧を返し_変更の記録には値を残さない() {
+    let api = Sequence::new(Stage::with_membership());
+    let code = "a secret invite code";
+    let lines = lines_logged_by(|| {
+        for method in ["createclaim", "deleteclaim"] {
+            let outcome = api.call(method, &json!([code]));
+            assert_eq!(result_of(&outcome), json!(true));
+            assert_eq!(outcome.change.unwrap().target, "(invite code)");
+            let expected = if method == "createclaim" {
+                json!([code])
+            } else {
+                json!([])
+            };
+            assert_eq!(api.result("listclaims", &json!([])), expected);
+        }
+        api.call("createclaim", &json!(["bad code\n"]));
+    });
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(!lines.concat().contains(code), "{lines:?}");
+}
+
+#[test]
+fn ロールと招待コードの不正な引数はエラーにして_最後に使った時刻のほかは何も変更しない() {
+    let api = Sequence::new(Stage::with_membership());
+    let member = "0a".repeat(32);
+    api.result("allowpubkey", &json!([member]));
+    let state = || {
+        let mut state = api.stage.management.moderation.read(Clone::clone);
+        state.last_authorized_at = 0;
+        state
+    };
+    let before = state();
+    for (method, params) in [
+        ("createrole", json!([])),
+        ("createrole", json!([""])),
+        ("createrole", json!([1])),
+        ("createrole", json!(["a\nb"])),
+        ("createrole", json!(["x".repeat(65)])),
+        ("createrole", json!(["a", 1])),
+        ("createrole", json!(["a", "x".repeat(257)])),
+        ("createrole", json!(["a", "a", "x".repeat(1025)])),
+        ("createrole", json!(["a", "a", "a", 361])),
+        ("createrole", json!(["a", "a", "a", -1])),
+        ("createrole", json!(["a", "a", "a", "red"])),
+        ("createrole", json!(["a", "a", "a", 1.5])),
+        ("createrole", json!(["a", "a", "a", 1, "9".repeat(20)])),
+        ("assignrole", json!([member])),
+        ("assignrole", json!([member, "missing"])),
+        ("assignrole", json!(["0a", "missing"])),
+        ("createclaim", json!([])),
+        ("createclaim", json!([12_345_678])),
+        ("createclaim", json!(["7 bytes"])),
+        ("createclaim", json!(["x".repeat(257)])),
+        ("listclaims", json!([1])),
+    ] {
+        let outcome = api.call(method, &params);
+        assert!(!error_of(&outcome).is_empty(), "{method} {params}");
+    }
+    assert_eq!(state(), before);
 }
 
 #[test]

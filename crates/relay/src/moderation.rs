@@ -1,5 +1,6 @@
 mod file;
 mod key;
+mod membership;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -9,17 +10,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use sabotenic_proto::{Event, Pubkey};
+use sabotenic_store::{Store, StoreError};
 
 use self::file::StateFile;
 pub use self::file::StateFileError;
 pub use self::key::Key;
+pub use self::membership::{Claim, Role, StateChangeError, is_role_id};
 pub use self::state::{
-    Decision, ListIsFull, MAX_ICON_BYTES, MAX_NAME_BYTES, MAX_REASON_BYTES, Reasons, State,
-    blocked_as, is_description, is_one_line,
+    Decision, MAX_ICON_BYTES, MAX_NAME_BYTES, MAX_REASON_BYTES, Reasons, State, blocked_as,
+    is_description, is_one_line,
 };
 use crate::client_address::Source;
 use crate::config::Config;
 use crate::info::relay_information;
+use crate::membership::{announcements_at_start, announcements_between};
+use crate::publisher::{Draft, Publisher};
 use crate::refused_events::EventRefusal;
 
 #[derive(Debug, thiserror::Error)]
@@ -39,9 +44,15 @@ pub enum ChangeError<R> {
 }
 
 #[derive(Debug)]
+pub struct Identity {
+    pub pubkey: Pubkey,
+    pub publisher: Publisher,
+}
+
+#[derive(Debug)]
 pub struct Moderation {
     base: Config,
-    relay_pubkey: Option<Pubkey>,
+    identity: Option<Identity>,
     file: Option<StateFile>,
     judges_events: AtomicBool,
     live: RwLock<Live>,
@@ -57,7 +68,7 @@ struct Live {
 impl Live {
     fn new(
         base: &Config,
-        relay_pubkey: Option<&Pubkey>,
+        identity: Option<&Identity>,
         state: State,
     ) -> Result<Self, serde_json::Error> {
         let mut config = base.clone();
@@ -70,6 +81,7 @@ impl Live {
                 item.clone_from(change);
             }
         }
+        let relay_pubkey = identity.map(|identity| &identity.pubkey);
         let information = relay_information(&config, relay_pubkey)?.into();
         Ok(Self { state, information })
     }
@@ -83,22 +95,23 @@ impl Moderation {
         }
     }
 
-    pub fn open(config: &Config, relay_pubkey: Option<Pubkey>) -> Result<Self, ModerationError> {
+    pub fn open(config: &Config, identity: Option<Identity>) -> Result<Self, ModerationError> {
         let file = state_file(config);
         let mut state = State::default();
         if let Some(file) = &file {
             match file.load()? {
                 Some(saved) => state = saved,
-                None if config.nips.nip86 => file.create(&state)?,
+                None if config.nips.nip86 || config.nips.nip43 => file.create(&state)?,
                 None => {}
             }
         }
+        let live = Live::new(config, identity.as_ref(), state)?;
         let moderation = Self {
             base: config.clone(),
-            relay_pubkey,
+            identity,
             file,
             judges_events: AtomicBool::new(false),
-            live: RwLock::new(Live::new(config, relay_pubkey.as_ref(), state)?),
+            live: RwLock::new(live),
             one_change_at_a_time: Mutex::new(()),
         };
         moderation.note_what_is_judged();
@@ -131,17 +144,49 @@ impl Moderation {
             .unwrap_or_else(PoisonError::into_inner);
         let mut state = self.read(State::clone);
         let changed = change(&mut state).map_err(ChangeError::Refused)?;
-        let next = Live::new(&self.base, self.relay_pubkey.as_ref(), state)
-            .map_err(ModerationError::from)?;
+        let next =
+            Live::new(&self.base, self.identity.as_ref(), state).map_err(ModerationError::from)?;
         if let Some(file) = &self.file {
             file.save(&next.state).map_err(ModerationError::from)?;
         }
+        let announcements = self.announcements_of(&next.state);
         let mut live = self.live.write().unwrap_or_else(PoisonError::into_inner);
         let previous = std::mem::replace(&mut *live, next);
         drop(live);
         drop(previous);
         self.note_what_is_judged();
+        self.publish(announcements);
         Ok(changed)
+    }
+
+    pub fn has_membership(&self) -> bool {
+        self.base.nips.nip43
+    }
+
+    pub fn announce_at_start(&self, store: &Store, now: u64) -> Result<(), StoreError> {
+        if let Some(Identity { pubkey, .. }) = self.announcer() {
+            let state = self.read(State::clone);
+            self.publish(announcements_at_start(pubkey, &state, store, now)?);
+        }
+        Ok(())
+    }
+
+    fn announcer(&self) -> Option<&Identity> {
+        self.identity.as_ref().filter(|_| self.has_membership())
+    }
+
+    fn announcements_of(&self, next: &State) -> Vec<Draft> {
+        self.announcer().map_or_else(Vec::new, |identity| {
+            self.read(|current| announcements_between(&identity.pubkey, current, next))
+        })
+    }
+
+    fn publish(&self, drafts: Vec<Draft>) {
+        if let Some(Identity { publisher, .. }) = self.announcer() {
+            for draft in drafts {
+                publisher.publish(draft);
+            }
+        }
     }
 
     pub fn blocks(&self, source: Source) -> bool {
