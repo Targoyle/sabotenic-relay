@@ -4,19 +4,70 @@ use std::sync::{Mutex, PoisonError};
 use bytes::Bytes;
 use sabotenic_proto::{EoseHint, Filter, HyperLogLog, RelayMessage, SubscriptionId};
 use sabotenic_store::{Completeness, Count, Progress, Query, Record, Store, StoreError, Viewer};
+use sabotenic_subs::estimate_memory;
 use sabotenic_ws::{OpCode, encode_header};
 use tokio::sync::mpsc;
 
 use crate::flow::{ConnId, Inbox, WorkerIndex};
+use crate::load::Load;
 use crate::memory::{MemoryShare, MemoryTotal};
 use crate::policy::Weight;
-use crate::search::{SearchError, SearchQuery};
+use crate::search::{SearchError, SearchIndex, SearchQuery};
 use crate::sync::SyncJob;
 
 const QUERY_BYTES: usize = 2048;
 const FILTER_BYTES: usize = 1024;
 const SOURCE_BYTES: usize = 40;
 const TAG_VALUE_BYTES: usize = size_of::<Vec<u8>>() + 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequestLoad {
+    pub while_running: Load,
+    pub after_running: Load,
+}
+
+impl RequestLoad {
+    pub fn of_req(
+        filters: &[Filter],
+        weight: Weight,
+        viewer: &Viewer,
+        index: Option<&SearchIndex>,
+    ) -> Self {
+        let open = Load {
+            values: weight.after_running(),
+            bytes: estimate_memory(filters),
+        };
+        let searches = index.map_or(0, |index| SearchQuery::most_memory(index, filters));
+        let running = memory_estimate(filters, weight, viewer).saturating_add(searches);
+        Self {
+            while_running: Load {
+                values: weight.while_running(),
+                bytes: open.bytes.saturating_add(running),
+            },
+            after_running: open,
+        }
+    }
+
+    pub fn of_count(filters: &[Filter], weight: Weight, viewer: &Viewer) -> Self {
+        Self {
+            while_running: Load {
+                values: weight.while_running(),
+                bytes: memory_estimate(filters, weight, viewer) + size_of::<HyperLogLog>(),
+            },
+            after_running: Load::default(),
+        }
+    }
+
+    pub fn of_sync(weight: Weight) -> Self {
+        Self {
+            while_running: Load {
+                values: weight.while_running(),
+                bytes: 0,
+            },
+            after_running: Load::default(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub struct QueryJob {
@@ -42,7 +93,7 @@ pub struct Reading {
 
 impl Reading {
     fn memory_estimate(&self) -> usize {
-        memory_estimate(&self.filters, self.weight)
+        memory_estimate(&self.filters, self.weight, &self.viewer)
     }
 }
 
@@ -139,17 +190,18 @@ impl StoredQuery {
 #[derive(Debug)]
 pub struct CountQuery {
     pub id: SubscriptionId,
-    pub weight: Weight,
+    pub load: RequestLoad,
     count: Count,
     _memory: MemoryShare,
 }
 
 impl CountQuery {
     pub fn new(id: SubscriptionId, reading: Reading, memory: &MemoryTotal) -> Self {
+        let load = RequestLoad::of_count(&reading.filters, reading.weight, &reading.viewer);
         Self {
             id,
-            weight: reading.weight,
-            _memory: memory.share_of(reading.memory_estimate()),
+            load,
+            _memory: memory.share_of(load.while_running.bytes),
             count: Count::for_viewer(reading.filters, reading.now, reading.viewer),
         }
     }
@@ -163,9 +215,10 @@ impl CountQuery {
     }
 }
 
-pub fn memory_estimate(filters: &[Filter], weight: Weight) -> usize {
+pub fn memory_estimate(filters: &[Filter], weight: Weight, viewer: &Viewer) -> usize {
     let values: usize = filters.iter().map(value_bytes).sum();
-    QUERY_BYTES + filters.len() * FILTER_BYTES + values + weight.sources * SOURCE_BYTES
+    let sources = weight.sources * SOURCE_BYTES;
+    QUERY_BYTES + filters.len() * FILTER_BYTES + values + sources + viewer.memory_usage()
 }
 
 fn search_memory_estimate(search: &SearchQuery) -> usize {
@@ -310,6 +363,7 @@ mod tests {
 
     use sabotenic_proto::TagFilter;
     use sabotenic_proto::signing::SigningKey;
+    use sabotenic_store::ReadRules;
     use sabotenic_ws::{Decoder, DecoderConfig, Message, Role};
 
     use super::*;
@@ -533,6 +587,95 @@ mod tests {
             assert_eq!(cut.last(), Some(&SliceEnd::TooMuchWork));
             assert!((2..whole.len()).contains(&cut.len()), "{cut:?} {whole:?}");
         }
+    }
+
+    #[test]
+    fn 接続元への計上量は_索引と問い合わせが全体に計上する量以上になり_eose_の後も索引の分が残る() {
+        const SUBSCRIPTIONS: u8 = 100;
+        let long_values = |n: u8| Filter {
+            tags: vec![TagFilter {
+                name: b'r',
+                values: (0..10)
+                    .map(|i| [vec![n, i], vec![0; 1000]].concat())
+                    .collect(),
+            }],
+            ..Filter::default()
+        };
+        let pairs = |n: u8| Filter {
+            authors: Some((0..64).map(|i| [n ^ i; 32]).collect()),
+            kinds: Some((0..64).collect()),
+            ..Filter::default()
+        };
+        let requests: [&dyn Fn(u8) -> Vec<Filter>; 4] = [
+            &|_| vec![Filter::default()],
+            &|n| vec![long_values(n)],
+            &|n| vec![pairs(n)],
+            &|n| vec![long_values(n), pairs(n)],
+        ];
+        let viewer = Viewer::new(ReadRules::default(), &[[1; 32], [2; 32]]);
+        for request in requests {
+            let mut index = sabotenic_subs::SubIndex::new();
+            let memory = MemoryTotal::default();
+            let (mut open, mut queries) = (0, Vec::new());
+            for n in 0..SUBSCRIPTIONS {
+                let filters = request(n);
+                let weight = Weight::of_req(&filters);
+                let load = RequestLoad::of_req(&filters, weight, &viewer, None);
+                index.insert(n, &filters);
+                open += load.after_running.bytes;
+                let reading = Reading {
+                    viewer: viewer.clone(),
+                    ..reading(filters)
+                };
+                queries.push(StoredQuery::new(1, Box::default(), reading, None, &memory));
+                let running = load.while_running.bytes - load.after_running.bytes;
+                assert!(memory.used() <= running * queries.len());
+            }
+            let of_index = index.memory_in_use();
+            assert!(of_index <= open, "{of_index} {open}");
+        }
+    }
+
+    #[test]
+    fn 認証済みの公開鍵と_count_のレジスタは接続元と全体の両方に計上し_同期は値の数だけを計上する()
+    {
+        let filters = vec![Filter {
+            authors: Some(vec![[7; 32]; 10]),
+            ..Filter::default()
+        }];
+        let weight = Weight::of_count(&filters);
+        let viewer_with = |pubkeys: u8| {
+            let pubkeys: Vec<_> = (0..pubkeys).map(|n| [n; 32]).collect();
+            Viewer::new(ReadRules::default(), &pubkeys)
+        };
+        let bytes_of = |viewer: &Viewer| {
+            let of_req = RequestLoad::of_req(&filters, weight, viewer, None);
+            let of_count = RequestLoad::of_count(&filters, weight, viewer);
+            assert_eq!(of_count.after_running, Load::default());
+            let memory = MemoryTotal::default();
+            let reading = Reading {
+                viewer: viewer.clone(),
+                ..reading(filters.clone())
+            };
+            let count = CountQuery::new(SubscriptionId::new("c").unwrap(), reading, &memory);
+            assert_eq!(count.load, of_count);
+            assert_eq!(memory.used(), of_count.while_running.bytes);
+            let running = of_req.while_running.saturating_sub(of_req.after_running);
+            (running.bytes, of_count.while_running.bytes)
+        };
+        let (req, count) = bytes_of(&viewer_with(0));
+        assert_eq!(count - req, size_of::<HyperLogLog>());
+        assert_eq!(bytes_of(&viewer_with(16)), (req + 16 * 32, count + 16 * 32));
+
+        let of_sync = RequestLoad::of_sync(weight);
+        let values = Load {
+            values: 10,
+            bytes: 0,
+        };
+        assert_eq!(
+            (of_sync.while_running, of_sync.after_running),
+            (values, Load::default())
+        );
     }
 
     #[test]

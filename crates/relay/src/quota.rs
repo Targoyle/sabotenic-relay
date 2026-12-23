@@ -13,6 +13,7 @@ const SECS_PER_DAY: f64 = 24.0 * 60.0 * 60.0;
 const ROUNDING_ERROR: f64 = 1e-6;
 const KIND_DELETION_REQUEST: u16 = 5;
 const SHORT_EVENT_BYTES: usize = 8 * 1024;
+const UNITS_TO_FIND_EVENTS_TO_ERASE: usize = 1000;
 const KINDS_ACCEPTED_LIKE_SHORT_EVENTS: [u16; 5] = [0, 3, KIND_DELETION_REQUEST, 62, 10002];
 const SHARE_OF_SCARCE_SPACE: SpaceShare = SpaceShare {
     essential: 1.0 / 8.0,
@@ -234,6 +235,15 @@ impl StorageCost {
             is_essential: bytes <= SHORT_EVENT_BYTES
                 || KINDS_ACCEPTED_LIKE_SHORT_EVENTS.contains(&event.kind),
             requests_deletion: event.kind == KIND_DELETION_REQUEST,
+        }
+    }
+
+    pub fn of_vanish_request(request: &Event, json: &[u8]) -> Self {
+        let cost = Self::of(request, json);
+        Self {
+            units: cost.units.saturating_add(UNITS_TO_FIND_EVENTS_TO_ERASE),
+            requests_deletion: true,
+            ..cost
         }
     }
 }
@@ -792,6 +802,36 @@ mod tests {
             assert!(cost(kind, 1_000, 0).is_essential, "{kind}");
         }
         assert!(cost(3, 1_700, 0).units < Limits::default().write_cost_burst_per_ip as usize / 10);
+    }
+
+    #[test]
+    fn 消去依頼は_空きが無くても受け付け_続けて送れる回数を書き込みコストで制限する() {
+        let start = Instant::now();
+        let request = SigningKey::from_seed(1).sign_event(1, 62, vec![], "");
+        let mut json = Vec::new();
+        request.write_json(&mut json);
+        let as_ordinary_event = StorageCost::of(&request, &json);
+        let as_vanish_request = StorageCost::of_vanish_request(&request, &json);
+
+        let full = scarce(0);
+        let quota = quota(&Limits::default(), start);
+        let refused = keep(quota.charge(as_ordinary_event, full, start));
+        assert_eq!(refused, Err(StorageRefusal::ShareWhileScarce));
+        let charge = |now| keep(quota.charge(as_vanish_request, full, now));
+        let burst = accepted(|| charge(start).is_ok());
+        assert!((15..=20).contains(&burst), "{burst}");
+        assert!(matches!(charge(start), Err(StorageRefusal::WriteCost(_))));
+        assert_eq!(charge(start + Duration::from_secs(3)), Ok(()));
+    }
+
+    #[test]
+    fn 書き込みコストの上限が小さくても_消去依頼を受け付ける() {
+        let start = Instant::now();
+        let request = SigningKey::from_seed(1).sign_event(1, 62, vec![], "");
+        let quota = quota(&limits(), start);
+        let cost = StorageCost::of_vanish_request(&request, b"");
+        assert!(cost.units > 100);
+        assert_eq!(keep(quota.charge(cost, None, start)), Ok(()));
     }
 
     #[test]
