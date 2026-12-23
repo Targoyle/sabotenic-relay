@@ -242,6 +242,25 @@ fn search_for(text: &str) -> Filter {
 }
 
 #[test]
+fn 受付時に求める検索のメモリの見積もりは_実行時に計上する量を下回らない() {
+    let stage = Stage::new(small_segments());
+    let limited = |text: &str, limit| Filter {
+        limit: Some(limit),
+        ..search_for(text)
+    };
+    for filters in [
+        vec![search_for("東京 天気")],
+        vec![limited("relay", 10), limited("language:ja", 5)],
+        vec![limited("relay", 0), Filter::default()],
+    ] {
+        let at_admission = SearchQuery::most_memory(&stage.index, &filters);
+        let search = SearchQuery::new(&stage.index, filters, NOW, &mut Vec::new());
+        assert!(at_admission >= search.memory_estimate());
+        assert!(at_admission > 0);
+    }
+}
+
+#[test]
 fn 書き出しとマージと再構築を繰り返しても総当たり結果と一致する() {
     for seed in 1..=4 {
         let mut random = Random(seed);
