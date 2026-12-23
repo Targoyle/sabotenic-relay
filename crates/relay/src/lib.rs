@@ -20,7 +20,9 @@ mod icon;
 mod info;
 mod listen;
 mod load;
+mod management;
 mod memory;
+mod moderation;
 #[cfg(target_os = "linux")]
 mod open_files;
 mod outbox;

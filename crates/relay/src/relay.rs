@@ -20,6 +20,7 @@ use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::listen::Listening;
 use crate::memory::MemoryTotal;
+use crate::moderation::{Moderation, ModerationError};
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
 use crate::refused_events::RefusedEvents;
@@ -48,8 +49,8 @@ pub enum StartError {
         address: ListenAddress,
         source: io::Error,
     },
-    #[error("cannot build the relay information: {0}")]
-    Information(#[from] serde_json::Error),
+    #[error(transparent)]
+    Moderation(#[from] ModerationError),
     #[error("cannot start a thread: {0}")]
     Thread(#[from] io::Error),
 }
@@ -78,6 +79,7 @@ impl Relay {
         let workers = config.worker_count();
         let icon = Icon::load(&config.web).map_err(ConfigError::from)?;
         let countries = CountryRules::load(&config.access)?;
+        let moderation = Arc::new(Moderation::open(&config)?);
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
@@ -111,7 +113,7 @@ impl Relay {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, countries, icon)?,
+            rules: HandshakeRules::new(&config, moderation, countries, icon),
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits),

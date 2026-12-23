@@ -24,6 +24,7 @@ use crate::clock::Clock;
 use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
+use crate::management::{ChangeRecord, ChangeResult};
 
 const QUEUE_LINES: usize = 8192;
 const USUAL_LINE_BYTES: usize = 384;
@@ -223,6 +224,14 @@ struct Query {
 }
 
 #[derive(Debug, Serialize)]
+struct Change {
+    admin: String,
+    method: &'static str,
+    target: String,
+    result: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct Lost {
     count: u64,
 }
@@ -342,6 +351,29 @@ impl AccessLog {
             visitor: visit.into(),
         };
         self.record("http", visit.source, &details);
+    }
+
+    pub fn answered_call(&self, source: Source, visitor: Visitor, status: u16) {
+        let details = Http {
+            method: Some("POST".to_owned()),
+            status,
+            visitor,
+        };
+        self.record("http", source, &details);
+    }
+
+    pub fn changed(&self, source: Source, change: &ChangeRecord) {
+        let details = Change {
+            admin: change.admin.to_string(),
+            method: change.method,
+            target: shortened(change.target.as_bytes()),
+            result: match change.result {
+                ChangeResult::Done => "done",
+                ChangeResult::Refused => "refused",
+                ChangeResult::NotSaved => "failed",
+            },
+        };
+        self.record("change", source, &details);
     }
 
     pub fn opened(&self, client: Client, visitor: &Visitor) {
@@ -526,6 +558,12 @@ mod tests {
             queries: 2,
         };
         let refused = EventResult::Refused("content_too_long");
+        let change = ChangeRecord {
+            admin: [0xef; 32].into(),
+            method: "changerelayname",
+            target: format!("\n{}", "x".repeat(1000)),
+            result: ChangeResult::NotSaved,
+        };
         let lines = recorded(|log| {
             log.answered(&visit, 200);
             log.answered(&without_headers, 404);
@@ -540,8 +578,12 @@ mod tests {
             log.query(client(), QueryVerb::Req, "sub", Some(2));
             log.query(client(), QueryVerb::Close, "sub", None);
             log.closed(client(), "closed", 12, received);
+            log.answered_call(source(), (&visit).into(), 401);
+            log.changed(source(), &change);
         });
 
+        let target = lines.last().unwrap()["target"].as_str().unwrap();
+        assert!((200..=256).contains(&target.len()), "{target}");
         let (t, src) = ("2026-12-23T12:00:00.000Z", "192.0.2.1");
         let (id, pubkey) = ("ab".repeat(32), "cd".repeat(32));
         let (ua, origin) = ("test", "https://client.example");
@@ -571,6 +613,10 @@ mod tests {
                 "verb": "CLOSE", "sub": "sub"}),
             json!({"t": t, "e": "close", "src": src, "conn": 7, "worker": 1,
                 "reason": "closed", "secs": 12, "events": 3, "queries": 2}),
+            json!({"t": t, "e": "http", "src": src, "method": "POST", "status": 401,
+                "path": "/", "ua": ua, "origin": origin, "country": "JP"}),
+            json!({"t": t, "e": "change", "src": src, "admin": "ef".repeat(32),
+                "method": "changerelayname", "target": target, "result": "failed"}),
         ];
         assert_eq!(lines, expected);
     }

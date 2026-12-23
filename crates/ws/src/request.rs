@@ -104,6 +104,26 @@ impl UpgradeError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BodyLengthError {
+    #[error("Transfer-Encoding is not supported")]
+    TransferEncoding,
+    #[error("missing Content-Length")]
+    Missing,
+    #[error("invalid or duplicate Content-Length")]
+    Invalid,
+}
+
+impl BodyLengthError {
+    pub const fn status(self) -> u16 {
+        match self {
+            Self::TransferEncoding => 501,
+            Self::Missing => 411,
+            Self::Invalid => 400,
+        }
+    }
+}
+
 pub fn parse_request(
     buf: &[u8],
     max_head_bytes: usize,
@@ -239,10 +259,8 @@ impl<'b> Request<'b> {
     }
 
     pub fn accepts(&self, media_type: &str) -> bool {
-        self.list_items("accept").any(|item| {
-            let name = item.split(|&b| b == b';').next().unwrap_or_default();
-            trim(name).eq_ignore_ascii_case(media_type.as_bytes())
-        })
+        self.list_items("accept")
+            .any(|item| names_media_type(item, media_type))
     }
 
     pub fn x_forwarded_for(&self) -> impl Iterator<Item = &'b [u8]> + '_ {
@@ -289,6 +307,28 @@ impl<'b> Request<'b> {
     fn list_contains(&self, name: &str, wanted: &str) -> bool {
         self.list_items(name)
             .any(|item| item.eq_ignore_ascii_case(wanted.as_bytes()))
+    }
+
+    pub fn has_media_type(&self, media_type: &str) -> bool {
+        match self.unique_header("content-type") {
+            SingleHeader::One(value) => names_media_type(value, media_type),
+            SingleHeader::Missing | SingleHeader::Duplicate => false,
+        }
+    }
+
+    pub fn body_length(&self) -> Result<u64, BodyLengthError> {
+        if self.header("transfer-encoding").is_some() {
+            return Err(BodyLengthError::TransferEncoding);
+        }
+        match self.unique_header("content-length") {
+            SingleHeader::One(digits) => parse_length(digits).ok_or(BodyLengthError::Invalid),
+            SingleHeader::Duplicate => Err(BodyLengthError::Invalid),
+            SingleHeader::Missing => Err(BodyLengthError::Missing),
+        }
+    }
+
+    pub fn expects_continue(&self) -> bool {
+        self.minor_version >= 1 && self.list_contains("expect", "100-continue")
     }
 
     fn announces_body(&self) -> bool {
@@ -338,6 +378,18 @@ impl<'b> Request<'b> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Upgrade {
     pub(crate) accept: [u8; 28],
+}
+
+fn names_media_type(value: &[u8], media_type: &str) -> bool {
+    let name = value.split(|&b| b == b';').next().unwrap_or_default();
+    trim(name).eq_ignore_ascii_case(media_type.as_bytes())
+}
+
+fn parse_length(digits: &[u8]) -> Option<u64> {
+    let is_number = !digits.is_empty() && digits.iter().all(u8::is_ascii_digit);
+    is_number
+        .then(|| std::str::from_utf8(digits).ok()?.parse().ok())
+        .flatten()
 }
 
 fn is_valid_key(key: &[u8]) -> bool {
