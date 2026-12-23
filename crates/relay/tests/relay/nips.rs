@@ -16,7 +16,7 @@ fn enable_authentication(config: &mut Config) {
     config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
 }
 
-const SWITCHES: [(u16, Switch); 16] = [
+const SWITCHES: [(u16, Switch); 17] = [
     (4, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip04 = is_enabled;
@@ -44,6 +44,10 @@ const SWITCHES: [(u16, Switch); 16] = [
     (59, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip59 = is_enabled;
+    }),
+    (62, |config, is_enabled| {
+        config.nips.nip62 = is_enabled;
+        config.server.public_url = PublicUrl::try_from("wss://relay.example/".to_owned()).ok();
     }),
     (67, |config, is_enabled| config.nips.nip67 = is_enabled),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),

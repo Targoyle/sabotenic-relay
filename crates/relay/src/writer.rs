@@ -33,6 +33,7 @@ pub struct Writer {
     waiting: FairQueue<QueuedFor, IncomingEvent>,
     pace: CommitPace,
     is_refusing: bool,
+    vanish_limit_reports: RepeatedReports<()>,
     refusal_reports: RepeatedReports<bool>,
     space_warnings: SpaceWarnings,
 }
@@ -112,6 +113,7 @@ impl Writer {
             waiting: FairQueue::default(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
+            vanish_limit_reports: RepeatedReports::default(),
             refusal_reports: RepeatedReports::default(),
             space_warnings: SpaceWarnings::default(),
         }
@@ -190,7 +192,7 @@ impl Writer {
             .waiting
             .iter()
             .take(MAX_WAITING_EVENTS)
-            .map(|incoming| (&incoming.live.event, incoming.live.body.json()));
+            .map(IncomingEvent::to_write);
         let (results, backlog) = match self.store.write_batch(items, now, self.options.budget) {
             Ok(written) => {
                 self.note_outcomes(&written.outcomes);
@@ -234,7 +236,7 @@ impl Writer {
                             result,
                         });
                     }
-                    if matches!(result, WriteResult::Decided(outcome) if outcome.is_stored()) {
+                    if matches!(result, WriteResult::Decided(outcome) if has_used_quota(outcome)) {
                         charge.keep();
                     }
                 }
@@ -305,6 +307,16 @@ impl Writer {
     }
 
     fn note_outcomes(&mut self, outcomes: &[WriteOutcome]) {
+        if outcomes.contains(&WriteOutcome::VanishLimitReached)
+            && let Some(unreported) = self
+                .vanish_limit_reports
+                .due((), tokio::time::Instant::now())
+        {
+            tracing::error!(
+                unreported,
+                "refusing requests to vanish; storage.max_vanish_marks is reached"
+            );
+        }
         let is_refusing = if outcomes.contains(&WriteOutcome::Full) {
             true
         } else if outcomes.iter().any(|outcome| outcome.is_stored()) {
@@ -326,6 +338,10 @@ impl Writer {
             tracing::info!(unreported, "events can be stored again");
         }
     }
+}
+
+fn has_used_quota(outcome: WriteOutcome) -> bool {
+    outcome.is_stored() || outcome == WriteOutcome::VanishLimitReached
 }
 
 #[cfg(test)]
@@ -442,6 +458,7 @@ mod tests {
                     .unwrap(),
             },
             budget: budget.try_reserve(&live).unwrap(),
+            asks_to_vanish: false,
             live,
         }
     }

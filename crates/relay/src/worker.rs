@@ -510,8 +510,11 @@ impl Worker {
     }
 
     pub fn try_submit(&self, client: Client, submission: Submission) -> Result<(), Blocked> {
-        let (Submission::Write(live, _) | Submission::Broadcast(live)) = &submission;
-        match self.shared.event_budget.try_reserve(live) {
+        match self
+            .shared
+            .event_budget
+            .try_reserve(submission.live_event())
+        {
             Some(budget) => self.launch(client, submission, budget),
             None => Err(Blocked::OnBudget(Box::new(submission))),
         }
@@ -521,7 +524,7 @@ impl Worker {
         let undelivered = match blocked {
             Blocked::OnInboxes(undelivered) => undelivered,
             Blocked::OnBudget(submission) => {
-                let (Submission::Write(live, _) | Submission::Broadcast(live)) = &*submission;
+                let live = submission.live_event();
                 let Some(budget) = self.shared.event_budget.reserve(live).await else {
                     return;
                 };
@@ -546,11 +549,13 @@ impl Worker {
         submission: Submission,
         budget: OwnedSemaphorePermit,
     ) -> Result<(), Blocked> {
+        let asks_to_vanish = matches!(submission, Submission::Vanish(..));
         match submission {
-            Submission::Write(live, charge) => {
+            Submission::Write(live, charge) | Submission::Vanish(live, charge) => {
                 let incoming = IncomingEvent {
                     submitter: Submitter::Client { client, charge },
                     live,
+                    asks_to_vanish,
                     budget,
                 };
                 if self.writer.send(incoming).is_err() {
@@ -669,6 +674,7 @@ mod tests {
     use crate::connection::serve;
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
+    use crate::load::Load;
     use crate::policy;
     use crate::query::{Slice, SliceEnd, SliceLimits, run_slice};
     use crate::read_rules::read_rules;
@@ -1280,19 +1286,20 @@ mod tests {
             let mut watcher = stage.worker.shared.admission.enter().unwrap();
             assert!(watcher.count_against(IpAddr::from([127, 0, 0, 1]).into()));
             let load = watcher.source_load();
+            let values = |load: &SourceLoad| load.used().values;
 
             let mut idle = Peer::join_worker(&other_worker).await;
             idle.send(&json!(["REQ", "s", {"kinds": [1, 2], "limit": 0}]))
                 .await;
             assert_eq!(idle.next_text().await[0], "EOSE");
-            assert_eq!(load.used(), 2);
+            assert_eq!(values(&load), 2);
 
             let mut peer = Peer::join(&stage).await;
             peer.send(&json!(["REQ", "a", pairs(64, 64)])).await;
             peer.send(&json!(["COUNT", "b", pairs(64, 64)])).await;
             stage
                 .until("実行中の分を数える", |_| {
-                    load.used() == 2 + 2 * 4096
+                    values(&load) == 2 + 2 * 4096
                 })
                 .await;
             for kind in ["REQ", "COUNT"] {
@@ -1302,20 +1309,20 @@ mod tests {
                 let reason = closed[2].as_str().unwrap();
                 assert!(reason.starts_with("error: ") && reason.contains("your address"));
             }
-            assert_eq!(load.used(), 2 + 2 * 4096);
+            assert_eq!(values(&load), 2 + 2 * 4096);
 
             stage.finish_next_query().await;
             assert_eq!(peer.next_text().await, json!(["EOSE", "a"]));
-            assert_eq!(load.used(), 2 + 128 + 4096);
+            assert_eq!(values(&load), 2 + 128 + 4096);
             stage.finish_next_query().await;
             assert_eq!(peer.next_text().await[0], "COUNT");
-            assert_eq!(load.used(), 2 + 128);
+            assert_eq!(values(&load), 2 + 128);
             peer.send(&json!(["REQ", "a", {"kinds": [1], "limit": 0}]))
                 .await;
             assert_eq!(peer.next_text().await[0], "EOSE");
-            assert_eq!(load.used(), 2 + 1);
+            assert_eq!(values(&load), 2 + 1);
             peer.send(&json!(["CLOSE", "a"])).await;
-            stage.until("閉じた分が戻る", |_| load.used() == 2).await;
+            stage.until("閉じた分が戻る", |_| values(&load) == 2).await;
 
             for ending in ["切断", "close", "打ち切り"] {
                 let mut leaving = Peer::join(&stage).await;
@@ -1325,7 +1332,7 @@ mod tests {
                 leaving.send(&json!(["COUNT", "c", pairs(64, 64)])).await;
                 stage
                     .until("実行中の分を数える", |_| {
-                        load.used() == 2 + 3 + 2 * 4096
+                        values(&load) == 2 + 3 + 2 * 4096
                     })
                     .await;
                 let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
@@ -1340,11 +1347,11 @@ mod tests {
                     _ => {
                         let conn = stage.conn(id).unwrap();
                         conn.session.borrow_mut().abandon(&stage.worker);
-                        assert_eq!(load.used(), 2);
+                        assert_eq!(values(&load), 2);
                         conn.wake();
                     }
                 }
-                stage.until(ending, |_| load.used() == 2).await;
+                stage.until(ending, |_| values(&load) == 2).await;
                 let late = Slice {
                     job: job.unwrap(),
                     frames: Bytes::new(),
@@ -1359,10 +1366,12 @@ mod tests {
                         stage.conn(id).is_none()
                     })
                     .await;
-                assert_eq!(load.used(), 2, "{ending}");
+                assert_eq!(values(&load), 2, "{ending}");
             }
             drop(idle);
-            stage.until("すべて戻る", |_| load.used() == 0).await;
+            stage
+                .until("すべて戻る", |_| load.used() == Load::default())
+                .await;
         });
     }
 
@@ -1372,6 +1381,7 @@ mod tests {
             let stage = stage(|config| {
                 config.server.workers = 2;
                 config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_subscription_memory_percent_per_ip = 0;
                 config.limits.max_filter_values_per_connection = 100_000;
                 config.limits.max_subscriptions = 1000;
                 config.limits.req_rate_per_sec = 0;
@@ -1428,6 +1438,7 @@ mod tests {
         run(async {
             let stage = stage(|config| {
                 config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_subscription_memory_percent_per_ip = 0;
                 config.limits.max_filter_values_per_connection = 100_000;
                 config.limits.max_subscriptions = 1000;
                 config.limits.req_rate_per_sec = 0;
@@ -1553,7 +1564,7 @@ mod tests {
 
     impl Caller {
         fn join(stage: &Stage) -> Self {
-            let load = SourceLoad::with_limit(0);
+            let load = SourceLoad::with_limit(Load::UNLIMITED);
             let source = IpAddr::from([127, 0, 0, 1]).into();
             let registration =
                 stage
@@ -1750,7 +1761,7 @@ mod tests {
         stage.publish(EPHEMERAL, "held");
         caller.finish_queries(&stage);
         assert_eq!(caller.received(), ["EOSE", "held"]);
-        assert_eq!(caller.load.used(), 2000);
+        assert_eq!(caller.load.used().values, 2000);
     }
 
     #[test]
@@ -1768,7 +1779,7 @@ mod tests {
         caller.finish_registering(&stage);
         caller.finish_queries(&stage);
         assert_eq!(caller.received(), ["EOSE"]);
-        assert_eq!(caller.load.used(), 2000);
+        assert_eq!(caller.load.used().values, 2000);
     }
 
     #[test]
@@ -1786,12 +1797,12 @@ mod tests {
             caller.finish_queries(&stage);
             assert_eq!(caller.received(), ["EOSE"], "{id} {count}");
         }
-        assert_eq!(caller.load.used(), 2800);
+        assert_eq!(caller.load.used().values, 2800);
         assert_eq!(stage.worker.subs.borrow().len(), 2);
 
         caller.send(&stage, &json!(["REQ", "b", many_topics(0, 600)]));
         assert_eq!(caller.received(), ["CLOSED"]);
-        assert_eq!(caller.load.used(), 2800);
+        assert_eq!(caller.load.used().values, 2800);
 
         caller.send(
             &stage,
@@ -1799,7 +1810,7 @@ mod tests {
         );
         assert!(!caller.is_registering());
         assert_eq!(caller.received(), ["CLOSED"]);
-        assert_eq!(caller.load.used(), 1000);
+        assert_eq!(caller.load.used().values, 1000);
         assert_eq!(stage.worker.subs.borrow().len(), 1);
     }
 
@@ -1820,7 +1831,7 @@ mod tests {
                         assert!(caller.register_some(&stage));
                     }
                     assert!(caller.is_registering());
-                    assert_eq!(caller.load.used(), 2000);
+                    assert_eq!(caller.load.used().values, 2000);
                     assert!(worker.subscription_memory().used() > empty + 2000 * 32);
 
                     let load = caller.load.clone();
@@ -1830,7 +1841,7 @@ mod tests {
                         _ => drop(caller),
                     }
                     let case = format!("{ending} {is_replacing} {turns_before}");
-                    assert_eq!(load.used(), 0, "{case}");
+                    assert_eq!(load.used(), Load::default(), "{case}");
                     assert!(worker.subs.borrow().is_empty(), "{case}");
                     stage.finish_tidying();
                     assert_eq!(worker.subscription_memory().used(), empty, "{case}");
@@ -1909,6 +1920,7 @@ mod tests {
         run(async {
             let mut stage = stage(|config| {
                 config.limits.max_subscription_memory_mib = 1;
+                config.limits.max_subscription_memory_percent_per_ip = 0;
                 config.limits.max_filter_values_per_connection = 1_000_000;
             });
             stage.serve_inbox_in_background();

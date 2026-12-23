@@ -6,8 +6,9 @@ use tokio::time::Instant;
 use super::{Session, TOO_MANY_REQUESTS};
 use crate::access_log::QueryVerb;
 use crate::clock::unix_now;
+use crate::load::Load;
 use crate::policy::{self, Weight};
-use crate::query::{QueryJob, SliceEnd, Work, memory_estimate};
+use crate::query::{QueryJob, RequestLoad, SliceEnd, Work, memory_estimate};
 use crate::rate::WaitMillis;
 use crate::sync::{Refusal, SyncJob};
 use crate::worker::Worker;
@@ -24,7 +25,7 @@ const STORE_FAILED: &str = "error: could not read the stored events";
 pub(super) struct OpenSync {
     id: SubscriptionId,
     serial: u64,
-    filter_values: usize,
+    load: Load,
     turn: Turn,
 }
 
@@ -154,19 +155,20 @@ impl Session {
         let mut job = SyncJob::new(
             serial,
             id.clone(),
-            memory_estimate(&filters, weight),
+            memory_estimate(&filters, weight, &self.viewer),
             Query::for_viewer(filters, unix_now(), self.viewer.clone()),
             rules,
             rules.memory.share_for(self.client.source),
         );
         job.receive(message)?;
-        if let Some(reason) = self.count_unless_source_is_over_limit(weight) {
+        let load = RequestLoad::of_sync(weight);
+        if let Some(reason) = self.count_unless_source_is_over_limit(load.while_running) {
             return Err(reason.into());
         }
         self.syncs.push(OpenSync {
             id,
             serial,
-            filter_values: weight.while_running(),
+            load: load.while_running,
             turn: Turn::Relay,
         });
         self.queue_sync(worker, Box::new(job));
@@ -228,8 +230,7 @@ impl Session {
         {
             let since = Instant::now();
             sync.turn = Turn::Client { since, job };
-            let filter_values = std::mem::take(&mut sync.filter_values);
-            self.load.give_back(filter_values);
+            self.load.give_back(std::mem::take(&mut sync.load));
         }
     }
 
@@ -242,7 +243,7 @@ impl Session {
 
     fn end_sync_at(&mut self, position: usize) -> SubscriptionId {
         let ended = self.syncs.swap_remove(position);
-        self.load.give_back(ended.filter_values);
+        self.load.give_back(ended.load);
         self.waiting_jobs
             .retain(|job| !matches!(&job.work, Work::Sync(sync) if sync.serial == ended.serial));
         ended.id

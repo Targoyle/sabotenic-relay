@@ -1,8 +1,8 @@
 mod common;
 
 use common::*;
-use sabotenic_proto::Event;
-use sabotenic_store::{StoreOptions, stored_bytes, writing_cost};
+use sabotenic_proto::{Event, KIND_VANISH};
+use sabotenic_store::{StoreOptions, WriteItem, stored_bytes, writing_cost};
 use sha2::{Digest, Sha256};
 
 const EVENTS_PER_BATCH: usize = 50;
@@ -49,7 +49,7 @@ fn json_of(event: &Event) -> Vec<u8> {
 #[test]
 fn 保存に使うバイト数の見積もりは_実際に増えるページの量に近い() {
     type Shape = (&'static str, usize, fn(usize) -> Event);
-    let shapes: [Shape; 7] = [
+    let shapes: [Shape; 8] = [
         ("短い投稿", 4000, |n| {
             distinct_event(n, 1, mentions(n, 3), 100)
         }),
@@ -73,6 +73,10 @@ fn 保存に使うバイト数の見積もりは_実際に増えるページの�
             tags.iter_mut().for_each(|tag| "e".clone_into(&mut tag[0]));
             distinct_event(n, 5, tags, 0)
         }),
+        ("消去依頼", 4000, |n| {
+            let relay = ["relay", "ALL_RELAYS"].map(str::to_owned).to_vec();
+            distinct_event(n, KIND_VANISH, vec![relay], 0)
+        }),
     ];
     for (name, count, event) in shapes {
         let t = TestStore::with(&StoreOptions {
@@ -89,7 +93,10 @@ fn 保存に使うバイト数の見積もりは_実際に増えるページの�
                     (event, json)
                 })
                 .collect();
-            let items = events.iter().map(|(event, json)| (event, json.as_slice()));
+            let items = events.iter().map(|(event, json)| match event.kind {
+                KIND_VANISH => WriteItem::vanish_request(event, json),
+                _ => WriteItem::event(event, json),
+            });
             let written = t.store.write_batch(items, NOW, usize::MAX).unwrap();
             assert!(written.outcomes.iter().all(|outcome| outcome.is_stored()));
             assert_eq!(written.outcomes.len(), events.len());

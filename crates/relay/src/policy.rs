@@ -111,7 +111,11 @@ pub fn refuse_event(
     None
 }
 
-fn refuse_protected(nips: &Nips, authenticated: &[Pubkey], event: &Event) -> Option<EventRefusal> {
+pub fn refuse_protected(
+    nips: &Nips,
+    authenticated: &[Pubkey],
+    event: &Event,
+) -> Option<EventRefusal> {
     if !event.is_protected() {
         return None;
     }

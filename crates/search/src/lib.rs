@@ -19,6 +19,7 @@ mod writer;
 
 pub use crate::{
     error::{AddError, Error, SegmentError},
+    grams::MAX_GRAMS_PER_DOCUMENT,
     memory::MemoryIndex,
     merge::Merger,
     normalize::NormalizedText,
