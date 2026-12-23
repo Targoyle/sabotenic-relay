@@ -16,7 +16,7 @@ fn enable_authentication(config: &mut Config) {
     config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
 }
 
-const SWITCHES: [(u16, Switch); 16] = [
+const SWITCHES: [(u16, Switch); 17] = [
     (4, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip04 = is_enabled;
@@ -44,6 +44,10 @@ const SWITCHES: [(u16, Switch); 16] = [
     (59, |config, is_enabled| {
         enable_authentication(config);
         config.nips.nip59 = is_enabled;
+    }),
+    (62, |config, is_enabled| {
+        config.nips.nip62 = is_enabled;
+        config.server.public_url = PublicUrl::try_from("wss://relay.example/".to_owned()).ok();
     }),
     (67, |config, is_enabled| config.nips.nip67 = is_enabled),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),
@@ -73,7 +77,7 @@ fn event_of(seed: u64, kind: u16, tags: &[[&str; 2]]) -> Event {
 
 fn stored_ids(client: &mut Client) -> Vec<Value> {
     let events = client.query("stored", json!({"limit": 500}));
-    client.send(json!(["CLOSE", "stored"]));
+    client.close_subscription("stored");
     events.iter().map(|event| event["id"].clone()).collect()
 }
 
@@ -220,6 +224,7 @@ fn nip_67_を無効にすると_eose_に何も付けない() {
                 false => json!(["EOSE", "s"]),
             };
             assert_eq!(client.recv(), expected);
+            client.close_subscription("s");
         }
     }
 }

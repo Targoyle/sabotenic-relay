@@ -7,8 +7,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
-use sabotenic_relay::Relay;
 use sabotenic_relay::config::{Config, ListenAddress};
+use sabotenic_relay::{Draft, Relay};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tungstenite::client::IntoClientRequest;
@@ -16,6 +16,8 @@ use tungstenite::{Error, HandshakeError, Message, WebSocket};
 
 pub const PATIENCE: Duration = Duration::from_secs(20);
 const QUIET: Duration = Duration::from_millis(300);
+const WATCH: &str = "watch";
+const AFTER_CLOSE: &str = "after close";
 
 pub struct TestRelay {
     relay: Option<Relay>,
@@ -35,6 +37,10 @@ impl TestRelay {
         }
     }
 
+    pub fn publish(&self, draft: Draft) {
+        self.relay.as_ref().unwrap().publish(draft).unwrap();
+    }
+
     pub fn listen_address(&self) -> &ListenAddress {
         self.relay.as_ref().unwrap().local_addr()
     }
@@ -43,6 +49,17 @@ impl TestRelay {
         match self.listen_address() {
             ListenAddress::Tcp(address) => *address,
             other => panic!("TCP ポートで待ち受けているはず: {other}"),
+        }
+    }
+
+    pub fn metrics_listen_address(&self) -> Option<&ListenAddress> {
+        self.relay.as_ref().unwrap().metrics_addr()
+    }
+
+    pub fn metrics_address(&self) -> SocketAddr {
+        match self.metrics_listen_address() {
+            Some(ListenAddress::Tcp(address)) => *address,
+            other => panic!("計測値を TCP ポートで返しているはず: {other:?}"),
         }
     }
 
@@ -177,6 +194,37 @@ impl<S: Dialed> Client<S> {
                 "EOSE" => return events,
                 _ => panic!("EVENT か EOSE のはず: {message}"),
             }
+        }
+    }
+
+    pub fn watch_for_delivery_of(&mut self, event: &Event) {
+        let only_this = json!({"ids": [hex_id(event)], "limit": 0});
+        assert!(self.query(WATCH, only_this).is_empty());
+    }
+
+    pub fn wait_for_watched_delivery(&mut self) {
+        let delivered = self.recv();
+        assert_eq!(
+            (&delivered[0], &delivered[1]),
+            (&json!("EVENT"), &json!(WATCH)),
+            "{delivered}"
+        );
+        self.close_subscription(WATCH);
+    }
+
+    pub fn close_subscription(&mut self, id: &str) {
+        self.send(json!(["CLOSE", id]));
+        self.send(json!(["COUNT", AFTER_CLOSE, {"ids": ["0".repeat(64)]}]));
+        loop {
+            let message = self.recv();
+            if message[1] == AFTER_CLOSE {
+                return;
+            }
+            assert_eq!(
+                (&message[0], &message[1]),
+                (&json!("EVENT"), &json!(id)),
+                "{message}"
+            );
         }
     }
 

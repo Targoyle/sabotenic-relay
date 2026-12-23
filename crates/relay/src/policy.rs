@@ -7,6 +7,7 @@ use sabotenic_subs::count_values;
 
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
+use crate::membership::is_published_only_by_the_relay;
 use crate::moderation::Moderation;
 use crate::read_rules::APP_DATA;
 use crate::refused_events::EventRefusal;
@@ -85,6 +86,9 @@ pub fn refuse_event(
     if event.kind == KIND_AUTHENTICATION {
         return Some(EventRefusal::AuthEvent);
     }
+    if nips.nip43 && is_published_only_by_the_relay(event.kind) {
+        return Some(EventRefusal::OnlyFromTheRelay);
+    }
     if let Some(refusal) = moderation.refuse(&limits.allowed_kinds, event) {
         return Some(refusal);
     }
@@ -111,7 +115,11 @@ pub fn refuse_event(
     None
 }
 
-fn refuse_protected(nips: &Nips, authenticated: &[Pubkey], event: &Event) -> Option<EventRefusal> {
+pub fn refuse_protected(
+    nips: &Nips,
+    authenticated: &[Pubkey],
+    event: &Event,
+) -> Option<EventRefusal> {
     if !event.is_protected() {
         return None;
     }
@@ -212,7 +220,7 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
 
     fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
-        let moderation = Moderation::open(&Config::default()).unwrap();
+        let moderation = Moderation::open(&Config::default(), None).unwrap();
         super::refuse_event(limits, &Nips::default(), &moderation, &[], event, now)
     }
 
@@ -261,7 +269,7 @@ mod tests {
             ..Nips::default()
         };
         let expired = event_at(NOW, vec![vec!["expiration".to_owned(), "1".to_owned()]]);
-        let moderation = Moderation::open(&Config::default()).unwrap();
+        let moderation = Moderation::open(&Config::default(), None).unwrap();
         let refusal = |nips: &Nips| {
             super::refuse_event(&Limits::default(), nips, &moderation, &[], &expired, NOW)
         };
@@ -313,7 +321,7 @@ mod tests {
             event_at(NOW, tags).write_json(&mut json);
             String::from_utf8(json).unwrap()
         };
-        let moderation = Moderation::open(&Config::default()).unwrap();
+        let moderation = Moderation::open(&Config::default(), None).unwrap();
         let protected = embed(vec![vec!["-".to_owned()]]);
         let unprotected = embed(vec![vec!["t".to_owned(), "-".to_owned()]]);
         for nips in [Nips::default(), without_nip70] {
@@ -343,7 +351,7 @@ mod tests {
 
     #[test]
     fn 保護されたイベントは_nip_42_と_nip_70_が有効なら_認証済みの本人からだけ受け付ける() {
-        let moderation = Moderation::open(&Config::default()).unwrap();
+        let moderation = Moderation::open(&Config::default(), None).unwrap();
         let protected = event_at(NOW, vec![vec!["-".to_owned()]]);
         let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
         let refusal = |nip42: bool, nip70: bool, authenticated: &[Pubkey]| {
@@ -380,7 +388,7 @@ mod tests {
     #[test]
     fn アプリのデータは_nip_78_が有効なら_認証していない接続からは受け付けない() {
         let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
-        let moderation = Moderation::open(&Config::default()).unwrap();
+        let moderation = Moderation::open(&Config::default(), None).unwrap();
         let refusal = |nip78: bool, kind: u16, authenticated: &[Pubkey]| {
             let nips = Nips {
                 nip42: true,
@@ -441,7 +449,7 @@ mod tests {
 
     #[test]
     fn 認証イベントは_許可する_kind_に含めても_認証の有効無効によらず拒否する() {
-        let moderation = Moderation::open(&Config::default()).unwrap();
+        let moderation = Moderation::open(&Config::default(), None).unwrap();
         let event = SigningKey::from_seed(1).sign_event(NOW, KIND_AUTHENTICATION, vec![], "");
         for nip42 in [true, false] {
             for allowed_kinds in [vec![], vec![1], vec![KIND_AUTHENTICATION]] {

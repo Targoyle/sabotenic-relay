@@ -1,9 +1,11 @@
 use std::collections::BTreeSet;
 
+use crate::ban::BanErasure;
 use crate::cleanup::parse_progress;
 use crate::keys::{Index, MARK_KEY_LEN, Mark, Slot, index_entries};
 use crate::record::Record;
 use crate::store::{Store, read_next_serial};
+use crate::vanish::verify_vanish_marks;
 use crate::{Result, StoreError};
 
 impl Store {
@@ -64,6 +66,11 @@ impl Store {
                 return Err(StoreError::Corrupt("malformed deletion mark"));
             }
         }
-        Ok(())
+        for entry in self.dbs.erasing_banned.iter(&txn)? {
+            let (key, value) = entry?;
+            BanErasure::read(key, value)
+                .ok_or(StoreError::Corrupt("malformed erasure of a banned author"))?;
+        }
+        verify_vanish_marks(&self.dbs, &txn)
     }
 }

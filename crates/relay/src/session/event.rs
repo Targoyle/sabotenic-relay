@@ -6,11 +6,14 @@ use super::{Phase, Session, Submission};
 use crate::access_log::EventResult;
 use crate::clock::unix_now;
 use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
+use crate::membership::MembershipRequest;
+use crate::metrics;
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::quota::{StorageCharge, StorageCost};
 use crate::rate::WaitMillis;
 use crate::refused_events::EventRefusal;
+use crate::vanish_request::{asks_to_vanish, refuse_vanish_request};
 use crate::worker::Worker;
 
 impl Session {
@@ -21,7 +24,8 @@ impl Session {
         message_len: usize,
     ) -> Option<Submission> {
         self.received.events += 1;
-        if let Err(WaitMillis(wait)) = self.event_rate.take(Instant::now()) {
+        let received_at = Instant::now();
+        if let Err(WaitMillis(wait)) = self.event_rate.take(received_at) {
             self.note_event(worker, &event, EventResult::RATE_LIMITED);
             self.outbox.push_message(RelayMessage::Ok {
                 event_id: &event.id,
@@ -31,12 +35,22 @@ impl Session {
             });
             return None;
         }
-        if let Some(refusal) = self.refuse_event(worker, &event) {
+        if worker.nips().nip43
+            && let Some(request) = MembershipRequest::of(&event)
+        {
+            return self.on_membership_request(worker, event, message_len, request, received_at);
+        }
+        let is_vanish_request = asks_to_vanish(&worker.shared().config, &event);
+        let refusal = match is_vanish_request {
+            true => self.refuse_vanish_request(worker, &event),
+            false => self.refuse_event(worker, &event),
+        };
+        if let Some(refusal) = refusal {
             if refusal.asks_for_authentication() {
                 self.challenge_if_unsent(worker);
             }
             worker.shared().refused_events.report(&refusal, event.kind);
-            self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
+            self.note_event(worker, &event, EventResult::Refused((&refusal).into()));
             self.reply_ok(&event, false, &refusal.to_string());
             return None;
         }
@@ -46,28 +60,17 @@ impl Session {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
-        if let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, &event) {
-            self.note_event(worker, &event, EventResult::TOO_LITTLE_WORK);
-            self.reply_ok(&event, false, &reason);
+        if !is_vanish_request && self.refuse_little_work(worker, &event) {
             return None;
         }
-        match worker.store().contains(&event.id) {
-            Ok(false) => {}
-            Ok(true) => {
-                self.note_event(worker, &event, EventResult::Duplicate);
-                self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Duplicate));
-                return None;
-            }
-            Err(error) => {
-                tracing::error!(%error, "cannot check whether the event is already stored");
-                self.note_event(worker, &event, EventResult::Failed);
-                self.reply_outcome(&event.id, WriteResult::Failed);
-                return None;
-            }
+        let is_readable = self.viewer.can_read(&event);
+        if !is_readable && self.refuse_wrong_signature(worker, &event) {
+            return None;
         }
-        if let Err(error) = event.verify_signature_of_claimed_id() {
-            self.note_event(worker, &event, error.into());
-            self.reply_ok(&event, false, &format!("invalid: {error}"));
+        if !is_vanish_request && self.refuse_stored(worker, &event) {
+            return None;
+        }
+        if is_readable && self.refuse_wrong_signature(worker, &event) {
             return None;
         }
 
@@ -77,9 +80,46 @@ impl Session {
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
-        let charge = self.charge_for_storing(worker, &event, body.json())?;
+        let charge = self.charge_for_storing(worker, &event, body.json(), is_vanish_request)?;
         self.receipts_expected += 1;
-        Some(Submission::Write(LiveEvent { event, body }, charge))
+        self.awaited_receipts.expect(received_at);
+        let live = LiveEvent { event, body };
+        Some(match is_vanish_request {
+            true => Submission::Vanish(live, charge),
+            false => Submission::Write(live, charge),
+        })
+    }
+
+    fn refuse_little_work(&mut self, worker: &Worker, event: &Event) -> bool {
+        let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, event) else {
+            return false;
+        };
+        self.note_event(worker, event, EventResult::TOO_LITTLE_WORK);
+        self.reply_ok(event, false, &reason);
+        true
+    }
+
+    fn refuse_stored(&mut self, worker: &Worker, event: &Event) -> bool {
+        let result = match worker.store().contains(&event.id) {
+            Ok(false) => return false,
+            Ok(true) => WriteResult::Decided(WriteOutcome::Duplicate),
+            Err(error) => {
+                tracing::error!(%error, "cannot check whether the event is already stored");
+                WriteResult::Failed
+            }
+        };
+        self.note_event(worker, event, result.into());
+        self.reply_outcome(&event.id, result);
+        true
+    }
+
+    fn refuse_wrong_signature(&mut self, worker: &Worker, event: &Event) -> bool {
+        let Err(error) = event.verify_signature_of_claimed_id() else {
+            return false;
+        };
+        self.note_event(worker, event, error.into());
+        self.reply_ok(event, false, &format!("invalid: {error}"));
+        true
     }
 
     fn charge_for_storing(
@@ -87,13 +127,17 @@ impl Session {
         worker: &Worker,
         event: &Event,
         json: &[u8],
+        is_vanish_request: bool,
     ) -> Option<StorageCharge> {
-        let cost = StorageCost::of(event, json);
+        let cost = match is_vanish_request {
+            true => StorageCost::of_vanish_request(event, json),
+            false => StorageCost::of(event, json),
+        };
         let scarce_space = worker.shared().free_space.if_scarce();
         match self.quota.charge(cost, scarce_space, Instant::now()) {
             Ok(charge) => Some(charge),
             Err(refusal) => {
-                self.note_event(worker, event, EventResult::Refused(refusal.name_in_log()));
+                self.note_event(worker, event, EventResult::Refused(refusal.into()));
                 let wait = refusal.wait().map(|WaitMillis(wait)| wait.to_string());
                 self.outbox.push_message(RelayMessage::Ok {
                     event_id: &event.id,
@@ -121,15 +165,27 @@ impl Session {
         )
     }
 
+    fn refuse_vanish_request(&self, worker: &Worker, request: &Event) -> Option<EventRefusal> {
+        let config = &worker.shared().config;
+        refuse_vanish_request(config, self.authenticated_pubkeys(), request, unix_now())
+    }
+
     pub fn on_receipt(&mut self, receipt: &Receipt) {
         self.receipts_expected = self.receipts_expected.saturating_sub(1);
+        self.awaited_receipts.arrive();
         if self.phase == Phase::Open {
             self.reply_outcome(&receipt.event_id, receipt.result);
         }
     }
 
     fn reply_outcome(&mut self, event_id: &Id, result: WriteResult) {
+        let refusal_message;
+        let mut wait = None;
         let (accepted, message) = match result {
+            WriteResult::Membership(answer) => {
+                wait = answer.wait().map(|WaitMillis(wait)| wait.to_string());
+                (answer.is_accepted(), answer.message())
+            }
             WriteResult::Decided(outcome) => match outcome {
                 WriteOutcome::Stored | WriteOutcome::Replaced | WriteOutcome::Ephemeral => {
                     (true, "")
@@ -140,20 +196,33 @@ impl Session {
                     "duplicate: a newer version of this event is already stored",
                 ),
                 WriteOutcome::Deleted => (false, "blocked: this event was deleted by its author"),
+                WriteOutcome::Vanished => (
+                    false,
+                    "blocked: this event was erased by a request to vanish",
+                ),
+                WriteOutcome::VanishLimitReached => (
+                    false,
+                    "error: the relay cannot keep more requests to vanish",
+                ),
                 WriteOutcome::Expired => (false, "invalid: event has expired"),
                 WriteOutcome::Full => (false, "error: the relay is out of storage space"),
             },
+            WriteResult::Refused(refusal) => {
+                refusal_message = refusal.to_string();
+                (false, refusal_message.as_str())
+            }
             WriteResult::Failed => (false, "error: could not store the event"),
         };
         self.outbox.push_message(RelayMessage::Ok {
             event_id,
             accepted,
             message,
-            params: None,
+            params: wait.as_deref(),
         });
     }
 
-    fn note_event(&self, worker: &Worker, event: &Event, result: EventResult) {
+    pub(super) fn note_event(&self, worker: &Worker, event: &Event, result: EventResult) {
+        metrics::count_event(result);
         if let Some(log) = worker.access_log() {
             log.event(self.client, event, result);
         }

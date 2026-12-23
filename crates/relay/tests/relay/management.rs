@@ -12,12 +12,14 @@ use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 
 use crate::common::*;
+use crate::metrics::{read_metrics, serve_metrics};
+use crate::sync::{set_of, synchronize};
 
 const ADMIN: u64 = 100;
 const URL: &str = "wss://relay.example/";
-const TRUE: Value = Value::Bool(true);
+pub const TRUE: Value = Value::Bool(true);
 
-fn with_management(config: &mut Config) {
+pub fn with_management(config: &mut Config) {
     config.nips.nip86 = true;
     config.server.public_url = Some("wss://relay.example".to_owned().try_into().unwrap());
     config.management.admins = vec![SigningKey::from_seed(ADMIN).pubkey()];
@@ -30,16 +32,16 @@ fn behind_proxy(config: &mut Config) {
     config.server.trusted_proxies = vec![IpAddr::from([127, 0, 0, 1])];
 }
 
-struct Admin {
+pub struct Admin {
     next: u64,
 }
 
 impl Admin {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self { next: now() - 50 }
     }
 
-    fn request(&mut self, method: &str, params: &Value) -> Vec<u8> {
+    pub fn request(&mut self, method: &str, params: &Value) -> Vec<u8> {
         self.request_from("", method, params)
     }
 
@@ -50,7 +52,7 @@ impl Admin {
         request(&format!("{authorization}{more}"), body.as_bytes())
     }
 
-    fn call(&mut self, relay: &TestRelay, method: &str, params: &Value) -> Value {
+    pub fn call(&mut self, relay: &TestRelay, method: &str, params: &Value) -> Value {
         let request = self.request(method, params);
         result_of(&send(relay, &request))
     }
@@ -81,7 +83,7 @@ fn request(headers: &str, body: &[u8]) -> Vec<u8> {
     request
 }
 
-fn send(relay: &TestRelay, request: &[u8]) -> String {
+pub fn send(relay: &TestRelay, request: &[u8]) -> String {
     let mut stream = relay.dial();
     stream.write_all(request).unwrap();
     read_to_end(stream)
@@ -130,10 +132,8 @@ fn 管理_api_は_有効にするまで存在しないリレーと同じ応答�
 fn 禁止した公開鍵の投稿を拒否し_解除すると受け付ける() {
     let relay = TestRelay::start(with_management);
     let mut admin = Admin::new();
-    let before = note(1, now(), "before");
     let mut client = relay.connect();
-    client.publish_accepted(&before);
-    let reason = json!([author(&before), "secret reason"]);
+    let reason = json!([author(&note(1, 0, "")), "secret reason"]);
     assert_eq!(admin.call(&relay, "banpubkey", &reason), TRUE);
     let banned = note(1, now(), "after");
     let (is_accepted, message) = client.publish(&banned);
@@ -144,15 +144,41 @@ fn 禁止した公開鍵の投稿を拒否し_解除すると受け付ける() {
     );
     client.publish_accepted(&note(2, now(), "other"));
     assert_eq!(
-        client.query("s", json!({"ids": [hex_id(&before)]})).len(),
-        1
-    );
-    assert_eq!(
         admin.call(&relay, "listbannedpubkeys", &json!([])),
-        json!([{"pubkey": author(&before), "reason": "secret reason"}])
+        json!([{"pubkey": author(&banned), "reason": "secret reason"}])
     );
     assert_eq!(admin.call(&relay, "unbanpubkey", &reason), TRUE);
     client.publish_accepted(&banned);
+}
+
+#[test]
+fn 禁止した公開鍵からの消去依頼も受け付け_本人のイベントを消す() {
+    let relay = TestRelay::start(|config| {
+        with_management(config);
+        config.nips.nip62 = true;
+        config.management.only_allowed_pubkeys_can_write = true;
+    });
+    let mut admin = Admin::new();
+    let mut client = relay.connect();
+    let old = note(1, now() - 100, "old");
+    let pubkey = json!([author(&old)]);
+    assert_eq!(admin.call(&relay, "allowpubkey", &pubkey), TRUE);
+    client.publish_accepted(&old);
+
+    let names_every_relay = vec!["relay".to_owned(), "ALL_RELAYS".to_owned()];
+    let ask = SigningKey::from_seed(1).sign_event(now(), 62, vec![names_every_relay], "");
+    assert_eq!(admin.call(&relay, "banpubkey", &pubkey), TRUE);
+    for (method, target) in [
+        ("disallowkind", json!([62])),
+        ("banevent", json!([hex_id(&ask)])),
+    ] {
+        assert_eq!(admin.call(&relay, method, &target), TRUE);
+    }
+    assert!(!client.publish(&note(1, now(), "banned")).0);
+    client.publish_accepted(&ask);
+    let left = client.query("s", json!({"authors": [author(&old)]}));
+    let left: Vec<&Value> = left.iter().map(|event| &event["id"]).collect();
+    assert_eq!(left, [&json!(hex_id(&ask))]);
 }
 
 #[test]
@@ -180,6 +206,131 @@ fn 禁止したイベントを拒否し_許可したイベントは_kind_の制�
         ..reaction
     };
     assert!(refusal(&relay, &forged).starts_with("invalid: "));
+}
+
+fn with_every_way_to_read(config: &mut Config) {
+    with_management(config);
+    config.nips.nip50 = true;
+    config.search.memory_mib = 1;
+    config.nips.nip77 = true;
+}
+
+fn publish_notes(client: &mut Client, seed: u64, count: u64) -> Vec<Event> {
+    let start = now() - count;
+    let notes = (0..count).map(|n| note(seed, start + n, format!("サボテン {n}")));
+    let notes: Vec<Event> = notes.collect();
+    for event in &notes {
+        client.publish_accepted(event);
+    }
+    notes
+}
+
+fn found_in_every_way(client: &mut Client, author: &str) -> [u64; 4] {
+    let filter = json!({"authors": [author]});
+    let stored = client.query("stored", filter.clone()).len();
+    client.send(json!(["COUNT", "count", filter]));
+    let counted = client.recv()[2]["count"].as_u64().unwrap();
+    let search = json!({"authors": [author], "search": "サボテン"});
+    let searched = client.query("search", search).len();
+    let synchronized = synchronize(client, "sync", &filter, &set_of([]), 60_000);
+    let [stored, searched, synchronized] =
+        [stored, searched, synchronized.need.len()].map(|found| u64::try_from(found).unwrap());
+    for id in ["stored", "search"] {
+        client.send(json!(["CLOSE", id]));
+    }
+    [stored, counted, searched, synchronized]
+}
+
+#[test]
+fn 禁止した公開鍵の保存済みのイベントは_応答した時点で_どの方法でも読めない() {
+    const COUNT: u64 = 100;
+    let mut relay = TestRelay::start(|config| {
+        with_every_way_to_read(config);
+        config.storage.write_budget = 1;
+    });
+    let mut client = relay.connect();
+    let banned = publish_notes(&mut client, 1, COUNT);
+    let others = publish_notes(&mut client, 2, 3);
+    let (banned_author, other_author) = (author(&banned[0]), author(&others[0]));
+    wait_until("検索で見つかる", || {
+        found_in_every_way(&mut client, &banned_author) == [COUNT; 4]
+            && found_in_every_way(&mut client, &other_author) == [3; 4]
+    });
+
+    let mut admin = Admin::new();
+    let params = json!([banned_author]);
+    assert_eq!(admin.call(&relay, "banpubkey", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &banned_author), [0; 4]);
+    assert_eq!(found_in_every_way(&mut client, &other_author), [3; 4]);
+
+    assert_eq!(admin.call(&relay, "unbanpubkey", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &banned_author), [0; 4]);
+    for event in &banned[..2] {
+        client.publish_accepted(event);
+    }
+    wait_until("投稿し直したものだけが見つかる", || {
+        found_in_every_way(&mut client, &banned_author) == [2; 4]
+    });
+    drop(client);
+    relay.restart();
+    let mut client = relay.connect();
+    wait_until("再起動しても変わらない", || {
+        found_in_every_way(&mut client, &banned_author) == [2; 4]
+    });
+    assert_eq!(found_in_every_way(&mut client, &other_author), [3; 4]);
+}
+
+#[test]
+fn 禁止したイベントは_応答した時点で_どの方法でも読めない() {
+    let relay = TestRelay::start(with_every_way_to_read);
+    let mut client = relay.connect();
+    let notes = publish_notes(&mut client, 1, 3);
+    let author = author(&notes[0]);
+    wait_until("検索で見つかる", || {
+        found_in_every_way(&mut client, &author) == [3; 4]
+    });
+    let mut admin = Admin::new();
+    let params = json!([hex_id(&notes[1])]);
+    assert_eq!(admin.call(&relay, "banevent", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &author), [2; 4]);
+    assert!(refusal(&relay, &notes[1]).starts_with("blocked: "));
+    assert_eq!(admin.call(&relay, "unbanevent", &params), TRUE);
+    assert_eq!(found_in_every_way(&mut client, &author), [2; 4]);
+    client.publish_accepted(&notes[1]);
+}
+
+#[test]
+fn 許可したイベントは_投稿した公開鍵を禁止しても残る() {
+    let relay = TestRelay::start(with_management);
+    let mut client = relay.connect();
+    let notes = publish_notes(&mut client, 1, 3);
+    let mut admin = Admin::new();
+    let allowed = json!([hex_id(&notes[1])]);
+    assert_eq!(admin.call(&relay, "allowevent", &allowed), TRUE);
+    let params = json!([author(&notes[0])]);
+    assert_eq!(admin.call(&relay, "banpubkey", &params), TRUE);
+    let left = client.query("s", json!({}));
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0]["id"], hex_id(&notes[1]));
+}
+
+#[test]
+fn 消さない設定なら_禁止しても保存済みのイベントを返し続ける() {
+    let relay = TestRelay::start(|config| {
+        with_management(config);
+        config.management.erase_banned_events = false;
+    });
+    let mut client = relay.connect();
+    let notes = publish_notes(&mut client, 1, 3);
+    let mut admin = Admin::new();
+    for (method, key) in [
+        ("banpubkey", author(&notes[0])),
+        ("banevent", hex_id(&notes[0])),
+    ] {
+        assert_eq!(admin.call(&relay, method, &json!([key])), TRUE);
+    }
+    assert!(refusal(&relay, &note(1, now(), "")).starts_with("blocked: "));
+    assert_eq!(client.query("s", json!({})).len(), 3);
 }
 
 #[test]
@@ -288,6 +439,32 @@ fn 認証のない要求には_本文が届く前に_401_を返す() {
 }
 
 #[test]
+fn 認証に失敗し続けた接続元には_429_と待ち時間を返し_ほかの接続元の管理者は受け付ける() {
+    let relay = TestRelay::start(behind_proxy);
+    let mut admin = Admin::new();
+    let by_stranger = authorization(1, now(), b"{}");
+    let refused = request(&format!("{by_stranger}X-Real-IP: 192.0.2.7\r\n"), b"{}");
+    let response = std::iter::repeat_with(|| send(&relay, &refused))
+        .take(1000)
+        .find(|response| status_of(response) != "401")
+        .unwrap();
+    assert_eq!(status_of(&response), "429", "{response}");
+    let (_, rest) = response.split_once("\r\nRetry-After: ").unwrap();
+    let secs: u64 = rest.split_once("\r\n").unwrap().0.parse().unwrap();
+    assert!((1..=60).contains(&secs), "{secs}");
+    let (_, body) = response.split_once("\r\n\r\n").unwrap();
+    let reply: Value = serde_json::from_str(body).unwrap();
+    assert!(reply["result"].is_null());
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains(&format!("in {secs} seconds")), "{error}");
+    for (address, status) in [("192.0.2.7", "429"), ("192.0.2.8", "200")] {
+        let from = format!("X-Real-IP: {address}\r\n");
+        let valid = admin.request_from(&from, "supportedmethods", &json!([]));
+        assert_eq!(status_of(&send(&relay, &valid)), status, "{address}");
+    }
+}
+
+#[test]
 fn 本文が分割されて届いても受け付け_改ざんした本文は拒否する() {
     let relay = TestRelay::start(with_management);
     let mut admin = Admin::new();
@@ -379,7 +556,10 @@ fn 上限までの本文を受け付け_超える本文は読まずに拒否す�
 
 #[test]
 fn 禁止した接続元の接続を切り_新しい接続も拒否する() {
-    let relay = TestRelay::start(behind_proxy);
+    let relay = TestRelay::start(|config| {
+        behind_proxy(config);
+        serve_metrics(config);
+    });
     let mut admin = Admin::new();
     let from = |address| [("X-Real-IP", address)];
     let connect = |address| relay.try_connect_with(&from(address));
@@ -400,6 +580,10 @@ fn 禁止した接続元の接続を切り_新しい接続も拒否する() {
     other.publish_accepted(&note(1, now(), ""));
     assert_eq!(connect("192.0.2.1").err(), Some(403));
     assert!(connect("192.0.2.9").is_ok());
+    let refused = "sabotenic_connections_refused_total";
+    let page = read_metrics(&relay);
+    assert_eq!(page.labeled(refused, "source_blocked"), 1.0);
+    assert_eq!(page.sum(refused), 1.0);
 
     let unblock = admin.request_from(admin_address, "unblockip", &json!(["192.0.2.1"]));
     assert_eq!(result_of(&send(&relay, &unblock)), TRUE);
@@ -473,4 +657,54 @@ fn 変更と_http_の要求をアクセスログに記録する() {
         .collect();
     statuses.sort_unstable();
     assert_eq!(statuses, [200, 200, 401]);
+}
+
+#[test]
+fn 呼び出しを_結果ごとに計測値に数える() {
+    let relay = TestRelay::start(|config| {
+        with_management(config);
+        serve_metrics(config);
+    });
+    let mut admin = Admin::new();
+    let banned = note(1, now(), "");
+    for method in ["supportedmethods", "listbannedpubkeys"] {
+        admin.call(&relay, method, &json!([]));
+    }
+    assert_eq!(
+        admin.call(&relay, "banpubkey", &json!([author(&banned)])),
+        TRUE
+    );
+    for (method, params) in [
+        ("blockip", json!(["127.0.0.1"])),
+        ("secretmethod", json!([])),
+        ("banpubkey", json!(["secret"])),
+    ] {
+        let response = send(&relay, &admin.request(method, &params));
+        assert!(response.contains(r#""result":null"#), "{response}");
+    }
+    let body = br#"{"method":"listbannedpubkeys","params":[]}"#;
+    let by_stranger = request(&authorization(1, now(), body), body);
+    let for_another_body = request(&authorization(ADMIN, now(), b"{}"), body);
+    for refused in [by_stranger, for_another_body] {
+        assert_eq!(status_of(&send(&relay, &refused)), "401");
+    }
+    let of_unknown_type = "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(status_of(&relay.http(of_unknown_type)), "415");
+
+    let page = read_metrics(&relay);
+    let calls = |result| page.labeled("sabotenic_management_calls_total", result);
+    assert_eq!(calls("answered"), 2.0);
+    assert_eq!(calls("changed"), 1.0);
+    assert_eq!(calls("change_refused"), 1.0);
+    assert_eq!(calls("change_not_saved"), 0.0);
+    assert_eq!(calls("not_erased"), 0.0);
+    assert_eq!(calls("invalid"), 3.0);
+    assert_eq!(calls("unauthorized"), 2.0);
+    assert_eq!(page.sum("sabotenic_management_calls_total"), 9.0);
+    let responses = |status| page.labeled("sabotenic_http_responses_total", status);
+    assert_eq!(
+        (responses("200"), responses("401"), responses("415")),
+        (6.0, 2.0, 1.0)
+    );
+    assert_eq!(page.sum("sabotenic_http_responses_total"), 9.0);
 }

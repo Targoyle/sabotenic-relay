@@ -82,12 +82,9 @@ impl SearchQuery {
             }
             this.may_have_withheld |= this.viewer.visibility_of(&filter) != Visibility::Full;
             let may_check = index.max_candidates();
-            let most_returned = usize::try_from(may_return).map_or(may_check, |n| n.min(may_check));
             this.memory_estimate = this
                 .memory_estimate
-                .saturating_add(SCAN_BYTES)
-                .saturating_add(text.len().saturating_mul(TERM_BYTES_PER_SEARCH_BYTE))
-                .saturating_add(most_returned.saturating_mul(RETURNED_EVENT_BYTES));
+                .saturating_add(scan_memory_estimate(&text, may_return, may_check));
             this.scans.push_back(Scan {
                 filter,
                 search: Search::new(&query),
@@ -99,6 +96,21 @@ impl SearchQuery {
             });
         }
         this
+    }
+
+    pub fn most_memory(index: &SearchIndex, filters: &[Filter]) -> usize {
+        filters
+            .iter()
+            .filter_map(|filter| {
+                let may_return = filter.limit.unwrap_or(u64::MAX);
+                let text = filter.search.as_deref()?;
+                Some(scan_memory_estimate(
+                    text,
+                    may_return,
+                    index.max_candidates(),
+                ))
+            })
+            .fold(0, usize::saturating_add)
     }
 
     pub fn filters(&self) -> impl Iterator<Item = &Filter> {
@@ -155,6 +167,13 @@ impl SearchQuery {
     }
 }
 
+fn scan_memory_estimate(text: &str, may_return: u64, may_check: usize) -> usize {
+    let most_returned = usize::try_from(may_return).map_or(may_check, |n| n.min(may_check));
+    SCAN_BYTES
+        .saturating_add(text.len().saturating_mul(TERM_BYTES_PER_SEARCH_BYTE))
+        .saturating_add(most_returned.saturating_mul(RETURNED_EVENT_BYTES))
+}
+
 fn restrict_to_covered_kinds(filter: &mut Filter, index: &SearchIndex) {
     match &mut filter.kinds {
         Some(kinds) => kinds.retain(|kind| index.covers(*kind)),
@@ -182,7 +201,6 @@ impl Scan {
             self.find_candidates(view)?;
             return Ok(None);
         };
-        self.may_check -= 1;
         *cost = 1;
         let Some(record) = snapshot.record(serial)? else {
             return Ok(None);
@@ -191,7 +209,11 @@ impl Scan {
         if !self.filter.tags.is_empty() || viewer.restricts(record.kind()) {
             *cost += units_to_read;
         }
-        if record.is_expired(now) || !record.matches(&self.filter)? || !viewer.can_read(&record) {
+        if !viewer.can_read(&record) {
+            return Ok(None);
+        }
+        self.may_check -= 1;
+        if record.is_expired(now) || !record.matches(&self.filter)? {
             return Ok(None);
         }
         *cost += units_to_read;

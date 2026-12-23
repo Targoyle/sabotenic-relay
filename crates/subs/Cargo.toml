@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 # ハッシュ表の実装。標準の HashMap と同じ実装（rust-lang 保守、MIT OR Apache-2.0）。
 # 直接依存するのは、キーを外部に置いて番号だけ格納する `HashTable` が標準ライブラリに無いため。
+# 標準の `HashMap` には確保量を正確に返すメソッドも無いため、分割登録の表にもこの `HashMap` を使う。
 # 既定のハッシュ関数（foldhash）は使わないため feature を無効にする。
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more"] }
 sabotenic-proto.workspace = true

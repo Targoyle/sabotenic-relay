@@ -11,6 +11,8 @@ const WRITER_READERS: usize = 1;
 const MAX_WRITE_QUEUE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_COMMIT_INTERVAL_MS: u64 = 1000;
 const INDEXER_READERS: usize = 1;
+const METRICS_READERS: usize = 1;
+const PUBLISHER_READERS: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -19,6 +21,8 @@ pub struct Storage {
     pub map_size_mib: usize,
     pub reserved_size_mib: usize,
     pub max_deletion_marks: u64,
+    pub max_vanish_marks: u64,
+    pub max_vanished_wraps: u64,
     pub durability: Durability,
     pub read_ahead: bool,
     pub query_threads: usize,
@@ -48,6 +52,8 @@ impl Default for Storage {
             map_size_mib: 1024,
             reserved_size_mib: 0,
             max_deletion_marks: 1_000_000,
+            max_vanish_marks: 100_000,
+            max_vanished_wraps: 1_000_000,
             durability: Durability::Full,
             read_ahead: true,
             query_threads: 2,
@@ -72,10 +78,16 @@ impl Config {
         if s.query_threads == 0 || s.query_threads > 256 {
             return invalid("storage.query_threads must be between 1 and 256");
         }
-        let other_readers = match self.nips.nip50 {
-            true => WRITER_READERS + INDEXER_READERS,
-            false => WRITER_READERS,
-        };
+        let mut other_readers = WRITER_READERS;
+        if self.nips.nip50 {
+            other_readers += INDEXER_READERS;
+        }
+        if self.metrics.are_reported() {
+            other_readers += METRICS_READERS;
+        }
+        if !self.server.secret_key_file.as_os_str().is_empty() {
+            other_readers += PUBLISHER_READERS;
+        }
         let readers_in_use = self.worker_count() + s.query_threads + other_readers;
         if usize::try_from(s.max_readers).is_ok_and(|max| max < readers_in_use) {
             return invalid(format!(
@@ -87,8 +99,7 @@ impl Config {
                 "storage.reserved_size_mib must be at most half of storage.map_size_mib",
             );
         }
-        let max_write_budget =
-            self.reserved_size() / (WRITE_ROUNDS_KEPT_FREE * BYTES_PER_WRITE_UNIT);
+        let max_write_budget = self.max_write_budget();
         if s.write_budget == 0 || s.write_budget > max_write_budget {
             return invalid(format!(
                 "storage.write_budget must be between 1 and {max_write_budget} (the upper bound depends on the space reserved for cleanup)"
@@ -128,10 +139,15 @@ impl Config {
             mib => mib.saturating_mul(MIB),
         }
     }
+
+    pub fn max_write_budget(&self) -> usize {
+        self.reserved_size() / (WRITE_ROUNDS_KEPT_FREE * BYTES_PER_WRITE_UNIT)
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::config::Config;
     use crate::config::tests::{assert_invalid, assert_valid};
 
     #[test]
@@ -139,7 +155,7 @@ mod tests {
         assert_invalid(&[
             "[storage]\nmap_size_mib = 0\n",
             "[storage]\nquery_threads = 0\n",
-            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 6\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n",
             "[storage]\nquery_slice_bytes = 0\n",
             "[storage]\nwrite_budget = 0\n",
             "[storage]\nwrite_budget = 8193\n",
@@ -154,7 +170,32 @@ mod tests {
             "[storage]\ndurability = \"no-meta-sync\"\n",
             "[storage]\ncommit_interval_ms = 0\n",
             "[storage]\ncommit_interval_ms = 1000\n",
-            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 7\n",
+            "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n",
         ]);
+    }
+
+    #[test]
+    fn 読み取りをするスレッドが増えるごとに_max_readers_の下限が_1_つずつ上がる() {
+        const KEY: &str = "secret_key_file = \"relay.key\"\n";
+        const SEARCH: &str = "[nips]\nnip50 = true\n";
+        const SILENT: &str = "[metrics]\nlog_interval_secs = 0\n";
+        for (server, others, least) in [
+            ("", SILENT.to_owned(), 7),
+            ("", String::new(), 8),
+            (KEY, SILENT.to_owned(), 8),
+            (KEY, String::new(), 9),
+            (KEY, format!("{SEARCH}{SILENT}"), 9),
+            (KEY, SEARCH.to_owned(), 10),
+        ] {
+            let read = |max_readers: u32| {
+                Config::from_toml(&format!(
+                    "[server]\nworkers = 4\n{server}[storage]\nquery_threads = 2\nmax_readers = {max_readers}\n{others}"
+                ))
+            };
+            assert!(read(least).is_ok(), "{server}{others}");
+            let error = read(least - 1).unwrap_err().to_string();
+            assert!(error.contains("storage.max_readers"), "{error}");
+            assert!(error.ends_with(&format!("({least})")), "{error}");
+        }
     }
 }

@@ -20,7 +20,7 @@ from .events import event_id
 from .pacing import reserve_slot
 from .stats import summarize_ms
 
-QUERY_TYPES = ("author", "timeline", "tag", "ids", "range", "miss", "home")
+QUERY_TYPES = ("author", "timeline", "tag", "ids", "range", "miss", "home", "latest")
 DEFAULT_WEIGHTS = (
     ("author", 30.0),
     ("timeline", 25.0),
@@ -149,6 +149,8 @@ class QueryFactory:
                     "limit": HOME_LIMIT,
                     "since": max(0, self.newest - self.home_window),
                 }
+            case "latest":
+                filter_ = {"authors": [rng.choice(self.pubkeys)], "limit": 1}
         limit = filter_.get("limit", len(filter_.get("ids", ())))
         return Query(kind_of, filter_, limit)
 

@@ -176,14 +176,16 @@ fn ほとんど一致しないクエリはコスト上限で打ち切り_通常�
     let mut publisher = relay.connect();
     let base = now() - EVENTS;
     let events: Vec<_> = (0..EVENTS).map(|i| note(1, base + i, "x")).collect();
+    let mut client = relay.connect();
+    client.watch_for_delivery_of(events.last().unwrap());
     for event in &events {
         publisher.send_text(event_message(event));
     }
     for _ in &events {
         assert_eq!(publisher.recv()[2], true);
     }
+    client.wait_for_watched_delivery();
 
-    let mut client = relay.connect();
     let everyone = json!({"authors": [author(&events[0])]});
     let hopeless = json!({"authors": [author(&events[0])], "#t": ["none"]});
     assert_eq!(client.query("fine", everyone.clone()).len(), 50);
@@ -217,6 +219,7 @@ fn 購読の索引のメモリに上限があり_購読を終えれば空く() {
     let relay = TestRelay::start(|config| {
         config.server.workers = 1;
         config.limits.max_subscription_memory_mib = 1;
+        config.limits.max_subscription_memory_percent_per_ip = 0;
         config.limits.max_filter_values_per_connection = 100_000;
     });
     let mut client = relay.connect();

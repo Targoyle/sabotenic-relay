@@ -1,10 +1,12 @@
 mod authorization;
+mod failures;
 mod methods;
 mod replay;
 #[cfg(test)]
 mod tests;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sabotenic_ws::{BodyLengthError, Request as HttpRequest};
 use serde_json::{Value, json};
@@ -12,17 +14,24 @@ use tokio::time::Instant;
 
 pub use self::authorization::Authorization;
 use self::authorization::{AuthorizationError, Verifier};
-use self::methods::{Call, Change, Request, supported_methods};
+use self::failures::FailedAuthorizations;
+use self::methods::{Call, Change, List, Request, supported_methods};
 use self::replay::UsedAuthorizations;
 use crate::client_address::Source;
 use crate::config::Config;
-use crate::moderation::{ChangeError, Key, Moderation};
+use crate::erasure::{Banned, Eraser};
+use crate::metrics::ManagementResult;
+use crate::moderation::{ChangeError, Key, Moderation, State};
+use crate::rate::WaitMillis;
 use crate::repeated::RepeatedReports;
 
 pub const JSON_RPC: &str = "application/nostr+json+rpc";
 const NOT_A_REQUEST: &str = "body is not a management request";
 const BLOCKS_THE_CALLER: &str = "this address is the one you are calling from";
+const BANS_THE_RELAY: &str = "this public key is the one of this relay itself";
 const NOT_SAVED: &str = "cannot save the change, so nothing was changed; see the log of the relay";
+const NOT_ERASED: &str = "the ban is in effect, but the relay cannot confirm that the stored events were erased; call this method again";
+const USE_NOT_SAVED: &str = "cannot save the use of this authorization, so the list is not returned; see the log of the relay";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CallRefusal {
@@ -34,6 +43,8 @@ pub enum CallRefusal {
     TooLarge,
     #[error("unauthorized")]
     Unauthorized,
+    #[error("too many failed authorizations; try again in {} seconds", retry_after_secs(*.0))]
+    TooManyFailures(WaitMillis),
 }
 
 impl CallRefusal {
@@ -43,8 +54,20 @@ impl CallRefusal {
             Self::BodyLength(error) => error.status(),
             Self::TooLarge => 413,
             Self::Unauthorized => 401,
+            Self::TooManyFailures(_) => 429,
         }
     }
+
+    pub fn retry_after_secs(self) -> Option<u64> {
+        match self {
+            Self::TooManyFailures(wait) => Some(retry_after_secs(wait)),
+            _ => None,
+        }
+    }
+}
+
+fn retry_after_secs(WaitMillis(wait): WaitMillis) -> u64 {
+    wait.div_ceil(1000)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +83,7 @@ pub enum ChangeResult {
     Done,
     Refused,
     NotSaved,
+    NotErased,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,26 +98,29 @@ pub struct ChangeRecord {
 pub struct Outcome {
     pub status: u16,
     pub json: Vec<u8>,
+    pub counted_as: ManagementResult,
     pub change: Option<ChangeRecord>,
     pub has_blocked_a_source: bool,
 }
 
 impl Outcome {
-    fn new(status: u16, json: Vec<u8>) -> Self {
+    fn new(status: u16, counted_as: ManagementResult, json: Vec<u8>) -> Self {
         Self {
             status,
             json,
+            counted_as,
             change: None,
             has_blocked_a_source: false,
         }
     }
 
-    fn result(value: &Value) -> Self {
-        Self::new(200, json!({ "result": value }).to_string().into_bytes())
+    fn result(counted_as: ManagementResult, value: &Value) -> Self {
+        let json = json!({ "result": value }).to_string().into_bytes();
+        Self::new(200, counted_as, json)
     }
 
-    fn error(status: u16, message: &str) -> Self {
-        Self::new(status, error_json(message))
+    fn error(status: u16, counted_as: ManagementResult, message: &str) -> Self {
+        Self::new(status, counted_as, error_json(message))
     }
 }
 
@@ -102,7 +129,9 @@ pub struct Management {
     moderation: Arc<Moderation>,
     verifier: Verifier,
     max_body_bytes: usize,
+    erases_banned_events: bool,
     used: Mutex<UsedAuthorizations>,
+    failures: Mutex<FailedAuthorizations>,
     refusals: Mutex<RepeatedReports<AuthorizationError>>,
 }
 
@@ -112,9 +141,11 @@ impl Management {
         config.nips.nip86.then(|| Self {
             verifier: Verifier::new(config.management.admins.clone(), url.spellings().to_vec()),
             max_body_bytes: config.management.max_body_bytes,
+            erases_banned_events: config.management.erase_banned_events,
             used: Mutex::new(UsedAuthorizations::refusing_until(
                 moderation.last_authorized_at(),
             )),
+            failures: Mutex::default(),
             refusals: Mutex::default(),
             moderation,
         })
@@ -133,6 +164,10 @@ impl Management {
             .ok()
             .filter(|len| *len <= self.max_body_bytes)
             .ok_or(CallRefusal::TooLarge)?;
+        if let Err(wait) = self.failures().check(source, Instant::now()) {
+            self.report(AuthorizationError::TooManyFailures, source);
+            return Err(CallRefusal::TooManyFailures(wait));
+        }
         let authorization = self
             .verifier
             .verify(request, now)
@@ -145,24 +180,40 @@ impl Management {
         })
     }
 
-    pub fn answer(&self, call: &IncomingCall, body: &[u8], source: Source, now: u64) -> Outcome {
+    pub fn answer(
+        &self,
+        call: &IncomingCall,
+        body: &[u8],
+        source: Source,
+        now: u64,
+        eraser: &Eraser,
+    ) -> Outcome {
         let authorization = &call.authorization;
         if let Err(error) = self.use_authorization(authorization, body, now) {
             let refusal = self.refuse(error, source);
-            return Outcome::error(refusal.status(), &refusal.to_string());
+            return Outcome::error(refusal.status(), refusal.into(), &refusal.to_string());
         }
         let Ok(request) = serde_json::from_slice::<Request>(body) else {
-            return Outcome::error(400, NOT_A_REQUEST);
+            return Outcome::error(400, ManagementResult::Invalid, NOT_A_REQUEST);
         };
-        match request.call() {
-            Ok(Call::SupportedMethods) => Outcome::result(&supported_methods()),
-            Ok(Call::List(list)) => {
-                let configured_kinds = self.moderation.configured_kinds();
-                let listed = self.moderation.read(|state| list(state, configured_kinds));
-                Outcome::result(&listed)
+        let has_membership = self.moderation.has_membership();
+        match request.call(has_membership) {
+            Ok(Call::SupportedMethods) => Outcome::result(
+                ManagementResult::Answered,
+                &supported_methods(has_membership),
+            ),
+            Ok(Call::List(list)) => self.list(list),
+            Ok(Call::ListSecrets(list)) => match self.save_last_use(authorization) {
+                Ok(()) => self.list(list),
+                Err(error) => {
+                    tracing::error!(%error, "cannot save the last use of the management API");
+                    Outcome::error(500, ManagementResult::ChangeNotSaved, USE_NOT_SAVED)
+                }
+            },
+            Ok(Call::Change(method, change)) => {
+                self.change(method, change, authorization, source, eraser)
             }
-            Ok(Call::Change(method, change)) => self.change(method, change, authorization, source),
-            Err(error) => Outcome::error(200, &error.to_string()),
+            Err(error) => Outcome::error(200, ManagementResult::Invalid, &error.to_string()),
         }
     }
 
@@ -183,41 +234,59 @@ impl Management {
             .ok_or(AuthorizationError::Used)
     }
 
+    fn list(&self, list: List) -> Outcome {
+        let configured_kinds = self.moderation.configured_kinds();
+        let listed = self.moderation.read(|state| list(state, configured_kinds));
+        Outcome::result(ManagementResult::Answered, &listed)
+    }
+
+    fn save_last_use(&self, authorization: &Authorization) -> Result<(), ChangeError<Infallible>> {
+        self.moderation.change(|state| {
+            note_use(state, authorization);
+            Ok(())
+        })
+    }
+
     fn change(
         &self,
         method: &'static str,
         change: Change,
         authorization: &Authorization,
         source: Source,
+        eraser: &Eraser,
     ) -> Outcome {
         let target = change.to_string();
-        let blocks_the_caller = source
-            .address()
-            .is_some_and(|address| change.blocks(address));
+        let refusal = self.refuse_harming_the_relay(&change, source);
         let blocks_a_source = matches!(change, Change::BlockIp(..));
-        let changed = if blocks_the_caller {
-            Err((ChangeResult::Refused, BLOCKS_THE_CALLER.to_owned()))
-        } else {
-            self.moderation
-                .change(|state| {
-                    state.last_authorized_at =
-                        state.last_authorized_at.max(authorization.created_at);
-                    change.apply(state)
-                })
-                .map_err(|error| match error {
-                    ChangeError::Refused(error) => (ChangeResult::Refused, error.to_string()),
-                    ChangeError::NotSaved(error) => {
-                        tracing::error!(method, %error, "cannot save a change by the management API");
-                        (ChangeResult::NotSaved, NOT_SAVED.to_owned())
-                    }
-                })
-        };
-        let (result, mut outcome) = match changed {
-            Ok(()) => (ChangeResult::Done, Outcome::result(&Value::Bool(true))),
-            Err((ChangeResult::NotSaved, message)) => {
-                (ChangeResult::NotSaved, Outcome::error(500, &message))
+        let to_erase = change.newly_banned().filter(|_| self.erases_banned_events);
+        let saved = self.moderation.change(|state| {
+            note_use(state, authorization);
+            if let Some(refusal) = refusal {
+                return Ok::<_, Infallible>(Err(refusal.to_owned()));
             }
-            Err((result, message)) => (result, Outcome::error(200, &message)),
+            let mut changed = state.clone();
+            let applied = change.apply(&mut changed);
+            Ok(applied
+                .map(|()| *state = changed)
+                .map_err(|error| error.to_string()))
+        });
+        let (result, answer) = match saved {
+            Ok(Ok(())) => match to_erase.map_or(Ok(()), |banned| eraser.erase(banned)) {
+                Ok(()) => (ChangeResult::Done, Ok(Value::Bool(true))),
+                Err(error) => {
+                    tracing::error!(method, %error, "cannot confirm that the banned events were erased");
+                    (ChangeResult::NotErased, Err((500, NOT_ERASED.to_owned())))
+                }
+            },
+            Ok(Err(message)) => (ChangeResult::Refused, Err((200, message))),
+            Err(error) => {
+                tracing::error!(method, %error, "cannot save a change by the management API");
+                (ChangeResult::NotSaved, Err((500, NOT_SAVED.to_owned())))
+            }
+        };
+        let mut outcome = match answer {
+            Ok(value) => Outcome::result(result.into(), &value),
+            Err((status, message)) => Outcome::error(status, result.into(), &message),
         };
         let admin = authorization.admin;
         tracing::info!(%admin, %source, method, ?target, ?result, "change by the management API");
@@ -231,7 +300,32 @@ impl Management {
         outcome
     }
 
+    fn refuse_harming_the_relay(&self, change: &Change, source: Source) -> Option<&'static str> {
+        let blocks = |address| change.blocks(address);
+        if source.address().is_some_and(blocks) {
+            return Some(BLOCKS_THE_CALLER);
+        }
+        match change.newly_banned() {
+            Some(Banned::Author(pubkey)) if self.moderation.is_relay(&pubkey) => {
+                Some(BANS_THE_RELAY)
+            }
+            _ => None,
+        }
+    }
+
+    fn failures(&self) -> MutexGuard<'_, FailedAuthorizations> {
+        self.failures.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn refuse(&self, error: AuthorizationError, source: Source) -> CallRefusal {
+        if error.is_found_by_hashing_or_verifying() {
+            self.failures().count(source, Instant::now());
+        }
+        self.report(error, source);
+        CallRefusal::Unauthorized
+    }
+
+    fn report(&self, error: AuthorizationError, source: Source) {
         tracing::debug!(%source, reason = %error, "refused a call of the management API");
         let due = self
             .refusals
@@ -246,8 +340,11 @@ impl Management {
                 "refusing calls of the management API without valid authorization"
             );
         }
-        CallRefusal::Unauthorized
     }
+}
+
+fn note_use(state: &mut State, authorization: &Authorization) {
+    state.last_authorized_at = state.last_authorized_at.max(authorization.created_at);
 }
 
 pub fn error_json(message: &str) -> Vec<u8> {

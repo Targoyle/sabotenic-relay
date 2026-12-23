@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{authenticate_as, start};
 use crate::common::*;
+use crate::metrics::{read_metrics, serve_metrics};
 use crate::sync::{expect_refusal, ids_of, open_empty, set_of, synchronize};
 
 const ALICE: u64 = 1;
@@ -101,7 +102,7 @@ fn ids(events: &[&Event]) -> Vec<Value> {
 
 fn queried(client: &mut Client, filter: &Value) -> Vec<Value> {
     let events = client.query("queried", filter.clone());
-    client.send(json!(["CLOSE", "queried"]));
+    client.close_subscription("queried");
     events.iter().map(|event| event["id"].clone()).collect()
 }
 
@@ -470,6 +471,59 @@ fn 検索にも_対象の_kind_に読めないものがあり得れば_auth_を�
 }
 
 #[test]
+fn 検索で確認する候補の上限に_読めないイベントを数えない() {
+    let relay = start(|config| {
+        config.nips.nip78 = true;
+        config.nips.nip50 = true;
+        config.search.memory_mib = 1;
+        config.search.kinds = vec![1, 30078];
+        config.search.max_candidates = 3;
+    });
+    let start = now() - 100;
+    let mut alice = challenged_client(&relay, &[ALICE]);
+    let notes = [0, 1, 2].map(|n| signed(ALICE, start + n, 1, &[]));
+    let settings = [3, 4, 5, 6].map(|n| signed(ALICE, start + n, 30078, &[["d", "settings"]]));
+    for event in notes.iter().chain(&settings) {
+        alice.publish_accepted(event);
+    }
+    let search = json!({"search": "x"});
+    let [oldest, middle, newest] = &notes;
+    let of_alice = ids(&[&settings[3], newest, middle]);
+    wait_until("最後の投稿が検索で見つかる", || {
+        queried(&mut alice, &search) == of_alice
+    });
+    let mut anonymous = challenged_client(&relay, &[]);
+    let expected = ids(&[newest, middle, oldest]);
+    assert_eq!(queried(&mut anonymous, &search), expected);
+}
+
+#[test]
+fn 読めないイベントが再送されたら_署名が正しい場合だけ重複と答える() {
+    let relay = start(restrict_everything);
+    let published = Published::to(&relay);
+    let with_wrong_signature = |event: &Event| {
+        let mut event = event.clone();
+        event.sig[63] ^= 1;
+        event
+    };
+    let duplicate = (true, "duplicate: already have this event".to_owned());
+    let unknown = signed(ALICE, now() - 50, 30078, &[["d", "unknown"]]);
+    let mut carol = challenged_client(&relay, &[CAROL]);
+    let refused = carol.publish(&with_wrong_signature(&unknown));
+    assert!(
+        !refused.0 && refused.1.starts_with("invalid: "),
+        "{refused:?}"
+    );
+    for event in published.newest_first() {
+        let is_readable = event.id == published.note.id;
+        let expected = if is_readable { &duplicate } else { &refused };
+        let answer = carol.publish(&with_wrong_signature(event));
+        assert_eq!(&answer, expected, "kind {}", event.kind);
+        assert_eq!(carol.publish(event), duplicate, "kind {}", event.kind);
+    }
+}
+
+#[test]
 fn ヒントか閲覧の制限が無効なら_auth_を付けない() {
     let without_hints = start(|config| {
         restrict_everything(config);
@@ -510,4 +564,40 @@ fn 同期の集合に読めないイベントを含めず_読めないイベン�
     let of_alice = json!({"kinds": [78], "authors": [pubkey(ALICE)]});
     open_empty(&mut carol, "s", &of_alice);
     expect_refusal(&mut carol, "s", RESTRICTED);
+}
+
+#[test]
+fn 閲覧の制限で拒否した要求を_理由を分けて計測値に数え_送らない新着は配信に数えない() {
+    let relay = start(|config| {
+        restrict_everything(config);
+        serve_metrics(config);
+        config.nips.nip77 = true;
+    });
+    let mut anonymous = challenged_client(&relay, &[]);
+    assert!(anonymous.query("all", json!({})).is_empty());
+    let hidden = json!({"kinds": [1059]});
+    for label in ["REQ", "COUNT"] {
+        assert_closed(
+            &mut anonymous,
+            label,
+            std::slice::from_ref(&hidden),
+            AUTH_REQUIRED,
+        );
+    }
+    open_empty(&mut anonymous, "s", &hidden);
+    expect_refusal(&mut anonymous, "s", "auth-required: ");
+    let mut alice = challenged_client(&relay, &[ALICE]);
+    alice.publish_accepted(&signed(ALICE, now(), 1059, &[]));
+    let note = signed(ALICE, now(), 1, &[]);
+    alice.publish_accepted(&note);
+    assert_eq!(anonymous.recv()[2]["id"], hex_id(&note));
+
+    let page = read_metrics(&relay);
+    let closed = "sabotenic_requests_closed_total";
+    assert_eq!(page.labeled(closed, "restricted_reading"), 2.0);
+    assert_eq!(page.sum(closed), 2.0);
+    let refused = "sabotenic_syncs_refused_total";
+    assert_eq!(page.labeled(refused, "restricted_reading"), 1.0);
+    assert_eq!(page.sum(refused), 1.0);
+    assert_eq!(page.value("sabotenic_event_deliveries_total"), 1.0);
 }

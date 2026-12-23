@@ -1,4 +1,5 @@
 mod day_files;
+mod omission;
 mod recorder;
 mod text;
 mod utc;
@@ -13,22 +14,29 @@ use sabotenic_geoip::CountryCode;
 use sabotenic_proto::{Event, Id, Pubkey, VerifyError, hex};
 use sabotenic_store::WriteOutcome;
 use serde::{Deserialize, Serialize, Serializer};
+use tokio::time::Instant;
 
 use self::day_files::DayFiles;
+use self::omission::{LineLimiter, Omission, text_of};
 pub use self::recorder::Recorder;
 use self::recorder::SizeLimit;
 use self::text::{OneLine, shortened};
 use self::utc::{Day, UtcTime};
+use crate::admission::SourceKey;
 use crate::client_address::Source;
 use crate::clock::Clock;
 use crate::config;
 use crate::flow::{Client, WriteResult};
 use crate::handshake::Visit;
 use crate::management::{ChangeRecord, ChangeResult};
+use crate::membership::MembershipAnswer;
+use crate::metrics::{self, RefusalReason};
+use crate::rate::RateLimit;
 
 const QUEUE_LINES: usize = 8192;
 const USUAL_LINE_BYTES: usize = 384;
 const DROPPED: &str = "dropped";
+const OMITTED: &str = "omitted";
 const FULL: &str = "full";
 
 #[derive(Debug, thiserror::Error)]
@@ -42,6 +50,7 @@ pub struct AccessLogError {
 pub struct AccessLog {
     lines: SyncSender<Line>,
     lost: Arc<AtomicU64>,
+    limiter: LineLimiter,
     clock: Clock,
     records_queries: bool,
 }
@@ -58,14 +67,16 @@ pub enum EventResult {
     Replaced,
     Duplicate,
     Broadcast,
-    Refused(&'static str),
+    Joined,
+    Left,
+    Refused(RefusalReason),
     Failed,
 }
 
 impl EventResult {
-    pub const RATE_LIMITED: Self = Self::Refused("rate_limited");
-    pub const TOO_LITTLE_WORK: Self = Self::Refused("proof_of_work");
-    const MALFORMED: Self = Self::Refused("malformed");
+    pub const RATE_LIMITED: Self = Self::Refused(RefusalReason::RateLimited);
+    pub const TOO_LITTLE_WORK: Self = Self::Refused(RefusalReason::ProofOfWork);
+    pub const MALFORMED: Self = Self::Refused(RefusalReason::Malformed);
 
     fn name(self) -> &'static str {
         match self {
@@ -73,14 +84,23 @@ impl EventResult {
             Self::Replaced => "replaced",
             Self::Duplicate => "duplicate",
             Self::Broadcast => "broadcast",
+            Self::Joined => "joined",
+            Self::Left => "left",
             Self::Refused(_) => "refused",
             Self::Failed => "failed",
         }
     }
 
+    fn is_always_recorded(self) -> bool {
+        matches!(
+            self,
+            Self::Stored | Self::Replaced | Self::Joined | Self::Left
+        )
+    }
+
     fn reason(self) -> Option<&'static str> {
         match self {
-            Self::Refused(reason) => Some(reason),
+            Self::Refused(reason) => Some(reason.name()),
             _ => None,
         }
     }
@@ -94,27 +114,40 @@ impl From<WriteResult> for EventResult {
                 WriteOutcome::Replaced => Self::Replaced,
                 WriteOutcome::Duplicate => Self::Duplicate,
                 WriteOutcome::Ephemeral => Self::Broadcast,
-                WriteOutcome::Superseded => Self::Refused("superseded"),
-                WriteOutcome::Deleted => Self::Refused("deleted"),
-                WriteOutcome::Expired => Self::Refused("expired"),
-                WriteOutcome::Full => Self::Refused("storage_full"),
+                WriteOutcome::Superseded => Self::Refused(RefusalReason::Superseded),
+                WriteOutcome::Deleted => Self::Refused(RefusalReason::Deleted),
+                WriteOutcome::Vanished => Self::Refused(RefusalReason::Vanished),
+                WriteOutcome::VanishLimitReached => Self::Refused(RefusalReason::VanishLimit),
+                WriteOutcome::Expired => Self::Refused(RefusalReason::Expired),
+                WriteOutcome::Full => Self::Refused(RefusalReason::StorageFull),
             },
+            WriteResult::Refused(refusal) => Self::Refused((&refusal).into()),
+            WriteResult::Membership(answer) => answer.into(),
             WriteResult::Failed => Self::Failed,
+        }
+    }
+}
+
+impl From<MembershipAnswer> for EventResult {
+    fn from(answer: MembershipAnswer) -> Self {
+        match answer {
+            MembershipAnswer::Joined => Self::Joined,
+            MembershipAnswer::Left => Self::Left,
+            MembershipAnswer::AlreadyMember | MembershipAnswer::NotAMember => Self::Duplicate,
+            MembershipAnswer::WrongClaim => Self::Refused(RefusalReason::WrongClaim),
+            MembershipAnswer::Banned => Self::Refused(RefusalReason::PubkeyBanned),
+            MembershipAnswer::Full => Self::Refused(RefusalReason::MemberListFull),
+            MembershipAnswer::TooManyWrongClaims(_) | MembershipAnswer::TooManyChanges(_) => {
+                Self::RATE_LIMITED
+            }
+            MembershipAnswer::NotSaved => Self::Failed,
         }
     }
 }
 
 impl From<VerifyError> for EventResult {
     fn from(error: VerifyError) -> Self {
-        Self::Refused(name_of_verify_error(error))
-    }
-}
-
-pub fn name_of_verify_error(error: VerifyError) -> &'static str {
-    match error {
-        VerifyError::IdMismatch => "id_mismatch",
-        VerifyError::InvalidPubkey => "invalid_pubkey",
-        VerifyError::InvalidSignature => "invalid_signature",
+        Self::Refused(error.into())
     }
 }
 
@@ -241,6 +274,16 @@ struct Lost {
 }
 
 #[derive(Debug, Serialize)]
+struct Omitted {
+    src: String,
+    count: u64,
+    #[serde(serialize_with = "as_text")]
+    from: UtcTime,
+    #[serde(serialize_with = "as_text")]
+    to: UtcTime,
+}
+
+#[derive(Debug, Serialize)]
 struct FullFile {
     max_mib: u64,
 }
@@ -256,7 +299,7 @@ fn lines_lost_with(json: &[u8]) -> u64 {
     match serde_json::from_slice(json) {
         Ok(Note { e: FULL, .. }) => 0,
         Ok(Note {
-            e: DROPPED,
+            e: DROPPED | OMITTED,
             count: Some(count),
             ..
         }) => count,
@@ -309,6 +352,16 @@ impl Line {
         Self::new(unix_millis, DROPPED, None, &Lost { count })
     }
 
+    fn of_omitted_lines(unix_millis: u64, source: SourceKey, omission: Omission) -> Option<Self> {
+        let omitted = Omitted {
+            src: text_of(source),
+            count: omission.count,
+            from: UtcTime::new(omission.first_unix_millis),
+            to: UtcTime::new(omission.last_unix_millis),
+        };
+        Self::new(unix_millis, OMITTED, None, &omitted)
+    }
+
     fn of_full_file(unix_millis: u64, max_mib: u64) -> Option<Self> {
         Self::new(unix_millis, FULL, None, &FullFile { max_mib })
     }
@@ -335,11 +388,23 @@ impl AccessLog {
         let (lines, incoming) = sync_channel(lines);
         let lost = Arc::new(AtomicU64::new(0));
         let limit = SizeLimit::of_mib(config.max_file_size_mib);
-        let recorder = Recorder::new(incoming, Arc::clone(&lost), clock.clone(), files, limit)
-            .map_err(failed)?;
+        let limiter = LineLimiter::new(RateLimit {
+            per_sec: config.line_rate_per_sec_per_ip,
+            burst: config.line_burst_per_ip,
+        });
+        let recorder = Recorder::new(
+            incoming,
+            Arc::clone(&lost),
+            limiter.clone(),
+            clock.clone(),
+            files,
+            limit,
+        )
+        .map_err(failed)?;
         let log = Self {
             lines,
             lost,
+            limiter,
             clock,
             records_queries: config.queries,
         };
@@ -347,6 +412,9 @@ impl AccessLog {
     }
 
     pub fn answered(&self, visit: &Visit<'_>, status: u16) {
+        if self.omits_line_of(visit.source) {
+            return;
+        }
         let details = Http {
             method: visit
                 .request
@@ -358,6 +426,9 @@ impl AccessLog {
     }
 
     pub fn answered_call(&self, source: Source, visitor: Visitor, status: u16) {
+        if self.omits_line_of(source) {
+            return;
+        }
         let details = Http {
             method: Some("POST".to_owned()),
             status,
@@ -375,6 +446,7 @@ impl AccessLog {
                 ChangeResult::Done => "done",
                 ChangeResult::Refused => "refused",
                 ChangeResult::NotSaved => "failed",
+                ChangeResult::NotErased => "not_erased",
             },
         };
         self.record("change", source, &details);
@@ -396,6 +468,9 @@ impl AccessLog {
     }
 
     pub fn event(&self, client: Client, event: &Event, result: EventResult) {
+        if !result.is_always_recorded() && self.omits_line_of(client.source) {
+            return;
+        }
         let details = EventDetails {
             id: hex::encode(&event.id),
             pubkey: Some(hex::encode(&event.pubkey)),
@@ -407,6 +482,9 @@ impl AccessLog {
     }
 
     pub fn malformed_event(&self, client: Client, id: &Id) {
+        if self.omits_line_of(client.source) {
+            return;
+        }
         let result = EventResult::MALFORMED;
         let details = EventDetails {
             id: hex::encode(id),
@@ -419,6 +497,9 @@ impl AccessLog {
     }
 
     pub fn auth(&self, client: Client, pubkey: Option<&Pubkey>, result: Result<(), &'static str>) {
+        if self.omits_line_of(client.source) {
+            return;
+        }
         let details = Auth {
             pubkey: pubkey.map(|pubkey| hex::encode(pubkey)),
             result: match result {
@@ -431,7 +512,7 @@ impl AccessLog {
     }
 
     pub fn query(&self, client: Client, verb: QueryVerb, sub: &str, filters: Option<usize>) {
-        if !self.records_queries {
+        if !self.records_queries || self.omits_line_of(client.source) {
             return;
         }
         let details = Query {
@@ -440,6 +521,16 @@ impl AccessLog {
             filters,
         };
         self.record_of_connection("query", client, details);
+    }
+
+    fn omits_line_of(&self, source: Source) -> bool {
+        let is_allowed = self
+            .limiter
+            .allows_line(source, Instant::now(), self.clock.unix_millis());
+        if !is_allowed {
+            metrics::count_omitted_access_log_line();
+        }
+        !is_allowed
     }
 
     fn record_of_connection(&self, e: &'static str, client: Client, details: impl Serialize) {
@@ -488,6 +579,8 @@ mod tests {
             keep_days: 0,
             max_file_size_mib: 1,
             queries: true,
+            line_rate_per_sec_per_ip: 1,
+            line_burst_per_ip: 20,
         }
     }
 
@@ -561,7 +654,7 @@ mod tests {
             events: 3,
             queries: 2,
         };
-        let refused = EventResult::Refused("content_too_long");
+        let refused = EventResult::Refused(RefusalReason::ContentTooLong);
         let change = ChangeRecord {
             admin: [0xef; 32].into(),
             method: "changerelayname",
@@ -639,6 +732,12 @@ mod tests {
                 Some("superseded"),
             ),
             (decided(WriteOutcome::Deleted), "refused", Some("deleted")),
+            (decided(WriteOutcome::Vanished), "refused", Some("vanished")),
+            (
+                decided(WriteOutcome::VanishLimitReached),
+                "refused",
+                Some("vanish_limit"),
+            ),
             (decided(WriteOutcome::Expired), "refused", Some("expired")),
             (decided(WriteOutcome::Full), "refused", Some("storage_full")),
             (WriteResult::Failed.into(), "failed", None),
@@ -683,6 +782,66 @@ mod tests {
     }
 
     #[test]
+    fn 接続元ごとの行数の上限を超えた行は省略し_件数と期間を_1_行にまとめて記録する() {
+        let other = Client {
+            source: IpAddr::from([192, 0, 2, 2]).into(),
+            ..client()
+        };
+        let lines = recorded(|log| {
+            for _ in 0..15 {
+                log.query(client(), QueryVerb::Req, "sub", Some(1));
+                log.malformed_event(client(), &event().id);
+            }
+            log.answered(&Visit::without_request(source()), 503);
+            for result in [EventResult::RATE_LIMITED, EventResult::Duplicate] {
+                log.event(client(), &event(), result);
+            }
+            log.answered_call(source(), (&Visit::without_request(source())).into(), 401);
+            for result in [Ok(()), Err("malformed")] {
+                log.auth(client(), None, result);
+            }
+            log.query(other, QueryVerb::Close, "sub", None);
+        });
+        let (kept, of_other) = lines[..21].split_at(20);
+        assert!(kept.iter().all(|line| line["src"] == "192.0.2.1"));
+        assert_eq!(of_other[0]["src"], "192.0.2.2");
+        let t = "2026-12-23T12:00:00.000Z";
+        let omitted = json!({
+            "t": t, "e": "omitted", "src": "192.0.2.1", "count": 16, "from": t, "to": t,
+        });
+        assert_eq!(lines[21..], [omitted]);
+    }
+
+    #[test]
+    fn 接続の開始と終了_保存したイベント_管理者の変更は_行数の上限に達しても省略しない() {
+        let change = ChangeRecord {
+            admin: [0xef; 32].into(),
+            method: "banpubkey",
+            target: "ab".repeat(32),
+            result: ChangeResult::Done,
+        };
+        let visitor = Visitor::from(&Visit::without_request(source()));
+        let lines = recorded(|log| {
+            for _ in 0..30 {
+                log.query(client(), QueryVerb::Req, "sub", Some(1));
+            }
+            for _ in 0..5 {
+                log.opened(client(), &visitor);
+                log.event(client(), &event(), EventResult::Stored);
+                log.event(client(), &event(), EventResult::Replaced);
+                log.changed(source(), &change);
+                log.closed(client(), "closed", 1, Received::default());
+            }
+        });
+        let count = |kind: &str| lines.iter().filter(|line| line["e"] == kind).count();
+        assert_eq!(
+            ["query", "open", "event", "change", "close", "omitted"].map(count),
+            [20, 5, 10, 5, 5, 1]
+        );
+        assert_eq!(lines.last().unwrap()["count"], 10);
+    }
+
+    #[test]
     fn 設定したサイズ上限を書き込みに適用する() {
         let dir = temporary_dir();
         let path = dir.path().join(FILE_OF_NOON);
@@ -724,10 +883,17 @@ mod tests {
     }
 
     #[test]
-    fn 書き込めなかった行を数えるとき_破棄件数の行は中の件数を_マーカー行は_0_と数える() {
+    fn 書き込めなかった行を数えるとき_破棄件数と省略件数の行は中の件数を_マーカー行は_0_と数える() {
         let json = |line: Option<Line>| line.unwrap().json;
         assert_eq!(lines_lost_with(&json(Line::of_lost_lines(NOON, 7))), 7);
         assert_eq!(lines_lost_with(&json(Line::of_full_file(NOON, 1))), 0);
+        let omission = Omission {
+            count: 9,
+            first_unix_millis: NOON,
+            last_unix_millis: NOON,
+        };
+        let omitted = Line::of_omitted_lines(NOON, source().into(), omission);
+        assert_eq!(lines_lost_with(&json(omitted)), 9);
         let query = Query {
             verb: QueryVerb::Req,
             sub: "{\"e\":\"full\"}".to_owned(),

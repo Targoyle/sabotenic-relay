@@ -9,7 +9,7 @@ use bytes::BufMut;
 use sabotenic_ws::{CloseCode, Decoder, DecoderConfig, Message, Role};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::{spawn_blocking, yield_now};
-use tokio::time::{Instant, Sleep, sleep_until, timeout};
+use tokio::time::{Instant, Sleep, sleep_until, timeout, timeout_at};
 
 use crate::access_log::Visitor;
 use crate::admission::ConnectionPermit;
@@ -18,6 +18,7 @@ use crate::client_address::Source;
 use crate::clock::unix_now;
 use crate::handshake::{Answer, CONTINUE, Reply, status_of, write_call_response};
 use crate::management::IncomingCall;
+use crate::metrics::{self, ConnectionEnd, ConnectionRefusal, OpenConnection};
 use crate::outbox::Outbox;
 use crate::session::Phase;
 use crate::stream::Stream;
@@ -39,21 +40,35 @@ pub async fn serve(
     stream.send_small_writes_at_once();
     let limits = &worker.shared().limits;
     let handshake_timeout = Duration::from_secs(limits.handshake_timeout_secs);
-    let greeting = timeout(
-        handshake_timeout,
+    let deadline = Instant::now() + handshake_timeout;
+    let greeting = timeout_at(
+        deadline,
         shake_hands(&worker, &mut stream, peer, &mut permit),
     )
     .await;
     let opened = match greeting {
         Ok(Ok(Greeting::Opened(opened))) => opened,
-        Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
+        Ok(Ok(Greeting::Answered { head, body })) => {
+            let answering = async {
+                stream.write_all(&head).await?;
+                stream.write_all(body).await
+            };
+            if let Ok(Ok(())) = timeout_at(deadline, answering).await {
+                finish_writing(stream).await;
+            }
+            return;
+        }
         Ok(Ok(Greeting::Called(called))) => {
             return answer_call(&worker, stream, called, handshake_timeout).await;
         }
         Ok(Err(error)) => {
+            metrics::count_refused_connection(ConnectionRefusal::HandshakeBroken);
             return tracing::debug!(%peer, %error, "connection broke during the handshake");
         }
-        Err(_) => return tracing::debug!(%peer, "handshake did not finish in time"),
+        Err(_) => {
+            metrics::count_refused_connection(ConnectionRefusal::HandshakeTimedOut);
+            return tracing::debug!(%peer, "handshake did not finish in time");
+        }
     };
 
     let Opened {
@@ -68,6 +83,7 @@ pub async fn serve(
         visitor.as_ref(),
     );
     drop(visitor);
+    let open_connection = OpenConnection::begin();
     worker.close_if_blocked(&registration.conn);
     let conn = registration.conn.client.conn;
     tracing::debug!(%peer, conn, "connection opened");
@@ -79,7 +95,8 @@ pub async fn serve(
         ..
     } = connection;
     tracing::debug!(%peer, conn, ?ending, "connection closed");
-    registration.record_end(ending.name_in_log());
+    registration.record_end(ending.label().name());
+    open_connection.end(ending.label());
     registration.end_subscriptions();
     let close = async {
         if ending == Ending::Closed {
@@ -107,18 +124,18 @@ struct Called {
     visitor: Option<Visitor>,
 }
 
-enum Greeting {
+enum Greeting<'w> {
     Opened(Opened),
-    Answered,
+    Answered { head: Vec<u8>, body: &'w [u8] },
     Called(Called),
 }
 
-async fn shake_hands(
-    worker: &Worker,
+async fn shake_hands<'w>(
+    worker: &'w Worker,
     stream: &mut Stream,
     peer: Source,
     permit: &mut ConnectionPermit,
-) -> io::Result<Greeting> {
+) -> io::Result<Greeting<'w>> {
     let rules = &worker.shared().rules;
     let mut head = Vec::new();
     let mut out = Vec::new();
@@ -141,6 +158,9 @@ async fn shake_hands(
         }
     };
     let Reply { answer, visit } = reply;
+    if !matches!(answer, Answer::Called(_)) {
+        metrics::count_http_response(status_of(&out));
+    }
     let source = visit.source;
     let visitor = match (worker.access_log(), answer) {
         (None, _) => None,
@@ -152,23 +172,26 @@ async fn shake_hands(
             None
         }
     };
-    stream.write_all(&out).await?;
-    if let Answer::FinishedWithSharedBody(body) = answer {
-        stream.write_all(body).await?;
-    }
     Ok(match answer {
-        Answer::Finished | Answer::FinishedWithSharedBody(_) => Greeting::Answered,
+        Answer::Finished => Greeting::Answered {
+            head: out,
+            body: &[],
+        },
+        Answer::FinishedWithSharedBody(body) => Greeting::Answered { head: out, body },
         Answer::Called(call) => Greeting::Called(Called {
             body: read_body(stream, &call, &head).await?,
             call,
             source,
             visitor,
         }),
-        Answer::Upgraded { head_len } => Greeting::Opened(Opened {
-            early_bytes: head.split_off(head_len.min(head.len())),
-            source,
-            visitor,
-        }),
+        Answer::Upgraded { head_len } => {
+            stream.write_all(&out).await?;
+            Greeting::Opened(Opened {
+                early_bytes: head.split_off(head_len.min(head.len())),
+                source,
+                visitor,
+            })
+        }
     })
 }
 
@@ -198,13 +221,17 @@ async fn answer_call(worker: &Worker, mut stream: Stream, called: Called, write_
         source,
         visitor,
     } = called;
-    let answering = spawn_blocking(move || management.answer(&call, &body, source, unix_now()));
+    let eraser = worker.eraser();
+    let answering =
+        spawn_blocking(move || management.answer(&call, &body, source, unix_now(), &eraser));
     let outcome = match answering.await {
         Ok(outcome) => outcome,
         Err(error) => {
             return tracing::error!(%error, "a call of the management API stopped unexpectedly");
         }
     };
+    metrics::count_http_response(Some(outcome.status));
+    metrics::count_management_call(outcome.counted_as);
     if outcome.has_blocked_a_source {
         worker.close_blocked_connections_everywhere().await;
     }
@@ -252,13 +279,13 @@ enum Ending {
 }
 
 impl Ending {
-    fn name_in_log(self) -> &'static str {
+    fn label(self) -> ConnectionEnd {
         match self {
-            Self::Closed => "closed",
-            Self::PeerLeft => "peer_left",
-            Self::Broken => "broken",
-            Self::TooSlow => "too_slow",
-            Self::CloseTimedOut => "close_timed_out",
+            Self::Closed => ConnectionEnd::Closed,
+            Self::PeerLeft => ConnectionEnd::PeerLeft,
+            Self::Broken => ConnectionEnd::Broken,
+            Self::TooSlow => ConnectionEnd::TooSlow,
+            Self::CloseTimedOut => ConnectionEnd::CloseTimedOut,
         }
     }
 }
@@ -591,7 +618,9 @@ impl<'w> Connection<'w> {
                 Message::Text(text) => {
                     let submission = session.on_text(self.worker, text);
                     if let Some(submission) = submission
-                        && let Err(blocked) = self.worker.try_submit(self.conn.client, submission)
+                        && let Err(blocked) =
+                            self.worker
+                                .try_submit(self.conn.client, session.quota(), submission)
                     {
                         received = Received::Blocked(blocked);
                         break;
@@ -644,6 +673,7 @@ fn write_outbox(
             Poll::Ready(Ok(0)) => return Err(io::ErrorKind::WriteZero.into()),
             Poll::Ready(Ok(written)) => {
                 outbox.advance(written);
+                metrics::count_sent_bytes(written);
                 wrote_any = true;
             }
             Poll::Ready(Err(error)) => return Err(error),

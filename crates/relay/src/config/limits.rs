@@ -5,9 +5,11 @@ use serde::{Deserialize, Deserializer};
 
 use super::{Config, ConfigError, MIB, check_interval, invalid};
 use crate::backlog::HOPELESS_MULTIPLE;
+use crate::load::Load;
 
 const MAX_SUBSCRIPTION_MEMORY_MIB: usize = 1024 * 1024;
 const MAX_SEND_MEMORY_MIB: usize = 1024 * 1024;
+const SUBSCRIPTION_MEMORY_MULTIPLE_OF_NETWORK: usize = 2;
 const LARGEST_MESSAGES_IN_SEND_BUFFER: usize = 4;
 const ID_BITS: u32 = 256;
 const MAX_ALLOWED_KINDS: usize = 256;
@@ -33,6 +35,7 @@ pub struct Limits {
     pub max_filter_values_per_connection: usize,
     pub max_filter_values_per_ip: usize,
     pub max_subscription_memory_mib: usize,
+    pub max_subscription_memory_percent_per_ip: usize,
     pub max_limit: u64,
     pub default_limit: u64,
     pub created_at_past_secs: u64,
@@ -93,6 +96,36 @@ impl Limits {
             .unwrap_or(self.max_content_length);
         (max != 0).then_some(max)
     }
+
+    pub(crate) fn max_load_per_source(&self) -> Load {
+        let percent = self.max_subscription_memory_percent_per_ip;
+        Load {
+            values: match self.max_filter_values_per_ip {
+                0 => usize::MAX,
+                max => max,
+            },
+            bytes: match percent {
+                0 => usize::MAX,
+                percent => (self.max_subscription_memory() / 100).saturating_mul(percent),
+            },
+        }
+    }
+
+    pub(crate) fn sums_up_ipv6_networks(&self) -> bool {
+        self.ipv6_48_limit_multiple != 0
+    }
+
+    pub(crate) fn max_load_per_network(&self) -> Load {
+        let bytes_per_source = self.max_load_per_source().bytes;
+        Load {
+            values: usize::MAX,
+            bytes: bytes_per_source.saturating_mul(SUBSCRIPTION_MEMORY_MULTIPLE_OF_NETWORK),
+        }
+    }
+
+    pub fn max_subscription_memory(&self) -> usize {
+        self.max_subscription_memory_mib.saturating_mul(MIB)
+    }
 }
 
 impl Default for Limits {
@@ -115,6 +148,7 @@ impl Default for Limits {
             max_filter_values_per_connection: 20_000,
             max_filter_values_per_ip: 100_000,
             max_subscription_memory_mib: 256,
+            max_subscription_memory_percent_per_ip: 12,
             max_limit: 500,
             default_limit: 500,
             created_at_past_secs: 0,
@@ -198,6 +232,11 @@ impl Config {
                 "limits.max_subscription_memory_mib must be between 1 and {MAX_SUBSCRIPTION_MEMORY_MIB}"
             ));
         }
+        if l.max_subscription_memory_percent_per_ip > 100 {
+            return invalid(
+                "limits.max_subscription_memory_percent_per_ip must be between 0 and 100",
+            );
+        }
         if l.max_subid_length == 0 || l.max_subid_length > 64 {
             return invalid("limits.max_subid_length must be between 1 and 64 (NIP-01)");
         }
@@ -277,7 +316,7 @@ impl Config {
     }
 
     pub fn max_subscription_memory(&self) -> usize {
-        self.limits.max_subscription_memory_mib.saturating_mul(MIB)
+        self.limits.max_subscription_memory()
     }
 }
 
@@ -302,6 +341,7 @@ mod tests {
             "[limits]\nmax_send_memory_mib = 23\n",
             "[limits]\nmax_send_memory_mib = 1048577\n",
             "[limits]\nmax_subscription_memory_mib = 0\n",
+            "[limits]\nmax_subscription_memory_percent_per_ip = 101\n",
             "[limits]\nmessage_timeout_secs = 0\n",
             "[limits]\nidle_timeout_secs = 9223372036854775807\n",
             "[limits]\nmax_filter_values_per_request = 1999\n",
@@ -315,8 +355,45 @@ mod tests {
             "[limits]\nmax_stored_mib_per_day_per_ip = 0\nipv6_48_limit_multiple = 0\n",
             "[limits]\nmax_filter_values_per_ip = 0\n",
             "[limits]\nmax_filter_values_per_ip = 20000\n",
+            "[limits]\nmax_subscription_memory_percent_per_ip = 0\n",
+            "[limits]\nmax_subscription_memory_percent_per_ip = 100\n",
             "[limits]\nmax_send_memory_mib = 24\n",
         ]);
+    }
+
+    #[test]
+    fn 接続元_1_つの上限は_値の数と_全体のメモリに対する割合から決まり_0_なら無制限になる() {
+        let of = |max_values, mib, percent| {
+            let limits = Limits {
+                max_filter_values_per_ip: max_values,
+                max_subscription_memory_mib: mib,
+                max_subscription_memory_percent_per_ip: percent,
+                ..Limits::default()
+            };
+            limits.max_load_per_source()
+        };
+        let load = |values, bytes| Load { values, bytes };
+        assert_eq!(of(20_000, 100, 12), load(20_000, 12 * MIB));
+        assert_eq!(of(20_000, 100, 100), load(20_000, 100 * MIB));
+        assert_eq!(of(0, 100, 1), load(usize::MAX, MIB));
+        assert_eq!(of(20_000, 100, 0), load(20_000, usize::MAX));
+        assert_eq!(of(0, 100, 0), Load::UNLIMITED);
+    }
+
+    #[test]
+    fn ネットワークの購読のメモリは_接続元_1_つの_2_倍まで許し_値の数は制限しない() {
+        let bytes = |percent| {
+            let limits = Limits {
+                max_subscription_memory_percent_per_ip: percent,
+                ..Limits::default()
+            };
+            let of_network = limits.max_load_per_network();
+            assert_eq!(of_network.values, usize::MAX);
+            (limits.max_load_per_source().bytes, of_network.bytes)
+        };
+        let of_source = 256 * MIB / 100 * 12;
+        assert_eq!(bytes(12), (of_source, of_source * 2));
+        assert_eq!(bytes(0), (usize::MAX, usize::MAX));
     }
 
     #[test]
