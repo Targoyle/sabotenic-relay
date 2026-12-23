@@ -379,8 +379,8 @@ erase_banned_events = true
 
 [groups]
 # リレーが管理するグループ（nips.nip29）の設定。nips.nip29 が false の場合は、expose_when_disabled だけを使う。
-# nips.nip29 を false に戻すと、非公開のグループと隠したグループのイベントも、誰でも読める。
-# そのため、これらのグループがデータベースに残っていれば起動を中止する。誰でも読めてよい場合だけ true にする。
+# nips.nip29 を false に戻すと、非公開のグループと隠したグループのイベントも、招待コードも、誰でも読める。
+# そのため、これらがデータベースに残っていれば起動を中止する。誰でも読めてよい場合だけ true にする。
 expose_when_disabled = false
 # management.admins にある公開鍵の持ち主は、すべてのグループを管理できる。
 # グループを作成できる人。"admin"（management.admins にある公開鍵だけ）、"anyone"（すべての人）。

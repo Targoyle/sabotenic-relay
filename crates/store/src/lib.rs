@@ -22,7 +22,7 @@ mod viewer;
 mod write;
 mod writer_lock;
 
-pub use cleanup::{Cleaned, TagSweep};
+pub use cleanup::{Cleaned, Fate, TagSweep};
 pub use error::StoreError;
 pub use export::Export;
 pub use judge::{Addition, Consequences, Judge, LedgerEntry, Removal, Stored};

@@ -527,6 +527,21 @@ fn 削除したグループの古い管理イベントを_ほかの人が再送�
     operator.wait_for_members(TECH, &[OPERATOR]);
 }
 
+fn count(person: &mut Person, filter: Value) -> u64 {
+    person.client.send(json!(["COUNT", "count", filter]));
+    let reply = person.client.recv();
+    assert_eq!(reply[0], "COUNT", "{reply}");
+    reply[2]["count"].as_u64().unwrap()
+}
+
+fn delete_and_found_again(admin: &mut Person, group: &str, founder: u64) {
+    admin.send(9008, group, &[]);
+    wait_until("同じ ID で作り直せる", || {
+        let founding = event(founder, 9007, group, &[]);
+        admin.client.publish(&founding).0
+    });
+}
+
 #[test]
 fn 作り直したグループに_以前の投稿を再送しても_受け付けない() {
     for max_event_age_secs in [3600, 0] {
@@ -551,6 +566,74 @@ fn 作り直したグループに_以前の投稿を再送しても_受け付け
         }
         assert!(outsider.sees(json!({"kinds": [1]})).is_empty());
     }
+}
+
+#[test]
+fn 隠したグループの削除の記録は_同じ_id_で作り直した人に見えない() {
+    let relay = start(|config| {
+        support_groups(config);
+        config.groups.creators = Creators::Anyone;
+        config.nips.nip77 = true;
+    });
+    let mut former = Person::join(&relay, MEMBER);
+    former.found(TECH, &["hidden", "private", "closed"]);
+    delete_and_found_again(&mut former, TECH, OUTSIDER);
+    let mut founder = Person::join(&relay, OUTSIDER);
+    let mut operator = Person::join(&relay, OPERATOR);
+    for filter in [
+        json!({"kinds": [9008]}),
+        json!({"kinds": [9008], "#h": [TECH]}),
+        json!({"kinds": [9007, 9008], "authors": [pubkey(MEMBER)], "#h": [TECH]}),
+    ] {
+        assert!(founder.sees(filter.clone()).is_empty(), "{filter}");
+        assert_eq!(count(&mut founder, filter.clone()), 0, "{filter}");
+        assert_eq!(former.sees(filter.clone()).len(), 1, "{filter}");
+        assert_eq!(operator.sees(filter.clone()).len(), 1, "{filter}");
+        assert_eq!(count(&mut operator, filter.clone()), 1, "{filter}");
+        for (person, expected) in [(&mut founder, 0), (&mut former, 1), (&mut operator, 1)] {
+            let client = &mut person.client;
+            let found = synchronize(client, "n", &filter, &set_of([]), 60_000);
+            assert_eq!(found.need.len(), expected, "{filter}");
+        }
+    }
+}
+
+#[test]
+fn 以前の鍵で署名した_隠したグループの状態は_同じ_id_で作り直しても見えない() {
+    let mut relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["private", "hidden"]);
+    operator.add(TECH, MEMBER);
+    operator.wait_for_members(TECH, &[OPERATOR, MEMBER]);
+    let former_key = relay.information()["self"].clone();
+    drop(operator);
+    relay.stop();
+    std::fs::write(relay.folder().join("relay.key"), "0c".repeat(32)).unwrap();
+    relay.restart();
+    assert_ne!(relay.information()["self"], former_key);
+    let mut operator = Person::join(&relay, OPERATOR);
+    let former_states = json!({"kinds": STATES, "authors": [former_key]});
+    assert!(!operator.sees(former_states.clone()).is_empty());
+    delete_and_found_again(&mut operator, TECH, OPERATOR);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    for person in [&mut outsider, &mut operator] {
+        assert!(person.sees(former_states.clone()).is_empty());
+    }
+}
+
+#[test]
+fn 作り直したグループに_時刻が先の以前の投稿を再送しても_受け付けない() {
+    let relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["private"]);
+    let ahead = event_at(now() + 600, OPERATOR, 1, TECH, &[]);
+    operator.client.publish_accepted(&ahead);
+    delete_and_found_again(&mut operator, TECH, OPERATOR);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    let (accepted, reason) = outsider.client.publish(&ahead);
+    assert!(!accepted);
+    assert!(reason.starts_with("blocked: "), "{reason}");
+    assert!(outsider.sees(json!({"kinds": [1]})).is_empty());
 }
 
 #[test]
@@ -605,6 +688,21 @@ fn 非公開のグループが残っていれば_無効にしたままでは起�
     let posts = reader.query("all", json!({"kinds": [1]}));
     assert_eq!(posts.len(), 1);
     assert_eq!(posts[0]["id"], hex_id(&post));
+}
+
+#[test]
+fn 招待コードが残っていれば_公開のグループだけでも_無効にしたままでは起動しない() {
+    let mut relay = start(support_groups);
+    let mut operator = Person::join(&relay, OPERATOR);
+    operator.found(TECH, &["closed"]);
+    operator.send(9009, TECH, &[&["code", "pizza"]]);
+    let mut outsider = Person::join(&relay, OUTSIDER);
+    assert!(outsider.sees(json!({"kinds": [9009]})).is_empty());
+    drop((operator, outsider));
+    relay.stop();
+    relay.adjust(|config| config.nips.nip29 = false);
+    let reason = relay.reason_not_to_start();
+    assert!(reason.contains("invite codes"), "{reason}");
 }
 
 #[test]

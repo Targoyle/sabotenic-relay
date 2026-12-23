@@ -52,10 +52,10 @@ impl Registry {
         self.group(id).is_none_or(Group::is_for_members_only)
     }
 
-    pub(super) fn has_groups_for_members_only(&self) -> bool {
+    pub(super) fn has_events_not_for_everyone(&self) -> bool {
         let removed = self.being_removed.values().flatten();
         let mut groups = self.groups.values().chain(removed);
-        groups.any(|group| group.is_for_members_only())
+        groups.any(|group| group.is_for_members_only() || !group.invites.is_empty())
     }
 
     fn has_operator_among(&self, readers: &[Pubkey]) -> bool {
@@ -72,7 +72,10 @@ impl Registry {
 
     fn can_read_in_group(&self, readers: &[Pubkey], kind: u16, author: &Pubkey, id: &str) -> bool {
         if let Some(group) = self.group(id) {
-            return self.shows(group, readers, kind, author);
+            return match kind {
+                KIND_DELETE_GROUP => readers.contains(author) || self.has_operator_among(readers),
+                _ => self.shows(group, readers, kind, author),
+            };
         }
         match self.being_removed.get(id) {
             Some(removed) => {
@@ -123,20 +126,24 @@ impl Registry {
         readers: &[Pubkey],
         kinds: Option<&[u16]>,
     ) -> Visibility {
-        let is_admin = self.has_operator_among(readers) || group.has_admin_among(readers);
-        let asks_for = |kind| kinds.is_none_or(|kinds| kinds.contains(&kind));
-        if is_admin {
+        if self.has_operator_among(readers) {
             return Visibility::Full;
         }
+        let asks_for = |kind| kinds.is_none_or(|kinds| kinds.contains(&kind));
+        let is_admin = group.has_admin_among(readers);
         if !group.is_for_members_only() || group.has_member_among(readers) {
-            return match KINDS_NOT_FOR_ALL_MEMBERS.into_iter().any(asks_for) {
+            let asks_for_admins_events =
+                !is_admin && KINDS_NOT_FOR_ALL_MEMBERS.into_iter().any(asks_for);
+            return match asks_for_admins_events || asks_for(KIND_DELETE_GROUP) {
                 true => Visibility::Partial,
                 false => Visibility::Full,
             };
         }
-        let may_ask_for_own_request =
-            !readers.is_empty() && kinds.is_some_and(|kinds| kinds.contains(&KIND_JOIN_REQUEST));
-        match group.metadata.is_hidden || may_ask_for_own_request {
+        let may_ask_for_own_event = !readers.is_empty()
+            && kinds.is_some_and(|kinds| {
+                kinds.contains(&KIND_JOIN_REQUEST) || kinds.contains(&KIND_DELETE_GROUP)
+            });
+        match group.metadata.is_hidden || may_ask_for_own_event {
             true => Visibility::Partial,
             false => Visibility::Hidden,
         }

@@ -80,6 +80,10 @@ impl Registry {
         self.being_removed.keys()
     }
 
+    pub fn deleted_at(&self, id: &GroupId) -> Option<u64> {
+        self.deletions.get(id).copied()
+    }
+
     pub fn finish_removal(&mut self, id: &str) -> bool {
         self.being_removed.remove(id).is_some()
     }
@@ -276,7 +280,7 @@ impl Registry {
         };
         let group = Group::founded_by(
             event.pubkey,
-            event.created_at,
+            event.created_at.min(at.now),
             event.created_at.min(at.now).max(earliest),
         );
         let scene = Scene {
@@ -305,7 +309,7 @@ impl Registry {
             require_other_admin(group, &pubkey)?;
         }
         let mut next = group.clone();
-        next.add_member(pubkey, after, scene.event.created_at);
+        next.add_member(pubkey, after, scene.event.created_at.min(scene.now));
         Ok(self.change_membership(scene, next, pubkey))
     }
 
@@ -353,7 +357,8 @@ impl Registry {
         require_slow_changes(scene)?;
         self.require_room_for_member(group)?;
         let mut next = Group::clone(group);
-        next.add_member(event.pubkey, Roles::default(), event.created_at);
+        let since = event.created_at.min(scene.now);
+        next.add_member(event.pubkey, Roles::default(), since);
         Ok(self.change_membership(scene, next, event.pubkey))
     }
 

@@ -419,6 +419,102 @@ fn 削除したグループの投稿は_削除の途中でも終わった後で�
 }
 
 #[test]
+fn 片付けの途中で停止しても_時刻が先の以前の投稿は_作り直したグループへ再送できない() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    bench.send(2, KIND_EDIT_METADATA, &[&["private"]]);
+    let now_and_ahead: Vec<_> = [0, 600]
+        .into_iter()
+        .flat_map(|lead| [9, 5, 9, 30_000, 9].map(|kind| (lead, kind)))
+        .map(|(lead, kind)| {
+            bench.now = NOW + lead;
+            bench.event(2, kind, &[&["d", "x"]])
+        })
+        .collect();
+    bench.now = NOW;
+    for event in &now_and_ahead {
+        assert!(bench.write(event).0.unwrap().is_stored(), "{}", event.kind);
+    }
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    while bench.keeper.is_removing() {
+        bench.keeper.remove_some(&bench.store, 1).unwrap();
+        bench.keeper.remove_some(&bench.store, 2).unwrap();
+        bench.store.clean_up(NOW, BUDGET).unwrap();
+        bench.restart();
+        for event in &now_and_ahead {
+            let refused = bench.write(event).0;
+            assert_eq!(refused, Err(GroupRefusal::UnknownGroup));
+        }
+    }
+    bench.now = NOW + 1;
+    bench.send(4, KIND_CREATE_GROUP, &[]);
+    for event in &now_and_ahead {
+        let expected = match event.created_at > NOW {
+            true => Ok(WriteOutcome::Deleted),
+            false => Err(GroupRefusal::OlderThanGroup),
+        };
+        assert_eq!(bench.write(event).0, expected, "{}", event.kind);
+    }
+    bench.now = NOW + 700;
+    bench.send(4, 30_000, &[&["d", "x"]]);
+    bench.send(2, 30_000, &[&["d", "x"]]);
+}
+
+#[test]
+fn 時刻が先のイベントでメンバーになった人も_消去依頼でグループから外れる() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.now = NOW + 500;
+    let founding = bench.event(2, KIND_CREATE_GROUP, &[]);
+    let addition = bench.event(2, KIND_PUT_USER, &[&["p", &hex::encode(&pubkey(3))]]);
+    let request_to_join = bench.event(4, KIND_JOIN_REQUEST, &[]);
+    bench.now = NOW;
+    for event in [&founding, &addition, &request_to_join] {
+        assert_eq!(bench.write(event).0, Ok(WriteOutcome::Stored));
+    }
+    bench.now = NOW + 10;
+    for seed in [2, 3, 4] {
+        let tags = vec![tag(&["relay", "ALL_RELAYS"])];
+        let request = key(seed).sign_event(bench.now, KIND_VANISH, tags, "");
+        assert_eq!(bench.write(&request).0, Ok(WriteOutcome::Stored));
+        for registry in [&*bench.live.settled(), &restored(&bench.store)] {
+            let group = registry.group(GROUP).unwrap();
+            assert!(!group.is_member(&pubkey(seed)), "{seed}");
+        }
+    }
+}
+
+#[test]
+fn グループを削除すると_以前の鍵で署名した状態イベントも消す() {
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    let former_key = key(8);
+    let others = [(KIND_GROUP_METADATA, "other"), (30_000, GROUP)];
+    let states = STATE_KINDS.map(|kind| (kind, GROUP));
+    for (kind, identifier) in states.chain(others) {
+        let event = former_key.sign_event(NOW, kind, vec![tag(&["d", identifier])], "");
+        let mut json = Vec::new();
+        event.write_json(&mut json);
+        let item = WriteItem::event(&event, &json);
+        let written = bench.store.write_batch([item], NOW, BUDGET).unwrap();
+        assert!(written.outcomes[0].is_stored());
+    }
+    let by_former_key = Filter {
+        authors: Some(vec![former_key.pubkey()]),
+        ..Filter::default()
+    };
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    while bench.keeper.is_removing() {
+        assert!(bench.count(by_former_key.clone()) >= 2);
+        for _ in 0..4 {
+            bench.keeper.remove_some(&bench.store, 2).unwrap();
+        }
+        bench.store.clean_up(NOW, BUDGET).unwrap();
+        bench.restart();
+    }
+    assert_eq!(bench.count(by_former_key), 2);
+}
+
+#[test]
 fn 古くなった削除の記録は_台帳からも消す() {
     let mut bench = Bench::new(MAP_SIZE / 4);
     bench.send(2, KIND_CREATE_GROUP, &[]);
@@ -528,7 +624,7 @@ fn 基本の情報に知らない項目があっても_省略できる項目が�
 }
 
 #[test]
-fn 無効にして起動するときは_閲覧を制限したグループが残っていれば中止する() {
+fn 無効にして起動するときは_閲覧を制限したグループか招待コードが残っていれば中止する() {
     for (flags, is_guarded) in [
         (&[][..], false),
         (&[&["restricted"][..], &["closed"]], false),
@@ -549,6 +645,21 @@ fn 無効にして起動するときは_閲覧を制限したグループが残�
         bench.finish_removal();
         assert!(!refuses(&bench), "{flags:?}");
     }
+    let mut bench = Bench::new(MAP_SIZE / 4);
+    bench.send(2, KIND_CREATE_GROUP, &[]);
+    bench.send(2, KIND_EDIT_METADATA, &[&["closed"]]);
+    let invite = bench.event(2, KIND_CREATE_INVITE, &[&["code", "pizza"]]);
+    assert_eq!(bench.write(&invite).0, Ok(WriteOutcome::Stored));
+    let refused = refuse_to_expose_groups(&bench.store, NOW);
+    assert!(matches!(refused, Err(RestoreError::WouldExpose)));
+    bench.send(2, KIND_DELETE_EVENT, &[&["e", &hex::encode(&invite.id)]]);
+    refuse_to_expose_groups(&bench.store, NOW).unwrap();
+    bench.send(2, KIND_CREATE_INVITE, &[&["code", "pasta"]]);
+    bench.send(2, KIND_DELETE_GROUP, &[]);
+    let refused = refuse_to_expose_groups(&bench.store, NOW);
+    assert!(matches!(refused, Err(RestoreError::WouldExpose)));
+    bench.finish_removal();
+    refuse_to_expose_groups(&bench.store, NOW).unwrap();
     let bench = private_group();
     bench.put_row(vec![BASICS], Some(b"broken".to_vec()));
     let refused = refuse_to_expose_groups(&bench.store, NOW);

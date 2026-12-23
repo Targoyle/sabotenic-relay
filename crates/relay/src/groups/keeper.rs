@@ -3,8 +3,8 @@ use std::sync::Arc;
 use sabotenic_proto::signing::SigningKey;
 use sabotenic_proto::{Event, EventView, Id, Pubkey};
 use sabotenic_store::{
-    Addition, Consequences, Judge, Progress, Record, Removal, Store, StoreError, Stored, TagSweep,
-    WriteItem,
+    Addition, Consequences, Fate, Judge, Progress, Record, Removal, Store, StoreError, Stored,
+    TagSweep, WriteItem,
 };
 
 use super::ledger::{self, GROUP_TAG};
@@ -15,6 +15,8 @@ use super::{
 use crate::flow::{EventBody, LiveEvent};
 use crate::memory::MemoryTotal;
 use crate::publisher::{StateDraft, StatePublisher, Subject, sign};
+
+const IDENTIFIER_TAG: u8 = b'd';
 
 pub struct GroupKeeper {
     live: Arc<LiveGroups>,
@@ -33,6 +35,7 @@ pub struct GroupKeeper {
 struct GroupRemoval {
     id: GroupId,
     events: Option<TagSweep>,
+    states: Option<TagSweep>,
 }
 
 pub struct Seen<'a, 's, 't> {
@@ -125,10 +128,23 @@ impl GroupKeeper {
             None => return Ok(Progress::Done),
         };
         let tag = (GROUP_TAG, removal.id.as_str().as_bytes());
-        let is_kept = |record: &Record<'_>| record.kind() == KIND_DELETE_GROUP;
+        let deleted_at = self.working.deleted_at(&removal.id);
+        let fate_of = |record: &Record<'_>| match record.kind() {
+            KIND_DELETE_GROUP => Fate::Kept,
+            _ if deleted_at.is_some_and(|at| record.created_at() <= at) => Fate::Removed,
+            _ => Fate::RemovedForGood,
+        };
         if let Some(events) = &mut removal.events {
-            if store.discard_tagged(events, most, is_kept)? == Progress::Done {
+            if store.discard_tagged(events, most, fate_of)? == Progress::Done {
                 removal.events = None;
+            }
+        } else if let Some(states) = &mut removal.states {
+            let fate_of = |record: &Record<'_>| match STATE_KINDS.contains(&record.kind()) {
+                true => Fate::Removed,
+                false => Fate::Kept,
+            };
+            if store.discard_tagged(states, most, fate_of)? == Progress::Done {
+                removal.states = None;
             }
         } else if store.forget_ledger(tag, most)? == Progress::Done {
             Arc::make_mut(&mut self.working).finish_removal(removal.id.as_str());
@@ -157,8 +173,9 @@ impl GroupKeeper {
 
     fn next_removal(&self) -> Option<GroupRemoval> {
         let id = self.working.groups_being_removed().next()?.clone();
-        let events = Some(TagSweep::new(GROUP_TAG, id.as_str().as_bytes()));
-        Some(GroupRemoval { id, events })
+        let sweep = |name| Some(TagSweep::new(name, id.as_str().as_bytes()));
+        let (events, states) = (sweep(GROUP_TAG), sweep(IDENTIFIER_TAG));
+        Some(GroupRemoval { id, events, states })
     }
 
     fn judge_state_of_relay(&self, event: &Event) -> Result<Consequences, GroupRefusal> {

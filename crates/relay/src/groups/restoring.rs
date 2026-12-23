@@ -33,7 +33,7 @@ pub enum RestoreError {
     )]
     NotInLedger(String),
     #[error(
-        "nips.nip29 is false, but the database has private or hidden groups, and everyone could read their events; set nips.nip29 to true, or set groups.expose_when_disabled to true to allow this"
+        "nips.nip29 is false, but the database has private groups, hidden groups or invite codes, and everyone could read them; set nips.nip29 to true, or set groups.expose_when_disabled to true to allow this"
     )]
     WouldExpose,
 }
@@ -41,7 +41,7 @@ pub enum RestoreError {
 pub fn refuse_to_expose_groups(store: &Store, now: u64) -> Result<(), RestoreError> {
     let mut registry = Registry::new(Groups::default(), []);
     registry.read_ledger(&store.snapshot()?, now)?;
-    match registry.has_groups_for_members_only() {
+    match registry.has_events_not_for_everyone() {
         true => Err(RestoreError::WouldExpose),
         false => Ok(()),
     }
