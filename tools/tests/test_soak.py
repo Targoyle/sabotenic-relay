@@ -8,10 +8,11 @@ from ..nostr.event import Key, compute_id, verify_signature_over_id
 from ..soak.authors import Author, broken_event, mixed_batch
 from ..soak.hostile import masked, mutated
 from ..soak.ledger import Ledger, Plan
-from ..soak.mixed import left_over
+from ..soak.mixed import OPEN_COUNTS, left_over
 from ..soak.relay_process import (
     SERVING_METRICS,
     STARTED,
+    RelayFailed,
     count_warnings,
     parse_database_figures,
     parse_metrics,
@@ -171,11 +172,16 @@ def test_figures_are_read():
 def test_only_the_empty_subscription_index_may_remain():
     subscriptions = 'memory_bytes{use="subscriptions_and_queries"}'
     sending = 'memory_bytes{use="send"}'
-    idle = {"connections_open": 0, "connections_accepted_total": 9, subscriptions: 100}
+    idle = {**dict.fromkeys(OPEN_COUNTS, 0), "connections_accepted_total": 9, subscriptions: 100}
     assert left_over(idle, allowed_subscription_bytes=100) == {}
     assert left_over(idle, allowed_subscription_bytes=99) == {subscriptions: 100}
     busy = {**idle, "connections_open": 1, sending: 1}
     assert left_over(busy, allowed_subscription_bytes=100) == {"connections_open": 1, sending: 1}
+
+
+def test_a_gauge_missing_from_the_metrics_is_a_failure():
+    with pytest.raises(RelayFailed, match="syncs_open"):
+        left_over({}, allowed_subscription_bytes=100)
 
 
 def test_masking_is_reversible():

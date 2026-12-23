@@ -32,6 +32,7 @@ OPEN_COUNTS = (
     "connections_open",
     "subscriptions_open",
     "subscriptions_registering",
+    "syncs_open",
     "write_queue_events",
     "query_queue_jobs",
 )
@@ -53,6 +54,9 @@ class Peaks:
 
 
 def left_over(metrics: dict[str, float], allowed_subscription_bytes: int) -> dict[str, float]:
+    missing = {*OPEN_COUNTS, SUBSCRIPTION_MEMORY} - metrics.keys()
+    if missing:
+        raise RelayFailed(f"the metrics do not include {', '.join(sorted(missing))}")
     left = {
         name: value
         for name, value in metrics.items()
