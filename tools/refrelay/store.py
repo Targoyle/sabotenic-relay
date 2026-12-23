@@ -1,10 +1,12 @@
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, NamedTuple
 
 from ..nostr.event import HEX64
+from ..nostr.nip59 import KIND_GIFT_WRAP
+from ..nostr.nip62 import KIND_REQUEST_TO_VANISH, asks_relay_to_vanish, named_relays
 from .filters import Filter, matches
 
 Event = dict[str, Any]
@@ -19,6 +21,7 @@ class Address(NamedTuple):
 
 
 KIND_DELETION = 5
+KINDS_UNAFFECTED_BY_DELETION = (KIND_DELETION, KIND_REQUEST_TO_VANISH)
 DIGITS = re.compile(r"[0-9]+")
 
 
@@ -86,6 +89,16 @@ def is_protected(event: Event) -> bool:
     return any(tag and tag[0] == "-" for tag in event["tags"])
 
 
+def is_gift_wrap_for(event: Event, pubkey: Pubkey) -> bool:
+    return event["kind"] == KIND_GIFT_WRAP and any(
+        len(tag) >= 2 and tag[0] == "p" and tag[1] == pubkey for tag in event["tags"]
+    )
+
+
+def visible_to_everyone(_event: Event) -> bool:
+    return True
+
+
 def sort_key(event: Event) -> tuple[int, str]:
     return (-event["created_at"], event["id"])
 
@@ -98,11 +111,14 @@ class AddResult:
 
 
 class Store:
-    def __init__(self) -> None:
+    def __init__(self, relay_urls: Iterable[str] = ()) -> None:
+        self.relay_urls = tuple(relay_urls)
         self.events: dict[str, Event] = {}
         self.addresses: dict[Address, EventId] = {}
         self.ids_deleted_by_author: set[tuple[Pubkey, EventId]] = set()
         self.address_deleted_until: dict[Address, int] = {}
+        self.vanished_until: dict[Pubkey, int] = {}
+        self.vanished_ids: set[EventId] = set()
 
     def add(self, event: Event, now: float) -> AddResult:
         event_id, pubkey, kind = event["id"], event["pubkey"], event["kind"]
@@ -110,7 +126,18 @@ class Store:
             return AddResult(False, "blocked: this relay does not accept protected events")
         if is_expired(event, now):
             return AddResult(False, "invalid: event has expired")
-        if kind != KIND_DELETION and (pubkey, event_id) in self.ids_deleted_by_author:
+        if event_id in self.vanished_ids:
+            return AddResult(False, "blocked: this event was removed by a request to vanish")
+        if kind == KIND_REQUEST_TO_VANISH and not named_relays(event):
+            return AddResult(False, "invalid: a request to vanish needs a relay tag")
+        if kind != KIND_REQUEST_TO_VANISH and event["created_at"] <= self.vanished_until.get(
+            pubkey, -1
+        ):
+            return AddResult(False, "blocked: the author asked this relay to vanish")
+        if (
+            kind not in KINDS_UNAFFECTED_BY_DELETION
+            and (pubkey, event_id) in self.ids_deleted_by_author
+        ):
             return AddResult(False, "blocked: this event was deleted by its author")
         address = address_of(event)
         if address is not None and event["created_at"] <= self.address_deleted_until.get(
@@ -130,6 +157,8 @@ class Store:
             self.addresses[address] = event_id
         if kind == KIND_DELETION:
             self._apply_deletion(event)
+        if asks_relay_to_vanish(event, self.relay_urls):
+            self._apply_vanish(event)
         self.events[event_id] = event
         return AddResult(True, broadcast=True)
 
@@ -148,7 +177,11 @@ class Store:
             if name == "e" and HEX64.fullmatch(value):
                 self.ids_deleted_by_author.add((pubkey, value))
                 target = self.events.get(value)
-                if target and target["pubkey"] == pubkey and target["kind"] != KIND_DELETION:
+                if (
+                    target
+                    and target["pubkey"] == pubkey
+                    and target["kind"] not in KINDS_UNAFFECTED_BY_DELETION
+                ):
                     self._remove(value)
             elif name == "a":
                 address = parse_address(value)
@@ -160,17 +193,42 @@ class Store:
                 if current and self.events[current]["created_at"] <= request["created_at"]:
                     self._remove(current)
 
-    def _unexpired(self, now: float) -> Iterable[Event]:
-        return (event for event in self.events.values() if not is_expired(event, now))
+    def _apply_vanish(self, request: Event) -> None:
+        pubkey, until = request["pubkey"], request["created_at"]
+        self.vanished_until[pubkey] = max(self.vanished_until.get(pubkey, -1), until)
+        for event in list(self.events.values()):
+            written_before = event["pubkey"] == pubkey and event["created_at"] <= until
+            if written_before or is_gift_wrap_for(event, pubkey):
+                self._remove(event["id"])
+                self.vanished_ids.add(event["id"])
 
-    def query(self, filters: list[Filter], now: float) -> list[Event]:
+    def _servable(self, now: float, visible: Callable[[Event], bool]) -> Iterable[Event]:
+        return (
+            event for event in self.events.values() if not is_expired(event, now) and visible(event)
+        )
+
+    def query(
+        self,
+        filters: list[Filter],
+        now: float,
+        visible: Callable[[Event], bool] = visible_to_everyone,
+    ) -> list[Event]:
         found: dict[str, Event] = {}
         for filter_ in filters:
-            matched = sorted((e for e in self._unexpired(now) if matches(filter_, e)), key=sort_key)
+            matched = sorted(
+                (e for e in self._servable(now, visible) if matches(filter_, e)), key=sort_key
+            )
             if filter_.limit is not None:
                 matched = matched[: filter_.limit]
             found.update((event["id"], event) for event in matched)
         return sorted(found.values(), key=sort_key)
 
-    def count(self, filters: list[Filter], now: float) -> int:
-        return sum(1 for event in self._unexpired(now) if any(matches(f, event) for f in filters))
+    def count(
+        self,
+        filters: list[Filter],
+        now: float,
+        visible: Callable[[Event], bool] = visible_to_everyone,
+    ) -> int:
+        return sum(
+            1 for event in self._servable(now, visible) if any(matches(f, event) for f in filters)
+        )

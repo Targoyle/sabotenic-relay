@@ -15,7 +15,7 @@ use tokio::time::{Instant, sleep};
 use crate::access_log::{AccessLog, Visitor};
 use crate::admission::Admission;
 use crate::client_address::Source;
-use crate::config::{Config, Limits};
+use crate::config::{Config, Limits, Nips};
 use crate::flow::{
     Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
 };
@@ -211,6 +211,10 @@ impl Worker {
 
     pub fn subscription_memory(&self) -> &MemoryTotal {
         &self.shared.subscription_memory
+    }
+
+    pub fn nips(&self) -> &Nips {
+        &self.shared.config.nips
     }
 
     pub fn message_limits(&self) -> &MessageLimits {

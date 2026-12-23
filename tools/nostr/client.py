@@ -6,8 +6,10 @@ from typing import Any, Self
 
 from websockets.asyncio.client import ClientConnection, connect, unix_connect
 
-from .event import to_json
+from .event import Key, to_json
+from .negentropy import decode_hex
 from .net import UNIX_SOCKET_UNSUPPORTED, unix_sockets_supported
+from .nip42 import make_auth_event
 
 Message = list[Any]
 Predicate = Callable[[Message], bool]
@@ -24,6 +26,14 @@ class Closed(Exception):
         self.message = message
 
 
+class SyncRefused(Exception):
+    def __init__(self, subscription_id: str, reason: str, raw: Message):
+        super().__init__(f"NEG-ERR {subscription_id}: {reason}")
+        self.subscription_id = subscription_id
+        self.reason = reason
+        self.raw = raw
+
+
 @dataclass
 class Ok:
     accepted: bool
@@ -33,6 +43,12 @@ class Ok:
 
 def is_for(message: Message, subscription_id: str, *types: str) -> bool:
     return len(message) >= 2 and message[0] in types and message[1] == subscription_id
+
+
+def _challenge_of(message: Message) -> str:
+    if len(message) < 2 or not isinstance(message[1], str):
+        raise ProtocolError(f"malformed AUTH message: {message}")
+    return message[1]
 
 
 def open_websocket(url: str, unix_socket: str | None = None, **options: Any) -> connect:
@@ -48,6 +64,7 @@ class RelayClient:
         self._websocket = websocket
         self._pending: list[Message] = []
         self.timeout = timeout
+        self.challenge: str | None = None
 
     @classmethod
     async def open(
@@ -92,19 +109,38 @@ class RelayClient:
             if predicate is None or predicate(message):
                 return self._pending.pop(index)
 
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + (self.timeout if timeout is None else timeout)
+        deadline = self._deadline(timeout)
         while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise TimeoutError("応答がタイムアウトした")
-            data = await asyncio.wait_for(self._websocket.recv(), remaining)
-            message = json.loads(data)
-            if not isinstance(message, list) or not message:
-                raise ProtocolError(f"メッセージが配列形式ではない: {data[:200]!r}")
+            message = await self._read_message(deadline)
+            if message is None:
+                continue
             if predicate is None or predicate(message):
                 return message
             self._pending.append(message)
+
+    def _deadline(self, timeout: float | None) -> float:
+        return asyncio.get_running_loop().time() + (self.timeout if timeout is None else timeout)
+
+    async def _read_message(self, deadline: float) -> Message | None:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TimeoutError("応答がタイムアウトした")
+        data = await asyncio.wait_for(self._websocket.recv(), remaining)
+        message = json.loads(data)
+        if not isinstance(message, list) or not message:
+            raise ProtocolError(f"メッセージが配列形式ではない: {data[:200]!r}")
+        if message[0] == "AUTH":
+            self.challenge = _challenge_of(message)
+            return None
+        return message
+
+    async def wait_for_challenge(self, timeout: float | None = None) -> str:
+        deadline = self._deadline(timeout)
+        while self.challenge is None:
+            message = await self._read_message(deadline)
+            if message is not None:
+                self._pending.append(message)
+        return self.challenge
 
     def _discard(self, subscription_id: str) -> None:
         self._pending = [
@@ -114,7 +150,17 @@ class RelayClient:
         ]
 
     async def publish(self, event: dict[str, Any], timeout: float | None = None) -> Ok:
-        await self.send(["EVENT", event])
+        return await self._send_event("EVENT", event, timeout)
+
+    async def send_auth(self, event: dict[str, Any], timeout: float | None = None) -> Ok:
+        return await self._send_event("AUTH", event, timeout)
+
+    async def authenticate(self, key: Key, relay_url: str, timeout: float | None = None) -> Ok:
+        challenge = await self.wait_for_challenge(timeout)
+        return await self.send_auth(make_auth_event(key, relay_url, challenge), timeout)
+
+    async def _send_event(self, verb: str, event: dict[str, Any], timeout: float | None) -> Ok:
+        await self.send([verb, event])
         message = await self.recv(lambda m: is_for(m, event["id"], "OK"), timeout)
         if len(message) < 4 or not isinstance(message[2], bool) or not isinstance(message[3], str):
             raise ProtocolError(f"OK メッセージの形式が不正: {message}")
@@ -162,3 +208,41 @@ class RelayClient:
         if message[0] == "CLOSED":
             raise Closed(query_id, message[2] if len(message) > 2 else "")
         return message[2]
+
+    async def neg_open(
+        self,
+        subscription_id: str,
+        filter_: dict[str, Any],
+        message: bytes,
+        timeout: float | None = None,
+    ) -> bytes:
+        self._discard_sync(subscription_id)
+        await self.send(["NEG-OPEN", subscription_id, filter_, message.hex()])
+        return await self._sync_reply(subscription_id, timeout)
+
+    async def neg_msg(
+        self, subscription_id: str, message: bytes, timeout: float | None = None
+    ) -> bytes:
+        await self.send(["NEG-MSG", subscription_id, message.hex()])
+        return await self._sync_reply(subscription_id, timeout)
+
+    async def neg_close(self, subscription_id: str) -> None:
+        await self.send(["NEG-CLOSE", subscription_id])
+        self._discard_sync(subscription_id)
+
+    async def _sync_reply(self, subscription_id: str, timeout: float | None) -> bytes:
+        message = await self.recv(
+            lambda m: is_for(m, subscription_id, "NEG-MSG", "NEG-ERR"), timeout
+        )
+        if len(message) < 3 or not isinstance(message[2], str):
+            raise ProtocolError(f"malformed sync message: {message}")
+        if message[0] == "NEG-ERR":
+            raise SyncRefused(subscription_id, message[2], message)
+        return decode_hex(message[2])
+
+    def _discard_sync(self, subscription_id: str) -> None:
+        self._pending = [
+            message
+            for message in self._pending
+            if not is_for(message, subscription_id, "NEG-MSG", "NEG-ERR")
+        ]

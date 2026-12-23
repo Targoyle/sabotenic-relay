@@ -253,10 +253,10 @@ fn open_search(
     store: &Store,
     stop: std::sync::mpsc::Receiver<()>,
 ) -> Result<Option<(Arc<SearchIndex>, Indexer)>, IndexerError> {
-    let search = &config.search;
-    if !search.enabled {
+    if !config.nips.nip50 {
         return Ok(None);
     }
+    let search = &config.search;
     let index = Arc::new(SearchIndex::new(
         search.kinds.clone(),
         search.max_candidates,
@@ -289,6 +289,8 @@ fn store_options(config: &Config) -> StoreOptions {
             Durability::NoMetaSync => StoreDurability::DeferMeta,
             Durability::NoSync => StoreDurability::None,
         },
+        apply_deletion_requests: config.nips.nip09,
+        apply_expirations: config.nips.nip40,
         ..StoreOptions::new(config.map_size())
     }
 }

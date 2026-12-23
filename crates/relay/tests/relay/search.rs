@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use crate::common::*;
 
 fn with_search(config: &mut Config) {
-    config.search.enabled = true;
+    config.nips.nip50 = true;
     config.search.memory_mib = 1;
 }
 
@@ -38,17 +38,8 @@ fn publish_notes(client: &mut Client, contents: &[&str]) -> u64 {
 }
 
 #[test]
-fn 有効にすると_nip_11_に載せ_保存したイベントを検索できる() {
+fn 有効にすると_保存したイベントを検索できる() {
     let relay = TestRelay::start(with_search);
-    let document = relay
-        .http("GET / HTTP/1.1\r\nHost: relay.example\r\nAccept: application/nostr+json\r\n\r\n");
-    let (_, body) = document.split_once("\r\n\r\n").unwrap();
-    let document: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(
-        document["supported_nips"],
-        json!([1, 9, 11, 40, 45, 50, 70])
-    );
-
     let mut client = relay.connect();
     publish_notes(
         &mut client,

@@ -90,7 +90,10 @@ fn 重複は署名検証せず受理し_保存済み_id_と異なる内容は拒
 #[test]
 fn 目標難易度未満のイベントはエフェメラルも署名検証前に拒否し_id_エラーを優先して拒否する() {
     const DIFFICULTY: u32 = 8;
-    let relay = TestRelay::start(|config| config.limits.min_pow_difficulty = DIFFICULTY);
+    let relay = TestRelay::start(|config| {
+        config.nips.nip13 = true;
+        config.limits.min_pow_difficulty = DIFFICULTY;
+    });
     let mut client = relay.connect();
     let mut reader = relay.connect();
     reader.query("s", json!({"kinds": [1, 20001]}));

@@ -1119,6 +1119,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sabotenic-negentropy"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "proptest",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "sabotenic-proto"
 version = "0.1.0"
 dependencies = [

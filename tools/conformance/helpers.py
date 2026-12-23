@@ -1,12 +1,34 @@
+import contextlib
 import re
 import secrets
 import time
 from typing import Any
 
+import pytest
+
 from ..nostr.client import Message, Ok, RelayClient, is_for
-from ..nostr.event import HEX64
+from ..nostr.event import HEX64, Key
+from ..nostr.nip11 import fetch_relay_info
 
 REASON_WITH_PREFIX = re.compile(r"[a-z][a-z-]*:.*", re.DOTALL)
+
+
+CHALLENGE_PATIENCE = 1.0
+
+
+def skip_unless_supported(relay_url: str, nip: int) -> None:
+    if nip not in fetch_relay_info(relay_url).get("supported_nips", []):
+        pytest.skip(f"対象リレーは NIP-{nip:02d} に対応していない")
+
+
+def expect_recommended(condition: bool, behaviour: str) -> None:
+    if not condition:
+        pytest.xfail(f"推奨される動作（SHOULD）をしない: {behaviour}")
+
+
+async def authenticate_if_challenged(client: RelayClient, service_url: str, key: Key) -> None:
+    with contextlib.suppress(TimeoutError):
+        await client.authenticate(key, service_url, CHALLENGE_PATIENCE)
 
 
 def now() -> int:
