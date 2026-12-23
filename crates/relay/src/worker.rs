@@ -1914,6 +1914,28 @@ mod tests {
     const EMPTY_SET: &str = "6100000200";
 
     #[test]
+    fn 接続を閉じ始めた時点で_閉じ終わる前でも同期のメモリを戻す() {
+        run(async {
+            let stage = stage(|config| config.nips.nip77 = true);
+            let used = || stage.worker.shared.syncs.memory.used();
+            let endings: [fn(&mut Session, &Worker); 2] = [
+                |session, worker| session.begin_close(worker, None, ""),
+                Session::abandon,
+            ];
+            for end in endings {
+                let caller = Caller::join(&stage);
+                for id in ["open", "waiting"] {
+                    caller.finish_queries(&stage);
+                    caller.send(&stage, &json!(["NEG-OPEN", id, {}, EMPTY_SET]));
+                }
+                assert!(used() > 2048, "{}", used());
+                end(&mut caller.session(), &stage.worker);
+                assert_eq!(used(), 0);
+            }
+        });
+    }
+
+    #[test]
     fn 同期のメモリは_切断すると戻り_処理中の分はスライスが戻った時点で戻る() {
         run(async {
             let mut stage = stage(|config| config.nips.nip77 = true);
