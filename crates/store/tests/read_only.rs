@@ -3,10 +3,19 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::*;
 use sabotenic_proto::{EventView, Filter};
 use sabotenic_store::{Export, Progress, ReadOnlyStore, Store, StoreError, StoreOptions};
+
+static STARTING_A_PROCESS: Mutex<()> = Mutex::new(());
+
+fn keep_processes_from_starting() -> MutexGuard<'static, ()> {
+    STARTING_A_PROCESS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 fn open_read_only(dir: &Path) -> Result<ReadOnlyStore, StoreError> {
     ReadOnlyStore::open(dir, &options())
@@ -208,6 +217,7 @@ fn ほかのプロセスが書き込み用に開いていれば_書き込み用�
     lock.lock().unwrap();
     let opened = Store::open(dir.path(), &options());
     assert!(matches!(opened, Err(StoreError::InUse)));
+    let _no_inherited_lock = keep_processes_from_starting();
     drop(lock);
     Store::open(dir.path(), &options()).unwrap();
 }
@@ -219,6 +229,7 @@ fn すべての複製を破棄するまで_書き込みのロックを保持す�
     let dir = close(t);
     let lock = File::open(dir.path().join("writer.lock")).unwrap();
     assert!(lock.try_lock().is_err());
+    let _no_inherited_lock = keep_processes_from_starting();
     drop(copy);
     lock.try_lock().unwrap();
 }
@@ -296,6 +307,7 @@ mod with_another_process {
     }
 
     fn start(test: &str, dir: &Path) -> (Child, Lines<BufReader<ChildStdout>>) {
+        let _starting = keep_processes_from_starting();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args(["--ignored", "--exact", "--nocapture", test])
             .env(HELD_FOLDER, dir)
