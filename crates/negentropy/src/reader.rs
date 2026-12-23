@@ -8,7 +8,6 @@ use crate::{
 };
 
 const FIRST_VERSION: u8 = 0x60;
-const LAST_VERSION: u8 = 0x6f;
 
 pub(crate) enum Message<'a> {
     Supported(RangeReader<'a>),
@@ -23,7 +22,7 @@ impl<'a> Message<'a> {
                 rest: ranges,
                 lower: Point::START,
             })),
-            Some((&version @ FIRST_VERSION..=LAST_VERSION, _)) => Ok(Self::OtherVersion(version)),
+            Some((&version @ FIRST_VERSION.., _)) => Ok(Self::OtherVersion(version)),
             Some((&byte, _)) => Err(MessageError::NotAVersion(byte)),
         }
     }
