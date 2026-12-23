@@ -8,7 +8,7 @@ use common::*;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
-use sabotenic_proto::{Event, Filter, Id, Pubkey};
+use sabotenic_proto::{Event, EventView, Filter, HyperLogLog, Id, Pubkey};
 use sabotenic_store::{Completeness, Count, Query, ReadRules, Readers, Store, Viewer};
 
 const ALICE: u8 = 0xa1;
@@ -55,13 +55,14 @@ struct Answer {
     ids: Vec<Id>,
     completeness: Completeness,
     count: u64,
+    hll: Option<HyperLogLog>,
 }
 
 fn finish(store: &Store, mut query: Query, budget: usize) -> (Vec<Id>, Query) {
     let mut ids = Vec::new();
     while !query.is_done() {
         let step = store.query_step(&mut query, budget, |record| {
-            ids.push(*sabotenic_proto::EventView::id(record));
+            ids.push(*record.id());
             ControlFlow::Continue(())
         });
         step.unwrap();
@@ -80,11 +81,39 @@ fn answer(store: &Store, filters: &[Filter], viewer: &Viewer, budget: usize) -> 
     let query = Query::for_viewer(filters.to_vec(), NOW, viewer.clone());
     let (ids, query) = finish(store, query, budget);
     let count = Count::for_viewer(filters.to_vec(), NOW, viewer.clone());
+    let count = counted(store, count, budget);
     Answer {
         ids,
         completeness: store.completeness(&query).unwrap(),
-        count: counted(store, count, budget).total(),
+        count: count.total(),
+        hll: count.hll().cloned(),
     }
+}
+
+fn registers_of<'a>(
+    filters: &[Filter],
+    pubkeys: impl IntoIterator<Item = &'a Pubkey>,
+) -> Option<HyperLogLog> {
+    let mut hll = HyperLogLog::for_filters(filters)?;
+    for pubkey in pubkeys {
+        hll.add(pubkey);
+    }
+    Some(hll)
+}
+
+fn authors_of(store: &Store, ids: &[Id]) -> Vec<Pubkey> {
+    let filter = Filter {
+        ids: Some(ids.to_vec()),
+        ..Filter::default()
+    };
+    let mut authors = Vec::new();
+    let found = store.query_all(vec![filter], NOW, |record| {
+        authors.push(*record.pubkey());
+        ControlFlow::Continue(())
+    });
+    found.unwrap();
+    assert_eq!(authors.len(), ids.len());
+    authors
 }
 
 fn seen_by(store: &Store, people: &[u8], filters: &[Filter]) -> Vec<Id> {
@@ -95,6 +124,8 @@ fn seen_by(store: &Store, people: &[u8], filters: &[Filter]) -> Vec<Id> {
     }
     if filters.iter().all(|filter| filter.limit.is_none()) {
         assert_eq!(at_once.count, at_once.ids.len() as u64);
+        let authors = authors_of(store, &at_once.ids);
+        assert_eq!(at_once.hll, registers_of(filters, &authors));
     }
     at_once.ids
 }
@@ -575,9 +606,12 @@ proptest! {
             .filter(|event| kept.contains(&event.id))
             .collect();
         prop_assert_eq!(found.ids, expected_ids(&readable, &filters));
-        let matched = readable
+        let matched: Vec<&&Event> = readable
             .iter()
-            .filter(|event| filters.iter().any(|filter| filter.matches(**event)));
-        prop_assert_eq!(found.count, matched.count() as u64);
+            .filter(|event| filters.iter().any(|filter| filter.matches(**event)))
+            .collect();
+        prop_assert_eq!(found.count, matched.len() as u64);
+        let authors = matched.iter().map(|event| &event.pubkey);
+        prop_assert_eq!(found.hll, registers_of(&filters, authors));
     }
 }

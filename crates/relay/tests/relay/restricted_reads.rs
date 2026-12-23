@@ -1,6 +1,5 @@
-use sabotenic_proto::Event;
-use sabotenic_proto::hex;
 use sabotenic_proto::signing::SigningKey;
+use sabotenic_proto::{Event, Filter, HyperLogLog, TagFilter, hex};
 use sabotenic_relay::config::Config;
 use serde_json::{Value, json};
 
@@ -109,7 +108,6 @@ fn counted(client: &mut Client, filter: &Value) -> u64 {
     client.send(json!(["COUNT", "counted", filter]));
     let reply = client.recv();
     assert_eq!((&reply[0], &reply[1]), (&json!("COUNT"), &json!("counted")));
-    assert_eq!(reply[2].as_object().unwrap().len(), 1, "{reply}");
     reply[2]["count"].as_u64().unwrap()
 }
 
@@ -267,6 +265,36 @@ fn 認証した接続には_本人が読めるイベントだけを返す() {
     let expected = ids(&[&published.gift_wrap, &published.direct_message]);
     assert_eq!(queried(&mut bob, &own), expected);
     assert_eq!(counted(&mut bob, &own), 2);
+}
+
+#[test]
+fn count_の_hll_にも_読めないイベントの公開鍵を含めない() {
+    let relay = start(restrict_everything);
+    let published = Published::to(&relay);
+    let bob = pubkey(BOB);
+    let to_bob = Filter {
+        tags: vec![TagFilter {
+            name: b'p',
+            values: vec![bob.clone().into_bytes()],
+        }],
+        ..Filter::default()
+    };
+    let mut answers = Vec::new();
+    for person in [None, Some(BOB), Some(CAROL)] {
+        let mut client = challenged_client(&relay, person.as_slice());
+        client.send(json!(["COUNT", "c", {"#p": [bob]}]));
+        let visible = published.visible_to(person);
+        let mut expected = HyperLogLog::for_filters(std::slice::from_ref(&to_bob)).unwrap();
+        for event in &visible {
+            expected.add(&event.pubkey);
+        }
+        let registers = hex::encode(expected.registers());
+        let answer = json!({"count": visible.len(), "hll": registers});
+        assert_eq!(client.recv(), json!(["COUNT", "c", answer]));
+        answers.push(answer);
+    }
+    assert_ne!(answers[0], answers[1]);
+    assert_eq!(answers[0], answers[2]);
 }
 
 #[test]
