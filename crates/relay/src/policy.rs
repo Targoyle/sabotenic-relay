@@ -1,6 +1,6 @@
 use sabotenic_proto::{
-    ClientMessage, ErrorReply, Event, EventLimits, Filter, FilterLimits, KIND_GENERIC_REPOST,
-    KIND_REPOST, MessageLimits, RequestKind, SubscriptionId, embeds_protected_event,
+    ErrorReply, Event, EventLimits, Filter, FilterLimits, KIND_AUTHENTICATION, KIND_GENERIC_REPOST,
+    KIND_REPOST, MessageLimits, Pubkey, RequestKind, SubscriptionId, embeds_protected_event,
 };
 use sabotenic_store::{Count, Query};
 use sabotenic_subs::count_values;
@@ -8,6 +8,7 @@ use sabotenic_subs::count_values;
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
 use crate::refused_events::EventRefusal;
+use crate::session::Denial;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weight {
@@ -62,7 +63,13 @@ pub fn message_limits(config: &Config) -> MessageLimits {
     }
 }
 
-pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Option<EventRefusal> {
+pub fn refuse_event(
+    limits: &Limits,
+    nips: &Nips,
+    authenticated: &[Pubkey],
+    event: &Event,
+    now: u64,
+) -> Option<EventRefusal> {
     let past = limits.created_at_past_secs;
     let future = limits.created_at_future_secs;
     if past != 0 && event.created_at < now.saturating_sub(past) {
@@ -71,11 +78,14 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
     if future != 0 && event.created_at > now.saturating_add(future) {
         return Some(EventRefusal::TooNew);
     }
+    if event.kind == KIND_AUTHENTICATION {
+        return Some(EventRefusal::AuthEvent);
+    }
     if !limits.allowed_kinds.is_empty() && !limits.allowed_kinds.contains(&event.kind) {
         return Some(EventRefusal::KindNotAllowed);
     }
-    if event.is_protected() {
-        return Some(EventRefusal::Protected);
+    if let Some(refusal) = refuse_protected(nips, authenticated, event) {
+        return Some(refusal);
     }
     if let Some(refusal) = refuse_long_content(limits, event) {
         return Some(refusal);
@@ -92,6 +102,26 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
         return Some(EventRefusal::Expired);
     }
     None
+}
+
+pub fn refuse_protected(
+    nips: &Nips,
+    authenticated: &[Pubkey],
+    event: &Event,
+) -> Option<EventRefusal> {
+    if !event.is_protected() {
+        return None;
+    }
+    if !nips.nip70 || !nips.nip42 {
+        return Some(EventRefusal::Protected);
+    }
+    if authenticated.contains(&event.pubkey) {
+        return None;
+    }
+    Some(match Denial::of(authenticated) {
+        Denial::AuthRequired => EventRefusal::AuthorNotAuthenticated,
+        Denial::Restricted => EventRefusal::NotTheAuthor,
+    })
 }
 
 fn refuse_long_content(limits: &Limits, event: &Event) -> Option<EventRefusal> {
@@ -138,10 +168,10 @@ pub fn clamp_limits(limits: &Limits, filters: &mut [Filter]) {
     }
 }
 
-pub fn reply_over_rate<'r>(message: &str, reply: &'r ErrorReply) -> &'r ErrorReply {
+pub fn reply_over_rate(reply: &ErrorReply) -> &ErrorReply {
     let has_id_to_echo = match reply {
         ErrorReply::Notice => false,
-        ErrorReply::Ok(_) => ClientMessage::label_of(message) == Some("EVENT"),
+        ErrorReply::Ok(_) => true,
         ErrorReply::Closed {
             subscription_id, ..
         } => SubscriptionId::new(subscription_id).is_ok(),
@@ -164,15 +194,15 @@ pub fn subscription_ended_by(reply: &ErrorReply) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use sabotenic_proto::Request;
     use sabotenic_proto::signing::SigningKey;
+    use sabotenic_proto::{ClientMessage, Request};
 
     use super::*;
 
     const NOW: u64 = 1_700_000_000;
 
     fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
-        super::refuse_event(limits, &Nips::default(), event, now)
+        super::refuse_event(limits, &Nips::default(), &[], event, now)
     }
 
     fn event_at(created_at: u64, tags: Vec<Vec<String>>) -> Event {
@@ -220,7 +250,8 @@ mod tests {
             ..Nips::default()
         };
         let expired = event_at(NOW, vec![vec!["expiration".to_owned(), "1".to_owned()]]);
-        let refusal = |nips: &Nips| super::refuse_event(&Limits::default(), nips, &expired, NOW);
+        let refusal =
+            |nips: &Nips| super::refuse_event(&Limits::default(), nips, &[], &expired, NOW);
         assert_eq!(refusal(&Nips::default()), Some(EventRefusal::Expired));
         assert_eq!(refusal(&nips), None);
     }
@@ -274,7 +305,7 @@ mod tests {
         for nips in [Nips::default(), without_nip70] {
             let refusal = |kind, content: &str| {
                 let event = SigningKey::from_seed(2).sign_event(NOW, kind, vec![], content);
-                super::refuse_event(&Limits::default(), &nips, &event, NOW)
+                super::refuse_event(&Limits::default(), &nips, &[event.pubkey], &event, NOW)
             };
             for kind in [6, 16] {
                 let refused = refusal(kind, &protected);
@@ -285,6 +316,55 @@ mod tests {
             }
             for kind in [1, 7, 30023] {
                 assert_eq!(refusal(kind, &protected), None, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn 保護されたイベントは_nip_42_と_nip_70_が有効なら_認証済みの本人からだけ受け付ける() {
+        let protected = event_at(NOW, vec![vec!["-".to_owned()]]);
+        let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
+        let refusal = |nip42: bool, nip70: bool, authenticated: &[Pubkey]| {
+            let nips = Nips {
+                nip42,
+                nip70,
+                ..Nips::default()
+            };
+            super::refuse_event(&Limits::default(), &nips, authenticated, &protected, NOW)
+        };
+        for (authenticated, expected) in [
+            (&[][..], Some(EventRefusal::AuthorNotAuthenticated)),
+            (&[other], Some(EventRefusal::NotTheAuthor)),
+            (&[author], None),
+            (&[other, author], None),
+        ] {
+            assert_eq!(refusal(true, true, authenticated), expected);
+            for (nip42, nip70) in [(false, true), (true, false), (false, false)] {
+                assert_eq!(
+                    refusal(nip42, nip70, authenticated),
+                    Some(EventRefusal::Protected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 認証イベントは_許可する_kind_に含めても_認証の有効無効によらず拒否する() {
+        let event = SigningKey::from_seed(1).sign_event(NOW, KIND_AUTHENTICATION, vec![], "");
+        for nip42 in [true, false] {
+            for allowed_kinds in [vec![], vec![1], vec![KIND_AUTHENTICATION]] {
+                let limits = Limits {
+                    allowed_kinds,
+                    ..Limits::default()
+                };
+                let nips = Nips {
+                    nip42,
+                    ..Nips::default()
+                };
+                assert_eq!(
+                    super::refuse_event(&limits, &nips, &[event.pubkey], &event, NOW),
+                    Some(EventRefusal::AuthEvent)
+                );
             }
         }
     }
@@ -448,7 +528,8 @@ mod tests {
     }
 
     #[test]
-    fn レート制限の超過時は_規定の長さの購読_id_か_event_の_id_を読めたときだけ_その_id_で答える() {
+    fn レート制限の超過時は_規定の長さの購読_id_かイベントの_id_を読めたときだけ_その_id_で答える()
+    {
         let written = |reply: &ErrorReply| {
             let mut out = Vec::new();
             reply.write_to("rate-limited: too many requests", Some("1000"), &mut out);
@@ -461,10 +542,11 @@ mod tests {
             r#"["COUNT","s"]"#.to_owned(),
             format!(r#"["REQ","{longest}",{{"limit":-1}}]"#),
             format!(r#"["EVENT",{{"id":"{id}"}}]"#),
+            format!(r#"["AUTH",{{"id":"{id}"}}]"#),
         ] {
             let reply = reply_to_unreadable(&message);
             assert_ne!(reply, ErrorReply::Notice, "{message}");
-            assert_eq!(reply_over_rate(&message, &reply), &reply, "{message}");
+            assert_eq!(reply_over_rate(&reply), &reply, "{message}");
             assert!(written(&reply) <= message.len() + 48, "{message}");
         }
         for message in [
@@ -475,14 +557,9 @@ mod tests {
             r#"["CLOSE","s","x"]"#.to_owned(),
             format!(r#"["REQ","{longest}x",{{}}]"#),
             format!(r#"["COUNT","{}",{{}}]"#, "x".repeat(10_000)),
-            format!(r#"["AUTH",{{"id":"{id}"}}]"#),
         ] {
             let reply = reply_to_unreadable(&message);
-            assert_eq!(
-                reply_over_rate(&message, &reply),
-                &ErrorReply::Notice,
-                "{message}"
-            );
+            assert_eq!(reply_over_rate(&reply), &ErrorReply::Notice, "{message}");
         }
     }
 

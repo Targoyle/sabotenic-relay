@@ -10,13 +10,18 @@ use crate::common::*;
 
 type Switch = fn(&mut Config, bool);
 
-const SWITCHES: [(u16, Switch); 8] = [
+const SWITCHES: [(u16, Switch); 9] = [
     (9, |config, is_enabled| config.nips.nip09 = is_enabled),
     (13, |config, is_enabled| {
         config.nips.nip13 = is_enabled;
         config.limits.min_pow_difficulty = u32::from(is_enabled);
     }),
     (40, |config, is_enabled| config.nips.nip40 = is_enabled),
+    (42, |config, is_enabled| {
+        config.nips.nip42 = is_enabled;
+        let url = "wss://relay.example/".to_owned();
+        config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
+    }),
     (45, |config, is_enabled| config.nips.nip45 = is_enabled),
     (50, |config, is_enabled| config.nips.nip50 = is_enabled),
     (62, |config, is_enabled| {

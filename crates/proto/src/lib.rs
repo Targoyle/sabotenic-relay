@@ -17,8 +17,8 @@ pub use event::{
 };
 pub use filter::{Filter, FilterError, FilterField, FilterLimits, TagFilter};
 pub use kind::{
-    KIND_DELETION, KIND_GENERIC_REPOST, KIND_GIFT_WRAP, KIND_REPOST, KIND_VANISH, KindClass,
-    classify,
+    KIND_AUTHENTICATION, KIND_DELETION, KIND_GENERIC_REPOST, KIND_GIFT_WRAP, KIND_REPOST,
+    KIND_VANISH, KindClass, classify,
 };
 pub use message::{
     ClientMessage, ClientMessageError, EoseHint, ErrorReply, InvalidSubscriptionId,

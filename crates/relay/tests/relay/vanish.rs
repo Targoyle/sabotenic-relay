@@ -147,6 +147,36 @@ fn 投稿の制限があっても依頼を受け付け_未来の時刻だけは�
 }
 
 #[test]
+fn 投稿に認証が必要でも_認証していない接続からの依頼を受け付ける() {
+    let mut relay = TestRelay::start(supporting_vanish);
+    let note = note(1, now() - 100, "old");
+    relay.connect().publish_accepted(&note);
+    relay.adjust(|config| {
+        config.nips.nip42 = true;
+        config.auth.required_to_write = true;
+    });
+    relay.restart();
+    let connect = |relay: &TestRelay| {
+        let mut client = relay.connect();
+        assert_eq!(client.recv()[0], "AUTH");
+        client
+    };
+    let mut client = connect(&relay);
+    let ask = request(1, now(), PUBLIC_URL);
+    client.publish_accepted(&ask);
+    assert_eq!(remaining(&mut client), ids(&[&ask]));
+
+    relay.adjust(|config| config.nips.nip62 = false);
+    relay.restart();
+    let mut client = connect(&relay);
+    let (accepted, reason) = client.publish(&request(1, now() + 1, PUBLIC_URL));
+    assert!(
+        !accepted && reason.starts_with("auth-required: "),
+        "{reason}"
+    );
+}
+
+#[test]
 fn 続けて送った投稿と依頼を届いた順に適用する() {
     let relay = TestRelay::start(supporting_vanish);
     let mut client = relay.connect();

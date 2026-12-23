@@ -1,6 +1,7 @@
-use sabotenic_proto::{Event, KIND_VANISH};
+use sabotenic_proto::{Event, KIND_VANISH, Pubkey};
 
 use crate::config::{Config, PublicUrl};
+use crate::policy::refuse_protected;
 use crate::refused_events::EventRefusal;
 
 const EVERY_RELAY: &str = "ALL_RELAYS";
@@ -10,7 +11,12 @@ pub fn asks_to_vanish(config: &Config, event: &Event) -> bool {
     config.nips.nip62 && event.kind == KIND_VANISH
 }
 
-pub fn refuse_vanish_request(config: &Config, request: &Event, now: u64) -> Option<EventRefusal> {
+pub fn refuse_vanish_request(
+    config: &Config,
+    authenticated: &[Pubkey],
+    request: &Event,
+    now: u64,
+) -> Option<EventRefusal> {
     let future = match config.limits.created_at_future_secs {
         0 => MAX_FUTURE_SECS,
         secs => secs.min(MAX_FUTURE_SECS),
@@ -18,8 +24,8 @@ pub fn refuse_vanish_request(config: &Config, request: &Event, now: u64) -> Opti
     if request.created_at > now.saturating_add(future) {
         return Some(EventRefusal::TooNew);
     }
-    if request.is_protected() {
-        return Some(EventRefusal::Protected);
+    if let Some(refusal) = refuse_protected(&config.nips, authenticated, request) {
+        return Some(refusal);
     }
     if !names_this_relay(request, config.server.public_url.as_ref()) {
         return Some(EventRefusal::NotForThisRelay);
@@ -46,6 +52,10 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_700_000_000;
+
+    fn refuse_vanish_request(config: &Config, request: &Event, now: u64) -> Option<EventRefusal> {
+        super::refuse_vanish_request(config, &[], request, now)
+    }
 
     fn config(settings: &str) -> Config {
         let base = "[nips]\nnip62 = true\n[server]\npublic_url = \"wss://relay.example/\"\n";
@@ -145,5 +155,21 @@ mod tests {
         config.nips.nip40 = false;
         let request = request(NOW, &[relay, expired], "");
         assert_eq!(refuse_vanish_request(&config, &request, NOW), None);
+    }
+
+    #[test]
+    fn 保護された依頼は_nip_42_が有効なら認証済みの本人からだけ受け付ける() {
+        let mut config = config("");
+        config.nips.nip42 = true;
+        let request = request(NOW, &[&["relay", "ALL_RELAYS"], &["-"]], "");
+        let other = SigningKey::from_seed(2).pubkey();
+        for (authenticated, expected) in [
+            (&[][..], Some(EventRefusal::AuthorNotAuthenticated)),
+            (&[other], Some(EventRefusal::NotTheAuthor)),
+            (&[other, request.pubkey], None),
+        ] {
+            let refusal = super::refuse_vanish_request(&config, authenticated, &request, NOW);
+            assert_eq!(refusal, expected);
+        }
     }
 }

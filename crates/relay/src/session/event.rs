@@ -9,6 +9,7 @@ use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::rate::WaitMillis;
+use crate::refused_events::EventRefusal;
 use crate::vanish_request::{asks_to_vanish, refuse_vanish_request};
 use crate::worker::Worker;
 
@@ -30,13 +31,15 @@ impl Session {
             });
             return None;
         }
-        let config = &worker.shared().config;
-        let is_vanish_request = asks_to_vanish(config, &event);
+        let is_vanish_request = asks_to_vanish(&worker.shared().config, &event);
         let refusal = match is_vanish_request {
-            true => refuse_vanish_request(config, &event, unix_now()),
-            false => policy::refuse_event(&self.limits, worker.nips(), &event, unix_now()),
+            true => self.refuse_vanish_request(worker, &event),
+            false => self.refuse_event(worker, &event),
         };
         if let Some(refusal) = refusal {
+            if refusal.asks_for_authentication() {
+                self.challenge_if_unsent(worker);
+            }
             worker.shared().refused_events.report(&refusal, event.kind);
             self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
             self.reply_ok(&event, false, &refusal.to_string());
@@ -88,6 +91,25 @@ impl Session {
         self.note_event(worker, event, result.into());
         self.reply_outcome(&event.id, result);
         false
+    }
+
+    fn refuse_event(&self, worker: &Worker, event: &Event) -> Option<EventRefusal> {
+        let authenticated = self.authenticated_pubkeys();
+        if worker.auth().required_to_write && authenticated.is_empty() {
+            return Some(EventRefusal::AuthRequired);
+        }
+        policy::refuse_event(
+            &self.limits,
+            worker.nips(),
+            authenticated,
+            event,
+            unix_now(),
+        )
+    }
+
+    fn refuse_vanish_request(&self, worker: &Worker, request: &Event) -> Option<EventRefusal> {
+        let config = &worker.shared().config;
+        refuse_vanish_request(config, self.authenticated_pubkeys(), request, unix_now())
     }
 
     pub fn on_receipt(&mut self, receipt: &Receipt) {

@@ -71,12 +71,14 @@ async def test_other_tags_do_not_protect(relay_url, key, tag):
         assert await ids_still_returned(client, event) == {event["id"]}
 
 
-@pytest.mark.nip("70")
+@pytest.mark.nip("42", "70")
 @pytest.mark.unspecified
-async def test_protected_event_reason_is_blocked(relay_url, key):
+async def test_protected_event_reason_tells_whether_auth_helps(relay_url, key):
+    supports_auth = 42 in fetch_relay_info(relay_url)["supported_nips"]
+    prefixes = ("blocked", "auth-required") if supports_auth else ("blocked",)
     async with await open_relay(relay_url) as client:
         ok = await client.publish(make_event(key, tags=[PROTECTED]))
-        assert_reason_prefix(ok, "blocked")
+        assert_reason_prefix(ok, *prefixes)
 
 
 @pytest.mark.nip("70")

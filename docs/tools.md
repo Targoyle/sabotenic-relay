@@ -476,7 +476,7 @@ NIP-11 の `supported_nips` に 67 が無いリレーではすべてスキップ
 | `test_repost_embedding_protected_event_is_rejected` | 18、70 | SHOULD | 保護されたイベントを `content` に埋め込んだリポスト（kind 6 と 16）を拒否する。 |
 | `test_repost_without_protected_event_is_accepted` | 18、70 | 定義 | 本文が空のリポストと、保護されていないイベントを埋め込んだリポストは対象ではない。 |
 | `test_other_tags_do_not_protect` | 70 | 定義 | 保護タグは最初の要素が `-` のタグである。ほかの位置の `-` や `-` で始まる別名は保護タグではない。 |
-| `test_protected_event_reason_is_blocked` | 70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。認証を求めるリレーなら `auth-required:` もありうる。 |
+| `test_protected_event_reason_tells_whether_auth_helps` | 42、70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。`supported_nips` に 42 があるリレーでは、認証した本人から受け付ける場合の `auth-required:` も認める。 |
 | `test_tag_with_more_elements_also_protects` | 70 | 決まらない | 後ろに要素が続くタグも保護タグとみなす（`docs/interop.md`）。本文の形式は要素が 1 つの `["-"]` である。 |
 | `test_support_is_announced` | 11、70 | 決まらない | 拒否のみのリレーも、`nips.nip70` が有効なら `supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
 
@@ -784,6 +784,9 @@ Python が Unix ドメインソケットに接続できない環境（Windows �
 - `test_hll.py` は、NIP-45 の本文の例と、固定シードで生成した公開鍵を使う。推定値は標準誤差（約 6.5%）の 3 倍まで許す。
 - `test_http_auth.py` は、NIP-98 の本文の例と、NIP-98 のヘッダーを検証する小さな HTTP サーバーを使う。
 - `test_refrelay.py` は、起動オプションを変えた参照実装リレーを対象に、認証、消去の依頼、同期を検証する。
+- `test_search_page.py` は、リレー本体の検索ページ（`crates/relay/assets/search.html`）から DOM を使用しない関数を取り出し、`node` で実行して検証する。
+  Bech32 の値は NIP-19 と NIP-21 の本文の例である。タイムゾーンは `Asia/Tokyo` に固定する。`node` が無い環境ではスキップする。
+  画面の動作は対象外のため、変更したときはブラウザーで確認する。
 - `test_store.py` は、ID と署名を持たないモックイベントで参照実装リレーのルールだけを検証する。
 - `test_loadgen.py` は参照実装リレーを起動し、小規模負荷を単一プロセスと複数プロセスで実際に流す。割り振りと結果集計も検証する。Unix ドメインソケットを実際に使うテストは利用可能な環境でのみ動作する。
 - `test_loadgen_queries.py` は、埋めるモードとクエリモードを、参照実装リレーと固定応答を返すモックリレーを対象に検証する。フィルター生成、割合、サンプリング確認も検証する。

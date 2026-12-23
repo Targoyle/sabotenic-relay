@@ -15,6 +15,9 @@ nip09 = true
 nip13 = false
 # イベントの期限（`expiration` タグ）。false の場合はタグを無視して保存し、期限で消さない。
 nip40 = true
+# クライアントの認証（`AUTH`）。true の場合は server.public_url が必須になる。接続直後に challenge を送り、公開鍵の持ち主かどうかを署名で確認する。
+# false の場合は `AUTH` を OK の false で拒否する。認証を何に使うかは nip70 と [auth] で決まる。
+nip42 = false
 # 件数の問い合わせ（`COUNT`）。false の場合は CLOSED で拒否する。
 nip45 = true
 # 全文検索（フィルターの `search`）。false の場合は `search` を含むリクエストを CLOSED で拒否する。
@@ -26,7 +29,8 @@ nip62 = false
 # `EOSE` のヒント。保存済みイベントをすべて送ったか（"finish"）、まだ残っているか（"more"）を `EOSE` の 3 番目の要素で伝える。
 # false の場合は付けない。
 nip67 = true
-# 保護されたイベント（`["-"]` タグ）。false の場合も拒否は続け、supported_nips に 70 を載せなくなるだけである。
+# 保護されたイベント（`["-"]` タグ）。nip42 も true の場合だけ、認証済みの本人からの投稿を受け付ける。
+# nip42 が false の場合と、ここが false の場合は、誰からの投稿でも拒否する。
 nip70 = true
 
 [server]
@@ -39,7 +43,8 @@ listen = "127.0.0.1:7777"
 unix_socket_mode = "660"
 # 利用者が接続に使うリレー自身の公開 URL。"wss://<ホスト>[:<ポート>][/<パス>]" の形式で指定する（開発用に "ws://" も使用可能）。空なら未設定。
 # 例："wss://relay.example/"。リバースプロキシの背後では、`listen` のアドレスではなく外部に公開している URL を書く。
-# 利用者のイベントに書かれた URL がこのリレーを指すかの確認に使用する。nips.nip62 を有効にする場合は必須である。
+# 利用者のイベントに書かれた URL がこのリレーを指すかの確認に使用する。nips.nip42 か nips.nip62 が true の場合は必須。
+# 実際の公開 URL と異なる値を設定すると、クライアントの認証がすべて失敗し、このリレーを指す消去依頼も拒否する。
 public_url = ""
 # ワーカー数。0 の場合は利用可能なコア数になる。
 workers = 0
@@ -73,6 +78,20 @@ geoip_database = ""
 # 国を判定できない場合の扱い。"deny"（拒否）または "allow"（許可）。
 # ヘッダー欠落、値が有効な国コードでない（"XX" や "T1" を含む）、データベース未登録のいずれかに該当する場合。
 unknown_country = "deny"
+
+[auth]
+# クライアントの認証（NIP-42）の設定。有効・無効は nips.nip42 で切り替える。無効のまま要求（required_to_*）を true にするとエラーになる。
+# 認証は「公開鍵の持ち主である」ことだけを確認する。どの公開鍵でも認証できるため、特定の人だけに限定する機能ではない。
+# 認証していない接続からの REQ と COUNT を CLOSED（auth-required:）で拒否する。
+# 認証に対応しないクライアントと、web.search_page の検索ページでは、投稿を読めなくなる。
+required_to_read = false
+# 認証していない接続からの EVENT を OK の false（auth-required:）で拒否する。投稿者と、認証した公開鍵が異なっていても受け付ける。
+# 読み書きの両方を true にした場合だけ、NIP-11 の limitation.auth_required を true と通知する。
+required_to_write = false
+# 接続 1 本で認証できる公開鍵の数（1 から 256）。認証は接続が閉じるまで有効。
+max_pubkeys_per_connection = 16
+# 認証イベントの created_at に許容する、現在時刻とのずれ（秒、1 から 86400）。過去方向と未来方向の両方に適用する。
+max_clock_skew_secs = 600
 
 [storage]
 # データベースの保存先ディレクトリ。
