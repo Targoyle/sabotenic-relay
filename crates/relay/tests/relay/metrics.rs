@@ -367,7 +367,7 @@ fn 公開用の待ち受けは_metrics_に_404_を返し_計測用の待ち受�
 }
 
 #[test]
-fn 計測用の待ち受けは_大きすぎるヘッダーを拒否し_黙った接続が枠を埋めても時間で空ける() {
+fn 計測用の待ち受けは_大きすぎるヘッダーを拒否し_要求を送り終えない接続が並んでも数秒で応答する() {
     let relay = start(|_| {});
     let long = format!("GET /metrics HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(8_000));
     let mut stream = dial(&relay);
@@ -376,15 +376,20 @@ fn 計測用の待ち受けは_大きすぎるヘッダーを拒否し_黙った
     let _ = stream.read_to_end(&mut answer);
     assert!(answer.starts_with(b"HTTP/1.1 431 "));
 
-    let silent: Vec<_> = (0..4).map(|_| dial(&relay)).collect();
+    let unfinished = ["", "GET /metrics HTTP/1.1\r\n"];
     let began = Instant::now();
+    let waiting: Vec<_> = (0..12)
+        .map(|n| {
+            let mut stream = dial(&relay);
+            stream.write_all(unfinished[n % 2].as_bytes()).unwrap();
+            stream
+        })
+        .collect();
     read_metrics(&relay);
-    assert!(
-        began.elapsed() > Duration::from_secs(3),
-        "{:?}",
-        began.elapsed()
-    );
-    drop(silent);
+    let elapsed = began.elapsed();
+    let expected = Duration::from_secs(2)..Duration::from_secs(8);
+    assert!(expected.contains(&elapsed), "{elapsed:?}");
+    drop(waiting);
     relay.connect().publish_accepted(&note(1, now(), "a"));
 }
 
