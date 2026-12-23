@@ -1,5 +1,5 @@
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -17,6 +17,7 @@ use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
+use crate::job_queue::job_queue;
 use crate::listen::Listening;
 use crate::memory::MemoryTotal;
 use crate::policy;
@@ -106,7 +107,7 @@ impl Relay {
             stop_indexing: Some(stop_indexing),
         };
         let (writer_sender, incoming) = std::sync::mpsc::channel();
-        let (queries, jobs) = mpsc::channel(QUERY_QUEUE_JOBS);
+        let (queries, jobs) = job_queue(QUERY_QUEUE_JOBS);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
@@ -140,7 +141,6 @@ impl Relay {
             relay.spawn("search-index".to_owned(), move || indexer.run())?;
         }
 
-        let jobs = Arc::new(Mutex::new(jobs));
         let slice_limits = SliceLimits {
             budget: config.storage.query_budget,
             bytes: config.storage.query_slice_bytes,
@@ -150,7 +150,7 @@ impl Relay {
             },
         };
         for index in 0..config.storage.query_threads {
-            let (store, jobs, inboxes) = (store.clone(), Arc::clone(&jobs), inboxes.clone());
+            let (store, jobs, inboxes) = (store.clone(), jobs.clone(), inboxes.clone());
             relay.spawn(format!("query-{index}"), move || {
                 run_query_thread(&store, slice_limits, &jobs, &inboxes);
             })?;

@@ -20,6 +20,7 @@ use crate::flow::{
     Client, ConnId, Delivery, EventBudget, Inbox, IncomingEvent, LiveEvent, WorkerIndex,
 };
 use crate::handshake::HandshakeRules;
+use crate::job_queue::JobSender;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
@@ -87,7 +88,7 @@ pub struct Seat {
     pub inbox: mpsc::Receiver<Inbox>,
     pub source: ConnectionSource,
     pub writer: std::sync::mpsc::Sender<IncomingEvent>,
-    pub queries: mpsc::Sender<QueryJob>,
+    pub queries: JobSender<QueryJob>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -100,7 +101,7 @@ pub struct Worker {
     index: WorkerIndex,
     shared: Arc<Shared>,
     writer: std::sync::mpsc::Sender<IncomingEvent>,
-    queries: mpsc::Sender<QueryJob>,
+    queries: JobSender<QueryJob>,
     read_buffer: RefCell<Box<[u8]>>,
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
     subs: RefCell<SubIndex<SubKey>>,
@@ -165,7 +166,7 @@ impl Worker {
         index: WorkerIndex,
         shared: Arc<Shared>,
         writer: std::sync::mpsc::Sender<IncomingEvent>,
-        queries: mpsc::Sender<QueryJob>,
+        queries: JobSender<QueryJob>,
     ) -> Self {
         Self {
             index,
@@ -530,18 +531,11 @@ impl Worker {
     }
 
     pub fn try_query(&self, job: QueryJob) -> Option<QueryJob> {
-        match self.queries.try_send(job) {
-            Ok(()) => None,
-            Err(mpsc::error::TrySendError::Full(job) | mpsc::error::TrySendError::Closed(job)) => {
-                Some(job)
-            }
-        }
+        self.queries.try_send(job).err()
     }
 
     pub async fn query_when_free(&self, job: QueryJob) {
-        if self.queries.send(job).await.is_err() {
-            tracing::error!("query threads have stopped");
-        }
+        self.queries.send(job).await;
     }
 }
 
@@ -607,6 +601,7 @@ mod tests {
     use crate::connection::serve;
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
+    use crate::job_queue::{JobReceiver, job_queue};
     use crate::policy;
     use crate::query::{Slice, SliceEnd};
     use crate::stream::Stream;
@@ -622,7 +617,7 @@ mod tests {
         worker: Rc<Worker>,
         inbox: mpsc::Receiver<Inbox>,
         writer: std::sync::mpsc::Receiver<IncomingEvent>,
-        queries: mpsc::Receiver<QueryJob>,
+        queries: JobReceiver<QueryJob>,
         budget_of_others: EventBudget,
         _dir: TemporaryDir,
     }
@@ -639,7 +634,7 @@ mod tests {
         let store = Store::open(&config.storage.path, &StoreOptions::new(8 << 20)).unwrap();
         let (inbox_sender, inbox) = mpsc::channel(INBOX_MESSAGES);
         let (writer_sender, writer) = std::sync::mpsc::channel();
-        let (query_sender, queries) = mpsc::channel(1);
+        let (query_sender, queries) = job_queue(1);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
@@ -702,10 +697,19 @@ mod tests {
                 .unwrap();
         }
 
-        async fn finish_next_query(&mut self) {
-            let job = timeout(PATIENCE, self.queries.recv()).await.unwrap();
+        async fn next_job(&self) -> QueryJob {
+            let mut job = None;
+            self.until("クエリが queue に入る", |stage| {
+                job = stage.queries.try_recv();
+                job.is_some()
+            })
+            .await;
+            job.unwrap()
+        }
+
+        async fn finish_next_query(&self) {
             let slice = Slice {
-                job: job.unwrap(),
+                job: self.next_job().await,
                 frames: Bytes::new(),
                 end: SliceEnd::Done,
                 completeness: Completeness::Unknown,
@@ -1097,8 +1101,7 @@ mod tests {
                 peer.expect_event(&fresh).await;
             }
             for expected in [first.id, peer.id] {
-                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
-                assert_eq!(job.unwrap().conn, expected);
+                assert_eq!(stage.next_job().await.conn, expected);
             }
         });
     }
@@ -1228,7 +1231,7 @@ mod tests {
                         load.used() == 2 + 3 + 2 * 4096
                     })
                     .await;
-                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
+                let job = stage.next_job().await;
                 let id = leaving.id;
                 match ending {
                     "切断" => drop(leaving),
@@ -1246,7 +1249,7 @@ mod tests {
                 }
                 stage.until(ending, |_| load.used() == 2).await;
                 let late = Slice {
-                    job: job.unwrap(),
+                    job,
                     frames: Bytes::new(),
                     end: SliceEnd::Done,
                     completeness: Completeness::Unknown,
