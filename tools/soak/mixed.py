@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import json
 import time
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,8 @@ from .settings import (
 )
 
 SAMPLE_SECONDS = 0.5
+SAMPLES_PER_REPORTED_POINT = 10
+MAPPINGS = "smaps.txt"
 SETTLE_SECONDS = 20.0
 STOP_SECONDS = 20.0
 GRACE_SECONDS = 25.0
@@ -44,10 +47,12 @@ SUBSCRIPTION_MEMORY = 'memory_bytes{use="subscriptions_and_queries"}'
 class Peaks:
     memory: dict[str, int] = field(default_factory=dict)
     metrics: dict[str, float] = field(default_factory=dict)
+    anonymous: list[int] = field(default_factory=list)
 
     def add(self, memory: dict[str, int], metrics: dict[str, float]) -> None:
         for name, value in memory.items():
             self.memory[name] = max(value, self.memory.get(name, 0))
+        self.anonymous.append(memory["RssAnon"])
         for name, value in metrics.items():
             if name.startswith(MEMORY_IN_USE) or name in OPEN_COUNTS:
                 self.metrics[name] = max(value, self.metrics.get(name, 0))
@@ -120,15 +125,18 @@ def in_mib(memory: dict[str, float]) -> dict[str, float]:
 
 
 async def put_under_load(
-    relay: RelayProcess, tables: Tables, admin_key: Key, seconds: float, seed: int
+    relay: RelayProcess,
+    tables: Tables,
+    load: Load,
+    seconds: float,
+    only: Collection[str],
 ) -> tuple[dict[str, Any], Ledger, list[str]]:
     idle = relay.memory()
     allowed = memory_left_when_idle(tables)
-    load = Load(relay.address, admin_key, seconds, seed)
     peaks = Peaks()
     watching = asyncio.create_task(watch(relay, peaks))
     try:
-        await run_load(load, GRACE_SECONDS)
+        await run_load(load, GRACE_SECONDS, only)
     finally:
         watching.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -154,7 +162,6 @@ async def put_under_load(
         failures.append(f"the slowest round trip of the probe took {slowest:.1f} seconds")
     report = {
         "seconds": seconds,
-        "seed": seed,
         "memory_mib": {
             "idle": in_mib(idle),
             "peak": in_mib(peaks.memory),
@@ -162,6 +169,9 @@ async def put_under_load(
             "limit_of_rss_anon": round(anonymous_limit / MIB, 2),
             "limit_of_vm_hwm": round(resident_limit / MIB, 2),
             "database_and_search_files": round(files / MIB, 2),
+            "rss_anon_every_5_seconds": [
+                round(value / MIB, 1) for value in peaks.anonymous[::SAMPLES_PER_REPORTED_POINT]
+            ],
         },
         "peak_metrics": peaks.metrics,
         "probe_ms": summarize_ms(load.probe_seconds),
@@ -172,7 +182,9 @@ async def put_under_load(
     return report, load.ledger, failures
 
 
-def run_mixed(binary: Path, folder: Path, seconds: float, seed: int) -> dict[str, Any]:
+def run_mixed(
+    binary: Path, folder: Path, seconds: float, seed: int, only: Collection[str] = ()
+) -> dict[str, Any]:
     admin_key = Key.from_label("soak administrator")
     tables = mixed_load_tables(example_tables(), folder, admin_key.pubkey)
     config = folder / "relay.toml"
@@ -180,9 +192,9 @@ def run_mixed(binary: Path, folder: Path, seconds: float, seed: int) -> dict[str
     relay = RelayProcess(binary, config, folder / "relay.log")
     try:
         relay.start()
-        report, ledger, failures = asyncio.run(
-            put_under_load(relay, tables, admin_key, seconds, seed)
-        )
+        load = Load(relay.address, admin_key, seconds, seed)
+        report, ledger, failures = asyncio.run(put_under_load(relay, tables, load, seconds, only))
+        (folder / MAPPINGS).write_text(relay.memory_mappings(), encoding="utf-8")
         stopping_since = time.monotonic()
         exit_code = relay.terminate(STOP_SECONDS)
         report["stopped_in_seconds"] = round(time.monotonic() - stopping_since, 2)
@@ -199,4 +211,4 @@ def run_mixed(binary: Path, folder: Path, seconds: float, seed: int) -> dict[str
     if problem is not None:
         failures.append(problem)
     failures += ledger_problems(relay, ledger)
-    return {"failures": failures, **report, "warnings": count_warnings(log)}
+    return {"failures": failures, "seed": seed, **report, "warnings": count_warnings(log)}

@@ -5,6 +5,7 @@ import tempfile
 from pathlib import Path
 
 from .crash import run_crashes
+from .load import ACTORS
 from .mixed import run_mixed
 from .settings import ROOT
 
@@ -32,6 +33,13 @@ def build_parser() -> argparse.ArgumentParser:
     modes = parser.add_subparsers(dest="mode", required=True)
     mixed = modes.add_parser("mixed", help="many kinds of clients at once")
     mixed.add_argument("--seconds", type=positive, default=60, help="length of the load")
+    mixed.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        choices=[name for name, _, _ in ACTORS],
+        help="run only this kind of client; may be repeated",
+    )
     crash = modes.add_parser("crash", help="kill the relay while it writes, again and again")
     crash.add_argument("--rounds", type=positive, default=10, help="number of kills")
     return parser
@@ -46,7 +54,7 @@ def main() -> int:
     folder = Path(tempfile.mkdtemp(prefix=f"{options.mode}-", dir=WORK_FOLDER))
     binary = options.binary.resolve()
     if options.mode == "mixed":
-        report = run_mixed(binary, folder, options.seconds, options.seed)
+        report = run_mixed(binary, folder, options.seconds, options.seed, options.only)
     else:
         report = run_crashes(binary, folder, options.rounds, options.seed)
     print(json.dumps(report, ensure_ascii=False, indent=2))

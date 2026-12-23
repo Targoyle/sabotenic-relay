@@ -95,9 +95,15 @@ class RelayProcess:
                 raise RelayFailed(f"no line matched {pattern.pattern!r} in {timeout} seconds")
             time.sleep(POLL_SECONDS)
 
+    def _about_process(self, name: str) -> str:
+        file = Path(f"/proc/{self.process.pid}/{name}")
+        return file.read_text(encoding="utf-8", errors="replace")
+
     def memory(self) -> dict[str, int]:
-        status = Path(f"/proc/{self.process.pid}/status")
-        return parse_process_memory(status.read_text(encoding="ascii", errors="replace"))
+        return parse_process_memory(self._about_process("status"))
+
+    def memory_mappings(self) -> str:
+        return self._about_process("smaps")
 
     def metrics(self) -> dict[str, float]:
         response = http_get(f"http://{self.metrics_address}/metrics", {})

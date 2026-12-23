@@ -4,7 +4,7 @@ import itertools
 import time
 import unicodedata
 from collections import Counter, defaultdict, deque
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection
 from random import Random
 from typing import Any
 
@@ -643,10 +643,11 @@ NEEDED = (
 )
 
 
-async def run_load(load: Load, grace_seconds: float) -> None:
+async def run_load(load: Load, grace_seconds: float, only: Collection[str] = ()) -> None:
     tasks = [
         asyncio.create_task(keep_acting(load, name, act, index))
         for name, act, count in ACTORS
+        if not only or name in only
         for index in range(count)
     ]
     remaining = max(0.0, load.deadline - time.monotonic())
@@ -658,4 +659,5 @@ async def run_load(load: Load, grace_seconds: float) -> None:
         load.fault(f"{len(late)} clients did not finish in {grace_seconds} seconds")
     for task in done:
         task.result()
-    load.faults += [f"never happened: {what}" for what in NEEDED if load.counts[what] == 0]
+    if not only:
+        load.faults += [f"never happened: {what}" for what in NEEDED if load.counts[what] == 0]
