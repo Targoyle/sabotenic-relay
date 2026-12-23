@@ -205,6 +205,15 @@ impl Session {
         self.outbox.push_message(RelayMessage::Notice { message });
     }
 
+    fn reply_ok(&mut self, event: &Event, accepted: bool, message: &str) {
+        self.outbox.push_message(RelayMessage::Ok {
+            event_id: &event.id,
+            accepted,
+            message,
+            params: None,
+        });
+    }
+
     fn reply_closed(&mut self, id: &SubscriptionId, reason: &str) {
         self.outbox.push_message(RelayMessage::Closed {
             subscription_id: id.as_str(),

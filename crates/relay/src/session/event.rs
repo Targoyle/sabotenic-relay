@@ -83,15 +83,6 @@ impl Session {
         }
     }
 
-    pub(super) fn reply_ok(&mut self, event: &Event, accepted: bool, message: &str) {
-        self.outbox.push_message(RelayMessage::Ok {
-            event_id: &event.id,
-            accepted,
-            message,
-            params: None,
-        });
-    }
-
     fn reply_outcome(&mut self, event_id: &Id, result: WriteResult) {
         let (accepted, message) = match result {
             WriteResult::Decided(outcome) => match outcome {

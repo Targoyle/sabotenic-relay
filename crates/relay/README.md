@@ -60,7 +60,7 @@ Ctrl-C、Unix の SIGTERM、Windows の Ctrl-Break で終了する。
 | `stream` | TCP と Unix ドメインソケットの接続を同一インターフェースで読み書きする |
 | `admission` | 接続数上限（全体・接続元ごと）と接続元ごとの購読クォータ割り当て |
 | `load` | 購読と問い合わせが消費する値数を接続ごと・接続元ごとに集計 |
-| `handshake` | HTTP リクエスト応答。アップグレード、NIP-11、拒否応答 |
+| `handshake` | HTTP リクエスト応答。接続元、国、パスの確認とアップグレードの判定。パスごとの応答は `handshake/` の下に分ける（`root` は `/` の NIP-11 文書と検索ページ、`icon` は `/icon.png`、`response` は共通のヘッダーと拒否応答） |
 | `search_page` | ブラウザー向けの検索ページとそのヘッダー |
 | `icon` | リレーアイコンのファイル読み込みと検証 |
 | `client_address` | リバースプロキシが付与したヘッダーから接続元アドレスを決定 |
