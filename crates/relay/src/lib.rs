@@ -18,6 +18,7 @@ mod free_space;
 mod handshake;
 mod icon;
 mod info;
+mod job_queue;
 mod listen;
 mod load;
 mod management;

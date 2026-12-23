@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
 use sabotenic_store::{Stats, Store};
-use tokio::sync::mpsc;
 
 use super::Metrics;
 use super::counter::Totals;
 use super::labels::MemoryUse;
 use crate::flow::EventBudget;
+use crate::job_queue::WaitingJobs;
 use crate::memory::MemoryTotal;
 use crate::query::QueryJob;
 use crate::sync_memory::SyncMemory;
@@ -15,7 +15,7 @@ use crate::sync_memory::SyncMemory;
 pub struct Readings {
     pub metrics: Metrics,
     pub store: Store,
-    pub queries: mpsc::WeakSender<QueryJob>,
+    pub queries: WaitingJobs<QueryJob>,
     pub event_budget: EventBudget,
     pub send_memory: MemoryTotal,
     pub max_send_memory: usize,
@@ -70,10 +70,7 @@ impl Readings {
                     limit: self.max_sync_memory,
                 },
             ],
-            queries_waiting: self
-                .queries
-                .upgrade()
-                .map_or(0, |queue| queue.max_capacity() - queue.capacity()),
+            queries_waiting: self.queries.count(),
             database: database.ok(),
         }
     }

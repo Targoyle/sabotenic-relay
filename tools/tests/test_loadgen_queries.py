@@ -97,12 +97,15 @@ def test_weights_of_mix_and_of_chosen_types():
     assert parse_weights("mix") == DEFAULT_WEIGHTS
     assert parse_weights("tag") == (("tag", 1.0),)
     assert parse_weights("author=3,ids") == (("author", 3.0), ("ids", 1.0))
-    assert [name for name, _ in DEFAULT_WEIGHTS] == [n for n in QUERY_TYPES if n != "home"]
+    only_when_chosen = {"home", "latest"}
+    assert [name for name, _ in DEFAULT_WEIGHTS] == [
+        name for name in QUERY_TYPES if name not in only_when_chosen
+    ]
 
 
-def test_home_は_mix_に含まれず_種別を指定したときだけ使う(factory):
-    assert "home" not in dict(parse_weights("mix"))
-    assert all(factory.build(number).type != "home" for number in range(2000))
+def test_home_と_latest_は_mix_に含まれず_種別を指定したときだけ使う(factory):
+    assert not {"home", "latest"} & set(dict(parse_weights("mix")))
+    assert all(factory.build(number).type not in ("home", "latest") for number in range(2000))
     assert parse_weights("home") == HOME_ONLY
     assert parse_weights("home=2,author=1") == (("home", 2.0), ("author", 1.0))
 
@@ -216,6 +219,19 @@ def test_home_の_since_は最新時刻から指定秒数を引いた値で_0_�
     query = home.build(0)
     assert query.filter["since"] == since
     parse_filter(query.filter)
+
+
+def test_latest_は著者_1_人の最新_1_件を求める():
+    latest = QueryFactory.from_dataset(_dataset(), (("latest", 1.0),), seed=3)
+    spec = _dataset().spec()
+    pubkeys = {spec.key(index).pubkey for index in range(700)}
+    queries = [latest.build(number) for number in range(50)]
+    assert {query.type for query in queries} == {"latest"}
+    assert all(set(query.filter) == {"authors", "limit"} for query in queries)
+    assert all(query.filter["limit"] == query.limit == 1 for query in queries)
+    chosen = {pubkey for query in queries for pubkey in query.filter["authors"]}
+    assert len(chosen) > 25 and chosen <= pubkeys
+    assert all(len(query.filter["authors"]) == 1 for query in queries)
 
 
 def test_home_window_の引数を解析する():

@@ -23,6 +23,7 @@ use crate::flow::{
 };
 use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
+use crate::job_queue::JobSender;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
@@ -100,7 +101,7 @@ pub struct Seat {
     pub inbox: mpsc::Receiver<Inbox>,
     pub source: ConnectionSource,
     pub writer: std::sync::mpsc::Sender<IncomingEvent>,
-    pub queries: mpsc::Sender<QueryJob>,
+    pub queries: JobSender<QueryJob>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -113,7 +114,7 @@ pub struct Worker {
     index: WorkerIndex,
     shared: Arc<Shared>,
     writer: std::sync::mpsc::Sender<IncomingEvent>,
-    queries: mpsc::Sender<QueryJob>,
+    queries: JobSender<QueryJob>,
     read_buffer: RefCell<Box<[u8]>>,
     conns: RefCell<HashMap<ConnId, Rc<Conn>>>,
     subs: RefCell<SubIndex<SubKey>>,
@@ -178,7 +179,7 @@ impl Worker {
         index: WorkerIndex,
         shared: Arc<Shared>,
         writer: std::sync::mpsc::Sender<IncomingEvent>,
-        queries: mpsc::Sender<QueryJob>,
+        queries: JobSender<QueryJob>,
     ) -> Self {
         Self {
             index,
@@ -610,18 +611,11 @@ impl Worker {
     }
 
     pub fn try_query(&self, job: QueryJob) -> Option<QueryJob> {
-        match self.queries.try_send(job) {
-            Ok(()) => None,
-            Err(mpsc::error::TrySendError::Full(job) | mpsc::error::TrySendError::Closed(job)) => {
-                Some(job)
-            }
-        }
+        self.queries.try_send(job).err()
     }
 
     pub async fn query_when_free(&self, job: QueryJob) {
-        if self.queries.send(job).await.is_err() {
-            tracing::error!("query threads have stopped");
-        }
+        self.queries.send(job).await;
     }
 }
 
@@ -691,6 +685,7 @@ mod tests {
     use crate::connection::serve;
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
+    use crate::job_queue::{JobReceiver, job_queue};
     use crate::load::Load;
     use crate::metrics::Metrics;
     use crate::policy;
@@ -710,7 +705,7 @@ mod tests {
         worker: Rc<Worker>,
         inbox: mpsc::Receiver<Inbox>,
         writer: std::sync::mpsc::Receiver<IncomingEvent>,
-        queries: mpsc::Receiver<QueryJob>,
+        queries: JobReceiver<QueryJob>,
         budget_of_others: EventBudget,
         _dir: TemporaryDir,
     }
@@ -727,7 +722,7 @@ mod tests {
         let store = Store::open(&config.storage.path, &StoreOptions::new(8 << 20)).unwrap();
         let (inbox_sender, inbox) = mpsc::channel(INBOX_MESSAGES);
         let (writer_sender, writer) = std::sync::mpsc::channel();
-        let (query_sender, queries) = mpsc::channel(1);
+        let (query_sender, queries) = job_queue(1);
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
@@ -799,13 +794,18 @@ mod tests {
                 .unwrap();
         }
 
-        async fn finish_next_query(&mut self) {
+        async fn finish_next_query(&self) {
             let job = self.next_query().await;
             self.finish_query(job);
         }
 
-        async fn next_query(&mut self) -> QueryJob {
-            let job = timeout(PATIENCE, self.queries.recv()).await.unwrap();
+        async fn next_query(&self) -> QueryJob {
+            let mut job = None;
+            self.until("クエリが queue に入る", |stage| {
+                job = stage.queries.try_recv();
+                job.is_some()
+            })
+            .await;
             job.unwrap()
         }
 
@@ -1330,7 +1330,9 @@ mod tests {
             let mut first = Peer::join(&stage).await;
             first.send(&json!(["REQ", "q", {"kinds": [7]}])).await;
             stage
-                .until("queue が埋まる", |stage| stage.queries.len() == 1)
+                .until("queue が埋まる", |stage| {
+                    stage.queries.waiting_jobs().count() == 1
+                })
                 .await;
 
             let mut peer = Peer::subscribed_to(&stage, 1).await;
@@ -1342,8 +1344,7 @@ mod tests {
                 peer.expect_event(&fresh).await;
             }
             for expected in [first.id, peer.id] {
-                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
-                assert_eq!(job.unwrap().conn, expected);
+                assert_eq!(stage.next_query().await.conn, expected);
             }
         });
     }
@@ -1479,7 +1480,7 @@ mod tests {
                         values(&load) == 2 + 3 + 2 * 4096
                     })
                     .await;
-                let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
+                let job = stage.next_query().await;
                 let id = leaving.id;
                 match ending {
                     "切断" => drop(leaving),
@@ -1497,7 +1498,7 @@ mod tests {
                 }
                 stage.until(ending, |_| values(&load) == 2).await;
                 let late = Slice {
-                    job: job.unwrap(),
+                    job,
                     frames: Bytes::new(),
                     end: SliceEnd::Done,
                     completeness: Completeness::Unknown,
@@ -2215,11 +2216,6 @@ mod tests {
             .unwrap();
     }
 
-    async fn next_job(stage: &mut Stage) -> QueryJob {
-        let job = timeout(PATIENCE, stage.queries.recv()).await.unwrap();
-        job.unwrap()
-    }
-
     const OPEN_A_SYNC: [&str; 2] = ["NEG-OPEN", "s"];
     const EMPTY_SET: &str = "6100000200";
 
@@ -2256,7 +2252,7 @@ mod tests {
                 peer.send(&json!([label, id, {}, EMPTY_SET])).await;
             }
             let used = |stage: &Stage| stage.worker.shared.syncs.memory.used();
-            let job = next_job(&mut stage).await;
+            let job = stage.next_query().await;
             stage
                 .until("2 件目も計上する", |stage| used(stage) >= 2 * 2048)
                 .await;
@@ -2281,7 +2277,7 @@ mod tests {
             let [label, id] = OPEN_A_SYNC;
             let open = json!([label, id, {}, EMPTY_SET]);
             peer.send(&open).await;
-            let first = next_job(&mut stage).await;
+            let first = stage.next_query().await;
             peer.send(&json!(["NEG-MSG", id, EMPTY_SET])).await;
             let refused = peer.next_text().await;
             assert_eq!((&refused[0], &refused[1]), (&json!("NEG-ERR"), &json!(id)));
@@ -2297,11 +2293,11 @@ mod tests {
             assert!(!stale.frames.is_empty());
             return_slice(&stage, stale);
 
-            let second = next_job(&mut stage).await;
+            let second = stage.next_query().await;
             peer.send(&json!(["REQ", "r", {"limit": 0}])).await;
             assert_eq!(peer.next_text().await, json!(["EOSE", "r"]));
             return_slice(&stage, one_slice_of(&stage, second));
-            let second = next_job(&mut stage).await;
+            let second = stage.next_query().await;
             return_slice(&stage, one_slice_of(&stage, second));
             assert_eq!(peer.next_text().await, json!(["NEG-MSG", id, "61"]));
         });
