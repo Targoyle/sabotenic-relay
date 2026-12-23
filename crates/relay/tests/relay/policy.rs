@@ -1,6 +1,6 @@
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::common::{TestRelay, hex_id, note, now};
 
@@ -12,20 +12,9 @@ fn event_of(kind: u16, tags: &[&[&str]]) -> Event {
     SigningKey::from_seed(1).sign_event(now(), kind, tags, "")
 }
 
-fn information(relay: &TestRelay) -> Value {
-    let response = relay
-        .http("GET / HTTP/1.1\r\nHost: relay.example\r\nAccept: application/nostr+json\r\n\r\n");
-    let (_, body) = response.split_once("\r\n\r\n").unwrap();
-    serde_json::from_str(body).unwrap()
-}
-
 #[test]
 fn 保護イベントはエフェメラルも拒否し_保存も配信もしない() {
     let relay = TestRelay::start(|_| {});
-    assert_eq!(
-        information(&relay)["supported_nips"],
-        json!([1, 9, 11, 40, 45, 70])
-    );
     let mut reader = relay.connect();
     assert!(reader.query("s", json!({"limit": 500})).is_empty());
     let mut client = relay.connect();
@@ -54,7 +43,7 @@ fn 保護イベントはエフェメラルも拒否し_保存も配信もしな�
 fn 許可した_kind_のみ受理し_クエリと保存済みイベントには影響しない() {
     let mut relay = TestRelay::start(|_| {});
     assert_eq!(
-        information(&relay)["limitation"]["restricted_writes"],
+        relay.information()["limitation"]["restricted_writes"],
         false
     );
     let stored_before = event_of(7, &[]);
@@ -63,7 +52,7 @@ fn 許可した_kind_のみ受理し_クエリと保存済みイベントには�
     relay.adjust(|config| config.limits.allowed_kinds = vec![1, 20001]);
     relay.restart();
     assert_eq!(
-        information(&relay)["limitation"]["restricted_writes"],
+        relay.information()["limitation"]["restricted_writes"],
         false
     );
 
@@ -94,7 +83,7 @@ fn 長い本文と_data_url_を拒否し_クエリと保存済みイベントに
     const TOO_LONG: &str = "invalid: event content is longer than 100 characters";
     const HAS_DATA_URL: &str = "blocked: this relay does not accept events with base64 data URLs";
     let mut relay = TestRelay::start(|_| {});
-    let limitation = &information(&relay)["limitation"];
+    let limitation = &relay.information()["limitation"];
     assert!(limitation.get("max_content_length").is_none());
     let sign = |seed: u64, kind: u16, content: &str| {
         SigningKey::from_seed(seed).sign_event(now(), kind, vec![], content)
@@ -112,7 +101,7 @@ fn 長い本文と_data_url_を拒否し_クエリと保存済みイベントに
         config.limits.refuse_data_urls = true;
     });
     relay.restart();
-    let limitation = &information(&relay)["limitation"];
+    let limitation = &relay.information()["limitation"];
     assert_eq!(limitation["max_content_length"], 100);
 
     let mut reader = relay.connect();

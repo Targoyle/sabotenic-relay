@@ -8,7 +8,8 @@
   設定項目と既定値は `config/relay.example.toml`、動作仕様は `crates/relay/README.md` に記載している。
   - **バッチ書き込み**：ライターが書き込みを開始する間隔に下限を設けた（`storage.commit_interval_ms`、既定 5）。
   - **Unix ドメインソケット**：`server.listen = "unix:<パス>"` で待ち受ける。リバースプロキシやトンネルを同一ホストに置く場合に使用する。
-  - **NIP-13**：`limits.min_pow_difficulty`（既定 0）。対応 NIP は 01、09、11、40、45、70 となった（Proof of Work を要求すると 13、検索を有効にすると 50 も追加）。
+  - **NIP-13**：`nips.nip13` と `limits.min_pow_difficulty`（既定は無効）。
+  - **NIP ごとの有効・無効**：`[nips]`。`supported_nips` は有効にした番号から作る（`crates/relay/README.md` の「NIP ごとの有効・無効」）。
   - **接続元ごとのフィルター値総数上限**：`limits.max_filter_values_per_ip`（既定 100,000）。
   - **store**：重複判定と `COUNT` を高速化した。
   - **proto**：フィルター照合、およびイベントと `REQ` のパースを高速化した。
@@ -25,7 +26,7 @@
 - 方針のうち以下の項目が `main` にマージされた。いずれも設定で有効化する（既定は無効）。
   - **接続元の国による制限**：新規クレート `crates/geoip`（MMDB 読み取り。外部依存なし）とリレー設定 `[access]`。
     許可国以外からのリクエストは WebSocket も NIP-11 リレー情報も 403 で拒否する（`docs/architecture.md` の「国による制限」）。
-  - **全文検索（NIP-50）**：`search.enabled`。インデックス用クレート `crates/search`（文字 n-gram）とリレー本体側（`crates/relay/src/search/`）。
+  - **全文検索（NIP-50）**：`nips.nip50`（以前の `search.enabled` は廃止し、設定に残っているとエラーになる）。インデックス用クレート `crates/search`（文字 n-gram）とリレー本体側（`crates/relay/src/search/`）。
     専用スレッド 1 本が保存の通し番号を追ってインデックスを更新する。インデックスは LMDB の外にメモリ分と追記型のセグメントファイルとして保持する。
     結果は保存の新しい順で、候補はレコード本体を読んで確認する。仕様、順序、破損時の扱いは `docs/architecture.md` の「全文検索」。
     有効にすると対応 NIP に 50 が加わる。
