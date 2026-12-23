@@ -1,10 +1,11 @@
 use serde::Serialize;
 
 use crate::config::{Config, Limits};
+use crate::version::version;
 
 const PROOF_OF_WORK: u16 = 13;
 const SEARCH: u16 = 50;
-const NIPS_ALWAYS_IN_EFFECT: [u16; 5] = [1, 9, 11, 40, 45];
+const NIPS_ALWAYS_IN_EFFECT: [u16; 6] = [1, 9, 11, 40, 45, 70];
 
 #[derive(Serialize)]
 struct RelayInformation<'a> {
@@ -21,7 +22,9 @@ struct RelayInformation<'a> {
     #[serde(skip_serializing_if = "str::is_empty")]
     contact: &'a str,
     supported_nips: Vec<u16>,
-    version: &'static str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    software: &'a str,
+    version: String,
     limitation: Limitation,
 }
 
@@ -51,6 +54,10 @@ fn requires_work(limits: &Limits) -> bool {
     limits.min_pow_difficulty > 0
 }
 
+fn restricts_writes(limits: &Limits) -> bool {
+    requires_work(limits) || !limits.allowed_kinds.is_empty()
+}
+
 fn supported_nips(config: &Config) -> Vec<u16> {
     let mut nips = NIPS_ALWAYS_IN_EFFECT.to_vec();
     nips.extend(requires_work(&config.limits).then_some(PROOF_OF_WORK));
@@ -70,7 +77,8 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
         pubkey: &info.pubkey,
         contact: &info.contact,
         supported_nips: supported_nips(config),
-        version: env!("CARGO_PKG_VERSION"),
+        software: &info.software,
+        version: version(),
         limitation: Limitation {
             max_message_length: limits.max_message_bytes,
             max_subscriptions: limits.max_subscriptions,
@@ -81,7 +89,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
             min_pow_difficulty: limits.min_pow_difficulty,
             auth_required: false,
             payment_required: false,
-            restricted_writes: requires_work(limits),
+            restricted_writes: restricts_writes(limits),
             created_at_lower_limit: limits.created_at_past_secs,
             created_at_upper_limit: limits.created_at_future_secs,
         },
@@ -102,7 +110,14 @@ mod tests {
     fn 空の項目は返さない() {
         let document = document(&Config::default());
         assert_eq!(document["name"], "sabotenic-relay");
-        for name in ["description", "pubkey", "contact", "icon", "banner"] {
+        for name in [
+            "description",
+            "pubkey",
+            "contact",
+            "software",
+            "icon",
+            "banner",
+        ] {
             assert!(document.get(name).is_none(), "{name}");
         }
         assert!(
@@ -117,13 +132,16 @@ mod tests {
     fn 設定した項目と上限を返す() {
         let mut config = Config::default();
         config.info.contact = "mailto:admin@relay.example".to_owned();
+        config.info.software = "https://relay.example/software".to_owned();
         config.limits.max_limit = 77;
         let document = document(&config);
         assert_eq!(document["contact"], "mailto:admin@relay.example");
+        assert_eq!(document["software"], "https://relay.example/software");
+        assert_eq!(document["version"], version());
         assert_eq!(document["limitation"]["max_limit"], 77);
         assert_eq!(
             document["supported_nips"],
-            serde_json::json!([1, 9, 11, 40, 45])
+            serde_json::json!([1, 9, 11, 40, 45, 70])
         );
         assert_eq!(document["limitation"]["min_pow_difficulty"], 0);
         assert_eq!(document["limitation"]["restricted_writes"], false);
@@ -135,7 +153,7 @@ mod tests {
         config.search.enabled = true;
         assert_eq!(
             document(&config)["supported_nips"],
-            serde_json::json!([1, 9, 11, 40, 45, 50])
+            serde_json::json!([1, 9, 11, 40, 45, 50, 70])
         );
     }
 
@@ -146,9 +164,18 @@ mod tests {
         let document = document(&config);
         assert_eq!(
             document["supported_nips"],
-            serde_json::json!([1, 9, 11, 13, 40, 45])
+            serde_json::json!([1, 9, 11, 13, 40, 45, 70])
         );
         assert_eq!(document["limitation"]["min_pow_difficulty"], 20);
         assert_eq!(document["limitation"]["restricted_writes"], true);
+    }
+
+    #[test]
+    fn 許可する_kind_を決めたときも_書き込みに条件があると示す() {
+        let mut config = Config::default();
+        config.limits.allowed_kinds = vec![1];
+        let limitation = &document(&config)["limitation"];
+        assert_eq!(limitation["restricted_writes"], true);
+        assert_eq!(limitation["min_pow_difficulty"], 0);
     }
 }

@@ -341,6 +341,25 @@ proptest! {
     }
 
     #[test]
+    fn 保護の印は_どの位置にあっても_後ろに何が続いても見つける(
+        mut event in event(),
+        at in any::<prop::sample::Index>(),
+        rest in vec(text(12), 0..5),
+    ) {
+        for tag in &mut event.tags {
+            if let Some(name) = tag.first_mut().filter(|name| *name == "-") {
+                name.push('-');
+            }
+        }
+        prop_assert!(!event.is_protected());
+        let at = at.index(event.tags.len() + 1);
+        event.tags.insert(at, [vec!["-".to_owned()], rest].concat());
+        prop_assert!(event.is_protected());
+        let read_back = Event::from_json(&write(&event), &EventLimits::default()).unwrap();
+        prop_assert!(read_back.is_protected());
+    }
+
+    #[test]
     fn タグの要素の総数がちょうど上限のイベントだけを通す(event in event()) {
         let total: usize = event.tags.iter().map(Vec::len).sum();
         let parse = |max_total_tag_elements| {

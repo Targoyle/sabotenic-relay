@@ -14,6 +14,7 @@ use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
 use crate::handshake::HandshakeRules;
+use crate::icon::Icon;
 use crate::listen::Listening;
 use crate::memory::MemoryTotal;
 use crate::policy;
@@ -69,6 +70,7 @@ impl Relay {
         #[cfg(target_os = "linux")]
         crate::open_files::raise_limit(&config);
         let workers = config.worker_count();
+        let icon = Icon::load(&config.web).map_err(ConfigError::from)?;
         let countries = CountryRules::load(&config.access)?;
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
@@ -97,7 +99,7 @@ impl Relay {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, countries)?,
+            rules: HandshakeRules::new(&config, countries, icon)?,
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits),

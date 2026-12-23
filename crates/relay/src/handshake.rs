@@ -3,6 +3,7 @@ use sabotenic_ws::{Request, ResponseError, parse_request, write_response, write_
 use crate::client_address::{ClientAddressPolicy, Source};
 use crate::config::Config;
 use crate::country_rules::CountryRules;
+use crate::icon::{ICON_PATH, Icon};
 use crate::info::relay_information;
 use crate::search_page::SearchPage;
 
@@ -41,18 +42,21 @@ pub struct HandshakeRules {
     max_head_bytes: usize,
     information: Vec<u8>,
     search_page: Option<SearchPage>,
+    icon: Option<Icon>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Answer {
+pub enum Answer<'r> {
     Upgraded { head_len: usize },
     Finished,
+    FinishedWithSharedBody(&'r [u8]),
 }
 
 impl HandshakeRules {
     pub fn new(
         config: &Config,
         countries: Option<CountryRules>,
+        icon: Option<Icon>,
     ) -> Result<Self, serde_json::Error> {
         Ok(Self {
             addresses: ClientAddressPolicy::new(
@@ -63,6 +67,7 @@ impl HandshakeRules {
             max_head_bytes: config.limits.max_http_head_bytes,
             information: relay_information(config)?,
             search_page: config.web.search_page.then(SearchPage::new),
+            icon,
         })
     }
 
@@ -76,7 +81,7 @@ impl HandshakeRules {
         peer: Source,
         admit: impl FnOnce(Source) -> bool,
         out: &mut Vec<u8>,
-    ) -> Option<Answer> {
+    ) -> Option<Answer<'_>> {
         let request = match parse_request(head, self.max_head_bytes) {
             Ok(None) => return None,
             Ok(Some(request)) => request,
@@ -97,7 +102,7 @@ impl HandshakeRules {
         peer: Source,
         admit: impl FnOnce(Source) -> bool,
         out: &mut Vec<u8>,
-    ) -> Result<Answer, ResponseError> {
+    ) -> Result<Answer<'_>, ResponseError> {
         let finished = |written: Result<(), ResponseError>| written.map(|()| Answer::Finished);
         let source = match self.addresses.resolve(peer, request) {
             Ok(source) => source,
@@ -112,12 +117,17 @@ impl HandshakeRules {
             countries.report(refusal, source);
             return finished(write_refusal(out, 403, &[CLOSE]));
         }
-        if request.path() != "/" {
-            return finished(write_refusal(out, 404, &[CLOSE]));
-        }
+        let icon = match (request.path(), &self.icon) {
+            ("/", _) => None,
+            (ICON_PATH, Some(icon)) => Some(icon),
+            _ => return finished(write_refusal(out, 404, &[CLOSE])),
+        };
         if !admit(source) {
             tracing::debug!(%source, "接続元ごとの上限を超えた接続を断った");
             return finished(write_refusal(out, 429, &[CLOSE]));
+        }
+        if let Some(icon) = icon {
+            return answer_for_icon(icon, request.method(), out);
         }
         match request.upgrade() {
             Ok(Some(upgrade)) => {
@@ -145,7 +155,6 @@ impl HandshakeRules {
             "HEAD" if request.accepts(NOSTR_JSON) => {
                 write_response_head(out, 200, &document_headers, information.len())
             }
-            "OPTIONS" => write_response(out, 204, &with_cors(&[CLOSE]), b""),
             "GET" | "HEAD"
                 if let Some(page) = &self.search_page
                     && request.accepts(HTML) =>
@@ -166,8 +175,33 @@ impl HandshakeRules {
                 }
                 Ok(())
             }
-            _ => write_refusal(out, 405, &[("Allow", "GET, HEAD, OPTIONS"), CLOSE]),
+            other => answer_without_body(other, out),
         }
+    }
+}
+
+fn answer_for_icon<'i>(
+    icon: &'i Icon,
+    method: &str,
+    out: &mut Vec<u8>,
+) -> Result<Answer<'i>, ResponseError> {
+    if !matches!(method, "GET" | "HEAD") {
+        answer_without_body(method, out)?;
+        return Ok(Answer::Finished);
+    }
+    let mut headers = with_cors(&Icon::HEADERS);
+    headers.push(CLOSE);
+    write_response_head(out, 200, &headers, icon.png().len())?;
+    Ok(match method {
+        "GET" => Answer::FinishedWithSharedBody(icon.png()),
+        _ => Answer::Finished,
+    })
+}
+
+fn answer_without_body(method: &str, out: &mut Vec<u8>) -> Result<(), ResponseError> {
+    match method {
+        "OPTIONS" => write_response(out, 204, &with_cors(&[CLOSE]), b""),
+        _ => write_refusal(out, 405, &[("Allow", "GET, HEAD, OPTIONS"), CLOSE]),
     }
 }
 
@@ -203,21 +237,31 @@ mod tests {
     use std::net::IpAddr;
 
     use super::*;
-    use crate::test_support::country;
+    use crate::test_support::{TemporaryDir, country, temporary_dir};
 
     const UPGRADE: &str = "Upgrade: websocket\r\nConnection: Upgrade\r\n\
         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
 
     fn rules(config: &Config) -> HandshakeRules {
         config.validate().unwrap();
-        HandshakeRules::new(config, CountryRules::load(&config.access).unwrap()).unwrap()
+        HandshakeRules::new(
+            config,
+            CountryRules::load(&config.access).unwrap(),
+            Icon::load(&config.web).unwrap(),
+        )
+        .unwrap()
     }
 
-    fn exchange(config: &Config, request: &str) -> (Option<Answer>, String) {
+    fn exchange(config: &Config, request: &str) -> (Option<Answer<'static>>, String) {
         let rules = rules(config);
         let mut out = Vec::new();
         let peer = IpAddr::from([127, 0, 0, 1]).into();
-        let answer = rules.answer(request.as_bytes(), peer, |_| true, &mut out);
+        let answer = rules
+            .answer(request.as_bytes(), peer, |_| true, &mut out)
+            .map(|answer| match answer {
+                Answer::Upgraded { head_len } => Answer::Upgraded { head_len },
+                Answer::Finished | Answer::FinishedWithSharedBody(_) => Answer::Finished,
+            });
         (answer, String::from_utf8(out).unwrap())
     }
 
@@ -417,6 +461,86 @@ mod tests {
         assert_eq!(head_only.strip_suffix("\r\n\r\n"), Some(head));
     }
 
+    const ICON: &[u8] = b"\x89PNG\r\n\x1a\nicon";
+
+    fn with_icon(mut config: Config) -> (Config, TemporaryDir) {
+        let dir = temporary_dir();
+        config.web.icon = dir.path().join("relay.png");
+        std::fs::write(&config.web.icon, ICON).unwrap();
+        (config, dir)
+    }
+
+    #[test]
+    fn アイコンは_設定したときに_決まったパスでだけ返す() {
+        let (config, _dir) = with_icon(with_search_page());
+        for (line, more, expected) in [
+            ("GET /icon.png", "", "200"),
+            ("GET /icon.png?v=2", FROM_A_BROWSER, "200"),
+            ("GET /icon.png", "Accept: application/nostr+json\r\n", "200"),
+            ("GET /icon.png", UPGRADE, "200"),
+            ("HEAD /icon.png", "", "200"),
+            ("OPTIONS /icon.png", "", "204"),
+            ("POST /icon.png", "", "405"),
+            ("GET /icon.png/", "", "404"),
+            ("GET /ICON.PNG", "", "404"),
+            ("GET /relay.png", "", "404"),
+            ("GET /favicon.ico", "", "404"),
+            ("GET /", UPGRADE, "101"),
+            ("GET /", "", "426"),
+            ("OPTIONS /", "", "204"),
+        ] {
+            let request = format!("{line} HTTP/1.1\r\nHost: relay.example\r\n{more}\r\n");
+            let (_, response) = exchange(&config, &request);
+            assert_eq!(response.split(' ').nth(1), Some(expected), "{line} {more}");
+            if expected != "101" {
+                assert_readable_from_browsers(&response);
+            }
+            if line.contains(ICON_PATH) {
+                assert_eq!(status(&request), "404", "{line} {more}");
+            }
+        }
+    }
+
+    #[test]
+    fn アイコンの中身は_写さずに_起動時に読んだものを渡す() {
+        let (config, _dir) = with_icon(Config::default());
+        let rules = rules(&config);
+        let ask = |method: &str| {
+            let request = format!("{method} /icon.png HTTP/1.1\r\nHost: relay.example\r\n\r\n");
+            let mut out = Vec::new();
+            let peer = IpAddr::from([127, 0, 0, 1]).into();
+            let answer = rules.answer(request.as_bytes(), peer, |_| true, &mut out);
+            (answer.unwrap(), String::from_utf8(out).unwrap())
+        };
+        let (answer, head) = ask("GET");
+        let Answer::FinishedWithSharedBody(body) = answer else {
+            panic!("本文があるはず: {answer:?}");
+        };
+        assert_eq!(body, ICON);
+        assert!(std::ptr::eq(body, rules.icon.as_ref().unwrap().png()));
+        let mut lines: Vec<_> = head
+            .strip_suffix("\r\n\r\n")
+            .unwrap()
+            .split("\r\n")
+            .collect();
+        lines[1..].sort_unstable();
+        assert_eq!(
+            lines,
+            [
+                "HTTP/1.1 200 OK",
+                "Access-Control-Allow-Headers: *",
+                "Access-Control-Allow-Methods: GET, HEAD, OPTIONS",
+                "Access-Control-Allow-Origin: *",
+                "Cache-Control: public, max-age=86400",
+                "Connection: close",
+                "Content-Length: 12",
+                "Content-Type: image/png",
+                "X-Content-Type-Options: nosniff",
+            ]
+        );
+        assert_eq!(ask("HEAD"), (Answer::Finished, head));
+    }
+
     #[test]
     fn 要求を読む前に断る応答は_読んだあとに断る応答と同じ形にする() {
         for (status, before_reading) in [(503, REFUSAL_WHEN_FULL), (429, REFUSAL_FOR_SOURCE)] {
@@ -474,7 +598,7 @@ mod tests {
 
     #[test]
     fn 受け入れない国からの要求は_種類によらず_403_で断る() {
-        let config = only_japan();
+        let (config, _dir) = with_icon(only_japan());
         let from = |country: &str, line: &str, more: &str| {
             let request = format!(
                 "{line} HTTP/1.1\r\nHost: relay.example\r\nX-Real-IP: 192.0.2.1\r\n\
@@ -497,6 +621,9 @@ mod tests {
             ("GET /", "", "426"),
             ("GET /", FROM_A_BROWSER, "200"),
             ("HEAD /", FROM_A_BROWSER, "200"),
+            ("GET /icon.png", "", "200"),
+            ("HEAD /icon.png", "", "200"),
+            ("OPTIONS /icon.png", "", "204"),
             ("GET /other", "", "404"),
             ("GET /other", UPGRADE, "404"),
             ("OPTIONS /", "", "204"),
@@ -510,25 +637,33 @@ mod tests {
 
     #[test]
     fn 国による制限は_接続元を決めたあと_接続元ごとの数に入れる前に確認する() {
-        let rules = rules(&only_japan());
-        let answer = |lines: &str| {
-            let request = format!("GET / HTTP/1.1\r\nHost: relay.example\r\n{UPGRADE}{lines}\r\n");
-            let mut out = Vec::new();
-            let mut is_counted = false;
-            let admit = |_| {
-                is_counted = true;
-                true
+        let (config, _dir) = with_icon(only_japan());
+        let rules = rules(&config);
+        for (path, more, status_when_accepted) in [("/", UPGRADE, "101"), (ICON_PATH, "", "200")] {
+            let answer = |lines: &str, has_room: bool| {
+                let request =
+                    format!("GET {path} HTTP/1.1\r\nHost: relay.example\r\n{more}{lines}\r\n");
+                let mut out = Vec::new();
+                let mut is_counted = false;
+                let admit = |_| {
+                    is_counted = true;
+                    has_room
+                };
+                let peer = IpAddr::from([127, 0, 0, 1]).into();
+                rules.answer(request.as_bytes(), peer, admit, &mut out);
+                let response = String::from_utf8(out).unwrap();
+                (response.split(' ').nth(1).unwrap().to_owned(), is_counted)
             };
-            let peer = IpAddr::from([127, 0, 0, 1]).into();
-            rules.answer(request.as_bytes(), peer, admit, &mut out);
-            let response = String::from_utf8(out).unwrap();
-            (response.split(' ').nth(1).unwrap().to_owned(), is_counted)
-        };
-        let accepted = answer("X-Real-IP: 192.0.2.1\r\nX-Country: JP\r\n");
-        assert_eq!(accepted, ("101".to_owned(), true));
-        let refused = answer("X-Real-IP: 192.0.2.1\r\nX-Country: US\r\n");
-        assert_eq!(refused, ("403".to_owned(), false));
-        let without_source = answer("X-Country: US\r\n");
-        assert_eq!(without_source, ("400".to_owned(), false));
+            let from_japan = "X-Real-IP: 192.0.2.1\r\nX-Country: JP\r\n";
+            assert_eq!(
+                answer(from_japan, true),
+                (status_when_accepted.to_owned(), true)
+            );
+            assert_eq!(answer(from_japan, false), ("429".to_owned(), true));
+            let refused = answer("X-Real-IP: 192.0.2.1\r\nX-Country: US\r\n", true);
+            assert_eq!(refused, ("403".to_owned(), false));
+            let without_source = answer("X-Country: US\r\n", true);
+            assert_eq!(without_source, ("400".to_owned(), false));
+        }
     }
 }

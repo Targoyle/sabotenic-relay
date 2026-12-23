@@ -59,7 +59,7 @@ uv run python -m tools.refrelay --port 0
 ログは標準エラーに出る。
 公開する用途には使わない。
 
-対応するのは NIP-01、09、11、40、45。
+対応するのは NIP-01、09、11、40、45、70（70 は、保護されたイベントを断る既定の動作だけ）。
 速さは考えていないので、計測の基準には使わない。
 
 作りは次のとおり。
@@ -77,7 +77,7 @@ uv run python -m tools.refrelay --port 0
 本体のリレーが合わせる必要があるのは、検査が調べるものだけである。
 
 - ID は、本文どおりの形か、残りの制御文字を `\u00xx` と書いた形の、どちらかで計算した値が一致すれば受け付ける（`docs/architecture.md` の「ID の計算の形」）。U+007F はどちらの形でもそのまま入れるので、`\u007f` と書いて計算した ID は断る。
-- 確認の順序は、形、ID、署名、期限、削除、保存しない kind、重複、置き換えである。設計は署名の検証より先に重複を調べるので、署名だけが壊れた再送への答えは、本体と違ってよい。
+- 確認の順序は、形、ID、署名、保護の印、期限、削除、保存しない kind、重複、置き換えである。設計は署名の検証より先に重複を調べるので、署名だけが壊れた再送への答えは、本体と違ってよい。
 - 空のタグ `[]` は受け付ける。本文の「タグは 1 つ以上の文字列の配列」という定義には合わない。
 - 本文が範囲を決めていない kind（45 から 999、40000 以上）は、通常の kind として保存する。
 - 古いバージョンが届いたら、`OK` の true と `duplicate:` を返して捨てる。本文の true は受け付けたことを表すので、本体はこれに合わせなくてよい。検査はこの `OK` の値を見ない。
@@ -89,6 +89,7 @@ uv run python -m tools.refrelay --port 0
 - 読めないメッセージ（JSON でないもの、`NaN` を含むもの、バイナリなど）には `NOTICE` を返し、接続は閉じない。
 - 1 MiB を超えるメッセージを受けたら、接続を閉じる。
 - 数として読めない `expiration` は、無いものとする。
+- 最初の要素が `-` のタグが 1 つでもあれば、要素の数によらず、保護されたイベントとして断る（`docs/interop.md`）。
 
 ## 適合性の検査
 
@@ -325,6 +326,19 @@ NIP-11 の `supported_nips` に 50 が無いリレーでは、すべて飛ばす
 | `test_search_without_words_applies_other_conditions` | 50 | 決まらない | 語の無い検索は、検索の条件が無いものとして扱う。 |
 | `test_count_with_search_is_closed` | 45、50 | 決まらない | `COUNT` と `search` の組み合わせは断る。断るときに `CLOSED` を使うのは MUST。 |
 | `test_bad_search_is_closed` | 50 | 決まらない | 文字列でない `search` と、長すぎる `search` は `CLOSED` で断る。 |
+
+### `tools/conformance/test_nip70.py`
+
+検査は認証をしないので、NIP-42 の認証に対応するリレーでも、保護されたイベントは断られるはずである。
+
+| テスト | NIP | 強さ | 根拠 |
+| --- | --- | --- | --- |
+| `test_protected_event_is_rejected` | 70 | MUST | `["-"]` を含むイベントを断る。印がどのタグの後ろにあっても同じ。断ったものは保存しない。 |
+| `test_protected_event_is_not_delivered` | 70 | MUST | 断ったイベントは配信しない。保存しない kind でも同じ。 |
+| `test_other_tags_do_not_protect` | 70 | 定義 | 印は、最初の要素が `-` のタグである。ほかの位置の `-` や、`-` で始まる別の名前は、印ではない。 |
+| `test_protected_event_reason_is_blocked` | 70 | 決まらない | 理由文の接頭辞に `blocked:` を使う。認証を求めるリレーなら `auth-required:` もありうる。 |
+| `test_tag_with_more_elements_also_protects` | 70 | 決まらない | 後ろに要素が続くタグも、印とみなす（`docs/interop.md`）。本文の形は、要素が 1 つの `["-"]` である。 |
+| `test_support_is_announced` | 11、70 | 決まらない | 断るだけのリレーも、`supported_nips` に 70 を載せる（`docs/architecture.md` の「対応する NIP」）。 |
 
 ## 負荷の生成
 

@@ -82,6 +82,10 @@ def is_expired(event: Event, now: float) -> bool:
     return int(value) <= now
 
 
+def is_protected(event: Event) -> bool:
+    return any(tag and tag[0] == "-" for tag in event["tags"])
+
+
 def sort_key(event: Event) -> tuple[int, str]:
     return (-event["created_at"], event["id"])
 
@@ -102,6 +106,8 @@ class Store:
 
     def add(self, event: Event, now: float) -> AddResult:
         event_id, pubkey, kind = event["id"], event["pubkey"], event["kind"]
+        if is_protected(event):
+            return AddResult(False, "blocked: this relay does not accept protected events")
         if is_expired(event, now):
             return AddResult(False, "invalid: event has expired")
         if kind != KIND_DELETION and (pubkey, event_id) in self.ids_deleted_by_author:

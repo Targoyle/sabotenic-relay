@@ -4,9 +4,9 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use sabotenic_relay::Relay;
 use sabotenic_relay::config::{Config, LogLevel};
 use sabotenic_relay::signal::wait_for_stop_request;
+use sabotenic_relay::{Relay, version};
 
 const USAGE: &str = "\
 使い方: sabotenic-relay [オプション]
@@ -36,7 +36,7 @@ fn parse_args() -> Result<Option<Args>, String> {
             }
             Some("--check-config") => args.check_config = true,
             Some("--version") => {
-                println!("sabotenic-relay {}", env!("CARGO_PKG_VERSION"));
+                println!("sabotenic-relay {}", version());
                 return Ok(None);
             }
             Some("--help") => {
@@ -63,7 +63,7 @@ fn main() -> ExitCode {
         Some(path) => Config::load(path),
         None => Ok(Config::default()),
     };
-    let config = match config {
+    let config = match config.and_then(|config| config.check_files().map(|()| config)) {
         Ok(config) => config,
         Err(error) => {
             eprintln!("{error}");

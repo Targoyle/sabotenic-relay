@@ -30,7 +30,7 @@ MAX_QUEUED_MESSAGES_BEFORE_ABORT = 100_000
 RELAY_INFO = {
     "name": "sabotenic refrelay",
     "description": "適合性の検査に使う参照用のリレー。メモリの中だけで動く。",
-    "supported_nips": [1, 9, 11, 40, 45],
+    "supported_nips": [1, 9, 11, 40, 45, 70],
     "version": "0.1.0",
     "limitation": {
         "max_message_length": MAX_MESSAGE_BYTES,

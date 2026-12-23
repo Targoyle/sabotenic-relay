@@ -1,7 +1,14 @@
 import pytest
 
 from ..refrelay.filters import FilterError, matches, parse_filter
-from ..refrelay.store import KindClass, Store, classify, is_expired, parse_address
+from ..refrelay.store import (
+    KindClass,
+    Store,
+    classify,
+    is_expired,
+    is_protected,
+    parse_address,
+)
 
 ALICE = "a" * 64
 BOB = "b" * 64
@@ -164,6 +171,26 @@ def test_expiration():
     assert not add(store, unsigned_event(2, tags=[["expiration", str(NOW)]]))[0].accepted
     assert store.query([parse_filter({})], NOW + 1) == []
     assert store.count([parse_filter({})], NOW + 1) == 0
+
+
+@pytest.mark.parametrize(
+    ("tags", "expected"),
+    [
+        ([["-"]], True),
+        ([["t", "x"], [], ["-", "extra"]], True),
+        ([], False),
+        ([[]], False),
+        ([["--"], ["t", "-"], ["", "-"]], False),
+    ],
+)
+def test_protected_events_are_refused(tags, expected):
+    event = unsigned_event(1, tags=tags)
+    assert is_protected(event) is expected
+    store = Store()
+    result = add(store, event)[0]
+    assert result.accepted is not expected
+    assert result.message.startswith("blocked:") is expected
+    assert stored(store) == ([] if expected else [1])
 
 
 def test_matches_tags_by_name_and_first_value():

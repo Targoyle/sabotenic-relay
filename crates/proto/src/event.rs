@@ -9,6 +9,8 @@ pub(crate) use parse::salvage_id;
 
 use crate::de::parse_decimal;
 
+const PROTECTED_TAG: &str = "-";
+
 pub type Id = [u8; 32];
 pub type Pubkey = [u8; 32];
 pub type Sig = [u8; 64];
@@ -47,6 +49,12 @@ impl Event {
 
     pub fn expiration(&self) -> Option<u64> {
         parse_decimal(self.tag_value("expiration")?)
+    }
+
+    pub fn is_protected(&self) -> bool {
+        self.tags
+            .iter()
+            .any(|t| t.first().is_some_and(|name| name == PROTECTED_TAG))
     }
 }
 
@@ -144,5 +152,28 @@ mod tests {
         }
         assert_eq!(event(&[&["expiration"]]).expiration(), None);
         assert_eq!(event(&[]).expiration(), None);
+    }
+
+    #[test]
+    fn is_protected_は最初の要素が印のタグを_要素の数によらず見つける() {
+        for tags in [
+            &[&["-"][..]][..],
+            &[&["-", ""]],
+            &[&["-", "x", "y"]],
+            &[&["t", "a"], &[], &["-"]],
+        ] {
+            assert!(event(tags).is_protected(), "{tags:?}");
+        }
+        for tags in [
+            &[][..],
+            &[&[][..]],
+            &[&[""]],
+            &[&["--"]],
+            &[&[" -"]],
+            &[&["t", "-"]],
+            &[&["", "-"]],
+        ] {
+            assert!(!event(tags).is_protected(), "{tags:?}");
+        }
     }
 }

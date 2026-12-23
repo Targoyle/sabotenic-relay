@@ -44,7 +44,10 @@ fn 有効にすると_nip_11_に載せ_保存したイベントを検索でき�
         .http("GET / HTTP/1.1\r\nHost: relay.example\r\nAccept: application/nostr+json\r\n\r\n");
     let (_, body) = document.split_once("\r\n\r\n").unwrap();
     let document: Value = serde_json::from_str(body).unwrap();
-    assert_eq!(document["supported_nips"], json!([1, 9, 11, 40, 45, 50]));
+    assert_eq!(
+        document["supported_nips"],
+        json!([1, 9, 11, 40, 45, 50, 70])
+    );
 
     let mut client = relay.connect();
     publish_notes(
