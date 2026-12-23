@@ -6,6 +6,7 @@ import pytest
 from ..nostr.client import Closed, is_for
 from ..nostr.event import make_event
 from .helpers import (
+    REASON_WITH_PREFIX,
     assert_connection_usable,
     ids,
     open_relay,
@@ -129,6 +130,21 @@ async def test_search_does_not_deliver_new_events(relay_url, key):
         await publish_accepted(client, event)
         assert await client.next_event("mixed") == event
         await client.expect_no_event("searching")
+
+
+@pytest.mark.nip("01", "50", level="MUST")
+async def test_search_with_limit_zero_is_closed_or_delivers_new_events(relay_url, key):
+    word = unique_text()
+    async with await open_relay(relay_url) as client:
+        await client.send(["REQ", "new", {"search": word, "limit": 0}])
+        reply = await client.recv(lambda m: is_for(m, "new", "EVENT", "EOSE", "CLOSED"))
+        if reply[0] == "CLOSED":
+            assert REASON_WITH_PREFIX.fullmatch(reply[2]), reply
+            return
+        assert reply[0] == "EOSE", reply
+        event = _note(key, word)
+        await publish_accepted(client, event)
+        assert await client.next_event("new") == event
 
 
 @pytest.mark.nip("09", "50")

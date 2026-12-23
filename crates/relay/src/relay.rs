@@ -15,12 +15,15 @@ use crate::config::{Config, ConfigError, Durability, ListenAddress};
 use crate::country_database::{CHECK_FOR_UPDATE_EVERY, LoadError};
 use crate::country_rules::CountryRules;
 use crate::flow::{EventBudget, Inbox};
+use crate::free_space::FreeSpace;
 use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::listen::Listening;
 use crate::memory::MemoryTotal;
+use crate::moderation::{Moderation, ModerationError};
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
+use crate::read_rules::read_rules;
 use crate::refused_events::RefusedEvents;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
 use crate::worker::{Seat, Shared, run_worker};
@@ -47,8 +50,8 @@ pub enum StartError {
         address: ListenAddress,
         source: io::Error,
     },
-    #[error("cannot build the relay information: {0}")]
-    Information(#[from] serde_json::Error),
+    #[error(transparent)]
+    Moderation(#[from] ModerationError),
     #[error("cannot start a thread: {0}")]
     Thread(#[from] io::Error),
 }
@@ -77,6 +80,7 @@ impl Relay {
         let workers = config.worker_count();
         let icon = Icon::load(&config.web).map_err(ConfigError::from)?;
         let countries = CountryRules::load(&config.access)?;
+        let moderation = Arc::new(Moderation::open(&config)?);
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
@@ -110,11 +114,13 @@ impl Relay {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, countries, icon)?,
+            read_rules: read_rules(&config.nips),
+            rules: HandshakeRules::new(&config, moderation, countries, icon),
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits),
             event_budget: EventBudget::new(config.storage.write_queue_bytes),
+            free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
             refused_events: RefusedEvents::default(),
@@ -129,6 +135,7 @@ impl Relay {
             writer_options(config),
             incoming,
             inboxes.clone(),
+            shared.free_space.clone(),
             shared.access_log.clone(),
         );
         if let Some(recorder) = recorder {
@@ -289,6 +296,7 @@ fn store_options(config: &Config) -> StoreOptions {
             Durability::NoMetaSync => StoreDurability::DeferMeta,
             Durability::NoSync => StoreDurability::None,
         },
+        read_ahead: storage.read_ahead,
         apply_deletion_requests: config.nips.nip09,
         apply_expirations: config.nips.nip40,
         ..StoreOptions::new(config.map_size())
@@ -307,5 +315,25 @@ fn writer_options(config: &Config) -> WriterOptions {
 fn warn_if_pinning_is_unavailable(config: &Config) {
     if config.server.pin_workers && !cfg!(target_os = "linux") {
         tracing::warn!("server.pin_workers only works on Linux");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 保存の設定を_保存層の設定に反映する() {
+        let options = |text: &str| store_options(&Config::from_toml(text).unwrap());
+        let default = options("");
+        assert_eq!(default.map_size, 1024 * 1024 * 1024);
+        assert_eq!(default.durability, StoreDurability::Full);
+        assert!(default.read_ahead);
+
+        let changed =
+            options("[storage]\nread_ahead = false\ndurability = \"no-sync\"\nmax_readers = 200\n");
+        assert!(!changed.read_ahead);
+        assert_eq!(changed.durability, StoreDurability::None);
+        assert_eq!(changed.max_readers, 200);
     }
 }

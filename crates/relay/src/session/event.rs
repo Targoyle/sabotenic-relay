@@ -8,7 +8,9 @@ use crate::clock::unix_now;
 use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
+use crate::quota::{StorageCharge, StorageCost};
 use crate::rate::WaitMillis;
+use crate::refused_events::EventRefusal;
 use crate::worker::Worker;
 
 impl Session {
@@ -29,8 +31,10 @@ impl Session {
             });
             return None;
         }
-        if let Some(refusal) = policy::refuse_event(&self.limits, worker.nips(), &event, unix_now())
-        {
+        if let Some(refusal) = self.refuse_event(worker, &event) {
+            if refusal.asks_for_authentication() {
+                self.challenge_if_unsent(worker);
+            }
             worker.shared().refused_events.report(&refusal, event.kind);
             self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
             self.reply_ok(&event, false, &refusal.to_string());
@@ -73,8 +77,48 @@ impl Session {
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
+        let charge = self.charge_for_storing(worker, &event, body.json())?;
         self.receipts_expected += 1;
-        Some(Submission::Write(LiveEvent { event, body }))
+        Some(Submission::Write(LiveEvent { event, body }, charge))
+    }
+
+    fn charge_for_storing(
+        &mut self,
+        worker: &Worker,
+        event: &Event,
+        json: &[u8],
+    ) -> Option<StorageCharge> {
+        let cost = StorageCost::of(event, json);
+        let scarce_space = worker.shared().free_space.if_scarce();
+        match self.quota.charge(cost, scarce_space, Instant::now()) {
+            Ok(charge) => Some(charge),
+            Err(refusal) => {
+                self.note_event(worker, event, EventResult::Refused(refusal.name_in_log()));
+                let wait = refusal.wait().map(|WaitMillis(wait)| wait.to_string());
+                self.outbox.push_message(RelayMessage::Ok {
+                    event_id: &event.id,
+                    accepted: false,
+                    message: &refusal.to_string(),
+                    params: wait.as_deref(),
+                });
+                None
+            }
+        }
+    }
+
+    fn refuse_event(&self, worker: &Worker, event: &Event) -> Option<EventRefusal> {
+        let authenticated = self.authenticated_pubkeys();
+        if worker.auth().required_to_write && authenticated.is_empty() {
+            return Some(EventRefusal::AuthRequired);
+        }
+        policy::refuse_event(
+            &self.limits,
+            worker.nips(),
+            worker.moderation(),
+            authenticated,
+            event,
+            unix_now(),
+        )
     }
 
     pub fn on_receipt(&mut self, receipt: &Receipt) {

@@ -4,7 +4,7 @@ use std::path::Path;
 use sabotenic_geoip::CountryCode;
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
-use sabotenic_relay::config::Config;
+use sabotenic_relay::config::{Config, PublicUrl};
 use sabotenic_relay::{Relay, StartError};
 use serde_json::{Value, json};
 
@@ -331,6 +331,52 @@ fn レート制限と読取前に拒否した接続と停止時の接続を記�
     let end = of_kind(&lines, "close");
     assert_eq!(end.len(), 1);
     assert_eq!(end[0]["events"], 2);
+}
+
+#[test]
+fn 認証の成功と失敗を_公開鍵と理由だけで記録する() {
+    let relay = start(|config| {
+        config.nips.nip42 = true;
+        let url = "wss://relay.example/".to_owned();
+        config.server.public_url = Some(PublicUrl::try_from(url).unwrap());
+    });
+    let mut client = relay.connect();
+    let challenge = client.recv()[1].as_str().unwrap().to_owned();
+    let answer = |seed: u64, challenge: &str| {
+        let tags = [["relay", "wss://relay.example"], ["challenge", challenge]]
+            .map(|tag| tag.map(str::to_owned).to_vec());
+        SigningKey::from_seed(seed).sign_event(now(), 22242, tags.into(), SECRET)
+    };
+    let as_auth = |event: &Event| event_message(event).replacen("EVENT", "AUTH", 1);
+    let (right, wrong) = (answer(1, &challenge), answer(2, SECRET));
+    client.send_text(as_auth(&right));
+    assert_eq!(client.recv()[2], true);
+    send_and_expect_refusal(&mut client, as_auth(&wrong));
+    let unreadable = "ab".repeat(32);
+    send_and_expect_refusal(
+        &mut client,
+        format!("[\"AUTH\",{{\"id\":\"{unreadable}\"}}]"),
+    );
+    close(client);
+
+    let lines = stop_and_read(relay);
+    let summary: Vec<_> = of_kind(&lines, "auth")
+        .into_iter()
+        .map(|line| json!(fields(line, ["src", "pubkey", "result", "reason"])))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            json!(["127.0.0.1", author(&right), "accepted", null]),
+            json!(["127.0.0.1", author(&wrong), "refused", "wrong_challenge"]),
+            json!(["127.0.0.1", null, "refused", "malformed"]),
+        ]
+    );
+    let end = of_kind(&lines, "close");
+    assert_eq!(
+        fields(end[0], ["events", "queries"]),
+        [&json!(0), &json!(0)]
+    );
 }
 
 #[test]

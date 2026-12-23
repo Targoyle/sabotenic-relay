@@ -1,5 +1,23 @@
 use crate::event::Id;
+use crate::hyperloglog::HyperLogLog;
 use crate::json::{Controls, write_hex, write_string, write_uint};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EoseHint {
+    Auth,
+    Finish,
+    More,
+}
+
+impl EoseHint {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Finish => "finish",
+            Self::More => "more",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelayMessage<'a> {
@@ -15,6 +33,7 @@ pub enum RelayMessage<'a> {
     },
     Eose {
         subscription_id: &'a str,
+        hints: &'a [EoseHint],
     },
     Closed {
         subscription_id: &'a str,
@@ -28,6 +47,7 @@ pub enum RelayMessage<'a> {
         subscription_id: &'a str,
         count: u64,
         approximate: bool,
+        hll: Option<&'a HyperLogLog>,
     },
     Auth {
         challenge: &'a str,
@@ -59,9 +79,13 @@ impl RelayMessage<'_> {
                 write_params(params, out);
                 out.push(b']');
             }
-            Self::Eose { subscription_id } => {
+            Self::Eose {
+                subscription_id,
+                hints,
+            } => {
                 out.extend_from_slice(b"[\"EOSE\",");
                 write_text(subscription_id, out);
+                write_hints(hints, out);
                 out.push(b']');
             }
             Self::Closed {
@@ -85,6 +109,7 @@ impl RelayMessage<'_> {
                 subscription_id,
                 count,
                 approximate,
+                hll,
             } => {
                 out.extend_from_slice(b"[\"COUNT\",");
                 write_text(subscription_id, out);
@@ -92,6 +117,10 @@ impl RelayMessage<'_> {
                 write_uint(count, out);
                 if approximate {
                     out.extend_from_slice(b",\"approximate\":true");
+                }
+                if let Some(hll) = hll {
+                    out.extend_from_slice(b",\"hll\":");
+                    write_hex(hll.registers(), out);
                 }
                 out.extend_from_slice(b"}]");
             }
@@ -116,6 +145,16 @@ fn write_params(params: Option<&str>, out: &mut Vec<u8>) {
     if let Some(params) = params {
         out.push(b',');
         write_text(params, out);
+    }
+}
+
+fn write_hints(hints: &[EoseHint], out: &mut Vec<u8>) {
+    for (index, hint) in hints.iter().enumerate() {
+        out.extend_from_slice(if index == 0 { b",[" } else { b"," });
+        write_text(hint.as_str(), out);
+    }
+    if !hints.is_empty() {
+        out.push(b']');
     }
 }
 

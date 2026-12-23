@@ -109,6 +109,8 @@ def test_labelled_key_is_stable_and_hides_secret():
         {"tags": "e"},
         {"tags": ["e"]},
         {"tags": [[1]]},
+        {"tags": [[]]},
+        {"tags": [["t", "x"], []]},
         {"tags": [["t", "\ud800"]]},
         {"content": None},
         {"content": "\ud800"},

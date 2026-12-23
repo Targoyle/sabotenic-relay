@@ -41,6 +41,26 @@ fn ask(relay: &TestRelay, line: &str, headers: &str) -> (String, Vec<u8>) {
 }
 
 #[test]
+fn アイコンを設定すると_検索ページがそれを指し_favicon_ico_は_404_のままにする() {
+    let (_dir, path) = icon_file(&png_of(100));
+    let relay = TestRelay::start(|config| {
+        config.web.search_page = true;
+        config.web.icon = path;
+    });
+    let (head, body) = ask(&relay, "GET /", "Accept: text/html\r\n");
+    let page = String::from_utf8(body).unwrap();
+    assert!(head.contains("; img-src 'self'; "), "{head}");
+    assert!(head.contains(&format!("\r\nContent-Length: {}\r\n", page.len())));
+    let (_, after_href) = page.split_once("<link rel=\"icon\" href=\"").unwrap();
+    let (linked, _) = after_href.split_once('"').unwrap();
+    let (head, body) = ask(&relay, &format!("GET {linked}"), "");
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert_eq!(body, png_of(100));
+    let (head, _) = ask(&relay, "GET /favicon.ico", "");
+    assert!(head.starts_with("HTTP/1.1 404 "), "{head}");
+}
+
+#[test]
 fn 起動時に読んだアイコンを_ファイルを消したあとも_全部のワーカーから返す() {
     let png = png_of(LARGEST);
     let (_dir, path) = icon_file(&png);
