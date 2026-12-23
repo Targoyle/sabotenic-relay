@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import itertools
 import time
 import unicodedata
 from collections import Counter, defaultdict, deque
@@ -75,6 +76,12 @@ def prefix_of(reason: str) -> str:
     return reason.partition(":")[0]
 
 
+def reason_of(error: BaseException) -> str:
+    if isinstance(error, ConnectionClosed) and error.rcvd is not None:
+        return f"closed with {error.rcvd.code} {error.rcvd.reason}".rstrip()
+    return type(error).__name__
+
+
 def random_hex(rng: Random) -> str:
     return f"{rng.getrandbits(256):064x}"
 
@@ -96,6 +103,7 @@ class Load:
         self.probe_seconds: list[float] = []
         self.readers = [Key.from_label(f"soak recipient {n}") for n in range(4)]
         self.recipients = [key.pubkey for key in self.readers]
+        self.private_authors = [Author(key, self.rng, self.ledger) for key in self.readers]
         self._subscriptions = 0
         self._listed_at = 0.0
         self._listed: dict[int, list[Event]] = {}
@@ -150,7 +158,7 @@ async def keep_acting(load: Load, name: str, act: Act, index: int) -> None:
         except TimeoutError:
             load.fault(f"{name}: no answer in {PATIENCE_SECONDS} seconds")
         except INTERRUPTIONS as error:
-            load.note(f"{name} interrupted: {type(error).__name__}")
+            load.note(f"{name} interrupted: {reason_of(error)}")
             await asyncio.sleep(0.2)
         except (Closed, ProtocolError, ManagementError, ValueError) as error:
             load.fault(f"{name}: {type(error).__name__}: {error}")
@@ -200,10 +208,10 @@ def many_value_filters(load: Load) -> list[dict[str, Any]]:
     match rng.randrange(6):
         case 0:
             known = [event["pubkey"] for event in kept[:20]]
-            unknown = [random_hex(rng) for _ in range(rng.randint(500, 1900))]
+            unknown = [random_hex(rng) for _ in range(rng.randint(400, 850))]
             return [{"authors": sorted({*known, *unknown}), "kinds": PUBLIC_KINDS, "limit": 200}]
         case 1:
-            topics = [*TOPICS, *(random_hex(rng) for _ in range(rng.randint(500, 1500)))]
+            topics = [*TOPICS, *(random_hex(rng) for _ in range(rng.randint(300, 700)))]
             return [{"#t": topics, "limit": 300}]
         case 2:
             return [{"kinds": [rng.choice(PUBLIC_KINDS)], "limit": 500}]
@@ -353,7 +361,7 @@ async def syncer(load: Load, index: int) -> None:
 
 async def private_reader(load: Load, index: int) -> None:
     key = load.readers[index % len(load.readers)]
-    author = Author(key, load.rng, load.ledger)
+    author = load.private_authors[index % len(load.readers)]
     wraps = [{"kinds": [KIND_GIFT_WRAP], "#p": [key.pubkey], "limit": 200}]
     async with load.client(f"198.51.100.{80 + index}") as client:
         try:
@@ -561,9 +569,11 @@ async def probe(load: Load, _index: int) -> None:
     topic = f"probe{random_hex(load.rng)[:12]}"
     async with load.client("192.0.2.1") as client, load.client("192.0.2.2") as listener:
         await listener.req("live", {"#t": [topic], "limit": 1})
-        while load.is_running():
+        for number in itertools.count():
+            if not load.is_running():
+                return
             started_at = time.monotonic()
-            plan = Plan(mined_event(author.key, KIND_NOTE, "probe", [["t", topic]]))
+            plan = Plan(mined_event(author.key, KIND_NOTE, f"probe {number}", [["t", topic]]))
             ((_, ok),) = await publish_plans(client, [plan], load.ledger)
             if not ok.accepted:
                 load.fault(f"an event of the probe was refused: {ok.message}")
