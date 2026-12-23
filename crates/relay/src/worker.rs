@@ -25,6 +25,7 @@ use crate::handshake::HandshakeRules;
 use crate::listen::ConnectionSource;
 use crate::load::SourceLoad;
 use crate::memory::{MemoryShare, MemoryTotal};
+use crate::metrics::{self, ConnectionEnd};
 use crate::moderation::Moderation;
 use crate::query::QueryJob;
 use crate::quota::Quota;
@@ -43,7 +44,7 @@ const MOST_VALUES_REGISTERED_AT_ONCE: usize = 500;
 const REGISTRATION_STEPS_PER_TURN: usize = 500;
 const MEMORY_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
-const ENDED_BY_FORCE: &str = "aborted";
+const ENDED_BY_FORCE: &str = ConnectionEnd::Aborted.name();
 const BLOCKED_SOURCE: &str = "blocked: this address is blocked";
 
 #[derive(Debug)]
@@ -293,7 +294,7 @@ impl Worker {
     }
 
     fn note_changed_subs(&self, subs: &mut SubIndex<SubKey>) {
-        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        self.note_subs_memory(subs);
         if subs.tidy(0) {
             self.subs_are_untidy.notify_one();
         }
@@ -314,8 +315,13 @@ impl Worker {
             return false;
         }
         let is_left = subs.tidy(TIDY_STEPS_PER_TURN);
-        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        self.note_subs_memory(&subs);
         is_left
+    }
+
+    fn note_subs_memory(&self, subs: &SubIndex<SubKey>) {
+        self.subs_memory.borrow_mut().set(subs.memory_in_use());
+        metrics::note_subscription_index_bytes(subs.memory_in_use());
     }
 
     pub fn has_room_for_subscriptions(&self) -> bool {
@@ -440,11 +446,14 @@ impl Worker {
         let can_read =
             |conn: &Conn| !is_restricted || conn.session.borrow().viewer().can_read(&live.event);
         let conns = self.conns.borrow();
+        let mut delivered = 0;
         for key in matched.iter() {
             if let Some(conn) = conns.get(&key.conn).filter(|conn| can_read(conn)) {
                 self.push_to(conn, |session| session.deliver(self, key.slot, &live.body));
+                delivered += 1;
             }
         }
+        metrics::count_deliveries(delivered);
     }
 
     fn push_to(&self, conn: &Conn, push: impl FnOnce(&mut Session)) {
@@ -558,8 +567,11 @@ impl Worker {
                     asks_to_vanish,
                     budget,
                 };
-                if self.writer.send(incoming).is_err() {
-                    tracing::error!("cannot store an event because the writer has stopped");
+                match self.writer.send(incoming) {
+                    Ok(()) => metrics::count_requested_write(),
+                    Err(_) => {
+                        tracing::error!("cannot store an event because the writer has stopped");
+                    }
                 }
                 Ok(())
             }
@@ -675,6 +687,7 @@ mod tests {
     use crate::country_rules::CountryRules;
     use crate::flow::EventBody;
     use crate::load::Load;
+    use crate::metrics::Metrics;
     use crate::policy;
     use crate::query::{Slice, SliceEnd, SliceLimits, run_slice};
     use crate::read_rules::read_rules;
@@ -1703,6 +1716,25 @@ mod tests {
         assert!(turns <= 30, "{turns}");
         assert!(!caller.register_some(&stage));
         assert_eq!(stage.worker.subs.borrow().len(), 3);
+    }
+
+    #[test]
+    fn 分割登録の途中の数を計測値に出し_接続が終われば引く() {
+        let metrics = Metrics::default();
+        metrics.recorder().count_on_this_thread();
+        let ongoing = || metrics.totals().ongoing_registrations();
+        let stage = stage(|_| {});
+        for finishes in [true, false] {
+            let caller = Caller::join(&stage);
+            caller.send(&stage, &json!(["REQ", "s", many_topics(0, 2000)]));
+            assert_eq!(ongoing(), 1);
+            if finishes {
+                caller.finish_registering(&stage);
+                assert_eq!(ongoing(), 0);
+            }
+            drop(caller);
+            assert_eq!(ongoing(), 0);
+        }
     }
 
     #[test]

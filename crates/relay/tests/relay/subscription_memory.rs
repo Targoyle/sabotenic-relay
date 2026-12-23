@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::common::TestRelay;
+use crate::metrics::{read_metrics, serve_metrics};
 use crate::source_limits::{behind_proxy, connect_from};
 use crate::sync::open_empty;
 
@@ -34,6 +35,7 @@ fn 接続元のメモリの上限を超える_req_と_count_は理由を付け�
     let relay = TestRelay::start(|config| {
         config.limits.max_subscription_memory_mib = 10;
         config.limits.max_subscription_memory_percent_per_ip = 4;
+        serve_metrics(config);
     });
     let long_value = |name: &str| json!({"#r": [name.repeat(100_000)], "limit": 0});
     let mut first = relay.connect();
@@ -54,6 +56,10 @@ fn 接続元のメモリの上限を超える_req_と_count_は理由を付け�
             "{reason}"
         );
     }
+    let page = read_metrics(&relay);
+    let closed = |reason| page.labeled("sabotenic_requests_closed_total", reason);
+    assert_eq!(closed("source_memory_full"), 2.0);
+    assert_eq!(page.sum("sabotenic_requests_closed_total"), 2.0);
     second.query(
         "short",
         json!({"#r": ["https://relay.example/"], "limit": 0}),
@@ -61,6 +67,34 @@ fn 接続元のメモリの上限を超える_req_と_count_は理由を付け�
     first.send(json!(["CLOSE", "a"]));
     first.query("b", json!({"kinds": [1], "limit": 0}));
     second.query("d", long_value("d"));
+}
+
+#[test]
+fn 接続元の値の数の上限を超えた要求は_メモリの上限とは別の理由で計測値に数える() {
+    const VALUES: usize = 2_000;
+    let relay = TestRelay::start(|config| {
+        config.nips.nip77 = true;
+        config.limits.max_filter_values_per_request = VALUES;
+        config.limits.max_filter_values_per_connection = VALUES;
+        config.limits.max_filter_values_per_ip = VALUES;
+        serve_metrics(config);
+    });
+    let mut first = relay.connect();
+    let mut second = relay.connect();
+    first.query("a", json!({"kinds": [1, 2], "limit": 0}));
+    let kinds: Vec<usize> = (1..VALUES).collect();
+    second.send(json!(["REQ", "b", {"kinds": kinds, "limit": 0}]));
+    assert_eq!(second.recv()[0], "CLOSED");
+    open_empty(&mut second, "c", &json!({"kinds": kinds}));
+    assert_eq!(second.recv()[0], "NEG-ERR");
+    let page = read_metrics(&relay);
+    for name in [
+        "sabotenic_requests_closed_total",
+        "sabotenic_syncs_refused_total",
+    ] {
+        assert_eq!(page.labeled(name, "source_too_heavy"), 1.0, "{name}");
+        assert_eq!(page.sum(name), 1.0, "{name}");
+    }
 }
 
 #[test]

@@ -4,6 +4,7 @@ use sabotenic_relay::config::{Config, PublicUrl};
 use serde_json::json;
 
 use crate::common::*;
+use crate::metrics::{read_metrics, serve_metrics};
 use crate::source_limits::{behind_proxy, connect_from};
 
 const PUBLIC_URL: &str = "wss://relay.example/";
@@ -239,6 +240,37 @@ fn 記録の上限に達すると_消すものが無い公開鍵の依頼だけ�
     let ask = request(1, now(), PUBLIC_URL);
     client.publish_accepted(&ask);
     assert_eq!(remaining(&mut client), ids(&[&ask]));
+}
+
+#[test]
+fn 消去依頼の結果と_消去にかかわる拒否の理由を_計測値に数える() {
+    let relay = TestRelay::start(|config| {
+        supporting_vanish(config);
+        serve_metrics(config);
+        config.storage.max_vanish_marks = 0;
+    });
+    let mut client = relay.connect();
+    let old = note(1, now() - 100, "old");
+    client.publish_accepted(&old);
+    client.publish_accepted(&request(1, now(), PUBLIC_URL));
+    for refused in [
+        old,
+        request(2, now(), PUBLIC_URL),
+        request(1, now(), "wss://other.example/"),
+    ] {
+        assert!(!client.publish(&refused).0);
+    }
+    let page = read_metrics(&relay);
+    for (result, count) in [("stored", 2.0), ("refused", 3.0)] {
+        assert_eq!(page.labeled("sabotenic_events_total", result), count);
+    }
+    for reason in ["vanished", "vanish_limit", "not_for_this_relay"] {
+        let refused = page.labeled("sabotenic_events_refused_total", reason);
+        assert_eq!(refused, 1.0, "{reason}");
+    }
+    assert_eq!(page.value("sabotenic_commit_events_total"), 4.0);
+    assert_eq!(page.value("sabotenic_event_ok_seconds_count"), 4.0);
+    assert_eq!(page.value("sabotenic_write_queue_events"), 0.0);
 }
 
 #[test]
