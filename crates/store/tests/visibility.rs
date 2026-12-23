@@ -499,6 +499,41 @@ fn 制限に当たり得ないフィルターの処理コストは規則の有�
 }
 
 #[test]
+fn 範囲の_kind_に制限が無ければレコードを読まずに数える() {
+    let events = [
+        event(1, ALICE, NOTE, 100, &[]),
+        event(2, ALICE, DIRECT_MESSAGE, 200, &[]),
+        event(3, ALICE, NOTE, 300, &[]),
+    ];
+    let by_kind = Filter {
+        kinds: Some(vec![NOTE, DIRECT_MESSAGE]),
+        ..Filter::default()
+    };
+    let by_author = Filter {
+        authors: Some(vec![[ALICE; 32], [BOB; 32]]),
+        ..by_kind.clone()
+    };
+    let broken_after = |serial: u64| {
+        let t = TestStore::new();
+        t.write_many(&events);
+        t.edit(|dir| put_raw(dir, "events", &serial.to_be_bytes(), b"broken"))
+    };
+    let count = |t: &TestStore, filter: &Filter, people: &[u8]| {
+        let mut count = Count::for_viewer(vec![filter.clone()], NOW, viewer(people));
+        let result = t.store.count_step(&mut count, usize::MAX);
+        result.map(|_| count.total()).ok()
+    };
+
+    let with_broken_note = broken_after(1);
+    let with_broken_message = broken_after(2);
+    for filter in [&by_kind, &by_author] {
+        assert_eq!(count(&with_broken_note, filter, &[BOB]), Some(2));
+        assert_eq!(count(&with_broken_note, filter, &[ALICE]), Some(3));
+        assert_eq!(count(&with_broken_message, filter, &[BOB]), None);
+    }
+}
+
+#[test]
 fn 宛先の多いイベントを確認する処理コストも計上する() {
     let t = TestStore::new();
     let mut crowded = event(1, ALICE, GIFT_WRAP, 100, &[]);
