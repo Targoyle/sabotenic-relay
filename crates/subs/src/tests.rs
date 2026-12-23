@@ -4,7 +4,7 @@ use proptest::{collection::vec, option, prelude::*};
 use sabotenic_proto::{Event, Filter, TagFilter};
 
 use super::*;
-use crate::cost::{copies_during, steps_during};
+use crate::cost::{copies_during, steps_during, update_steps_during};
 
 impl<K: Copy + Eq + Hash> SubIndex<K> {
     fn check(&self) {
@@ -23,12 +23,18 @@ impl<K: Copy + Eq + Hash> SubIndex<K> {
         }
         let insertions_heap = self.insertions.values().map(|i| i.draft.heap_bytes());
         assert_eq!(self.insertions_heap_bytes, insertions_heap.sum::<usize>());
+        let restarted = self.insertions.values().filter(|i| i.is_restarted);
+        assert_eq!(self.restarted_insertions, restarted.count());
         assert!(self.memory_in_use() <= self.memory_usage());
         assert!(self.memory_of_live_subs() <= self.memory_in_use());
         if self.is_tidy {
             assert!(self.vacating.is_none() && !self.current.has_dying_subs());
             let tolerated = Pace::USUAL.tolerated_free_bytes;
-            assert!(!self.current.is_worth_vacating(tolerated) || self.is_empty());
+            assert!(
+                self.restarted_insertions > 0
+                    || self.is_empty()
+                    || !self.current.is_worth_vacating(tolerated)
+            );
         }
     }
 
@@ -521,7 +527,7 @@ impl Load {
     fn most_in_any_order(&self, pace: Pace) -> usize {
         TIMES_THE_GUIDE_IN_ANY_ORDER * self.guide()
             + pace.tolerated_free_bytes
-            + pace.tolerated_backlog_bytes
+            + pace.tolerated_backlog_bytes.min(1 << 40)
             + SMALL_BACKLOG
     }
 }
@@ -803,6 +809,95 @@ fn 使用中メモリ量で受け入れを制限しても確保量は上限の�
     }
 }
 
+#[test]
+fn 上乗せを止めても使用中メモリ量で制限すれば確保量は上限の三倍に収まる() {
+    const LIMIT: usize = 4 << 20;
+    const STEPS: usize = 500;
+    const TIDIES_BEFORE_REFUSAL: usize = 8;
+    for calls_per_tidy in [1, 100, usize::MAX] {
+        for first_shape in 0..2 {
+            let mut index = SubIndex::tidied_by_caller();
+            let (mut next, mut calls, mut most) = (0, 0, 0);
+            for turn in 0..SHAPES.len() {
+                let (_, filters_for) = SHAPES[(first_shape + turn * 3) % SHAPES.len()];
+                let mut subscribed = Vec::new();
+                let mut after_call = |index: &mut SubIndex<usize>| {
+                    calls += 1;
+                    if calls % calls_per_tidy == 0 {
+                        index.tidy(STEPS);
+                    }
+                    most = most.max(index.memory_usage());
+                };
+                loop {
+                    let mut tidies = 0;
+                    while index.memory_in_use() >= LIMIT
+                        && tidies < TIDIES_BEFORE_REFUSAL
+                        && index.tidy(STEPS)
+                    {
+                        tidies += 1;
+                    }
+                    if index.memory_in_use() < LIMIT {
+                        index.insert(next, &filters_for(next));
+                        subscribed.push(next);
+                        next += 1;
+                        after_call(&mut index);
+                    } else if tidies < TIDIES_BEFORE_REFUSAL {
+                        break;
+                    }
+                }
+                for key in subscribed {
+                    index.remove(&key);
+                    after_call(&mut index);
+                }
+            }
+            assert!(most > LIMIT, "{first_shape} {calls_per_tidy}: {most}");
+            assert!(most <= 3 * LIMIT, "{first_shape} {calls_per_tidy}: {most}");
+        }
+    }
+}
+
+#[test]
+fn 上乗せを止めると解除と照合では何も進めず使用中の量に計上し続ける() {
+    const SUBS: usize = 40;
+    let surcharges = [
+        (SubIndex::new(), true),
+        (SubIndex::tidied_by_caller(), false),
+    ];
+    for (mut index, is_surcharged) in surcharges {
+        for key in 0..SUBS {
+            index.insert(key, &distinct_large_values(key));
+        }
+        let before = index.memory_in_use();
+        let ev = event_for_all(SUBS);
+        let spent = update_steps_during(|| {
+            for key in 1..SUBS {
+                assert_eq!(index.remove(&key), Some(LARGE));
+                assert_eq!(index.matched(&ev).len(), SUBS - key);
+            }
+        });
+        if is_surcharged {
+            assert!(spent > SUBS * LARGE, "{spent}");
+            continue;
+        }
+        assert_eq!(spent, 0);
+        index.check();
+        let in_use = index.memory_in_use();
+        assert!(in_use.abs_diff(before) < 4096, "{before} -> {in_use}");
+
+        let filters = distinct_values(1_000_000, 500);
+        let spent = update_steps_during(|| {
+            index.insert(SUBS, &filters);
+        });
+        let building = most_steps_to_build(&filters);
+        assert!((2 * 500..=building + 2 * 501).contains(&spent), "{spent}");
+        assert!(index.tidy(0));
+        index.tidy_up();
+        index.check();
+        let in_use = index.memory_in_use();
+        assert!(in_use < before / SUBS * 2, "{before} -> {in_use}");
+    }
+}
+
 fn has_room_after_tidying(index: &mut SubIndex<usize>, limit: usize, steps: usize) -> bool {
     while index.memory_in_use() >= limit && index.tidy(steps) {}
     index.memory_in_use() < limit
@@ -1035,10 +1130,10 @@ fn 段階的登録の途中でコンパクションが始まってもやり直�
         assert_eq!(index.insert_some(SUBS, &new, 100), None);
     }
     let mut removed = 0;
-    while !index.insertions.is_empty() {
+    while index.restarted_insertions == 0 {
         assert_eq!(index.remove(&removed), Some(LARGE));
         removed += 1;
-        while !index.insertions.is_empty() && index.tidy(100) {}
+        while index.restarted_insertions == 0 && index.tidy(100) {}
     }
     assert!(index.vacating.is_some());
     index.check();
@@ -1049,6 +1144,172 @@ fn 段階的登録の途中でコンパクションが始まってもやり直�
     index.check();
     let expected: Vec<usize> = (removed..=SUBS).collect();
     assert_eq!(index.matched(&event_for_all(SUBS + 1)), expected);
+}
+
+const STEPS_PER_VALUE_INSERTED: usize = 2;
+const VALUES_SORTED_PER_STEP: usize = 16;
+
+fn most_steps_to_build(filters: &[Filter]) -> usize {
+    let values = count_values(filters);
+    STEPS_PER_VALUE_INSERTED * values + values / VALUES_SORTED_PER_STEP + 2 * filters.len()
+}
+
+fn most_calls_to_insert(filters: &[Filter], steps: usize) -> usize {
+    let attempts = 2;
+    attempts * (most_steps_to_build(filters).div_ceil(steps / 2) + 1)
+}
+
+#[test]
+fn 他の購読の登録と解除が続いても分割登録は決まった回数以内に完了する() {
+    const STEPS: usize = 100;
+    const CHURNED: usize = 16;
+    let filters = distinct_large_values(0);
+    let churned: Vec<Vec<Filter>> = (0..CHURNED)
+        .map(|n| distinct_values(n + 1000, 200))
+        .collect();
+    let most_calls = most_calls_to_insert(&filters, STEPS);
+    for pace in [Pace::USUAL, WITHOUT_TOLERATED_BACKLOG] {
+        for keys_inserted_together in [1, 3] {
+            let mut index = SubIndex::with_settings(WHOLE_HASH, pace);
+            let mut finished_after = vec![None; keys_inserted_together];
+            let (mut compactions, mut was_vacating) = (0, false);
+            for call in 1..=most_calls {
+                for (key, finished) in finished_after.iter_mut().enumerate() {
+                    if finished.is_none() && index.insert_some(key, &filters, STEPS).is_some() {
+                        *finished = Some(call);
+                    }
+                }
+                let mut watch = |index: &SubIndex<usize>| {
+                    let is_vacating = index.vacating.is_some();
+                    compactions += usize::from(is_vacating && !was_vacating);
+                    was_vacating = is_vacating;
+                };
+                for (key, filters) in (100..).zip(&churned) {
+                    index.insert(key, filters);
+                    watch(&index);
+                }
+                for key in 100..100 + CHURNED {
+                    index.remove(&key);
+                    watch(&index);
+                }
+            }
+            let setting = (pace.tolerated_backlog_bytes, keys_inserted_together);
+            assert!(
+                finished_after.iter().all(Option::is_some),
+                "{setting:?} {most_calls}: {finished_after:?}, {compactions}"
+            );
+            assert!(compactions > 0, "{setting:?}");
+            index.check();
+            let expected: Vec<usize> = (0..keys_inserted_together).collect();
+            assert_eq!(index.matched(&event_for_all(1)), expected);
+        }
+    }
+}
+
+#[test]
+fn やり直した分割登録がある間はコンパクションを延期し完了か取り消しで再開する() {
+    const SMALL_SUBS: usize = 50_000;
+    let filters = distinct_large_values(0);
+    let most_when_compacted = {
+        let mut load = Load::of(&filters);
+        load.add(Load::of(&filters));
+        load.most_when_tidy(Pace::USUAL)
+    };
+    for is_canceled in [false, true] {
+        let mut index = index_of_large_subs(1);
+        let resubscribe = |index: &mut SubIndex<usize>| {
+            for n in 0..SMALL_SUBS {
+                index.insert(100 + n, &distinct_values(100_000 + n, 1));
+            }
+            let peak = index.memory_usage();
+            for n in 0..SMALL_SUBS {
+                index.remove(&(100 + n));
+            }
+            index.tidy_up();
+            index.check();
+            peak
+        };
+        assert_eq!(index.insert_some(1, &filters, 100), None);
+        resubscribe(&mut index);
+        assert_eq!(index.restarted_insertions, 1);
+
+        let peak = resubscribe(&mut index);
+        assert!(peak > 2 * most_when_compacted);
+        let (usage, in_use) = (index.memory_usage(), index.memory_in_use());
+        assert!(usage > peak / 2, "{peak} -> {usage}");
+        assert!(in_use < most_when_compacted, "{in_use}");
+        assert!(resubscribe(&mut index) < peak * 11 / 10);
+
+        if is_canceled {
+            assert_eq!(index.remove(&1), None);
+        } else {
+            while index.insert_some(1, &filters, 100).is_none() {}
+        }
+        assert!(index.tidy(0));
+        index.tidy_up();
+        index.check();
+        let left = index.memory_usage();
+        assert!(left < most_when_compacted, "{peak} -> {left}");
+    }
+}
+
+const MOST_STEPS_TO_RELEASE_A_CHUNK: usize = 200;
+
+fn most_steps_inserting_in_slices(
+    index: &mut SubIndex<usize>,
+    key: usize,
+    filters: &[Filter],
+    steps: usize,
+) -> (usize, Inserted) {
+    let mut most = 0;
+    loop {
+        let mut inserted = None;
+        let spent = update_steps_during(|| inserted = index.insert_some(key, filters, steps));
+        most = most.max(spent);
+        if let Some(inserted) = inserted {
+            return (most, inserted);
+        }
+    }
+}
+
+#[test]
+fn 分割登録のどの呼び出しも指定した処理コストを超えない() {
+    const SUBS: usize = 40;
+    const REPLACED: usize = 4;
+    let sorting = LARGE / VALUES_SORTED_PER_STEP;
+    for steps in [2, 50, 500] {
+        let mut index = index_of_large_subs(SUBS);
+        for key in REPLACED..SUBS {
+            index.remove(&key);
+        }
+        for key in 0..REPLACED {
+            let filters = distinct_large_values(SUBS + key);
+            let (most, inserted) = most_steps_inserting_in_slices(&mut index, key, &filters, steps);
+            assert_eq!(inserted.replaced_values, Some(LARGE));
+            let limit = steps + 2 * sorting + MOST_STEPS_TO_RELEASE_A_CHUNK;
+            assert!(most <= limit, "{steps}: {most} > {limit}");
+        }
+        index.check();
+    }
+}
+
+#[test]
+fn 値の多い購読を分割登録で置き換えても最後の呼び出しに解放を上乗せしない() {
+    const STEPS: usize = 50;
+    for (pace, replaced) in [(Pace::USUAL, 100_000), (WITHOUT_TOLERATED_BACKLOG, LARGE)] {
+        let mut index = SubIndex::with_settings(WHOLE_HASH, pace);
+        index.insert(1, &distinct_values(0, replaced));
+        let few = [kinds(&[1])];
+        let (most, inserted) = most_steps_inserting_in_slices(&mut index, 1, &few, STEPS);
+        assert_eq!(inserted.replaced_values, Some(replaced));
+        let limit = STEPS + MOST_STEPS_TO_RELEASE_A_CHUNK;
+        assert!(most <= limit, "{replaced}: {most} > {limit}");
+        index.check();
+        assert_eq!(index.matched(&event()), [1]);
+        assert!(index.tidy(0));
+        index.tidy_up();
+        assert!(index.memory_usage() < 2 * Pace::USUAL.tolerated_free_bytes);
+    }
 }
 
 #[test]
@@ -1279,6 +1540,7 @@ struct Compared {
     model: BTreeMap<u8, Vec<Filter>>,
     started: BTreeMap<u8, Vec<Filter>>,
     load: Load,
+    heaviest_load_while_deferring: Option<Load>,
 }
 
 impl Compared {
@@ -1350,7 +1612,7 @@ impl Compared {
 
     fn tidy(&mut self, steps: usize) -> Result<(), TestCaseError> {
         if !self.index.tidy(steps) {
-            let most = self.load_with_started().most_when_tidy(self.index.pace);
+            let most = self.load_kept_in_memory().most_when_tidy(self.index.pace);
             let used = self.index.memory_usage();
             prop_assert!(used <= most, "{} > {}", used, most);
         }
@@ -1363,17 +1625,29 @@ impl Compared {
         load
     }
 
-    fn check(&self) -> Result<(), TestCaseError> {
+    fn load_kept_in_memory(&mut self) -> Load {
+        let load = self.load_with_started();
+        let is_deferring = self.index.restarted_insertions > 0
+            || (self.heaviest_load_while_deferring.is_some() && !self.index.is_tidy);
+        self.heaviest_load_while_deferring = is_deferring.then(|| {
+            (self.heaviest_load_while_deferring)
+                .filter(|heaviest| heaviest.guide() > load.guide())
+                .unwrap_or(load)
+        });
+        self.heaviest_load_while_deferring.unwrap_or(load)
+    }
+
+    fn check(&mut self) -> Result<(), TestCaseError> {
+        let load = self.load_kept_in_memory();
         let Self { index, model, .. } = self;
         index.check();
         prop_assert_eq!(index.len(), model.len());
-        for (key, filters) in model {
+        for (key, filters) in &*model {
             prop_assert_eq!(index.values_of(key), Some(count_values(filters)));
         }
         let live = model.values().flatten().filter(|f| !f.is_empty_set());
         prop_assert_eq!(index.filter_count(), live.count());
 
-        let load = self.load_with_started();
         let (used, most) = (index.memory_usage(), load.most_in_any_order(index.pace));
         prop_assert!(used <= most, "{} > {}", used, most);
         let (in_use, guide) = (index.memory_of_live_subs(), load.guide() + SMALL_FIXED_COST);
@@ -1392,6 +1666,7 @@ fn compare_with_brute_force(
         model: BTreeMap::new(),
         started: BTreeMap::new(),
         load: Load::default(),
+        heaviest_load_while_deferring: None,
     };
     for op in ops {
         match op {
@@ -1423,7 +1698,12 @@ fn compare_with_brute_force(
 fn pace() -> impl Strategy<Value = Pace> {
     let usual = Pace::USUAL;
     let free = prop_oneof![Just(0), Just(1024), Just(usual.tolerated_free_bytes)];
-    let backlog = prop_oneof![Just(0), Just(1024), Just(usual.tolerated_backlog_bytes)];
+    let backlog = prop_oneof![
+        Just(0),
+        Just(1024),
+        Just(usual.tolerated_backlog_bytes),
+        Just(Pace::LEFT_TO_CALLER.tolerated_backlog_bytes),
+    ];
     let steps = prop_oneof![Just(0), 1..6usize, Just(usual.steps_per_call)];
     (free, backlog, steps).prop_map(|(free, backlog, steps_per_call)| Pace {
         tolerated_free_bytes: free,
