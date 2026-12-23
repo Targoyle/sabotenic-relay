@@ -151,6 +151,36 @@ fn 禁止した公開鍵の投稿を拒否し_解除すると受け付ける() {
 }
 
 #[test]
+fn 禁止した公開鍵からの消去依頼も受け付け_本人のイベントを消す() {
+    let relay = TestRelay::start(|config| {
+        with_management(config);
+        config.nips.nip62 = true;
+        config.management.only_allowed_pubkeys_can_write = true;
+    });
+    let mut admin = Admin::new();
+    let mut client = relay.connect();
+    let old = note(1, now() - 100, "old");
+    let pubkey = json!([author(&old)]);
+    assert_eq!(admin.call(&relay, "allowpubkey", &pubkey), TRUE);
+    client.publish_accepted(&old);
+
+    let names_every_relay = vec!["relay".to_owned(), "ALL_RELAYS".to_owned()];
+    let ask = SigningKey::from_seed(1).sign_event(now(), 62, vec![names_every_relay], "");
+    assert_eq!(admin.call(&relay, "banpubkey", &pubkey), TRUE);
+    for (method, target) in [
+        ("disallowkind", json!([62])),
+        ("banevent", json!([hex_id(&ask)])),
+    ] {
+        assert_eq!(admin.call(&relay, method, &target), TRUE);
+    }
+    assert!(!client.publish(&note(1, now(), "banned")).0);
+    client.publish_accepted(&ask);
+    let left = client.query("s", json!({"authors": [author(&old)]}));
+    let left: Vec<&Value> = left.iter().map(|event| &event["id"]).collect();
+    assert_eq!(left, [&json!(hex_id(&ask))]);
+}
+
+#[test]
 fn 禁止したイベントを拒否し_許可したイベントは_kind_の制限を受けない() {
     let relay = TestRelay::start(|config| {
         with_management(config);

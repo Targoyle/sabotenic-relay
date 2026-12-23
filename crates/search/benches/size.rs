@@ -96,6 +96,62 @@ fn report_memory(corpus: &Corpus) {
     }
 }
 
+fn random_text(first: char, last: char, bytes: usize) -> String {
+    let mut rng = Rng::new(SEED);
+    let span = last as usize - first as usize + 1;
+    let mut text = String::new();
+    while text.len() < bytes {
+        text.extend(char::from_u32(first as u32 + rng.below(span) as u32));
+    }
+    text
+}
+
+fn posts_joined(corpus: &Corpus, bytes: usize) -> String {
+    let mut text = String::new();
+    let mut post = 0;
+    while text.len() < bytes {
+        text.push_str(&corpus.post(post));
+        text.push('\n');
+        post += 1;
+    }
+    text
+}
+
+fn report_long_texts(corpus: &Corpus) {
+    println!(
+        "\n{:<10} {:>10} {:>8} {:>12} {:>12} {:>12} {:>12}",
+        "long text", "bytes", "grams", "memory", "segment", "segment/text", "fastest add"
+    );
+    for bytes in [2_000, 8_000, 32_000, 125_000] {
+        for (name, text) in [
+            ("posts", posts_joined(corpus, bytes)),
+            ("kanji", random_text('一', '鿿', bytes)),
+            ("hangul", random_text('가', '힣', bytes)),
+            ("latin", random_text('à', 'ɏ', bytes)),
+        ] {
+            let text = NormalizedText::new(&text);
+            let (mut index, mut fastest) = (MemoryIndex::new(), Duration::MAX);
+            for _ in 0..10 {
+                index = MemoryIndex::new();
+                let started = Instant::now();
+                index.add(1, &text).expect("空のインデックスに追加している");
+                fastest = fastest.min(started.elapsed());
+            }
+            let segment = index.to_segment();
+            println!(
+                "{name:<10} {:>10} {:>8} {:>12} {:>12} {:>12.2} {fastest:>12.1?}",
+                text.as_str().len(),
+                Segment::open(&segment)
+                    .expect("生成直後のセグメント")
+                    .gram_count(),
+                index.memory_usage(),
+                segment.len(),
+                segment.len() as f64 / text.as_str().len() as f64,
+            );
+        }
+    }
+}
+
 fn report_merge(parts: &[Vec<u8>], docs: u64) -> Vec<u8> {
     let opened: Vec<Segment<'_>> = (parts.iter())
         .map(|bytes| Segment::open(bytes).expect("生成直後のセグメント"))
@@ -191,6 +247,7 @@ fn report_wrong_candidates(corpus: &Corpus, merged: &[u8]) {
 fn main() {
     let corpus = Corpus::new(SEED);
     report_memory(&corpus);
+    report_long_texts(&corpus);
     for docs in wanted_docs() {
         println!("\n{docs} documents");
         let part = docs / PARTS;

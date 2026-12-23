@@ -40,6 +40,7 @@ pub struct Writer {
     waiting: FairQueue<QueuedFor, IncomingEvent>,
     pace: CommitPace,
     is_refusing: bool,
+    vanish_limit_reports: RepeatedReports<()>,
     refusal_reports: RepeatedReports<bool>,
     space_warnings: SpaceWarnings,
 }
@@ -136,6 +137,7 @@ impl Writer {
             waiting: FairQueue::default(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
+            vanish_limit_reports: RepeatedReports::default(),
             refusal_reports: RepeatedReports::default(),
             space_warnings: SpaceWarnings::default(),
         }
@@ -224,7 +226,7 @@ impl Writer {
         let items = batch()
             .zip(&refusals)
             .filter(|(_, refusal)| refusal.is_none())
-            .map(|(incoming, _)| (&incoming.live.event, incoming.live.body.json()));
+            .map(|(incoming, _)| incoming.to_write());
         let (written, backlog) = match self.store.write_batch(items, now, self.options.budget) {
             Ok(written) => {
                 self.note_outcomes(&written.outcomes);
@@ -247,6 +249,7 @@ impl Writer {
 
     fn refuse(&self, incoming: &IncomingEvent) -> Option<EventRefusal> {
         match incoming.submitter {
+            Submitter::Client { .. } if incoming.asks_to_vanish => None,
             Submitter::Client { .. } => {
                 let configured_kinds = self.moderation.configured_kinds();
                 self.moderation
@@ -291,7 +294,7 @@ impl Writer {
                             result,
                         });
                     }
-                    if matches!(result, WriteResult::Decided(outcome) if outcome.is_stored()) {
+                    if matches!(result, WriteResult::Decided(outcome) if has_used_quota(outcome)) {
                         charge.keep();
                     }
                 }
@@ -367,6 +370,16 @@ impl Writer {
     }
 
     fn note_outcomes(&mut self, outcomes: &[WriteOutcome]) {
+        if outcomes.contains(&WriteOutcome::VanishLimitReached)
+            && let Some(unreported) = self
+                .vanish_limit_reports
+                .due((), tokio::time::Instant::now())
+        {
+            tracing::error!(
+                unreported,
+                "refusing requests to vanish; storage.max_vanish_marks is reached"
+            );
+        }
         let is_refusing = if outcomes.contains(&WriteOutcome::Full) {
             true
         } else if outcomes.iter().any(|outcome| outcome.is_stored()) {
@@ -388,6 +401,10 @@ impl Writer {
             tracing::info!(unreported, "events can be stored again");
         }
     }
+}
+
+fn has_used_quota(outcome: WriteOutcome) -> bool {
+    outcome.is_stored() || outcome == WriteOutcome::VanishLimitReached
 }
 
 #[cfg(test)]
@@ -510,6 +527,7 @@ mod tests {
                     .unwrap(),
             },
             budget: budget.try_reserve(&live).unwrap(),
+            asks_to_vanish: false,
             live,
         }
     }
@@ -1026,10 +1044,10 @@ mod tests {
 
     #[test]
     fn 消去の依頼には_消し終える前でも_見えなくなった時点で応答する() {
-        let mut running = bench(8 * 1024 * 1024, 4096).start();
+        let running = bench(8 * 1024 * 1024, 4096).start();
         let events = [note_by(1, "a"), note_by(1, "b"), note_by(2, "c")];
         for event in &events {
-            running.send(event);
+            store_before_it_expires(&running.store, event);
         }
         let eraser = Eraser::new(running.tasks.clone());
         let store = running.store.clone();
@@ -1038,9 +1056,6 @@ mod tests {
                 .each_ref()
                 .map(|event| store.contains(&event.id).unwrap())
         };
-        while stored() != [true; 3] {
-            running.next_message_within(Duration::from_millis(1));
-        }
         let event = Banned::Event(events[2].id.into());
         ban(&running.moderation, Decision::Ban, event);
         assert_eq!(eraser.erase(event), Ok(()));

@@ -1,61 +1,113 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Load {
+    pub values: usize,
+    pub bytes: usize,
+}
+
+impl Load {
+    pub const fn of_bytes(bytes: usize) -> Self {
+        Self { values: 0, bytes }
+    }
+
+    #[cfg(test)]
+    pub const UNLIMITED: Self = Self {
+        values: usize::MAX,
+        bytes: usize::MAX,
+    };
+
+    pub fn saturating_sub(self, other: Self) -> Self {
+        Self {
+            values: self.values.saturating_sub(other.values),
+            bytes: self.bytes.saturating_sub(other.bytes),
+        }
+    }
+
+    fn min(self, other: Self) -> Self {
+        Self {
+            values: self.values.min(other.values),
+            bytes: self.bytes.min(other.bytes),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverLimit {
+    Values,
+    Bytes,
+}
 
 #[derive(Debug, Clone)]
 pub struct SourceLoad {
-    used: Arc<AtomicUsize>,
-    max: usize,
+    used: Arc<Mutex<Load>>,
+    max: Load,
 }
 
 impl SourceLoad {
-    pub fn with_limit(max: usize) -> Self {
+    pub fn with_limit(max: Load) -> Self {
         Self {
             used: Arc::default(),
-            max: if max == 0 { usize::MAX } else { max },
+            max,
         }
     }
 
     #[cfg(test)]
-    pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+    pub fn used(&self) -> Load {
+        *self.lock()
     }
 
-    fn try_add(&self, amount: usize) -> bool {
-        let with_amount = |used: usize| used.checked_add(amount).filter(|sum| *sum <= self.max);
-        self.used
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, with_amount)
-            .is_ok()
+    fn lock(&self) -> MutexGuard<'_, Load> {
+        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn try_add(&self, amount: Load) -> Result<(), OverLimit> {
+        let within = |used: usize, amount: usize, max: usize| {
+            used.checked_add(amount).filter(|sum| *sum <= max)
+        };
+        let mut used = self.lock();
+        *used = Load {
+            values: within(used.values, amount.values, self.max.values).ok_or(OverLimit::Values)?,
+            bytes: within(used.bytes, amount.bytes, self.max.bytes).ok_or(OverLimit::Bytes)?,
+        };
+        Ok(())
+    }
+
+    fn give_back(&self, amount: Load) {
+        let mut used = self.lock();
+        *used = used.saturating_sub(amount);
     }
 }
 
 #[derive(Debug)]
 pub struct ConnectionLoad {
-    used: usize,
+    used: Load,
     source: SourceLoad,
 }
 
 impl ConnectionLoad {
     pub fn new(source: SourceLoad) -> Self {
-        Self { used: 0, source }
+        Self {
+            used: Load::default(),
+            source,
+        }
     }
 
-    pub fn used(&self) -> usize {
+    pub fn used(&self) -> Load {
         self.used
     }
 
-    #[must_use]
-    pub fn try_add(&mut self, amount: usize) -> bool {
-        let is_within_limit = self.source.try_add(amount);
-        if is_within_limit {
-            self.used += amount;
-        }
-        is_within_limit
+    pub fn try_add(&mut self, amount: Load) -> Result<(), OverLimit> {
+        self.source.try_add(amount)?;
+        self.used.values += amount.values;
+        self.used.bytes += amount.bytes;
+        Ok(())
     }
 
-    pub fn give_back(&mut self, amount: usize) {
+    pub fn give_back(&mut self, amount: Load) {
         let returned = amount.min(self.used);
-        self.used -= returned;
-        self.source.used.fetch_sub(returned, Ordering::Relaxed);
+        self.used = self.used.saturating_sub(returned);
+        self.source.give_back(returned);
     }
 
     pub fn give_back_everything(&mut self) {
@@ -73,66 +125,79 @@ impl Drop for ConnectionLoad {
 mod tests {
     use super::*;
 
+    const MAX: Load = load(10, 1000);
+
+    const fn load(values: usize, bytes: usize) -> Load {
+        Load { values, bytes }
+    }
+
     #[test]
     fn 接続元の合計上限を超える分は拒否し計上しない() {
-        let source = SourceLoad::with_limit(10);
+        let source = SourceLoad::with_limit(MAX);
         let mut first = ConnectionLoad::new(source.clone());
         let mut second = ConnectionLoad::new(source.clone());
-        assert!(first.try_add(6));
-        assert!(!second.try_add(5));
-        assert!(second.try_add(4));
-        assert!(!first.try_add(1));
-        assert!(!first.try_add(usize::MAX));
-        assert_eq!((first.used(), second.used(), source.used()), (6, 4, 10));
-        first.give_back(2);
-        assert!(second.try_add(2));
-        assert_eq!((first.used(), second.used(), source.used()), (4, 6, 10));
+        assert_eq!(first.try_add(load(6, 500)), Ok(()));
+        assert_eq!(second.try_add(load(5, 0)), Err(OverLimit::Values));
+        assert_eq!(second.try_add(load(4, 501)), Err(OverLimit::Bytes));
+        assert_eq!(second.try_add(load(4, 500)), Ok(()));
+        assert_eq!(first.try_add(load(1, 0)), Err(OverLimit::Values));
+        assert_eq!(first.try_add(load(0, 1)), Err(OverLimit::Bytes));
+        assert_eq!(first.try_add(load(usize::MAX, 0)), Err(OverLimit::Values));
+        assert_eq!(first.try_add(load(0, usize::MAX)), Err(OverLimit::Bytes));
+        assert_eq!(first.used(), load(6, 500));
+        assert_eq!(second.used(), load(4, 500));
+        assert_eq!(source.used(), MAX);
+        first.give_back(load(2, 300));
+        assert_eq!(second.try_add(load(2, 300)), Ok(()));
+        assert_eq!(first.used(), load(4, 200));
+        assert_eq!(second.used(), load(6, 800));
+        assert_eq!(source.used(), MAX);
     }
 
     #[test]
     fn 二重返却やドロップをしても他接続の使用量は減らない() {
-        let source = SourceLoad::with_limit(10);
+        let source = SourceLoad::with_limit(MAX);
         let mut staying = ConnectionLoad::new(source.clone());
-        assert!(staying.try_add(3));
+        assert!(staying.try_add(load(3, 300)).is_ok());
         let mut leaving = ConnectionLoad::new(source.clone());
-        assert!(leaving.try_add(7));
+        assert!(leaving.try_add(load(7, 700)).is_ok());
         leaving.give_back_everything();
-        leaving.give_back(7);
-        assert_eq!(source.used(), 3);
-        assert!(leaving.try_add(5));
+        leaving.give_back(load(7, 700));
+        assert_eq!(source.used(), load(3, 300));
+        assert!(leaving.try_add(load(5, 500)).is_ok());
         drop(leaving);
-        assert_eq!(source.used(), 3);
+        assert_eq!(source.used(), load(3, 300));
     }
 
     #[test]
-    fn 上限が_0_なら制限しない() {
-        let mut load = ConnectionLoad::new(SourceLoad::with_limit(0));
-        assert!(load.try_add(usize::MAX));
-        assert!(!load.try_add(1));
-        load.give_back_everything();
-        assert!(load.try_add(1));
+    fn 上限なしなら制限しない() {
+        let mut unlimited = ConnectionLoad::new(SourceLoad::with_limit(Load::UNLIMITED));
+        assert!(unlimited.try_add(Load::UNLIMITED).is_ok());
+        assert!(unlimited.try_add(load(1, 0)).is_err());
+        unlimited.give_back_everything();
+        assert!(unlimited.try_add(load(1, 1)).is_ok());
     }
 
     #[test]
     fn 複数のスレッドから足しても上限を超えず_全部戻れば_0_になる() {
-        const MAX: usize = 100;
         let source = SourceLoad::with_limit(MAX);
         std::thread::scope(|scope| {
             for _ in 0..4 {
                 scope.spawn(|| {
-                    let mut load = ConnectionLoad::new(source.clone());
+                    let mut own = ConnectionLoad::new(source.clone());
                     for round in 0..10_000 {
-                        if load.try_add(30) {
-                            assert!(source.used() <= MAX);
+                        if own.try_add(load(3, 300)).is_ok() {
+                            let used = source.used();
+                            assert!(used.values <= MAX.values && used.bytes <= MAX.bytes);
                         } else if round % 2 == 0 {
-                            load.give_back_everything();
+                            own.give_back_everything();
                         } else {
-                            load.give_back(30);
+                            own.give_back(load(3, 300));
                         }
                     }
                 });
             }
         });
-        assert_eq!(source.used(), 0);
+        assert_eq!(source.used(), Load::default());
     }
 }

@@ -4,7 +4,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::admission::SourceKey;
 use crate::client_address::Source;
-use crate::load::{ConnectionLoad, SourceLoad};
+use crate::load::{ConnectionLoad, Load, SourceLoad};
+
+fn up_to(max_bytes: usize) -> Load {
+    Load::of_bytes(match max_bytes {
+        0 => usize::MAX,
+        max => max,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryFull {
@@ -28,7 +35,7 @@ pub struct SyncMemory {
 impl SyncMemory {
     pub fn new(max: usize, max_per_source: usize) -> Arc<Self> {
         Arc::new(Self {
-            of_relay: SourceLoad::with_limit(max),
+            of_relay: SourceLoad::with_limit(up_to(max)),
             max_per_source,
             per_source: Mutex::default(),
         })
@@ -39,7 +46,7 @@ impl SyncMemory {
         let mut sources = self.sources();
         let of_source = sources.entry(source).or_insert_with(|| SourceUse {
             shares: 0,
-            load: SourceLoad::with_limit(self.max_per_source),
+            load: SourceLoad::with_limit(up_to(self.max_per_source)),
         });
         of_source.shares += 1;
         SyncShare {
@@ -52,7 +59,7 @@ impl SyncMemory {
 
     #[cfg(test)]
     pub fn used(&self) -> usize {
-        self.of_relay.used()
+        self.of_relay.used().bytes
     }
 
     fn sources(&self) -> MutexGuard<'_, HashMap<SourceKey, SourceUse>> {
@@ -72,16 +79,18 @@ pub struct SyncShare {
 
 impl SyncShare {
     pub fn resize(&mut self, bytes: usize) -> Result<(), MemoryFull> {
-        let held = self.of_relay.used();
+        let held = self.of_relay.used().bytes;
         let Some(growth) = bytes.checked_sub(held) else {
-            self.of_relay.give_back(held - bytes);
-            self.of_source.give_back(held - bytes);
+            let freed = Load::of_bytes(held - bytes);
+            self.of_relay.give_back(freed);
+            self.of_source.give_back(freed);
             return Ok(());
         };
-        if !self.of_source.try_add(growth) {
+        let growth = Load::of_bytes(growth);
+        if self.of_source.try_add(growth).is_err() {
             return Err(MemoryFull::OfSource);
         }
-        if !self.of_relay.try_add(growth) {
+        if self.of_relay.try_add(growth).is_err() {
             self.of_source.give_back(growth);
             return Err(MemoryFull::OfRelay);
         }

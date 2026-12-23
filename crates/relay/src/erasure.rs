@@ -105,9 +105,9 @@ mod tests {
     fn 書き込みスレッドの報告を待って_結果を返す() {
         let (writer, tasks) = channel();
         let writing = std::thread::spawn(move || {
-            for (task, has_erased) in tasks.iter().zip([true, false]) {
-                let WriterTask::Erase(order) = task else {
-                    panic!("消去の依頼が届くはず: {task:?}");
+            for has_erased in [true, false] {
+                let Ok(WriterTask::Erase(order)) = tasks.recv() else {
+                    panic!("消去の依頼が届くはず");
                 };
                 assert_eq!(order.banned, Banned::Event(BANNED.into()));
                 order.report(has_erased);

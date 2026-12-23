@@ -42,6 +42,8 @@ pub enum EventRefusal {
     DataUrl,
     #[error("invalid: event has expired")]
     Expired,
+    #[error("invalid: no relay tag of the request to vanish names this relay or ALL_RELAYS")]
+    NotForThisRelay,
 }
 
 impl EventRefusal {
@@ -63,6 +65,7 @@ impl EventRefusal {
             Self::ContentTooLong { .. } => "content_too_long",
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
+            Self::NotForThisRelay => "not_for_this_relay",
         }
     }
 
@@ -119,7 +122,7 @@ mod tests {
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 16] = [
+    const ALL: [EventRefusal; 17] = [
         EventRefusal::AuthRequired,
         EventRefusal::TooOld,
         EventRefusal::TooNew,
@@ -136,6 +139,7 @@ mod tests {
         too_long(11),
         EventRefusal::DataUrl,
         EventRefusal::Expired,
+        EventRefusal::NotForThisRelay,
     ];
 
     const fn too_long(characters: usize) -> EventRefusal {

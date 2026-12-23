@@ -327,6 +327,8 @@ fn store_options(config: &Config) -> StoreOptions {
     StoreOptions {
         reserved_size: config.reserved_size(),
         max_deletion_marks: storage.max_deletion_marks,
+        max_vanish_marks: storage.max_vanish_marks,
+        max_vanished_wraps: storage.max_vanished_wraps,
         max_readers: storage.max_readers,
         durability: match storage.durability {
             Durability::Full => StoreDurability::Full,
