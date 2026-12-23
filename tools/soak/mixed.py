@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import itertools
 import json
 import time
 from collections.abc import Collection
@@ -81,11 +82,13 @@ def file_bytes(folder: Path) -> int:
 
 
 async def watch(relay: RelayProcess, database: Path, peaks: Peaks) -> None:
-    while True:
+    started_at = time.monotonic()
+    for samples_taken in itertools.count(1):
         metrics = await asyncio.to_thread(relay.metrics)
         peaks.add(relay.memory(), metrics)
         peaks.segments.append(len(list(database.glob(SEGMENTS))))
-        await asyncio.sleep(SAMPLE_SECONDS)
+        next_at = started_at + samples_taken * SAMPLE_SECONDS
+        await asyncio.sleep(max(0.0, next_at - time.monotonic()))
 
 
 async def wait_until_released(relay: RelayProcess, allowed: int) -> dict[str, float]:
