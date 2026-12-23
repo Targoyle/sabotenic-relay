@@ -1618,7 +1618,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 | `connections_open` | | 現在の WebSocket 接続数 |
 | `connections_accepted_total` | | 待ち受けで受け付けた接続の数。HTTP リクエストを読む前に数える |
 | `connections_opened_total` | | WebSocket を開始した接続の数 |
-| `connections_refused_total` | `reason` | WebSocket を開始せずに終えた接続の数。検索ページや NIP-11 への応答は含まない |
+| `connections_refused_total` | `reason` | WebSocket を開始せずに終えた接続の数。検索ページ、NIP-11、アイコンへの応答は、送信が途中で終わったものも含まない |
 | `connections_closed_total` | `reason` | 開始後に終了した接続の数 |
 | `http_responses_total` | `status` | 接続の最初のリクエストに返した HTTP 応答の数。`101` は WebSocket の開始。一覧に無い状態コードは `other` にまとめる |
 

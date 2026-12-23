@@ -297,6 +297,38 @@ fn 接続の数と_拒否と切断の理由を数える() {
     drop(silent);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn 応答を受け取りきらない接続は_拒否に数えない() {
+    use socket2::{Domain, Socket, Type};
+
+    let dir = crate::common::temporary_dir();
+    let icon = dir.path().join("icon.png");
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.resize(256 * 1024, 0);
+    std::fs::write(&icon, &png).unwrap();
+    let relay = start(|config| {
+        config.limits.handshake_timeout_secs = 1;
+        config.web.icon = icon;
+    });
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    socket.set_tcp_mss(536).unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.connect(&relay.address().into()).unwrap();
+    let mut slow = TcpStream::from(socket);
+    slow.write_all(b"GET /icon.png HTTP/1.1\r\nHost: relay.example\r\n\r\n")
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(1_500));
+    let mut answer = Vec::new();
+    let _ = slow.read_to_end(&mut answer);
+    assert!(answer.starts_with(b"HTTP/1.1 200 "));
+    assert!(answer.len() < png.len(), "{}", answer.len());
+
+    let page = read_metrics(&relay);
+    assert_eq!(page.labeled("sabotenic_http_responses_total", "200"), 1.0);
+    assert_eq!(page.sum("sabotenic_connections_refused_total"), 0.0);
+}
+
 #[test]
 fn 公開用の待ち受けは_metrics_に_404_を返し_計測用の待ち受けは_metrics_以外に答えない() {
     let relay = start(|_| {});

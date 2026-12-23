@@ -9,7 +9,7 @@ use bytes::BufMut;
 use sabotenic_ws::{CloseCode, Decoder, DecoderConfig, Message, Role};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::task::{spawn_blocking, yield_now};
-use tokio::time::{Instant, Sleep, sleep_until, timeout};
+use tokio::time::{Instant, Sleep, sleep_until, timeout, timeout_at};
 
 use crate::access_log::Visitor;
 use crate::admission::ConnectionPermit;
@@ -40,14 +40,24 @@ pub async fn serve(
     stream.send_small_writes_at_once();
     let limits = &worker.shared().limits;
     let handshake_timeout = Duration::from_secs(limits.handshake_timeout_secs);
-    let greeting = timeout(
-        handshake_timeout,
+    let deadline = Instant::now() + handshake_timeout;
+    let greeting = timeout_at(
+        deadline,
         shake_hands(&worker, &mut stream, peer, &mut permit),
     )
     .await;
     let opened = match greeting {
         Ok(Ok(Greeting::Opened(opened))) => opened,
-        Ok(Ok(Greeting::Answered)) => return finish_writing(stream).await,
+        Ok(Ok(Greeting::Answered { head, body })) => {
+            let answering = async {
+                stream.write_all(&head).await?;
+                stream.write_all(body).await
+            };
+            if let Ok(Ok(())) = timeout_at(deadline, answering).await {
+                finish_writing(stream).await;
+            }
+            return;
+        }
         Ok(Ok(Greeting::Called(called))) => {
             return answer_call(&worker, stream, called, handshake_timeout).await;
         }
@@ -114,18 +124,18 @@ struct Called {
     visitor: Option<Visitor>,
 }
 
-enum Greeting {
+enum Greeting<'w> {
     Opened(Opened),
-    Answered,
+    Answered { head: Vec<u8>, body: &'w [u8] },
     Called(Called),
 }
 
-async fn shake_hands(
-    worker: &Worker,
+async fn shake_hands<'w>(
+    worker: &'w Worker,
     stream: &mut Stream,
     peer: Source,
     permit: &mut ConnectionPermit,
-) -> io::Result<Greeting> {
+) -> io::Result<Greeting<'w>> {
     let rules = &worker.shared().rules;
     let mut head = Vec::new();
     let mut out = Vec::new();
@@ -162,23 +172,26 @@ async fn shake_hands(
             None
         }
     };
-    stream.write_all(&out).await?;
-    if let Answer::FinishedWithSharedBody(body) = answer {
-        stream.write_all(body).await?;
-    }
     Ok(match answer {
-        Answer::Finished | Answer::FinishedWithSharedBody(_) => Greeting::Answered,
+        Answer::Finished => Greeting::Answered {
+            head: out,
+            body: &[],
+        },
+        Answer::FinishedWithSharedBody(body) => Greeting::Answered { head: out, body },
         Answer::Called(call) => Greeting::Called(Called {
             body: read_body(stream, &call, &head).await?,
             call,
             source,
             visitor,
         }),
-        Answer::Upgraded { head_len } => Greeting::Opened(Opened {
-            early_bytes: head.split_off(head_len.min(head.len())),
-            source,
-            visitor,
-        }),
+        Answer::Upgraded { head_len } => {
+            stream.write_all(&out).await?;
+            Greeting::Opened(Opened {
+                early_bytes: head.split_off(head_len.min(head.len())),
+                source,
+                visitor,
+            })
+        }
     })
 }
 
