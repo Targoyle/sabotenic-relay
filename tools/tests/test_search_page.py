@@ -387,6 +387,20 @@ def test_only_a_clear_completeness_hint_is_used():
     assert answers == ["unknown"] * len(answers)
 
 
+def test_only_a_restricted_address_leaves_the_rest_of_the_relay_readable():
+    refused = "auth-required: this relay only serves authenticated users"
+    address = {"kinds": [30078], "authors": [ALICE_HEX], "#d": ["app"]}
+    assert call_each(
+        "refusesAllReading",
+        ({"kinds": [1]}, refused),
+        ({"kinds": [0], "authors": [ALICE_HEX]}, refused),
+        ({"ids": [EVENT_HEX]}, refused),
+        (address, refused),
+        ({"kinds": [1]}, "error: auth-required: try later"),
+        ({"kinds": [1]}, "rate-limited: too many requests"),
+    ) == [True, True, True, False, False, False]
+
+
 def test_all_wanted_hashtags_are_required():
     tagged = event(tags=[["t", "Cat"], ["t", "猫"]])
     assert call_each(

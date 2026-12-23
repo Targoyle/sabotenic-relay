@@ -318,6 +318,7 @@ const LAST_RETRY_MS = 60000;
 const EMPTY_PAGES_TO_SKIP = 5;
 const READING_SCROLL_PX = 300;
 const SEARCH_NIP = 50;
+const AUTH_REQUIRED = "auth-required:";
 const NOTE = 1;
 const REPOSTS = [6, 16];
 const MAX_KIND = 65535;
@@ -707,6 +708,10 @@ function completenessIn(hints) {
   return known.length === 1 ? known[0] : "unknown";
 }
 
+function refusesAllReading(filter, reason) {
+  return reason.startsWith(AUTH_REQUIRED) && filter["#d"] === undefined;
+}
+
 function describeEmpty({ text, target, words, tags, authors, dates }) {
   if (text === "") {
     return "まだ投稿はありません。";
@@ -744,7 +749,7 @@ let profilesTimer = 0;
 let profilesRequest = null;
 let relayName = "Nostr リレー";
 let supportedNips = null;
-let needsAuthentication = false;
+let isReadingRefused = false;
 let view = newView(parseQuery(""));
 
 function newView(query) {
@@ -992,7 +997,8 @@ function send(message) {
 function subscribe(filter, handlers) {
   subscriptionCount += 1;
   const id = `web-${subscriptionCount}`;
-  subscriptions.set(id, { stored: [], hasStoredEnded: false, onRefused: showRefusal, ...handlers });
+  const state = { filter, stored: [], hasStoredEnded: false };
+  subscriptions.set(id, { ...state, onRefused: showRefusal, ...handlers });
   send(["REQ", id, filter]);
   return id;
 }
@@ -1036,9 +1042,9 @@ function onEvent({ stored, hasStoredEnded, onLive }, event) {
   }
 }
 
-function onClosed({ onRefused }, reason) {
-  if (reason.startsWith("auth-required:")) {
-    needsAuthentication = true;
+function onClosed({ filter, onRefused }, reason) {
+  if (refusesAllReading(filter, reason)) {
+    isReadingRefused = true;
     socket.close();
     showRefusal(reason);
   } else {
@@ -1100,7 +1106,7 @@ function refreshControls() {
   const isFull = view.posts.size >= MAX_POSTS;
   const isList = view.query.words.length === 0;
   const canLoadOlder = view.hasOlder && !isFull && !isRefused;
-  const canRetry = isRefused && !lacksSearch() && !needsAuthentication;
+  const canRetry = isRefused && !lacksSearch() && !view.refusal.startsWith(AUTH_REQUIRED);
   view.more.hidden = !canLoadOlder && !canRetry;
   view.more.setAttribute("aria-disabled", view.isLoading);
   view.more.textContent = view.isLoading
@@ -1129,8 +1135,8 @@ function showRefusal(reason) {
   const hint = lacksSearch() ? "このリレーは検索に対応していません。" : "";
   view.refusal = reason;
   finishLoading(
-    needsAuthentication
-      ? "このリレーの投稿を読むには、対応するアプリでの認証が必要です。\nアプリに登録する URL は「このリレーについて」にあります。"
+    reason.startsWith(AUTH_REQUIRED)
+      ? `${isReadingRefused ? "このリレーの" : "この"}投稿を読むには、対応するアプリでの認証が必要です。\nアプリに登録する URL は「このリレーについて」にあります。`
       : `リレーが投稿の配信を拒否または中断しました。${hint}\n理由：${reason}`,
   );
 }
@@ -1170,7 +1176,7 @@ function startTarget() {
       } else {
         view.pinned.replaceChildren(newActions("ID をコピー", view.query.text));
         finishLoading(
-          "この投稿は、このリレーに保存されていません。削除されたか、別のリレーにある可能性があります。",
+          "この投稿は見つかりません。削除されたか、別のリレーにあるか、認証しないと読めない投稿の可能性があります。",
         );
       }
     },
@@ -1300,8 +1306,8 @@ function startSearch() {
 }
 
 function resumeView() {
-  if (needsAuthentication) {
-    showRefusal("");
+  if (isReadingRefused) {
+    showRefusal(AUTH_REQUIRED);
   }
   if (!isConnected()) {
     return;
@@ -1377,7 +1383,7 @@ function openAddress() {
 }
 
 function connect() {
-  if (socket !== null || needsAuthentication) {
+  if (socket !== null || isReadingRefused) {
     return;
   }
   clearTimeout(retryTimer);
@@ -1400,7 +1406,7 @@ function connect() {
     failures = Date.now() - openedAt >= LAST_RETRY_MS ? 0 : failures;
     socket = null;
     subscriptions.clear();
-    if (!needsAuthentication) {
+    if (!isReadingRefused) {
       retryLater();
     }
   });
