@@ -6,101 +6,31 @@ use std::sync::{Arc, PoisonError, RwLock};
 use heed::{RoTxn, RwTxn};
 use sabotenic_proto::{Event, EventView, KIND_GIFT_WRAP, KIND_VANISH, Pubkey, hex};
 
-use crate::cleanup::Cleaned;
 use crate::gift_wrap::{RECIPIENT_TAG, gift_wrap_recipients, is_gift_wrap_for};
 use crate::keys::{Index, Prefix, SHORT_LEN, Short, Slot, TAIL_LEN, Tail, short, tag_key};
 use crate::record::Record;
-use crate::store::{Dbs, Store};
-use crate::write::{Writer, writing_cost};
+use crate::store::Dbs;
+use crate::write::{WriteOutcome, Writer};
 use crate::{Result, StoreError};
 
 const ENTRIES_PER_UNIT: usize = 8;
 const TAGS_PER_UNIT: usize = 16;
 const LEAST_SEARCH_BUDGET: usize = 2;
+const SEARCH_STEP: usize = 64;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum VanishOutcome {
-    Accepted,
-    Duplicate,
-    Expired,
-    LimitReached,
-    Full,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use]
-pub struct VanishWritten {
-    pub outcome: VanishOutcome,
-    pub cleaned: Cleaned,
-}
-
-impl VanishWritten {
-    fn refused(outcome: VanishOutcome) -> Self {
-        Self {
-            outcome,
-            cleaned: Cleaned {
-                has_backlog: true,
-                ..Cleaned::default()
-            },
-        }
-    }
-}
-
-impl Store {
-    pub fn vanish(
-        &self,
-        request: &Event,
-        json: &[u8],
-        now: u64,
-        budget: usize,
-    ) -> Result<VanishWritten> {
-        if request.kind != KIND_VANISH {
-            return Err(StoreError::NotVanishRequest);
-        }
-        let written = self
-            .try_vanish(request, json, now, budget)
-            .or_else(|_| self.try_vanish(request, json, now, 0));
-        match written {
-            Err(StoreError::MapFull) => Ok(VanishWritten::refused(VanishOutcome::Full)),
-            written => written,
-        }
-    }
-
-    fn try_vanish(
-        &self,
-        request: &Event,
-        json: &[u8],
-        now: u64,
-        budget: usize,
-    ) -> Result<VanishWritten> {
-        let mut writer = Writer::begin(self)?;
-        let cost = writing_cost(request, json);
-        let exceeds_limit = writer.would_exceed_vanish_marks(&request.pubkey)?;
-        let outcome = writer.record_vanish_request(request, json, cost, now)?;
-
-        let mut left = budget;
-        let mut damaged = 0;
-        if outcome == VanishOutcome::Accepted {
-            left = left.saturating_sub(cost);
-            let search = writer.erase_some(&request.pubkey, left.max(LEAST_SEARCH_BUDGET))?;
-            if exceeds_limit && search.found == 0 && !writer.is_erasing(&request.pubkey)? {
-                return Ok(VanishWritten::refused(VanishOutcome::LimitReached));
-            }
-            left = left.saturating_sub(search.spent);
-            damaged = search.damaged;
-        }
-        let mut cleaned = writer.clean(now, left)?;
-        cleaned.damaged += damaged;
-        writer.commit()?;
-        Ok(VanishWritten { outcome, cleaned })
-    }
-}
-
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct EraseStep {
     pub(crate) spent: usize,
     pub(crate) damaged: u64,
-    found: usize,
+}
+
+#[derive(Debug)]
+struct Found {
+    targets: Vec<Slot>,
+    wraps: Vec<Short>,
+    damaged: Vec<Vec<u8>>,
+    next: Option<Erasure>,
+    spent: usize,
 }
 
 impl Writer<'_> {
@@ -138,59 +68,93 @@ impl Writer<'_> {
             && marks.len(&self.txn)? >= self.limits.vanish_marks)
     }
 
-    fn is_erasing(&self, pubkey: &Pubkey) -> Result<bool> {
-        Ok(self.dbs.vanishing.get(&self.txn, pubkey)?.is_some())
-    }
-
-    fn record_vanish_request(
+    pub(crate) fn accept_vanish_request(
         &mut self,
         request: &Event,
         json: &[u8],
         cost: usize,
         now: u64,
-    ) -> Result<VanishOutcome> {
+        search_budget: usize,
+    ) -> Result<(WriteOutcome, usize)> {
+        if request.kind != KIND_VANISH {
+            return Err(StoreError::NotVanishRequest);
+        }
         let expiration = request
             .expiration()
             .filter(|_| self.rules.apply_expirations);
         if expiration.is_some_and(|at| at <= now) {
-            return Ok(VanishOutcome::Expired);
+            return Ok((WriteOutcome::Expired, 0));
         }
         let is_stored = self.find(Index::Id, &short(&request.id))?.is_some();
-        let known_until = match read_vanish_mark(&self.dbs, &self.txn, &request.pubkey) {
-            Err(StoreError::Corrupt(_)) => None,
-            known_until => known_until?,
-        };
-        let covers_more = known_until.is_none_or(|until| until < request.created_at);
-        if is_stored && !covers_more {
-            return Ok(VanishOutcome::Duplicate);
+        let erasure = self.erasure_for(request)?;
+        if is_stored && erasure.is_none() {
+            return Ok((WriteOutcome::Duplicate, 0));
+        }
+        let mut searched = 0;
+        if let Some(erasure) = erasure
+            && self.would_exceed_vanish_marks(&request.pubkey)?
+        {
+            let (may_have_target, spent) =
+                self.search_for_target(&request.pubkey, erasure, search_budget)?;
+            if !may_have_target {
+                return Ok((WriteOutcome::VanishLimitReached, spent));
+            }
+            searched = spent;
         }
         if !self.has_room_below(self.limits.deletion_request_pages, cost)? {
-            return Ok(VanishOutcome::Full);
+            return Ok((WriteOutcome::Full, searched));
         }
         if !is_stored {
             self.insert(request, None, expiration, json)?;
         }
-        if covers_more {
-            self.start_erasure(&request.pubkey, known_until, request.created_at)?;
+        if let Some(erasure) = erasure {
+            let until = request.created_at.to_be_bytes();
+            self.dbs
+                .vanished
+                .put(&mut self.txn, &request.pubkey, &until)?;
+            self.erasing_changed = true;
+            self.save_erasure(&request.pubkey, Some(erasure))?;
         }
-        Ok(VanishOutcome::Accepted)
+        Ok((WriteOutcome::Stored, searched))
     }
 
-    fn start_erasure(
-        &mut self,
-        pubkey: &Pubkey,
-        known_until: Option<u64>,
-        until: u64,
-    ) -> Result<()> {
-        let since = match self.dbs.vanishing.get(&self.txn, pubkey)? {
+    fn erasure_for(&self, request: &Event) -> Result<Option<Erasure>> {
+        let known_until = match read_vanish_mark(&self.dbs, &self.txn, &request.pubkey) {
+            Err(StoreError::Corrupt(_)) => None,
+            known_until => known_until?,
+        };
+        if known_until.is_some_and(|until| request.created_at <= until) {
+            return Ok(None);
+        }
+        let since = match self.dbs.vanishing.get(&self.txn, &request.pubkey)? {
             Some(value) => Erasure::parse(value).map_or(0, |unfinished| unfinished.since),
             None => known_until.map_or(0, |known_until| known_until.saturating_add(1)),
         };
-        self.dbs
-            .vanished
-            .put(&mut self.txn, pubkey, &until.to_be_bytes())?;
-        self.erasing_changed = true;
-        self.save_erasure(pubkey, Some(Erasure::new(since, until, self.next_serial)))
+        let erasure = Erasure::new(since, request.created_at, self.next_serial);
+        Ok(Some(erasure))
+    }
+
+    fn search_for_target(
+        &self,
+        pubkey: &Pubkey,
+        erasure: Erasure,
+        budget: usize,
+    ) -> Result<(bool, usize)> {
+        let budget = budget.max(LEAST_SEARCH_BUDGET);
+        let mut spent = 0;
+        let mut next = Some(erasure);
+        while let Some(erasure) = next {
+            if spent >= budget {
+                return Ok((true, spent));
+            }
+            let found = self.find_targets(pubkey, erasure, SEARCH_STEP.min(budget - spent))?;
+            spent += found.spent;
+            if !found.targets.is_empty() {
+                return Ok((true, spent));
+            }
+            next = found.next;
+        }
+        Ok((false, spent))
     }
 
     fn save_erasure(&mut self, pubkey: &Pubkey, erasure: Option<Erasure>) -> Result<()> {
@@ -204,29 +168,31 @@ impl Writer<'_> {
         Ok(vanishing.put(&mut self.txn, pubkey, &erasure.to_bytes())?)
     }
 
-    fn erase_some(&mut self, pubkey: &Pubkey, budget: usize) -> Result<EraseStep> {
-        let mut total = EraseStep::default();
-        while total.spent < budget {
-            let Some(value) = self.dbs.vanishing.get(&self.txn, pubkey)? else {
-                break;
-            };
-            let Some((_, erasure)) = Erasure::read(&self.dbs, &self.txn, pubkey, value)? else {
-                break;
-            };
-            let step = self.erase_step(pubkey, erasure, budget - total.spent)?;
-            total.spent = total.spent.saturating_add(step.spent);
-            total.damaged += step.damaged;
-            total.found += step.found;
-        }
-        Ok(total)
-    }
-
     pub(crate) fn erase_step(
         &mut self,
         pubkey: &Pubkey,
         erasure: Erasure,
         budget: usize,
     ) -> Result<EraseStep> {
+        let found = self.find_targets(pubkey, erasure, budget)?;
+        let (index, _) = erasure.stage.range_of(pubkey);
+        for key in &found.damaged {
+            self.dbs.index(index).delete(&mut self.txn, key)?;
+        }
+        for slot in &found.targets {
+            self.discard(*slot)?;
+        }
+        for id in &found.wraps {
+            self.dbs.vanished_wraps.put(&mut self.txn, id, &[])?;
+        }
+        self.save_erasure(pubkey, found.next)?;
+        Ok(EraseStep {
+            spent: found.spent,
+            damaged: found.damaged.len() as u64,
+        })
+    }
+
+    fn find_targets(&self, pubkey: &Pubkey, erasure: Erasure, budget: usize) -> Result<Found> {
         let (index, prefix) = erasure.stage.range_of(pubkey);
         let start = prefix.key(erasure.passed);
         let end = prefix.key(Tail::oldest(Some(erasure.oldest())));
@@ -234,7 +200,6 @@ impl Writer<'_> {
             Bound::Excluded(start.as_slice()),
             Bound::Included(end.as_slice()),
         );
-        let index = self.dbs.index(index);
 
         let mut next = erasure.next_stage();
         let mut passed = erasure.passed;
@@ -247,7 +212,7 @@ impl Writer<'_> {
                 .saturating_add(reading)
                 .saturating_add(targets.saturating_mul(erasure.stage.cost_per_target()))
         };
-        for entry in index.range(&self.txn, &range)? {
+        for entry in self.dbs.index(index).range(&self.txn, &range)? {
             if entries > 0 && cost(entries, reading, targets.len()) >= budget {
                 next = Some(Erasure { passed, ..erasure });
                 break;
@@ -285,20 +250,13 @@ impl Writer<'_> {
             }
         }
 
-        for key in &damaged {
-            index.delete(&mut self.txn, key)?;
-        }
-        for slot in &targets {
-            self.discard(*slot)?;
-        }
-        for id in &wraps {
-            self.dbs.vanished_wraps.put(&mut self.txn, id, &[])?;
-        }
-        self.save_erasure(pubkey, next)?;
-        Ok(EraseStep {
-            spent: cost(entries, reading, targets.len()).max(1),
-            damaged: damaged.len() as u64,
-            found: targets.len(),
+        let spent = cost(entries, reading, targets.len()).max(1);
+        Ok(Found {
+            targets,
+            wraps,
+            damaged,
+            next,
+            spent,
         })
     }
 }

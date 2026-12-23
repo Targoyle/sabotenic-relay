@@ -77,6 +77,7 @@ define_nips! {
     nip40: 40 = true;
     nip45: 45 = true;
     nip50: 50 = false;
+    nip62: 62 = false, needs server.public_url;
     nip70: 70 = true;
 }
 

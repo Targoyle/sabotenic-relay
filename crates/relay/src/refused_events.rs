@@ -24,6 +24,8 @@ pub enum EventRefusal {
     DataUrl,
     #[error("invalid: event has expired")]
     Expired,
+    #[error("invalid: no relay tag of the request to vanish names this relay or ALL_RELAYS")]
+    NotForThisRelay,
 }
 
 impl EventRefusal {
@@ -36,6 +38,7 @@ impl EventRefusal {
             Self::ContentTooLong { .. } => "content_too_long",
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
+            Self::NotForThisRelay => "not_for_this_relay",
         }
     }
 }

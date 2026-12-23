@@ -9,6 +9,7 @@ use crate::flow::{EventBody, LiveEvent, Receipt, WriteResult};
 use crate::policy;
 use crate::proof_of_work::refuse_too_little_work;
 use crate::rate::WaitMillis;
+use crate::vanish_request::{asks_to_vanish, refuse_vanish_request};
 use crate::worker::Worker;
 
 impl Session {
@@ -29,8 +30,13 @@ impl Session {
             });
             return None;
         }
-        if let Some(refusal) = policy::refuse_event(&self.limits, worker.nips(), &event, unix_now())
-        {
+        let config = &worker.shared().config;
+        let is_vanish_request = asks_to_vanish(config, &event);
+        let refusal = match is_vanish_request {
+            true => refuse_vanish_request(config, &event, unix_now()),
+            false => policy::refuse_event(&self.limits, worker.nips(), &event, unix_now()),
+        };
+        if let Some(refusal) = refusal {
             worker.shared().refused_events.report(&refusal, event.kind);
             self.note_event(worker, &event, EventResult::Refused(refusal.name_in_log()));
             self.reply_ok(&event, false, &refusal.to_string());
@@ -42,24 +48,8 @@ impl Session {
             self.reply_ok(&event, false, &format!("invalid: {error}"));
             return None;
         }
-        if let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, &event) {
-            self.note_event(worker, &event, EventResult::TOO_LITTLE_WORK);
-            self.reply_ok(&event, false, &reason);
+        if !is_vanish_request && !self.is_worth_storing(worker, &event) {
             return None;
-        }
-        match worker.store().contains(&event.id) {
-            Ok(false) => {}
-            Ok(true) => {
-                self.note_event(worker, &event, EventResult::Duplicate);
-                self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Duplicate));
-                return None;
-            }
-            Err(error) => {
-                tracing::error!(%error, "cannot check whether the event is already stored");
-                self.note_event(worker, &event, EventResult::Failed);
-                self.reply_outcome(&event.id, WriteResult::Failed);
-                return None;
-            }
         }
         if let Err(error) = event.verify_signature_of_claimed_id() {
             self.note_event(worker, &event, error.into());
@@ -74,7 +64,30 @@ impl Session {
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
         self.receipts_expected += 1;
-        Some(Submission::Write(LiveEvent { event, body }))
+        let live = LiveEvent { event, body };
+        Some(match is_vanish_request {
+            true => Submission::Vanish(live),
+            false => Submission::Write(live),
+        })
+    }
+
+    fn is_worth_storing(&mut self, worker: &Worker, event: &Event) -> bool {
+        if let Some(reason) = refuse_too_little_work(self.limits.min_pow_difficulty, event) {
+            self.note_event(worker, event, EventResult::TOO_LITTLE_WORK);
+            self.reply_ok(event, false, &reason);
+            return false;
+        }
+        let result = match worker.store().contains(&event.id) {
+            Ok(false) => return true,
+            Ok(true) => WriteResult::Decided(WriteOutcome::Duplicate),
+            Err(error) => {
+                tracing::error!(%error, "cannot check whether the event is already stored");
+                WriteResult::Failed
+            }
+        };
+        self.note_event(worker, event, result.into());
+        self.reply_outcome(&event.id, result);
+        false
     }
 
     pub fn on_receipt(&mut self, receipt: &Receipt) {
@@ -99,6 +112,10 @@ impl Session {
                 WriteOutcome::Vanished => (
                     false,
                     "blocked: this event was erased by a request to vanish",
+                ),
+                WriteOutcome::VanishLimitReached => (
+                    false,
+                    "error: the relay cannot keep more requests to vanish",
                 ),
                 WriteOutcome::Expired => (false, "invalid: event has expired"),
                 WriteOutcome::Full => (false, "error: the relay is out of storage space"),

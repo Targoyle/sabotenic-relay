@@ -9,7 +9,7 @@ use proptest::collection::vec;
 use proptest::prelude::*;
 use proptest::sample::{Index, select};
 use sabotenic_proto::{Event, EventView, Filter, Id, KindClass, Pubkey, classify};
-use sabotenic_store::{Count, Progress, Query, VanishOutcome, WriteOutcome};
+use sabotenic_store::{Count, Progress, Query, WriteOutcome};
 
 #[derive(Default)]
 struct Model {
@@ -135,16 +135,16 @@ impl Model {
             || self.vanished_wraps.contains(&ev.id)
     }
 
-    fn vanish(&mut self, request: &Event, now: u64) -> VanishOutcome {
+    fn vanish(&mut self, request: &Event, now: u64) -> WriteOutcome {
         self.events.retain(|old| alive(old, now));
         if !alive(request, now) {
-            return VanishOutcome::Expired;
+            return WriteOutcome::Expired;
         }
         let is_stored = self.events.iter().any(|old| old.id == request.id);
         let known_until = self.vanished_until.get(&request.pubkey);
         let covers_more = known_until.is_none_or(|until| *until < request.created_at);
         if is_stored && !covers_more {
-            return VanishOutcome::Duplicate;
+            return WriteOutcome::Duplicate;
         }
         if !is_stored {
             self.events.push(request.clone());
@@ -161,7 +161,7 @@ impl Model {
         let vanished: Vec<bool> = self.events.iter().map(|ev| self.has_vanished(ev)).collect();
         let mut vanished = vanished.into_iter();
         self.events.retain(|_| vanished.next() != Some(true));
-        VanishOutcome::Accepted
+        WriteOutcome::Stored
     }
 
     fn select(&self, filter: &Filter, now: u64) -> Vec<Id> {
@@ -464,9 +464,10 @@ proptest! {
                 Op::Vanish(request, budget) => {
                     let request = pick_vanish_request(&request, &events);
                     let expected = model.vanish(&request, now);
-                    let written = t.store.vanish(&request, &json(&request), now, budget).unwrap();
-                    prop_assert_eq!(written.outcome, expected);
-                    prop_assert_eq!(written.cleaned.damaged, 0);
+                    let written = request_vanish(&t.store, &request, &json(&request), now, budget);
+                    let (outcome, cleaned) = written.unwrap();
+                    prop_assert_eq!(outcome, expected);
+                    prop_assert_eq!(cleaned.damaged, 0);
                 }
                 Op::CleanUp(budget) => {
                     let cleaned = t.store.clean_up(now, budget).unwrap();
@@ -615,7 +616,7 @@ impl World {
     fn vanish(&mut self, t: &TestStore, request: &Event, budget: usize) {
         let expected = self.model.vanish(request, NOW);
         self.note_stored();
-        assert_eq!(t.vanish(request, budget).outcome, expected);
+        assert_eq!(t.vanish(request, budget).0, expected);
     }
 
     fn note_stored(&mut self) {

@@ -31,6 +31,7 @@ pub enum WriteOutcome {
     Superseded,
     Deleted,
     Vanished,
+    VanishLimitReached,
     Expired,
     Ephemeral,
     Full,
@@ -46,6 +47,37 @@ impl WriteOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct WriteItem<'a> {
+    event: &'a Event,
+    json: &'a [u8],
+    asks_to_vanish: bool,
+}
+
+impl<'a> WriteItem<'a> {
+    pub fn event(event: &'a Event, json: &'a [u8]) -> Self {
+        Self {
+            event,
+            json,
+            asks_to_vanish: false,
+        }
+    }
+
+    pub fn vanish_request(event: &'a Event, json: &'a [u8]) -> Self {
+        Self {
+            event,
+            json,
+            asks_to_vanish: true,
+        }
+    }
+}
+
+impl<'a, 'e: 'a, 'j: 'a> From<(&'e Event, &'j [u8])> for WriteItem<'a> {
+    fn from((event, json): (&'e Event, &'j [u8])) -> Self {
+        Self::event(event, json)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "may cover fewer items than given; pass the rest again"]
 pub struct Written {
@@ -56,10 +88,9 @@ pub struct Written {
 impl Store {
     pub fn write_batch<'a, I>(&self, items: I, now: u64, budget: usize) -> Result<Written>
     where
-        I: IntoIterator<Item = (&'a Event, &'a [u8])>,
-        I::IntoIter: Clone,
+        I: IntoIterator<Item: Into<WriteItem<'a>>, IntoIter: Clone>,
     {
-        let items = items.into_iter();
+        let items = items.into_iter().map(Into::into);
         let mut max_items = usize::MAX;
         let mut clean_too = true;
         loop {
@@ -87,7 +118,7 @@ impl Store {
 
     fn try_write_batch<'a>(
         &self,
-        items: impl Iterator<Item = (&'a Event, &'a [u8])>,
+        items: impl Iterator<Item = WriteItem<'a>>,
         now: u64,
         budget: usize,
         clean_too: bool,
@@ -96,15 +127,27 @@ impl Store {
         let mut writer = Writer::begin(self)?;
         let mut outcomes = Vec::new();
         let mut spent = 0usize;
-        for (ev, json) in items {
+        for item in items {
+            let WriteItem {
+                event: ev,
+                json,
+                asks_to_vanish,
+            } = item;
             let cost = writing_cost(ev, json);
             if spent > 0 && spent.saturating_add(cost) > budget {
                 break;
             }
             *started += 1;
-            let outcome = writer.write(ev, json, cost, now)?;
+            let (outcome, searched) = if asks_to_vanish {
+                let left = budget.saturating_sub(spent.saturating_add(cost));
+                writer.accept_vanish_request(ev, json, cost, now, left)?
+            } else {
+                (writer.write(ev, json, cost, now)?, 0)
+            };
             let has_read_all_tags = outcome.is_stored() || ev.kind == KIND_GIFT_WRAP;
-            spent = spent.saturating_add(if has_read_all_tags { cost } else { 1 });
+            spent = spent
+                .saturating_add(if has_read_all_tags { cost } else { 1 })
+                .saturating_add(searched);
             outcomes.push(outcome);
         }
         let left = if clean_too {

@@ -8,6 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use crate::access_log::AccessLog;
 use crate::clock::unix_now;
 use crate::flow::{Delivery, Inbox, IncomingEvent, LiveEvent, Receipt, WriteResult};
+use crate::repeated::RepeatedReports;
 
 const MAX_WAITING_EVENTS: usize = 1024;
 
@@ -28,6 +29,7 @@ pub struct Writer {
     waiting: VecDeque<IncomingEvent>,
     pace: CommitPace,
     is_refusing: bool,
+    vanish_limit_reports: RepeatedReports<()>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +99,7 @@ impl Writer {
             waiting: VecDeque::new(),
             pace: CommitPace::new(options.commit_interval),
             is_refusing: false,
+            vanish_limit_reports: RepeatedReports::default(),
         }
     }
 
@@ -145,10 +148,7 @@ impl Writer {
         let started_at = Instant::now();
         let room = MAX_WAITING_EVENTS.saturating_sub(self.waiting.len());
         self.waiting.extend(self.incoming.try_iter().take(room));
-        let items = self
-            .waiting
-            .iter()
-            .map(|incoming| (&incoming.live.event, incoming.live.body.json()));
+        let items = self.waiting.iter().map(IncomingEvent::to_write);
         let (results, backlog) = match self.store.write_batch(items, now, self.options.budget) {
             Ok(written) => {
                 self.note_outcomes(&written.outcomes);
@@ -241,6 +241,16 @@ impl Writer {
     }
 
     fn note_outcomes(&mut self, outcomes: &[WriteOutcome]) {
+        if outcomes.contains(&WriteOutcome::VanishLimitReached)
+            && let Some(unreported) = self
+                .vanish_limit_reports
+                .due((), tokio::time::Instant::now())
+        {
+            tracing::error!(
+                unreported,
+                "refusing requests to vanish; storage.max_vanish_marks is reached"
+            );
+        }
         let is_refusing = if outcomes.contains(&WriteOutcome::Full) {
             true
         } else if outcomes.iter().any(|outcome| outcome.is_stored()) {
@@ -342,6 +352,7 @@ mod tests {
                 source: IpAddr::from([192, 0, 2, 1]).into(),
             },
             budget: budget.try_reserve(&live).unwrap(),
+            asks_to_vanish: false,
             live,
         }
     }

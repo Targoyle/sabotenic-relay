@@ -3,14 +3,14 @@ use std::process::{Command, Stdio};
 
 use sabotenic_proto::Event;
 use sabotenic_proto::signing::SigningKey;
-use sabotenic_relay::config::Config;
+use sabotenic_relay::config::{Config, PublicUrl};
 use serde_json::{Value, json};
 
 use crate::common::*;
 
 type Switch = fn(&mut Config, bool);
 
-const SWITCHES: [(u16, Switch); 6] = [
+const SWITCHES: [(u16, Switch); 7] = [
     (9, |config, is_enabled| config.nips.nip09 = is_enabled),
     (13, |config, is_enabled| {
         config.nips.nip13 = is_enabled;
@@ -19,6 +19,10 @@ const SWITCHES: [(u16, Switch); 6] = [
     (40, |config, is_enabled| config.nips.nip40 = is_enabled),
     (45, |config, is_enabled| config.nips.nip45 = is_enabled),
     (50, |config, is_enabled| config.nips.nip50 = is_enabled),
+    (62, |config, is_enabled| {
+        config.nips.nip62 = is_enabled;
+        config.server.public_url = PublicUrl::try_from("wss://relay.example/".to_owned()).ok();
+    }),
     (70, |config, is_enabled| config.nips.nip70 = is_enabled),
 ];
 

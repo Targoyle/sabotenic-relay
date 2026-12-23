@@ -15,4 +15,5 @@ mod search;
 mod search_page;
 #[cfg(unix)]
 mod unix_socket;
+mod vanish;
 mod version;

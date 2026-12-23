@@ -6,9 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use common::*;
 use sabotenic_proto::{Event, EventView, Filter, Id, Pubkey};
-use sabotenic_store::VanishOutcome::{self, Accepted, LimitReached};
 use sabotenic_store::WriteOutcome::*;
-use sabotenic_store::{Cleaned, Count, Progress, Query, StoreError, StoreOptions};
+use sabotenic_store::{Cleaned, Count, Progress, Query, StoreError, StoreOptions, WriteItem};
 
 const OLD_DATABASES: [&str; 12] = [
     "meta",
@@ -30,9 +29,9 @@ fn request(n: u8, author: u8, created_at: u64) -> Event {
 }
 
 fn accept(t: &TestStore, request: &Event, budget: usize) -> Cleaned {
-    let written = t.vanish(request, budget);
-    assert_eq!(written.outcome, Accepted);
-    written.cleaned
+    let (outcome, cleaned) = t.vanish(request, budget);
+    assert_eq!(outcome, Stored);
+    cleaned
 }
 
 fn gift_wrap(n: u8, recipient: &Pubkey, created_at: u64) -> Event {
@@ -198,10 +197,7 @@ fn 古い依頼を後から送っても_gift_wrap_は消えない() {
     let late = gift_wrap(1, &[1; 32], 10);
     t.write(&late);
     accept(&t, &request(51, 1, 99), BUDGET);
-    assert_eq!(
-        t.vanish(&request(50, 1, 100), BUDGET).outcome,
-        VanishOutcome::Duplicate
-    );
+    assert_eq!(t.vanish(&request(50, 1, 100), BUDGET).0, Duplicate);
     assert!(t.store.contains(&late.id).unwrap());
     t.verify();
 }
@@ -424,7 +420,7 @@ fn 期限付きのイベントと依頼を扱える() {
         let ev = event(1, 1, 1, 100, expiring);
         t.write(&ev);
         let expired = event(40, 1, 62, 500, &[&["expiration", "1000"]]);
-        assert_eq!(t.vanish(&expired, budget).outcome, VanishOutcome::Expired);
+        assert_eq!(t.vanish(&expired, budget).0, Expired);
         assert!(t.store.contains(&ev.id).unwrap());
 
         let asked = event(41, 1, 62, 500, expiring);
@@ -446,22 +442,54 @@ fn 同じ依頼の再送は重複になり保存だけされていた依頼は�
     assert_eq!(t.write(&ask), Stored);
     assert!(
         t.store.contains(&id(1)).unwrap(),
-        "write_batch は依頼を保存するだけ"
+        "通常のイベントとして書き込んだ依頼は保存するだけ"
     );
     accept(&t, &ask, BUDGET);
     assert!(!t.store.contains(&id(1)).unwrap());
-    let again = t.vanish(&ask, BUDGET).outcome;
-    assert_eq!(again, VanishOutcome::Duplicate);
+    assert_eq!(t.vanish(&ask, BUDGET).0, Duplicate);
     assert_eq!(t.write(&ask), Duplicate);
     assert_eq!(t.all(), [ask.id]);
     t.verify();
 }
 
 #[test]
+fn 同じバッチに並ぶ書き込みと依頼を順番どおりに適用する() {
+    let (before, after) = (event(1, 1, 1, 50, &[]), event(2, 1, 1, 60, &[]));
+    let (ask, another) = (request(3, 1, 100), request(4, 2, 100));
+    let theirs = event(5, 2, 1, 101, &[]);
+    let json = &b"{}"[..];
+    let items = [
+        WriteItem::event(&before, json),
+        WriteItem::vanish_request(&ask, json),
+        WriteItem::event(&after, json),
+        WriteItem::vanish_request(&another, json),
+        WriteItem::event(&theirs, json),
+        WriteItem::vanish_request(&ask, json),
+        WriteItem::event(&before, json),
+    ];
+    for budget in [1, 20, BUDGET] {
+        let t = TestStore::new();
+        let mut outcomes = Vec::new();
+        while outcomes.len() < items.len() {
+            let rest = items[outcomes.len()..].iter().copied();
+            outcomes.extend(t.store.write_batch(rest, NOW, budget).unwrap().outcomes);
+        }
+        let expected = [
+            Stored, Stored, Vanished, Stored, Stored, Duplicate, Vanished,
+        ];
+        assert_eq!(outcomes, expected, "budget {budget}");
+        assert_eq!(t.all(), [theirs.id, ask.id, another.id]);
+        t.clean_all(NOW);
+        assert_eq!(t.entries("events"), 3);
+        t.verify();
+    }
+}
+
+#[test]
 fn kind_62_以外は依頼として受け付けない() {
     let t = TestStore::new();
     let ev = event(1, 1, 1, 100, &[]);
-    let result = t.store.vanish(&ev, b"{}", NOW, BUDGET);
+    let result = request_vanish(&t.store, &ev, b"{}", NOW, BUDGET);
     assert!(matches!(result, Err(StoreError::NotVanishRequest)));
     assert!(t.all().is_empty());
 }
@@ -487,7 +515,7 @@ fn 消去マーカーの上限に達したら消すものが無い公開鍵の�
         }
         for author in [12, 13] {
             let refused = t.vanish(&request(30, author, 100), budget);
-            assert_eq!(refused.outcome, LimitReached);
+            assert_eq!(refused.0, VanishLimitReached);
             assert!(!t.store.contains(&id(30)).unwrap());
             assert_eq!(t.write(&event(author, author, 1, 1, &[])), Stored);
         }
@@ -555,8 +583,8 @@ fn 保存できる空きが無くなっても依頼を受け付けて領域を�
     assert!(stored > 100, "{stored} 件");
     let ask = request(200, 1, 1_000_000);
     let too_large = vec![b'x'; 8 * 1024 * 1024];
-    let refused = t.store.vanish(&ask, &too_large, NOW, BUDGET).unwrap();
-    assert_eq!(refused.outcome, VanishOutcome::Full);
+    let refused = request_vanish(&t.store, &ask, &too_large, NOW, BUDGET).unwrap();
+    assert_eq!(refused.0, Full);
     assert_eq!(t.all().len(), stored);
     t.verify();
 
