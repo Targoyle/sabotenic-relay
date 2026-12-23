@@ -80,7 +80,11 @@ impl Session {
             self.reply_outcome(&event.id, WriteResult::Decided(WriteOutcome::Ephemeral));
             return Some(Submission::Broadcast(LiveEvent { event, body }));
         }
-        let charge = self.charge_for_storing(worker, &event, body.json(), is_vanish_request)?;
+        let cost = match is_vanish_request {
+            true => StorageCost::of_vanish_request(&event, body.json()),
+            false => StorageCost::of(&event, body.json()),
+        };
+        let charge = self.charge_for_storing(worker, &event, cost)?;
         self.receipts_expected += 1;
         self.awaited_receipts.expect(received_at);
         let live = LiveEvent { event, body };
@@ -122,17 +126,12 @@ impl Session {
         true
     }
 
-    fn charge_for_storing(
+    pub(super) fn charge_for_storing(
         &mut self,
         worker: &Worker,
         event: &Event,
-        json: &[u8],
-        is_vanish_request: bool,
+        cost: StorageCost,
     ) -> Option<StorageCharge> {
-        let cost = match is_vanish_request {
-            true => StorageCost::of_vanish_request(event, json),
-            false => StorageCost::of(event, json),
-        };
         let scarce_space = worker.shared().free_space.if_scarce();
         match self.quota.charge(cost, scarce_space, Instant::now()) {
             Ok(charge) => Some(charge),

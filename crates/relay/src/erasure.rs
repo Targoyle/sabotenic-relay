@@ -1,13 +1,15 @@
+use std::ops::ControlFlow;
 use std::sync::mpsc::{RecvTimeoutError, Sender, SyncSender, sync_channel};
 use std::time::Duration;
 
-use sabotenic_proto::Id;
+use sabotenic_proto::{Filter, Id, Pubkey};
 use sabotenic_store::{Store, StoreError};
 
 use crate::flow::WriterTask;
 use crate::moderation::{Key, Rules};
 
 const PATIENCE: Duration = Duration::from_secs(10);
+const BEFORE_ANY_EXPIRATION: u64 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Banned {
@@ -57,6 +59,20 @@ impl Banned {
             }
         }
     }
+}
+
+pub fn has_event_signed_by(store: &Store, id: &Id, author: &Pubkey) -> Result<bool, StoreError> {
+    let filter = Filter {
+        ids: Some(vec![*id]),
+        authors: Some(vec![*author]),
+        ..Filter::default()
+    };
+    let mut is_found = false;
+    store.query_all(vec![filter], BEFORE_ANY_EXPIRATION, |_| {
+        is_found = true;
+        ControlFlow::Break(())
+    })?;
+    Ok(is_found)
 }
 
 impl EraseOrder {
