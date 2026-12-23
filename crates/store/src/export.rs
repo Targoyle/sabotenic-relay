@@ -69,6 +69,7 @@ impl Store {
                 Err(error) => return Err(error),
             };
             if left == 0 {
+                export.next_serial = serial;
                 return Ok(Progress::More);
             }
             export.next_serial = serial.saturating_add(1);
