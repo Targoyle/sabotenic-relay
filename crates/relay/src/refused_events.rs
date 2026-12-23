@@ -15,6 +15,12 @@ pub enum EventRefusal {
     TooNew,
     #[error("blocked: authentication events are neither stored nor broadcast")]
     AuthEvent,
+    #[error("blocked: this event is banned from this relay")]
+    EventBanned,
+    #[error("blocked: this public key is banned from this relay")]
+    PubkeyBanned,
+    #[error("restricted: only allowed public keys can write to this relay")]
+    PubkeyNotAllowed,
     #[error("blocked: this relay does not accept events of this kind")]
     KindNotAllowed,
     #[error("blocked: this relay does not accept protected events")]
@@ -25,6 +31,8 @@ pub enum EventRefusal {
     AuthorNotAuthenticated,
     #[error("restricted: this event may only be published by its author")]
     NotTheAuthor,
+    #[error("auth-required: this relay only accepts application data from authenticated users")]
+    AppDataNotAuthenticated,
     #[error("invalid: event content is longer than {max_characters} characters")]
     ContentTooLong {
         characters: usize,
@@ -43,11 +51,15 @@ impl EventRefusal {
             Self::TooOld => "created_at_too_old",
             Self::TooNew => "created_at_too_new",
             Self::AuthEvent => "auth_event",
+            Self::EventBanned => "event_banned",
+            Self::PubkeyBanned => "pubkey_banned",
+            Self::PubkeyNotAllowed => "pubkey_not_allowed",
             Self::KindNotAllowed => "kind_not_allowed",
             Self::Protected => "protected",
             Self::ProtectedRepost => "protected_repost",
             Self::AuthorNotAuthenticated => "protected_auth_required",
             Self::NotTheAuthor => "protected_not_the_author",
+            Self::AppDataNotAuthenticated => "app_data_auth_required",
             Self::ContentTooLong { .. } => "content_too_long",
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
@@ -55,7 +67,10 @@ impl EventRefusal {
     }
 
     pub fn asks_for_authentication(&self) -> bool {
-        matches!(self, Self::AuthRequired | Self::AuthorNotAuthenticated)
+        matches!(
+            self,
+            Self::AuthRequired | Self::AuthorNotAuthenticated | Self::AppDataNotAuthenticated
+        )
     }
 }
 
@@ -105,16 +120,20 @@ mod tests {
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 12] = [
+    const ALL: [EventRefusal; 16] = [
         EventRefusal::AuthRequired,
         EventRefusal::TooOld,
         EventRefusal::TooNew,
         EventRefusal::AuthEvent,
+        EventRefusal::EventBanned,
+        EventRefusal::PubkeyBanned,
+        EventRefusal::PubkeyNotAllowed,
         EventRefusal::KindNotAllowed,
         EventRefusal::Protected,
         EventRefusal::ProtectedRepost,
         EventRefusal::AuthorNotAuthenticated,
         EventRefusal::NotTheAuthor,
+        EventRefusal::AppDataNotAuthenticated,
         too_long(11),
         EventRefusal::DataUrl,
         EventRefusal::Expired,

@@ -2,6 +2,7 @@ use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
 use sabotenic_proto::{Event, KIND_AUTHENTICATION, Pubkey, RelayMessage, VerifyError, hex};
+use sabotenic_store::Viewer;
 use tokio::time::Instant;
 
 use super::Session;
@@ -142,6 +143,11 @@ impl Session {
         }
     }
 
+    pub(super) fn has_sent_challenge(&mut self, worker: &Worker) -> bool {
+        self.challenge_if_unsent(worker);
+        self.authentication.challenge.is_some()
+    }
+
     pub(super) fn deny(&mut self, worker: &Worker, reason: &str) -> String {
         let denial = Denial::of(self.authenticated_pubkeys());
         if denial == Denial::AuthRequired {
@@ -178,7 +184,11 @@ impl Session {
             result.map_err(AuthRefusal::label),
         );
         match result {
-            Ok(()) => self.reply_ok(event, true, ""),
+            Ok(()) => {
+                self.viewer =
+                    Viewer::new(worker.read_rules().clone(), self.authenticated_pubkeys());
+                self.reply_ok(event, true, "");
+            }
             Err(refusal) => self.reply_ok(event, false, &refusal.to_string()),
         }
     }

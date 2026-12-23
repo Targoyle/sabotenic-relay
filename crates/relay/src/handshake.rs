@@ -1,25 +1,34 @@
+mod call;
 mod icon;
 mod response;
 mod root;
 #[cfg(test)]
 mod tests;
 
+use std::sync::Arc;
+
 use sabotenic_geoip::CountryCode;
 use sabotenic_ws::{Request, ResponseError, parse_request};
 
+pub use self::call::{CONTINUE, write_call_response};
 use self::response::{CLOSE, write_refusal};
 pub use self::response::{REFUSAL_FOR_SOURCE, REFUSAL_WHEN_FULL, status_of};
 use self::root::RootPages;
 use crate::client_address::{ClientAddressPolicy, Source};
+use crate::clock::unix_now;
 use crate::config::Config;
 use crate::country_rules::CountryRules;
 use crate::icon::{ICON_PATH, Icon};
+use crate::management::{IncomingCall, Management};
 use crate::metrics::{self, ConnectionRefusal};
+use crate::moderation::Moderation;
 
 #[derive(Debug)]
 pub struct HandshakeRules {
     pub addresses: ClientAddressPolicy,
     pub countries: Option<CountryRules>,
+    pub moderation: Arc<Moderation>,
+    pub management: Option<Arc<Management>>,
     max_head_bytes: usize,
     root: RootPages,
     icon: Option<Icon>,
@@ -36,6 +45,7 @@ pub enum Answer<'r> {
     Upgraded { head_len: usize },
     Finished,
     FinishedWithSharedBody(&'r [u8]),
+    Called(IncomingCall),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,19 +93,22 @@ pub struct Reply<'r, 'b> {
 impl HandshakeRules {
     pub fn new(
         config: &Config,
+        moderation: Arc<Moderation>,
         countries: Option<CountryRules>,
         icon: Option<Icon>,
-    ) -> Result<Self, serde_json::Error> {
-        Ok(Self {
+    ) -> Self {
+        Self {
             addresses: ClientAddressPolicy::new(
                 &config.server.client_ip_header,
                 &config.server.trusted_proxies,
             ),
             countries,
+            management: Management::new(config, Arc::clone(&moderation)).map(Arc::new),
+            moderation,
             max_head_bytes: config.limits.max_http_head_bytes,
-            root: RootPages::new(config, icon.is_some().then_some(ICON_PATH))?,
+            root: RootPages::new(config, icon.is_some().then_some(ICON_PATH)),
             icon,
-        })
+        }
     }
 
     pub fn max_head_bytes(&self) -> usize {
@@ -149,6 +162,11 @@ impl HandshakeRules {
             }
         };
         visit.source = source;
+        if self.moderation.blocks(source) {
+            tracing::debug!(%source, "refused a request from a blocked address");
+            metrics::count_refused_connection(ConnectionRefusal::SourceBlocked);
+            return finished(write_refusal(out, 403, &[CLOSE]));
+        }
         if let Some(countries) = &self.countries {
             let checked = countries.check(source, self.addresses.trusts(peer), request);
             visit.country = checked.country;
@@ -177,7 +195,15 @@ impl HandshakeRules {
                     head_len: request.head_len(),
                 })
             }
-            Ok(None) => finished(root.answer(request, out)),
+            Ok(None) => match &self.management {
+                Some(management) if request.method() == "POST" => {
+                    match management.accept(request, source, unix_now()) {
+                        Ok(call) => Ok(Answer::Called(call)),
+                        Err(refusal) => finished(call::write_refusal(out, refusal)),
+                    }
+                }
+                _ => finished(root.answer(request, &self.moderation, out)),
+            },
             Err(error) => finished(write_refusal(out, error.status(), error.headers())),
         }
     }

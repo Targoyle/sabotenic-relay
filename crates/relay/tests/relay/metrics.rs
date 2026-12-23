@@ -341,8 +341,10 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
     let page = read_metrics(&relay);
     for value in page.label_values() {
         let is_status_or_bound = value.parse::<f64>().is_ok();
-        let is_short_word =
-            value.len() <= 25 && value.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_');
+        let is_short_word = value.len() <= 25
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphabetic() || b"_-".contains(&b));
         assert!(is_status_or_bound || is_short_word, "{value}");
         assert!(!value.to_ascii_lowercase().contains("secret"), "{value}");
     }

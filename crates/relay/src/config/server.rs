@@ -149,10 +149,13 @@ impl Config {
     pub(super) fn server_warnings(&self) -> Vec<&'static str> {
         let limits = &self.limits;
         let counts_the_proxy_as_everyone = self.cannot_tell_clients_apart()
-            && (limits.max_connections_per_ip != 0 || limits.max_filter_values_per_ip != 0);
+            && (limits.max_connections_per_ip != 0
+                || limits.max_filter_values_per_ip != 0
+                || limits.write_cost_per_sec_per_ip != 0
+                || limits.max_stored_mib_per_day_per_ip != 0);
         counts_the_proxy_as_everyone
             .then_some(
-                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and limits.max_connections_per_ip and limits.max_filter_values_per_ip become limits for the whole relay",
+                "listening on loopback or a Unix domain socket while server.client_ip_header is empty; behind a proxy or tunnel on the same machine, all clients count as one source, and the limits per source in [limits] (the keys with per_ip in their names) become limits for the whole relay",
             )
             .into_iter()
             .collect()
@@ -243,10 +246,18 @@ mod tests {
         assert!(warned("[server]\nlisten = \"[::ffff:127.0.0.1]:7777\"\n"));
         assert!(!warned("[server]\nlisten = \"0.0.0.0:7777\"\n"));
         assert!(warned("[limits]\nmax_connections_per_ip = 0\n"));
-        assert!(warned("[limits]\nmax_filter_values_per_ip = 0\n"));
-        assert!(!warned(
-            "[limits]\nmax_connections_per_ip = 0\nmax_filter_values_per_ip = 0\n"
-        ));
+        let unlimited = [
+            "max_connections_per_ip = 0\n",
+            "max_filter_values_per_ip = 0\n",
+            "write_cost_per_sec_per_ip = 0\nwrite_cost_burst_per_ip = 0\n",
+            "max_stored_mib_per_day_per_ip = 0\n",
+        ];
+        for limited in 0..unlimited.len() {
+            let mut others = unlimited.to_vec();
+            others.remove(limited);
+            assert!(warned(&format!("[limits]\n{}", others.concat())));
+        }
+        assert!(!warned(&format!("[limits]\n{}", unlimited.concat())));
         assert!(!warned(
             "[server]\nclient_ip_header = \"x-real-ip\"\ntrusted_proxies = [\"127.0.0.1\"]\n"
         ));

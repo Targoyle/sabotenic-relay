@@ -12,6 +12,7 @@ use crate::common::{
     Client, PATIENCE, TestRelay, author, event_message, hex_id, is_read_timeout, note, now,
     wait_until,
 };
+use crate::source_limits::{behind_proxy, connect_from};
 
 const POLICY_VIOLATION: u16 = 1008;
 
@@ -248,23 +249,34 @@ fn 購読の索引のメモリに上限があり_購読を終えれば空く() {
 #[test]
 fn 容量不足時は保存を拒否し_削除依頼は受理し_クリーンアップ後に再保存できる() {
     let relay = TestRelay::start(|config| {
+        behind_proxy(config);
         config.storage.map_size_mib = 4;
         config.storage.write_budget = 32;
     });
     let key = SigningKey::from_seed(1);
-    let mut client = relay.connect();
+    let mut client = connect_from(&relay, "192.0.2.1");
     let base = now() - 1000;
     let mut stored = Vec::new();
-    let refusal = loop {
+    loop {
         let event = note(1, base + stored.len() as u64, "x".repeat(50_000));
         match client.publish(&event) {
             (true, _) => stored.push(event),
-            (false, reason) => break reason,
+            (false, _) => break,
         }
         assert!(stored.len() < 200);
-    };
-    assert!(refusal.starts_with("error: "), "{refusal}");
+    }
     assert!(stored.len() > 10, "{}", stored.len());
+    let refusal = (1..=255)
+        .flat_map(|source| {
+            let mut other = connect_from(&relay, &format!("198.51.100.{source}"));
+            (0..1000)
+                .map(move |n| other.publish(&note(2, base, format!("{source}-{n}-{:1000}", ""))))
+                .find(|(is_accepted, _)| !is_accepted)
+        })
+        .map(|(_, reason)| reason)
+        .find(|reason| !reason.starts_with("rate-limited: "))
+        .unwrap();
+    assert!(refusal.starts_with("error: "), "{refusal}");
 
     for deleted in stored.chunks(10) {
         let targets = deleted
@@ -273,7 +285,12 @@ fn 容量不足時は保存を拒否し_削除依頼は受理し_クリーンア
             .collect();
         client.publish_accepted(&key.sign_event(now(), 5, targets, ""));
     }
-    assert!(client.query("s", json!({"kinds": [1]})).is_empty());
+    let authors = [author(&stored[0])];
+    assert!(
+        client
+            .query("s", json!({"kinds": [1], "authors": authors}))
+            .is_empty()
+    );
     let mut attempt = 0;
     wait_until(
         "クリーンアップされた分だけ保存できる",

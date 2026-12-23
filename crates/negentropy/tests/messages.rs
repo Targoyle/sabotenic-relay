@@ -222,7 +222,7 @@ fn フレームサイズの上限に達したとき残りに自分の要素が�
 #[test]
 fn 対応していないバージョンにはサーバーが対応バージョンだけを返す() {
     let set = set_of([(10, [1; 32])]);
-    for message in ["62", "62 00 00 02 00", "60 ff", "6f"] {
+    for message in ["62", "62 00 00 02 00", "60 ff", "6f", "7f", "ff"] {
         assert_eq!(respond(&set, message), Ok(vec![0x61]), "{message}");
     }
 }
@@ -246,7 +246,7 @@ fn 壊れたメッセージを理由ごとに区別して拒否する() {
     for (message, expected) in [
         ("", MessageError::Empty),
         ("00", MessageError::NotAVersion(0)),
-        ("70", MessageError::NotAVersion(0x70)),
+        ("5f", MessageError::NotAVersion(0x5f)),
         ("61 81", MessageError::Truncated("a varint")),
         ("61 05", MessageError::Truncated("a varint")),
         ("61 05 00", MessageError::Truncated("a varint")),

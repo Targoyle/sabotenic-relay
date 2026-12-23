@@ -5,12 +5,14 @@ mod info;
 mod limits;
 mod link;
 mod log;
+mod management;
 mod metrics;
 mod nips;
 mod public_url;
 mod search;
 mod server;
 mod storage;
+mod sync;
 mod web;
 
 use std::fmt::{self, Display, Formatter};
@@ -24,14 +26,17 @@ pub use self::auth::Auth;
 pub use self::info::Info;
 pub use self::limits::Limits;
 pub use self::log::{Log, LogLevel};
+pub use self::management::Management;
 pub use self::metrics::Metrics;
 pub use self::nips::Nips;
 pub use self::public_url::PublicUrl;
 pub use self::search::Search;
 pub use self::server::{ListenAddress, Server, SocketMode};
 pub use self::storage::{Durability, Storage};
+pub use self::sync::Sync;
 pub use self::web::Web;
 use crate::icon::{Icon, IconError};
+use crate::moderation::{Moderation, StateFileError};
 
 const MIB: usize = 1024 * 1024;
 const MAX_INTERVAL_SECS: u64 = 366 * 24 * 60 * 60;
@@ -57,7 +62,9 @@ pub struct Config {
     pub storage: Storage,
     pub limits: Limits,
     pub search: Search,
+    pub sync: Sync,
     pub info: Info,
+    pub management: Management,
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
@@ -77,6 +84,8 @@ pub enum ConfigError {
     Invalid(String),
     #[error(transparent)]
     Icon(#[from] IconError),
+    #[error(transparent)]
+    ManagementState(#[from] StateFileError),
 }
 
 impl Config {
@@ -99,6 +108,7 @@ impl Config {
 
     pub fn check_files(&self) -> Result<(), ConfigError> {
         Icon::load(&self.web)?;
+        Moderation::check_file(self)?;
         Ok(())
     }
 
@@ -110,7 +120,9 @@ impl Config {
         self.validate_nips()?;
         self.validate_auth()?;
         self.validate_search()?;
+        self.validate_sync()?;
         self.validate_info()?;
+        self.validate_management()?;
         self.validate_access_log()?;
         self.validate_metrics()
     }

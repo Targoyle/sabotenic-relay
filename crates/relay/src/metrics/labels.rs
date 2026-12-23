@@ -1,6 +1,7 @@
 use sabotenic_proto::{ClientMessage, MessageErrorKind, VerifyError};
 
 use crate::access_log::EventResult;
+use crate::quota::StorageRefusal;
 use crate::refused_events::EventRefusal;
 
 pub trait Label: Copy + 'static {
@@ -43,6 +44,7 @@ labels! {
         RelayFull => "relay_full",
         SourceFull => "source_full",
         SourceUnknown => "source_unknown",
+        SourceBlocked => "source_blocked",
         Country => "country",
         HandshakeTimedOut => "handshake_timed_out",
         HandshakeBroken => "handshake_broken",
@@ -66,9 +68,13 @@ labels! {
         Forbidden => "403",
         NotFound => "404",
         MethodNotAllowed => "405",
+        LengthRequired => "411",
+        BodyTooLarge => "413",
+        UnsupportedMediaType => "415",
         UpgradeRequired => "426",
         TooManyRequests => "429",
         HeadTooLarge => "431",
+        InternalError => "500",
         Unavailable => "503",
         Other => "other",
     }
@@ -79,6 +85,9 @@ labels! {
         Count => "COUNT",
         Close => "CLOSE",
         Auth => "AUTH",
+        NegOpen => "NEG-OPEN",
+        NegMsg => "NEG-MSG",
+        NegClose => "NEG-CLOSE",
         Unknown => "unknown",
         Binary => "binary",
     }
@@ -97,11 +106,15 @@ labels! {
         CreatedAtTooOld => "created_at_too_old",
         CreatedAtTooNew => "created_at_too_new",
         AuthEvent => "auth_event",
+        EventBanned => "event_banned",
+        PubkeyBanned => "pubkey_banned",
+        PubkeyNotAllowed => "pubkey_not_allowed",
         KindNotAllowed => "kind_not_allowed",
         Protected => "protected",
         ProtectedRepost => "protected_repost",
         ProtectedAuthRequired => "protected_auth_required",
         ProtectedNotTheAuthor => "protected_not_the_author",
+        AppDataAuthRequired => "app_data_auth_required",
         ContentTooLong => "content_too_long",
         DataUrl => "data_url",
         Expired => "expired",
@@ -111,6 +124,9 @@ labels! {
         InvalidSignature => "invalid_signature",
         ProofOfWork => "proof_of_work",
         RateLimited => "rate_limited",
+        WriteRateLimited => "write_rate_limited",
+        DailyStorageLimited => "daily_storage_limited",
+        StorageScarce => "storage_scarce",
         Superseded => "superseded",
         Deleted => "deleted",
         StorageFull => "storage_full",
@@ -138,6 +154,7 @@ labels! {
         Unsupported => "unsupported",
         SubscriptionIdTooLong => "subscription_id_too_long",
         RequestTooHeavy => "request_too_heavy",
+        RestrictedReading => "restricted_reading",
         TooManySubscriptions => "too_many_subscriptions",
         ConnectionTooHeavy => "connection_too_heavy",
         SourceTooHeavy => "source_too_heavy",
@@ -165,9 +182,13 @@ impl From<u16> for HttpStatus {
             403 => Self::Forbidden,
             404 => Self::NotFound,
             405 => Self::MethodNotAllowed,
+            411 => Self::LengthRequired,
+            413 => Self::BodyTooLarge,
+            415 => Self::UnsupportedMediaType,
             426 => Self::UpgradeRequired,
             429 => Self::TooManyRequests,
             431 => Self::HeadTooLarge,
+            500 => Self::InternalError,
             503 => Self::Unavailable,
             _ => Self::Other,
         }
@@ -182,6 +203,9 @@ impl From<&ClientMessage> for MessageType {
             ClientMessage::Count(_) => Self::Count,
             ClientMessage::Close(_) => Self::Close,
             ClientMessage::Auth(_) => Self::Auth,
+            ClientMessage::NegOpen(_) => Self::NegOpen,
+            ClientMessage::NegMsg(_) => Self::NegMsg,
+            ClientMessage::NegClose(_) => Self::NegClose,
         }
     }
 }
@@ -226,14 +250,30 @@ impl From<&EventRefusal> for RefusalReason {
             EventRefusal::TooOld => Self::CreatedAtTooOld,
             EventRefusal::TooNew => Self::CreatedAtTooNew,
             EventRefusal::AuthEvent => Self::AuthEvent,
+            EventRefusal::EventBanned => Self::EventBanned,
+            EventRefusal::PubkeyBanned => Self::PubkeyBanned,
+            EventRefusal::PubkeyNotAllowed => Self::PubkeyNotAllowed,
             EventRefusal::KindNotAllowed => Self::KindNotAllowed,
             EventRefusal::Protected => Self::Protected,
             EventRefusal::ProtectedRepost => Self::ProtectedRepost,
             EventRefusal::AuthorNotAuthenticated => Self::ProtectedAuthRequired,
             EventRefusal::NotTheAuthor => Self::ProtectedNotTheAuthor,
+            EventRefusal::AppDataNotAuthenticated => Self::AppDataAuthRequired,
             EventRefusal::ContentTooLong { .. } => Self::ContentTooLong,
             EventRefusal::DataUrl => Self::DataUrl,
             EventRefusal::Expired => Self::Expired,
+        }
+    }
+}
+
+impl From<StorageRefusal> for RefusalReason {
+    fn from(refusal: StorageRefusal) -> Self {
+        match refusal {
+            StorageRefusal::WriteCost(_) => Self::WriteRateLimited,
+            StorageRefusal::DailyAmount(_) => Self::DailyStorageLimited,
+            StorageRefusal::LargeWhileScarce | StorageRefusal::ShareWhileScarce => {
+                Self::StorageScarce
+            }
         }
     }
 }
@@ -284,7 +324,8 @@ mod tests {
             assert_eq!(names.iter().collect::<BTreeSet<_>>().len(), names.len());
             for name in names {
                 assert!(
-                    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                    name.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
                     "{name}"
                 );
             }
@@ -304,6 +345,7 @@ mod tests {
         for (label, expected) in [
             (Some("EVENT"), MessageType::Event),
             (Some("AUTH"), MessageType::Auth),
+            (Some("NEG-OPEN"), MessageType::NegOpen),
             (Some("event"), MessageType::Unknown),
             (Some("binary"), MessageType::Unknown),
             (Some("NEVER-SEEN"), MessageType::Unknown),
