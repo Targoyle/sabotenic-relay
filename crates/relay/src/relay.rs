@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use sabotenic_negentropy::FrameLimitError;
 use sabotenic_store::{Durability as StoreDurability, Store, StoreError, StoreOptions};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, oneshot};
@@ -20,10 +21,13 @@ use crate::handshake::HandshakeRules;
 use crate::icon::Icon;
 use crate::listen::Listening;
 use crate::memory::MemoryTotal;
+use crate::moderation::{Moderation, ModerationError};
 use crate::policy;
 use crate::query::{SliceLimits, run_query_thread};
+use crate::read_rules::read_rules;
 use crate::refused_events::RefusedEvents;
 use crate::search::{Folder, Indexer, IndexerError, IndexerOptions, SearchIndex};
+use crate::sync::SyncRules;
 use crate::worker::{Seat, Shared, run_worker};
 use crate::writer::{Writer, WriterOptions};
 
@@ -43,13 +47,15 @@ pub enum StartError {
     Search(#[from] IndexerError),
     #[error(transparent)]
     AccessLog(#[from] AccessLogError),
+    #[error("cannot limit the size of sync responses: {0}")]
+    Sync(#[from] FrameLimitError),
     #[error("cannot listen on {address}: {source}")]
     Listen {
         address: ListenAddress,
         source: io::Error,
     },
-    #[error("cannot build the relay information: {0}")]
-    Information(#[from] serde_json::Error),
+    #[error(transparent)]
+    Moderation(#[from] ModerationError),
     #[error("cannot start a thread: {0}")]
     Thread(#[from] io::Error),
 }
@@ -78,6 +84,7 @@ impl Relay {
         let workers = config.worker_count();
         let icon = Icon::load(&config.web).map_err(ConfigError::from)?;
         let countries = CountryRules::load(&config.access)?;
+        let moderation = Arc::new(Moderation::open(&config)?);
         let store = Store::open(&config.storage.path, &store_options(&config))?;
         let (stop_indexing, indexing_stopped) = std::sync::mpsc::channel();
         let (search, indexer) = open_search(&config, &store, indexing_stopped)?.unzip();
@@ -111,7 +118,8 @@ impl Relay {
         let shared = Arc::new(Shared {
             limits: Arc::new(config.limits.clone()),
             message_limits: policy::message_limits(&config),
-            rules: HandshakeRules::new(&config, countries, icon)?,
+            read_rules: read_rules(&config.nips),
+            rules: HandshakeRules::new(&config, moderation, countries, icon),
             store: store.clone(),
             search,
             admission: Admission::new(&config.limits),
@@ -119,6 +127,7 @@ impl Relay {
             free_space: FreeSpace::default(),
             send_memory: MemoryTotal::default(),
             subscription_memory: MemoryTotal::default(),
+            syncs: SyncRules::new(&config)?,
             refused_events: RefusedEvents::default(),
             access_log,
             inboxes: inboxes.clone(),

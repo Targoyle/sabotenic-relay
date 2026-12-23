@@ -592,6 +592,13 @@ fn リレーからのメッセージ() {
             r#"["EOSE","s",["more","finish"]]"#.to_owned(),
         ),
         (
+            RelayMessage::Eose {
+                subscription_id: "s",
+                hints: &[EoseHint::Auth, EoseHint::Finish],
+            },
+            r#"["EOSE","s",["auth","finish"]]"#.to_owned(),
+        ),
+        (
             RelayMessage::Closed {
                 subscription_id: "s",
                 message: "error: x",

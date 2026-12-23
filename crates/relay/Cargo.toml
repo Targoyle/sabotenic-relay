@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 sabotenic-geoip.workspace = true
+sabotenic-negentropy.workspace = true
 sabotenic-proto.workspace = true
 sabotenic-search.workspace = true
 sabotenic-store.workspace = true
@@ -50,4 +51,9 @@ tungstenite = "0.30"
 # リレーを通した検索のレイテンシとインデックス構築速度のベンチマーク。
 [[bench]]
 name = "search"
+harness = false
+
+# 同期（NIP-77）の集合の構築と応答のレイテンシ、同期中の REQ のレイテンシのベンチマーク。
+[[bench]]
+name = "sync"
 harness = false

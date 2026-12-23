@@ -7,15 +7,18 @@ mod flow_control;
 mod icon;
 mod lifecycle;
 mod limits;
+mod management;
 mod messages;
 mod nips;
 mod policy;
 #[cfg(unix)]
 mod process;
 mod rates;
+mod restricted_reads;
 mod search;
 mod search_page;
 mod source_limits;
+mod sync;
 #[cfg(unix)]
 mod unix_socket;
 mod vanish;
