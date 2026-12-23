@@ -1,6 +1,6 @@
 use sabotenic_proto::{
-    ClientMessageError, ErrorReply, Event, EventLimits, Filter, FilterLimits, MessageLimits,
-    RequestKind, SubscriptionId,
+    ClientMessageError, ErrorReply, Event, EventLimits, Filter, FilterLimits, KIND_AUTHENTICATION,
+    MessageLimits, Pubkey, RequestKind, SubscriptionId,
 };
 use sabotenic_store::{Count, Query};
 use sabotenic_subs::count_values;
@@ -8,6 +8,7 @@ use sabotenic_subs::count_values;
 use crate::config::{Config, Limits, Nips};
 use crate::data_url::contains_base64_data_url;
 use crate::refused_events::EventRefusal;
+use crate::session::Denial;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Weight {
@@ -62,7 +63,13 @@ pub fn message_limits(config: &Config) -> MessageLimits {
     }
 }
 
-pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Option<EventRefusal> {
+pub fn refuse_event(
+    limits: &Limits,
+    nips: &Nips,
+    authenticated: &[Pubkey],
+    event: &Event,
+    now: u64,
+) -> Option<EventRefusal> {
     let past = limits.created_at_past_secs;
     let future = limits.created_at_future_secs;
     if past != 0 && event.created_at < now.saturating_sub(past) {
@@ -71,11 +78,14 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
     if future != 0 && event.created_at > now.saturating_add(future) {
         return Some(EventRefusal::TooNew);
     }
+    if event.kind == KIND_AUTHENTICATION {
+        return Some(EventRefusal::AuthEvent);
+    }
     if !limits.allowed_kinds.is_empty() && !limits.allowed_kinds.contains(&event.kind) {
         return Some(EventRefusal::KindNotAllowed);
     }
-    if event.is_protected() {
-        return Some(EventRefusal::Protected);
+    if let Some(refusal) = refuse_protected(nips, authenticated, event) {
+        return Some(refusal);
     }
     if let Some(refusal) = refuse_long_content(limits, event) {
         return Some(refusal);
@@ -87,6 +97,22 @@ pub fn refuse_event(limits: &Limits, nips: &Nips, event: &Event, now: u64) -> Op
         return Some(EventRefusal::Expired);
     }
     None
+}
+
+fn refuse_protected(nips: &Nips, authenticated: &[Pubkey], event: &Event) -> Option<EventRefusal> {
+    if !event.is_protected() {
+        return None;
+    }
+    if !nips.nip70 || !nips.nip42 {
+        return Some(EventRefusal::Protected);
+    }
+    if authenticated.contains(&event.pubkey) {
+        return None;
+    }
+    Some(match Denial::of(authenticated) {
+        Denial::AuthRequired => EventRefusal::AuthorNotAuthenticated,
+        Denial::Restricted => EventRefusal::NotTheAuthor,
+    })
 }
 
 fn refuse_long_content(limits: &Limits, event: &Event) -> Option<EventRefusal> {
@@ -149,7 +175,7 @@ mod tests {
     const NOW: u64 = 1_700_000_000;
 
     fn refuse_event(limits: &Limits, event: &Event, now: u64) -> Option<EventRefusal> {
-        super::refuse_event(limits, &Nips::default(), event, now)
+        super::refuse_event(limits, &Nips::default(), &[], event, now)
     }
 
     fn event_at(created_at: u64, tags: Vec<Vec<String>>) -> Event {
@@ -197,7 +223,8 @@ mod tests {
             ..Nips::default()
         };
         let expired = event_at(NOW, vec![vec!["expiration".to_owned(), "1".to_owned()]]);
-        let refusal = |nips: &Nips| super::refuse_event(&Limits::default(), nips, &expired, NOW);
+        let refusal =
+            |nips: &Nips| super::refuse_event(&Limits::default(), nips, &[], &expired, NOW);
         assert_eq!(refusal(&Nips::default()), Some(EventRefusal::Expired));
         assert_eq!(refusal(&nips), None);
     }
@@ -233,6 +260,55 @@ mod tests {
             assert_eq!(refusal(allowed_kinds), EventRefusal::Protected);
         }
         assert_eq!(refusal(&[0]), EventRefusal::KindNotAllowed);
+    }
+
+    #[test]
+    fn 保護されたイベントは_nip_42_と_nip_70_が有効なら_認証済みの本人からだけ受け付ける() {
+        let protected = event_at(NOW, vec![vec!["-".to_owned()]]);
+        let [author, other] = [1, 2].map(|seed| SigningKey::from_seed(seed).pubkey());
+        let refusal = |nip42: bool, nip70: bool, authenticated: &[Pubkey]| {
+            let nips = Nips {
+                nip42,
+                nip70,
+                ..Nips::default()
+            };
+            super::refuse_event(&Limits::default(), &nips, authenticated, &protected, NOW)
+        };
+        for (authenticated, expected) in [
+            (&[][..], Some(EventRefusal::AuthorNotAuthenticated)),
+            (&[other], Some(EventRefusal::NotTheAuthor)),
+            (&[author], None),
+            (&[other, author], None),
+        ] {
+            assert_eq!(refusal(true, true, authenticated), expected);
+            for (nip42, nip70) in [(false, true), (true, false), (false, false)] {
+                assert_eq!(
+                    refusal(nip42, nip70, authenticated),
+                    Some(EventRefusal::Protected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn 認証イベントは_許可する_kind_に含めても_認証の有効無効によらず拒否する() {
+        let event = SigningKey::from_seed(1).sign_event(NOW, KIND_AUTHENTICATION, vec![], "");
+        for nip42 in [true, false] {
+            for allowed_kinds in [vec![], vec![1], vec![KIND_AUTHENTICATION]] {
+                let limits = Limits {
+                    allowed_kinds,
+                    ..Limits::default()
+                };
+                let nips = Nips {
+                    nip42,
+                    ..Nips::default()
+                };
+                assert_eq!(
+                    super::refuse_event(&limits, &nips, &[event.pubkey], &event, NOW),
+                    Some(EventRefusal::AuthEvent)
+                );
+            }
+        }
     }
 
     #[test]

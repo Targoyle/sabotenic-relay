@@ -1,4 +1,5 @@
 mod access_log;
+mod auth;
 mod common;
 mod countries;
 mod flow_control;

@@ -7,14 +7,22 @@ use crate::repeated::RepeatedReports;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum EventRefusal {
+    #[error("auth-required: this relay only accepts events from authenticated users")]
+    AuthRequired,
     #[error("invalid: event creation date is too far in the past")]
     TooOld,
     #[error("invalid: event creation date is too far in the future")]
     TooNew,
+    #[error("blocked: authentication events are neither stored nor broadcast")]
+    AuthEvent,
     #[error("blocked: this relay does not accept events of this kind")]
     KindNotAllowed,
     #[error("blocked: this relay does not accept protected events")]
     Protected,
+    #[error("auth-required: this event may only be published by its author")]
+    AuthorNotAuthenticated,
+    #[error("restricted: this event may only be published by its author")]
+    NotTheAuthor,
     #[error("invalid: event content is longer than {max_characters} characters")]
     ContentTooLong {
         characters: usize,
@@ -29,14 +37,22 @@ pub enum EventRefusal {
 impl EventRefusal {
     pub fn name_in_log(&self) -> &'static str {
         match self {
+            Self::AuthRequired => "auth_required",
             Self::TooOld => "created_at_too_old",
             Self::TooNew => "created_at_too_new",
+            Self::AuthEvent => "auth_event",
             Self::KindNotAllowed => "kind_not_allowed",
             Self::Protected => "protected",
+            Self::AuthorNotAuthenticated => "protected_auth_required",
+            Self::NotTheAuthor => "protected_not_the_author",
             Self::ContentTooLong { .. } => "content_too_long",
             Self::DataUrl => "data_url",
             Self::Expired => "expired",
         }
+    }
+
+    pub fn asks_for_authentication(&self) -> bool {
+        matches!(self, Self::AuthRequired | Self::AuthorNotAuthenticated)
     }
 }
 
@@ -85,11 +101,15 @@ mod tests {
     use crate::repeated::REPORT_SAME_EVENT_EVERY;
     use crate::test_support::lines_logged_by;
 
-    const ALL: [EventRefusal; 7] = [
+    const ALL: [EventRefusal; 11] = [
+        EventRefusal::AuthRequired,
         EventRefusal::TooOld,
         EventRefusal::TooNew,
+        EventRefusal::AuthEvent,
         EventRefusal::KindNotAllowed,
         EventRefusal::Protected,
+        EventRefusal::AuthorNotAuthenticated,
+        EventRefusal::NotTheAuthor,
         too_long(11),
         EventRefusal::DataUrl,
         EventRefusal::Expired,
@@ -173,10 +193,11 @@ mod tests {
     fn クライアントに返す文言は_決まった接頭辞で始まり_長さの上限を含む() {
         for refusal in ALL {
             let reply = refusal.to_string();
-            assert!(
-                reply.starts_with("invalid: ") || reply.starts_with("blocked: "),
-                "{reply}"
-            );
+            let (prefix, _) = reply.split_once(": ").unwrap();
+            let known = ["auth-required", "blocked", "invalid", "restricted"];
+            assert!(known.contains(&prefix), "{reply}");
+            let asks = refusal.asks_for_authentication();
+            assert_eq!(asks, prefix == "auth-required", "{reply}");
         }
         assert_eq!(
             too_long(11).to_string(),

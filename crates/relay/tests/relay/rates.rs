@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use tungstenite::Message;
 
-use crate::common::{Client, TestRelay, event_message, note, now};
+use crate::common::{Client, TestRelay, note, now};
 
 const BURST: usize = 5;
 
@@ -10,10 +10,6 @@ fn slow_refill() -> TestRelay {
         config.limits.req_rate_per_sec = 1;
         config.limits.req_burst = u32::try_from(BURST).unwrap();
     })
-}
-
-fn auth_message() -> String {
-    event_message(&note(1, now(), "")).replacen("EVENT", "AUTH", 1)
 }
 
 fn is_rate_limited(reply: &Value) -> bool {
@@ -28,9 +24,8 @@ fn send_all(client: &mut Client, messages: &[Message]) {
 }
 
 #[test]
-fn auth_と不正メッセージも_req_レートで計上し_超過時は_notice_で拒否する() {
+fn 不正メッセージも_req_レートで計上し_超過時は_notice_で拒否する() {
     let unreadable = [
-        Message::text(auth_message()),
         Message::text("x"),
         Message::text(r#"["REQ","s",{"limit":-1}]"#),
         Message::text(r#"["EVENT",{}]"#),

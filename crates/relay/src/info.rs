@@ -78,7 +78,7 @@ pub fn relay_information(config: &Config) -> Result<Vec<u8>, serde_json::Error> 
             max_event_tags: limits.max_event_tags,
             max_content_length: limits.max_content_length,
             min_pow_difficulty: limits.min_pow_difficulty,
-            auth_required: false,
+            auth_required: config.auth.is_required_for_everything(),
             payment_required: false,
             restricted_writes: restricts_writes(config),
             created_at_lower_limit: limits.created_at_past_secs,
@@ -153,6 +153,18 @@ mod tests {
         let document = document(&config);
         assert_eq!(document["limitation"]["min_pow_difficulty"], 20);
         assert_eq!(document["limitation"]["restricted_writes"], true);
+    }
+
+    #[test]
+    fn 読み書きの両方に認証を求めるときだけ_auth_required_を示し_書き込みの条件には数えない() {
+        let mut config = Config::default();
+        for (to_read, to_write) in [(false, false), (true, false), (false, true), (true, true)] {
+            config.auth.required_to_read = to_read;
+            config.auth.required_to_write = to_write;
+            let limitation = &document(&config)["limitation"];
+            assert_eq!(limitation["auth_required"], to_read && to_write);
+            assert_eq!(limitation["restricted_writes"], false);
+        }
     }
 
     #[test]

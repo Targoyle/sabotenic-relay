@@ -1,4 +1,5 @@
 pub const KIND_DELETION: u16 = 5;
+pub const KIND_AUTHENTICATION: u16 = 22242;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum KindClass {

@@ -1,3 +1,4 @@
+mod auth;
 mod event;
 mod query;
 
@@ -10,6 +11,8 @@ use sabotenic_proto::{
 use sabotenic_ws::{CloseCode, encode_close, encode_ping, encode_pong};
 use tokio::time::Instant;
 
+use self::auth::Authentication;
+pub use self::auth::Denial;
 use self::query::Subscription;
 use crate::access_log::Received;
 use crate::config::Limits;
@@ -53,6 +56,7 @@ pub struct Session {
     held_bytes: usize,
     receipts_expected: usize,
     received: Received,
+    authentication: Authentication,
     event_rate: TokenBucket,
     req_rate: TokenBucket,
     phase: Phase,
@@ -89,6 +93,7 @@ impl Session {
             held_bytes: 0,
             receipts_expected: 0,
             received: Received::default(),
+            authentication: Authentication::default(),
             event_rate: TokenBucket::new(event_rate, now),
             req_rate: TokenBucket::new(req_rate, now),
             phase: Phase::Open,
@@ -144,16 +149,10 @@ impl Session {
             Ok(ClientMessage::Req(request)) => self.on_req(worker, request),
             Ok(ClientMessage::Count(request)) => self.on_count(worker, request),
             Ok(ClientMessage::Close(id)) => self.on_close(worker, &id),
-            Ok(ClientMessage::Auth(event)) => self.refuse_auth(&event),
+            Ok(ClientMessage::Auth(event)) => self.on_auth(worker, &event),
             Err(error) => self.on_unreadable(worker, text, &error),
         }
         None
-    }
-
-    fn refuse_auth(&mut self, event: &Event) {
-        if self.passes_request_rate() {
-            self.reply_ok(event, false, "error: authentication is not supported");
-        }
     }
 
     fn on_unreadable(&mut self, worker: &Worker, text: &str, error: &ClientMessageError) {
@@ -171,6 +170,7 @@ impl Session {
         match label {
             Some("EVENT") => self.received.events += 1,
             Some("REQ" | "COUNT") => self.received.queries += 1,
+            Some("AUTH") => self.note_malformed_auth(worker),
             _ => {}
         }
         match reply {
