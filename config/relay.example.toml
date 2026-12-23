@@ -142,8 +142,9 @@ durability = "full"
 read_ahead = true
 # クエリスレッド数。
 query_threads = 2
-# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計より大きくする。
-# nips.nip50 が true の場合は 1、[metrics] の出力を 1 つでも有効にする場合（既定）も 1、それぞれさらに大きくする。
+# 同時に開ける読み取りトランザクション数。ワーカー数と query_threads の合計に 1 を加えた値以上にする。
+# 次の設定を使う場合は、それぞれ 1 を加える：nips.nip50、[metrics] の出力（既定で有効）、server.secret_key_file。
+# 内訳は crates/relay/README.md の「読み取りトランザクションの数」を参照。
 max_readers = 126
 # 1 回のトランザクションに費やすコスト上限。書き込みとクリーンアップの両方に適用する。
 # インデックス項目の追加・削除 1 件を 1、レコードサイズ 4 KiB を 1 として数える（crates/store/README.md の「コスト上限（budget）」）。

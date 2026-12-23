@@ -12,6 +12,7 @@ const MAX_WRITE_QUEUE_BYTES: usize = 1024 * 1024 * 1024;
 const MAX_COMMIT_INTERVAL_MS: u64 = 1000;
 const INDEXER_READERS: usize = 1;
 const METRICS_READERS: usize = 1;
+const PUBLISHER_READERS: usize = 1;
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -84,6 +85,9 @@ impl Config {
         if self.metrics.are_reported() {
             other_readers += METRICS_READERS;
         }
+        if !self.server.secret_key_file.as_os_str().is_empty() {
+            other_readers += PUBLISHER_READERS;
+        }
         let readers_in_use = self.worker_count() + s.query_threads + other_readers;
         if usize::try_from(s.max_readers).is_ok_and(|max| max < readers_in_use) {
             return invalid(format!(
@@ -140,6 +144,7 @@ impl Config {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::Config;
     use crate::config::tests::{assert_invalid, assert_valid};
 
     #[test]
@@ -164,5 +169,30 @@ mod tests {
             "[storage]\ncommit_interval_ms = 1000\n",
             "[server]\nworkers = 4\n[storage]\nquery_threads = 2\nmax_readers = 8\n",
         ]);
+    }
+
+    #[test]
+    fn 読み取りをするスレッドが増えるごとに_max_readers_の下限が_1_つずつ上がる() {
+        const KEY: &str = "secret_key_file = \"relay.key\"\n";
+        const SEARCH: &str = "[nips]\nnip50 = true\n";
+        const SILENT: &str = "[metrics]\nlog_interval_secs = 0\n";
+        for (server, others, least) in [
+            ("", SILENT.to_owned(), 7),
+            ("", String::new(), 8),
+            (KEY, SILENT.to_owned(), 8),
+            (KEY, String::new(), 9),
+            (KEY, format!("{SEARCH}{SILENT}"), 9),
+            (KEY, SEARCH.to_owned(), 10),
+        ] {
+            let read = |max_readers: u32| {
+                Config::from_toml(&format!(
+                    "[server]\nworkers = 4\n{server}[storage]\nquery_threads = 2\nmax_readers = {max_readers}\n{others}"
+                ))
+            };
+            assert!(read(least).is_ok(), "{server}{others}");
+            let error = read(least - 1).unwrap_err().to_string();
+            assert!(error.contains("storage.max_readers"), "{error}");
+            assert!(error.ends_with(&format!("({least})")), "{error}");
+        }
     }
 }
