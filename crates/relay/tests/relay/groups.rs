@@ -76,7 +76,7 @@ impl Person {
 
     fn sees(&mut self, filter: Value) -> Vec<Value> {
         let events = self.client.query("seen", filter);
-        self.client.send(json!(["CLOSE", "seen"]));
+        self.client.close_subscription("seen");
         events
     }
 
