@@ -8,6 +8,7 @@
   フェーズの定義は `docs/architecture.md` の「開発フェーズ」。
 - 設定項目と既定値は `config/relay.example.toml`、動作仕様は `crates/relay/README.md`、設計は `docs/architecture.md`、変更前後の数値は `docs/benchmarks.md` に記載している。
 - 2026-12-26 に、クエリの範囲の終わりの判定を速くした（`docs/benchmarks.md` の「範囲の終わりの判定」）。本番環境へはまだ deploy していない。
+- 2026-12-26 に、ほかのリレーからプロフィール（kind 0）を取り込む `sabotenic-profiles` を追加した。設計は `docs/architecture.md` の「プロフィールの取り込み」、使い方は `crates/profiles/README.md`。既定では無効で、本番環境へはまだ deploy していない。
 - 2026-12-24 の変更は、本番環境へ deploy した。保存済みのイベントが残っていること、クエリ、検索、拒否の動作を、公開ドメインで確認した。
 - 作業中のサブエージェントはいない。
 
@@ -58,10 +59,10 @@
 
 ### 動作確認済み
 
-- Linux で `cargo test --workspace --all-features`（1602 件）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all --check` が通過する。
+- Linux で `cargo test --workspace --all-features`（1706 件）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all --check` が通過する。
 - Windows 向けは `cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings` が通過する。テストの実行は 2026-12-23 が最後である。
 - 適合性テストが Rust リレーに対して通過する（Linux）。既定の設定で 329 件通過、123 件対象外。NIP-13 と NIP-29 以外をすべて有効にして 434 件通過、18 件対象外。NIP-29 も有効にして 447 件通過、5 件対象外。
-- `uv run pytest tools/tests`（776 件通過、59 件対象外）、`uv run ruff check tools`、`uv run ruff format --check tools` が通過する。
+- `uv run pytest tools/tests`（779 件通過、59 件対象外）、`uv run ruff check tools`、`uv run ruff format --check tools` が通過する。
 - 2026-12-23 のバージョンからの更新、切り戻し、再更新を、約 9 万件のデータベースで確認した。`OK` を返したイベントは、書き込みの途中で強制終了しても残った。
   消去の途中で強制終了して切り戻し、再び更新する手順も確認した。
   `nips.nip29` を有効にした後の切り戻しと再更新は、数百件のデータで確認した。戻す前の注意と、起動を中止したときの復旧の方法は `crates/relay/README.md` の「グループ（NIP-29）」にある。
@@ -189,6 +190,7 @@
 ### 2026-12-26
 
 - 多くの範囲を開くクエリの命令数を 3% から 11% 減らした。
+- ほかのリレーにだけあるプロフィールを、問い合わせを受けたときに取り込む仕組みを追加した。リレーは外部へ接続せず、別のプロセスが取り込む。
 - まれに失敗していたグループの結合テストを修正した。前の購読に届いた新着を、次の問い合わせの結果として数えていた。
 
 ## 過去の記録
