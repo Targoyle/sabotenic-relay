@@ -39,6 +39,7 @@ bytes = "1"
 httparse = "1"
 socket2 = "0.6"
 tokio = "1"
+tungstenite = "0.30"
 
 # その他
 thiserror = "2"

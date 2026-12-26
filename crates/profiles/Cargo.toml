@@ -1,0 +1,43 @@
+[package]
+name = "sabotenic-profiles"
+description = "ほかのリレーからプロフィール（kind 0）を取り込む常駐プロセス"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sabotenic-proto.workspace = true
+
+# 取り込み元への wss の接続。暗号は ring を使う（理由は README.md の「TLS」）。
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+# 通知で受け取った公開鍵が曲線上にあるかの確認。
+secp256k1.workspace = true
+serde.workspace = true
+# `raw_value`：受信したメッセージの中のイベントを、解析せずに範囲だけ取り出すため。
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tungstenite.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# OS が信頼する証明書の読み込み。
+rustls-native-certs = "0.8.5"
+# Unix ドメインソケットへの接続に時間の上限を付けるため。標準ライブラリには方法が無い。
+# `all` は標準ライブラリの UnixStream への変換のため。
+socket2 = { workspace = true, features = ["all"] }
+# SIGTERM と SIGINT を unsafe なしで待つためだけに使用する。
+tokio = { workspace = true, features = ["macros", "rt", "signal"] }
+
+[dev-dependencies]
+sabotenic-proto = { workspace = true, features = ["signing"] }
+proptest.workspace = true
+# テストの取り込み元が使う証明書を、テストのたびに作る。
+rcgen = "0.14.12"
+tempfile.workspace = true
