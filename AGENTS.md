@@ -77,6 +77,7 @@ sabotenic-relay は、Nostr リレーを Rust で一から実装するプロジ�
 | `crates/search/`   | 全文検索インデックス（`sabotenic-search`）。文字 n-gram で候補を検索する              |
 | `crates/negentropy/` | 集合の差分を求める同期プロトコル Negentropy v1（`sabotenic-negentropy`、NIP-77）    |
 | `crates/relay/`    | リレー本体の実行バイナリ（`sabotenic-relay`）                                         |
+| `crates/profiles/` | ほかのリレーからプロフィール（kind 0）を取り込むプログラム（`sabotenic-profiles`）      |
 | `crates/devcheck/` | リポジトリ規約の検査テスト（`sabotenic-devcheck`）。コメントと非英語文字列の検出      |
 | `tools/`           | 開発用 Python スクリプト（uv）                                                        |
 | `config/`          | 設定サンプル（`*.example.toml`）                                                      |
