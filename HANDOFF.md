@@ -1,12 +1,13 @@
 # HANDOFF.md
 
-## 現在地（2026-12-24 更新）
+## 現在地（2026-12-26 更新）
 
 ### 状態
 
 - フェーズ 2（リレー本体）は完了した。フェーズ 3（計測と最適化）を進めながら、フェーズ 5（認証、同期、管理 API、全文検索、メンバー管理、グループ）の機能を先に実装した。
   フェーズの定義は `docs/architecture.md` の「開発フェーズ」。
 - 設定項目と既定値は `config/relay.example.toml`、動作仕様は `crates/relay/README.md`、設計は `docs/architecture.md`、変更前後の数値は `docs/benchmarks.md` に記載している。
+- 2026-12-26 に、クエリの範囲の終わりの判定を速くした（`docs/benchmarks.md` の「範囲の終わりの判定」）。本番環境へはまだ deploy していない。
 - 2026-12-24 の変更は、本番環境へ deploy した。保存済みのイベントが残っていること、クエリ、検索、拒否の動作を、公開ドメインで確認した。
 - 作業中のサブエージェントはいない。
 
@@ -57,7 +58,7 @@
 
 ### 動作確認済み
 
-- Linux で `cargo test --workspace --all-features`（1599 件）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all --check` が通過する。
+- Linux で `cargo test --workspace --all-features`（1602 件）、`cargo clippy --workspace --all-targets --all-features -- -D warnings`、`cargo fmt --all --check` が通過する。
 - Windows 向けは `cargo clippy --target x86_64-pc-windows-gnu --workspace --all-targets -- -D warnings` が通過する。テストの実行は 2026-12-23 が最後である。
 - 適合性テストが Rust リレーに対して通過する（Linux）。既定の設定で 329 件通過、123 件対象外。NIP-13 と NIP-29 以外をすべて有効にして 434 件通過、18 件対象外。NIP-29 も有効にして 447 件通過、5 件対象外。
 - `uv run pytest tools/tests`（776 件通過、59 件対象外）、`uv run ruff check tools`、`uv run ruff format --check tools` が通過する。
@@ -184,6 +185,11 @@
 - 購読の分割登録（`insert_some`）が終わらない場合があった欠陥と、切断時にクリーンアップが上乗せされる問題を修正した。
 - ログや表示を書き出せないときの扱いを、コマンドと起動中のリレーでそろえた（`crates/relay/README.md`）。
 - 大量のイベントを消している間の投稿の応答時間を短くした（`docs/benchmarks.md` の「禁止による消去の途中の応答時間」）。
+
+### 2026-12-26
+
+- 多くの範囲を開くクエリの命令数を 3% から 11% 減らした。
+- まれに失敗していたグループの結合テストを修正した。前の購読に届いた新着を、次の問い合わせの結果として数えていた。
 
 ## 過去の記録
 
