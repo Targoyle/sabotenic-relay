@@ -56,6 +56,8 @@ mod test_support;
 mod unix_socket;
 mod vanish_request;
 mod version;
+#[cfg(unix)]
+mod wanted_profiles;
 mod worker;
 mod writer;
 

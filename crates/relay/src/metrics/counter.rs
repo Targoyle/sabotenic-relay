@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::histogram::{Histogram, HistogramTotal};
 use super::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
-    HttpStatus, ManagementResult, MessageType, RefusalReason, SyncRefusalReason, WriteQueueShare,
+    HttpStatus, ManagementResult, MessageType, ProfileNotice, RefusalReason, SyncRefusalReason,
+    WriteQueueShare,
 };
 
 #[derive(Debug)]
@@ -113,6 +114,7 @@ thread_counts! {
         syncs_ended: 1,
         refused_syncs: SyncRefusalReason::COUNT,
         management_calls: ManagementResult::COUNT,
+        profile_notices: ProfileNotice::COUNT,
         omitted_access_log_lines: 1,
         writes_requested: 1,
         writes_decided: 1,

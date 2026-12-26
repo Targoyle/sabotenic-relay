@@ -34,7 +34,7 @@ impl Metrics {
     }
 }
 
-fn optional_listen_address<'de, D: Deserializer<'de>>(
+pub(super) fn optional_listen_address<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<ListenAddress>, D::Error> {
     let text = String::deserialize(deserializer)?;

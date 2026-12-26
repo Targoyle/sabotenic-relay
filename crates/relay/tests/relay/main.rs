@@ -33,3 +33,5 @@ mod sync;
 mod unix_socket;
 mod vanish;
 mod version;
+#[cfg(unix)]
+mod wanted_profiles;

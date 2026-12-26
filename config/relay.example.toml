@@ -425,6 +425,15 @@ search_page = false
 # この項目のみでは NIP-11 リレー情報に出力されない。info.icon にも URL を設定する。
 icon = ""
 
+[profiles]
+# ほかのリレーにだけあるプロフィール（kind 0）を取り込むプロセス（sabotenic-profiles）への通知。
+# 仕様は docs/architecture.md の「プロフィールの取り込み」を参照。
+# 通知先の Unix ドメインソケット（"unix:<パス>"）。空なら通知しない。取り込みのプロセスの wanted.socket と同じパスにする。
+# リレーは外部へ接続しない。通知先のプロセスが停止していても、リレーの応答は変わらない。
+wanted_socket = ""
+# 通知の対象にする REQ 1 件あたりの公開鍵の数の上限（1 から 100）。これより多い REQ は通知しない。
+max_authors = 8
+
 [log]
 # "error"、"warn"、"info"、"debug"、"trace"。
 level = "info"

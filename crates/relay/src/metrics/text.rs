@@ -3,8 +3,8 @@ use std::fmt::{Display, Write};
 use super::histogram::{HistogramTotal, seconds};
 use super::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, EventOutcome,
-    HttpStatus, Label, ManagementResult, MessageType, RefusalReason, SyncRefusalReason,
-    WriteQueueShare,
+    HttpStatus, Label, ManagementResult, MessageType, ProfileNotice, RefusalReason,
+    SyncRefusalReason, WriteQueueShare,
 };
 use super::readings::Snapshot;
 
@@ -20,6 +20,7 @@ pub fn prometheus_text(snapshot: &Snapshot) -> String {
     page.messages(snapshot);
     page.syncs(snapshot);
     page.management(snapshot);
+    page.profiles(snapshot);
     page.access_log(snapshot);
     page.latencies(snapshot);
     page.queues_and_memory(snapshot);
@@ -205,6 +206,15 @@ impl Page {
             "Calls of the management API, by result.",
             "result",
             &snapshot.totals.management_calls,
+        );
+    }
+
+    fn profiles(&mut self, snapshot: &Snapshot) {
+        self.counters::<ProfileNotice>(
+            "profile_notices_total",
+            "Notices of wanted profiles to the profile fetcher, by result.",
+            "result",
+            &snapshot.totals.profile_notices,
         );
     }
 

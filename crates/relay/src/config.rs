@@ -9,6 +9,7 @@ mod log;
 mod management;
 mod metrics;
 mod nips;
+mod profiles;
 mod public_url;
 mod search;
 mod server;
@@ -31,6 +32,7 @@ pub use self::log::{Log, LogLevel};
 pub use self::management::Management;
 pub use self::metrics::Metrics;
 pub use self::nips::Nips;
+pub use self::profiles::Profiles;
 pub use self::public_url::PublicUrl;
 pub use self::search::Search;
 pub use self::server::{ListenAddress, Server, SocketMode};
@@ -72,6 +74,7 @@ pub struct Config {
     pub info: Info,
     pub management: Management,
     pub groups: Groups,
+    pub profiles: Profiles,
     pub web: Web,
     pub log: Log,
     pub access_log: AccessLog,
@@ -143,6 +146,7 @@ impl Config {
         self.validate_info()?;
         self.validate_management()?;
         self.validate_groups()?;
+        self.validate_profiles()?;
         self.validate_access_log()?;
         self.validate_metrics()
     }

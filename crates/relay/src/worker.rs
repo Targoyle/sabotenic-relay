@@ -70,6 +70,8 @@ pub struct Shared {
     pub syncs: SyncRules,
     pub refused_events: RefusedEvents,
     pub access_log: Option<AccessLog>,
+    #[cfg(unix)]
+    pub wanted_profiles: Option<crate::wanted_profiles::Notifier>,
     pub membership_requests: Option<std::sync::mpsc::Sender<Application>>,
     pub inboxes: Vec<mpsc::Sender<Inbox>>,
 }
@@ -223,6 +225,16 @@ impl Worker {
     pub fn access_log(&self) -> Option<&AccessLog> {
         self.shared.access_log.as_ref()
     }
+
+    #[cfg(unix)]
+    pub fn note_wanted_profiles(&self, filters: &[Filter]) {
+        if let Some(notifier) = &self.shared.wanted_profiles {
+            notifier.notify_of(filters);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub fn note_wanted_profiles(&self, _filters: &[Filter]) {}
 
     pub fn send_memory(&self) -> &MemoryTotal {
         &self.shared.send_memory
@@ -772,6 +784,8 @@ mod tests {
             syncs: SyncRules::new(&config).unwrap(),
             refused_events: RefusedEvents::default(),
             access_log: None,
+            #[cfg(unix)]
+            wanted_profiles: None,
             membership_requests: None,
             inboxes: vec![inbox_sender],
             config,

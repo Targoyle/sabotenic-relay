@@ -69,6 +69,8 @@ pub enum StartError {
     Moderation(#[from] ModerationError),
     #[error(transparent)]
     Groups(#[from] RestoreError),
+    #[error("cannot open the socket for sending wanted profiles: {0}")]
+    WantedProfiles(io::Error),
     #[error("cannot start a thread: {0}")]
     Thread(#[from] io::Error),
 }
@@ -219,6 +221,9 @@ impl Relay {
             syncs: SyncRules::new(&config)?,
             refused_events: RefusedEvents::default(),
             access_log,
+            #[cfg(unix)]
+            wanted_profiles: crate::wanted_profiles::Notifier::open(&config.profiles)
+                .map_err(StartError::WantedProfiles)?,
             membership_requests,
             inboxes: inboxes.clone(),
             config,

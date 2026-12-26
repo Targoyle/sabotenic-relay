@@ -104,6 +104,7 @@ impl Session {
             }
             return;
         }
+        worker.note_wanted_profiles(&filters);
         let searches = filters
             .extract_if(.., |filter| filter.search.is_some())
             .collect();

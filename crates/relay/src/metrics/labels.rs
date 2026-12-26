@@ -251,6 +251,11 @@ labels! {
         TooManyFailures => "too_many_failures",
     }
 
+    enum ProfileNotice {
+        Sent => "sent",
+        Dropped => "dropped",
+    }
+
     enum WriteQueueShare {
         Source => "source",
         Network => "network",
@@ -525,6 +530,7 @@ mod tests {
             names::<ClosedReason>(),
             names::<SyncRefusalReason>(),
             names::<ManagementResult>(),
+            names::<ProfileNotice>(),
             names::<WriteQueueShare>(),
             names::<MemoryUse>(),
         ] {

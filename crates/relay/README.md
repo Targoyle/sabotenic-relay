@@ -237,6 +237,7 @@ nice -n 10 sabotenic-relay export --config relay.toml --output "backup/events-$(
 | `read_rules` | 有効な NIP から、読める人を制限する kind の表を作る |
 | `data_url` | 文字列内の base64 data URL 検出 |
 | `refused_events` | `policy` と `vanish_request` がイベントを拒否する理由、応答文言、間引きログ |
+| `wanted_profiles` | プロフィールを問い合わせる `REQ` の判定と、取り込みのプロセスへの通知（Unix のみ） |
 | `vanish_request` | 消去依頼（NIP-62）かどうかの判定と、受け付ける条件の確認。`import` が適用する依頼の判定も含む |
 | `relay_key` | リレーの秘密鍵のファイルの作成、読み込み、権限の確認 |
 | `publisher` | リレーの鍵で署名するイベントの発行。`created_at` の決定と署名を専用のスレッドで行い、ライターへ渡す |
@@ -1512,6 +1513,16 @@ HTTP 接続は応答後すぐに閉じる。いずれも接続元ごとの上限
   ID のインデックスキーに含まれるのは先頭 8 バイトだけなので、32 バイトの ID を得るにはレコードの先頭（84 バイト）を読む必要がある。
   ただし累計コストには、`REQ` と同じく JSON の長さに応じた分も加算される。
 
+### プロフィールの取り込みへの通知
+
+`profiles.wanted_socket` を設定すると、プロフィール（kind 0）だけを問い合わせる `REQ` の公開鍵を、取り込みのプロセス（`crates/profiles`）に通知する。
+設計と、対象にするフィルターの条件は `docs/architecture.md` の「プロフィールの取り込み」にある。
+
+- 受け付けた `REQ` だけを通知する。頻度や重さの制限で拒否したもの、`COUNT`、`NEG-OPEN` は通知しない。
+- 通知の成否は `REQ` の応答に影響しない。取り込まれたプロフィールは、購読が続いていれば `EOSE` の後に届く。
+- 通知はワーカーが直接送る。ソケットはノンブロッキングなので、受信側が読まなくてもワーカーは待機しない。
+- 通知先のソケットファイルは取り込みのプロセスが作成する。リレーを実行するユーザーに、書き込みの権限が必要である。
+
 ## アクセスログ
 
 `[access_log]` の `enabled` を true にすると、接続と投稿の記録を `access_log.dir` ディレクトリに書き出す。
@@ -1837,6 +1848,7 @@ curl --unix-socket /run/sabotenic-relay/metrics.sock http://localhost/metrics
 | `syncs_finished_total` | | 開いている同期を、クライアントが `NEG-CLOSE` で終えた数。切断、開き直し、`NEG-ERR` で終わったものは含まない |
 | `syncs_refused_total` | `reason` | `NEG-ERR` を返した数。開始の拒否と、開始後の打ち切りの両方を含む |
 | `management_calls_total` | `result` | 管理 API の呼び出しの数 |
+| `profile_notices_total` | `result` | プロフィールの取り込みのプロセスへの通知の数（`profiles.wanted_socket` を設定したとき）。`sent` は送信した数、`dropped` は受信側がいない、または受信バッファが満杯のため破棄した数 |
 | `access_log_omitted_lines_total` | | 接続元ごとの行数の上限を超えたため、アクセスログから省略した行の数。queue の満杯や書き込みの失敗で破棄した行（`dropped`）は含まない |
 
 - `syncs_refused_total` の `reason` のうち、次の表に無いものは `requests_closed_total` の同じ名前のものと意味も同じである。
@@ -2481,7 +2493,7 @@ Linux 以外では何もしない。
 | イベントループ 1 つあたり | 4 |
 | 計測値の出力（`[metrics]` の出力をどれか 1 つでも有効にしたとき）のイベントループ | 4 |
 | 計測値の待ち受け（`metrics.listen` を設定したとき）と、処理中の接続 | 5 |
-| 全体固定分（LMDB、アクセスログ、標準入出力、終了シグナル）と余裕 | 32 |
+| 全体固定分（LMDB、アクセスログ、標準入出力、終了シグナル、プロフィールの取り込みへの通知）と余裕 | 32 |
 
 - TCP ポート待ち受けでは待ち受けもイベントループもワーカー数分ある。
   合計は `limits.max_connections` ＋ ワーカー数 × 21 ＋ 32 になる。

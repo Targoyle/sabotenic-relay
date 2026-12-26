@@ -19,6 +19,8 @@ pub use self::exporter::Exporter;
 #[cfg(target_os = "linux")]
 pub use self::exporter::OPEN_FILES as OPEN_FILES_OF_EXPORTER;
 use self::histogram::whole_nanos;
+#[cfg(unix)]
+pub use self::labels::ProfileNotice;
 pub use self::labels::{
     AuthenticationFailure, ClosedReason, ConnectionEnd, ConnectionRefusal, ManagementResult,
     RefusalReason, SyncRefusalReason, WriteQueueShare,
@@ -225,6 +227,11 @@ pub fn count_refused_sync(reason: SyncRefusalReason) {
 
 pub fn count_management_call(result: ManagementResult) {
     here(|counts| counts.management_calls.add(result as usize, 1));
+}
+
+#[cfg(unix)]
+pub fn count_profile_notice(result: ProfileNotice) {
+    here(|counts| counts.profile_notices.add(result as usize, 1));
 }
 
 pub fn count_omitted_access_log_line() {

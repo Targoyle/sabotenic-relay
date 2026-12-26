@@ -439,6 +439,7 @@ fn 指標の名前と型が変わらず_ラベルに外部から届いた値が�
         ("sabotenic_memory_bytes", Kind::Gauge),
         ("sabotenic_memory_limit_bytes", Kind::Gauge),
         ("sabotenic_messages_received_total", Kind::Counter),
+        ("sabotenic_profile_notices_total", Kind::Counter),
         ("sabotenic_query_busy_seconds_total", Kind::Counter),
         ("sabotenic_query_queue_jobs", Kind::Gauge),
         ("sabotenic_req_eose_seconds", Kind::Histogram),
