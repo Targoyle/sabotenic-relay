@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use heed::byteorder::{BigEndian, ByteOrder};
 use sabotenic_proto::{EventView, Id, KindClass, Pubkey, classify};
 use sha2::{Digest, Sha256};
@@ -259,6 +261,37 @@ impl Prefix {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub(crate) struct RangeEnd {
+    prefix: Prefix,
+    since: u64,
+}
+
+impl RangeEnd {
+    pub(crate) fn new(prefix: Prefix, since: Option<u64>) -> Self {
+        Self {
+            prefix,
+            since: since.unwrap_or(0),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn parse_tail(&self, key: &[u8]) -> ControlFlow<(), Option<Tail>> {
+        let Some(bytes) = key.strip_prefix(self.prefix.as_slice()) else {
+            return ControlFlow::Break(());
+        };
+        let tail = Tail::parse(bytes, 0);
+        let is_past_end = match tail {
+            Some(tail) => tail.created_at() < self.since,
+            None => *bytes > Tail::oldest(Some(self.since)).to_bytes()[..],
+        };
+        if is_past_end {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(tail)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct IndexKey {
     bytes: [u8; MAX_KEY_LEN],
     len: usize,
@@ -396,7 +429,79 @@ pub(crate) fn index_entries<E: EventView>(
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+    use proptest::sample::select;
+
     use super::*;
+
+    fn prefixes() -> impl Strategy<Value = Prefix> {
+        select(vec![
+            Prefix::time(),
+            Prefix::kind(1),
+            Prefix::author(&[1; 32]),
+            Prefix::author_kind(&[1; 32], 1),
+            Prefix::tag(&[0xfe; SHORT_LEN]),
+        ])
+    }
+
+    fn keys_from(start: Prefix, since: u64) -> impl Strategy<Value = Vec<u8>> {
+        let is_next_range = prop::bool::weighted(0.2);
+        let near_since = [since.saturating_sub(1), since, since.saturating_add(1)];
+        let ends = || select(vec![0, 1, u64::MAX - 1, u64::MAX]);
+        let len = prop_oneof![4 => Just(TAIL_LEN), 3 => 0..=TAIL_LEN + 2];
+        (
+            is_next_range,
+            select(near_since.to_vec()),
+            ends(),
+            ends(),
+            len,
+            any::<u8>(),
+        )
+            .prop_map(
+                move |(is_next_range, created_at, id_head, slot, len, filler)| {
+                    let mut key = start.as_slice().to_vec();
+                    if let Some(last) = key.last_mut().filter(|_| is_next_range) {
+                        *last += 1;
+                    }
+                    let tail = Tail {
+                        inverted_created_at: !created_at,
+                        id_head,
+                        slot: Slot(slot),
+                    };
+                    let tail = tail.to_bytes();
+                    key.extend(tail.iter().chain([&filler; 2]).take(len));
+                    key
+                },
+            )
+    }
+
+    fn range_ends_and_keys() -> impl Strategy<Value = (Prefix, Option<u64>, Vec<u8>)> {
+        let since = select(vec![None, Some(0), Some(1), Some(100), Some(u64::MAX)]);
+        (prefixes(), since).prop_flat_map(|(prefix, since)| {
+            let keys = keys_from(prefix, since.unwrap_or(0));
+            (Just(prefix), Just(since), keys)
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::with_cases(4_096)
+        })]
+
+        #[test]
+        fn 範囲の終わりの判定は最後のキーとの辞書順の比較と一致する(
+            (prefix, since, key) in range_ends_and_keys(),
+        ) {
+            let last = prefix.key(Tail::oldest(since));
+            let expected = if key.as_slice() <= last.as_slice() {
+                ControlFlow::Continue(Tail::parse(&key, prefix.len()))
+            } else {
+                ControlFlow::Break(())
+            };
+            prop_assert_eq!(RangeEnd::new(prefix, since).parse_tail(&key), expected);
+        }
+    }
 
     #[test]
     fn 末尾キーは新しい順になり同一時刻なら_id_の順になる() {

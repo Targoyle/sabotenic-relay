@@ -36,17 +36,15 @@ fn notes(raw: &[(u8, u8, u64, u8)]) -> Vec<Event> {
         .collect()
 }
 
-fn filters(count: u8, limit: Option<u64>) -> [Filter; 3] {
+fn filters(count: u8, base: &Filter) -> [Filter; 3] {
     let by_topic = Filter {
         tags: vec![tag_condition(b't', topics(count))],
-        limit,
-        ..Default::default()
+        ..base.clone()
     };
     let by_author = Filter {
         authors: Some((0..count).map(|n| [n; 32]).collect()),
         kinds: Some(vec![1, 7]),
-        limit,
-        ..Default::default()
+        ..base.clone()
     };
     let by_topic_and_kind = Filter {
         kinds: Some(vec![1]),
@@ -74,13 +72,16 @@ proptest! {
         raw in vec((0..TOPICS, 0..TOPICS, 0..40u64, 0..3u8), 1..200),
         count in 6..=TOPICS,
         limit in prop::option::weighted(0.7, 1..150u64),
+        since in prop::option::weighted(0.5, 0..40u64),
+        until in prop::option::weighted(0.3, 0..40u64),
         budget in 1..80usize,
         events_per_slice in 1..40usize,
     ) {
         let events = notes(&raw);
         let t = TestStore::new();
         t.write_many(&events);
-        for filter in filters(count, limit) {
+        let base = Filter { since, until, limit, ..Default::default() };
+        for filter in filters(count, &base) {
             let mut query = Query::new(vec![filter.clone()], NOW);
             let mut got = Vec::new();
             let mut progress = Progress::More;
@@ -120,7 +121,7 @@ proptest! {
             let expiration = EXPIRES_AT + n as u64 % 12;
             ev.tags.push(vec!["expiration".to_owned(), expiration.to_string()]);
         }
-        for filter in filters(TOPICS, None) {
+        for filter in filters(TOPICS, &Filter::default()) {
             let t = TestStore::new();
             t.write_many(&events);
             let mut rewritten: Vec<Event> = Vec::new();

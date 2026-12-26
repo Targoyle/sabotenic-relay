@@ -9,7 +9,7 @@ use heed::types::Bytes;
 use heed::{RoRange, RoTxn};
 use sabotenic_proto::{EventView, Filter, HyperLogLog, Id, KIND_GIFT_WRAP};
 
-use crate::keys::{Index, Prefix, Short, Slot, Tail, short, tag_key};
+use crate::keys::{Index, Prefix, RangeEnd, Short, Slot, Tail, short, tag_key};
 use crate::record::Record;
 use crate::store::{BYTES_PER_UNIT, Dbs, Store, parse_slot};
 use crate::vanish::ErasingKeys;
@@ -535,7 +535,7 @@ enum SourceLeft {
 
 struct Cursor<'t> {
     entries: RoRange<'t, Bytes, Bytes>,
-    prefix_len: usize,
+    end: RangeEnd,
 }
 
 impl Cursor<'_> {
@@ -545,6 +545,9 @@ impl Cursor<'_> {
             Ok(entry) => entry,
             Err(error) => return Some(Err(error.into())),
         };
+        let ControlFlow::Continue(tail) = self.end.parse_tail(key) else {
+            return None;
+        };
         let skip = match kinds {
             Some(kinds) => value
                 .try_into()
@@ -553,14 +556,12 @@ impl Cursor<'_> {
                 .map(|kind| kinds.binary_search(&kind).is_err()),
             None => Some(false),
         };
-        let head = Tail::parse(key, self.prefix_len)
-            .zip(skip)
-            .map(|(tail, skip)| Head {
-                tail,
-                source,
-                skip,
-                precedes_unread: true,
-            });
+        let head = tail.zip(skip).map(|(tail, skip)| Head {
+            tail,
+            source,
+            skip,
+            precedes_unread: true,
+        });
         Some(head.ok_or(DAMAGED_ENTRY))
     }
 
@@ -844,18 +845,14 @@ impl Scan {
                     return Ok(None);
                 };
                 let start = prefix.key(after.unwrap_or(Tail::newest(self.filter.until)));
-                let end = prefix.key(Tail::oldest(self.filter.since));
-                let range = (
-                    match after {
-                        Some(_) => Bound::Excluded(start.as_slice()),
-                        None => Bound::Included(start.as_slice()),
-                    },
-                    Bound::Included(end.as_slice()),
-                );
+                let start = match after {
+                    Some(_) => Bound::Excluded(start.as_slice()),
+                    None => Bound::Included(start.as_slice()),
+                };
                 let index = ctx.dbs.index(self.plan.sources.index());
                 closed.insert(Cursor {
-                    entries: index.range(ctx.txn, &range)?,
-                    prefix_len: prefix.len(),
+                    entries: index.range(ctx.txn, &(start, Bound::Unbounded))?,
+                    end: RangeEnd::new(prefix, self.filter.since),
                 })
             }
         };

@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use common::*;
 use sabotenic_proto::{Event, EventView, Filter, Id};
 use sabotenic_store::WriteOutcome::*;
-use sabotenic_store::{Count, Query, Store, StoreError};
+use sabotenic_store::{Completeness, Count, Progress, Query, Store, StoreError};
 
 fn query_with_errors(store: &Store, filter: Filter, budget: usize) -> (Vec<Id>, usize) {
     let mut query = Query::new(vec![filter], NOW);
@@ -194,6 +194,165 @@ fn 先読みの途中に破損エントリがあってもエラーは_1_回だ�
             let (got, errors) = query_with_errors(&t.store, of_every_value.clone(), budget);
             assert_eq!(got, newest_first, "ステップ上限 {budget}");
             assert_eq!(errors, 1, "ステップ上限 {budget}");
+        }
+    }
+}
+
+const RANGES: u8 = 10;
+
+struct IndexRange {
+    database: &'static str,
+    prefix: Vec<u8>,
+    filter: Filter,
+}
+
+fn index_ranges() -> Vec<IndexRange> {
+    let of_kind_1 = |filter| Filter {
+        kinds: Some(vec![1]),
+        ..filter
+    };
+    let by_authors = Filter {
+        authors: Some((0..RANGES).map(|author| [author; 32]).collect()),
+        ..Default::default()
+    };
+    let by_topics = Filter {
+        tags: vec![tag_condition(b't', (0..RANGES).map(|n| vec![b'0' + n]))],
+        ..Default::default()
+    };
+    let author = vec![1; 16];
+    let author_and_kind = [&author[..], &[0, 1]].concat();
+    let topic = hash_key(&[b"t", b"1"]);
+    [
+        ("by_time", vec![], Filter::default()),
+        ("by_kind", vec![0, 1], of_kind_1(Filter::default())),
+        ("by_author", author.clone(), by_author(1)),
+        ("by_author", author, by_authors.clone()),
+        (
+            "by_author_kind",
+            author_and_kind.clone(),
+            of_kind_1(by_author(1)),
+        ),
+        ("by_author_kind", author_and_kind, of_kind_1(by_authors)),
+        ("by_tag", topic.clone(), of_kind_1(tag_filter(b't', &["1"]))),
+        ("by_tag", topic, of_kind_1(by_topics)),
+    ]
+    .map(|(database, prefix, filter)| IndexRange {
+        database,
+        prefix,
+        filter,
+    })
+    .into()
+}
+
+fn events_in_every_range() -> Vec<Event> {
+    (1..=60u8)
+        .map(|n| {
+            let topic = (n % RANGES).to_string();
+            event(n, n % RANGES, 1, u64::from(n), &[&["t", &topic]])
+        })
+        .collect()
+}
+
+fn results_without_errors(
+    t: &TestStore,
+    filter: &Filter,
+    budget: usize,
+) -> (Vec<Id>, u64, u64, u64) {
+    let (ids, query) = finished_query(&t.store, vec![filter.clone()], NOW, budget);
+    let completeness = t.store.completeness(&query).unwrap();
+    assert_eq!(completeness, Completeness::Complete);
+    let mut count = Count::new(vec![filter.clone()], NOW);
+    while t.store.count_step(&mut count, budget).unwrap() == Progress::More {}
+    (ids, query.effort(), count.total(), count.effort())
+}
+
+#[test]
+fn 範囲の直後にある破損エントリは結果にも処理コストにも影響しない() {
+    let events = events_in_every_range();
+    let intact = TestStore::new();
+    intact.write_many(&events);
+    for IndexRange {
+        database,
+        prefix,
+        filter,
+    } in index_ranges()
+    {
+        for since in [None, Some(31)] {
+            let filter = Filter {
+                since,
+                ..filter.clone()
+            };
+            let oldest = since.unwrap_or(0);
+            let last = [&prefix[..], &(!oldest).to_be_bytes(), &[0xff; 16]].concat();
+            let mut after = vec![([&last[..], &[0]].concat(), vec![])];
+            if let Some(older) = oldest.checked_sub(1) {
+                let too_short = [&prefix[..], &(!older).to_be_bytes(), &[0; 3]].concat();
+                after.push((too_short, vec![]));
+            }
+            let mut next_prefix = prefix.clone();
+            if let Some(byte) = next_prefix.last_mut() {
+                *byte = byte.checked_add(1).unwrap();
+                after.push(([&next_prefix[..], &[0; 3]].concat(), vec![]));
+                after.push(([&next_prefix[..], &[0; 24]].concat(), vec![1, 2, 3]));
+            }
+            for entry in after {
+                let t = TestStore::new();
+                t.write_many(&events);
+                let t = t.edit(|dir| put_raw(dir, database, &entry.0, &entry.1));
+                for budget in [1, 7, 13, 25, usize::MAX] {
+                    assert_eq!(
+                        results_without_errors(&t, &filter, budget),
+                        results_without_errors(&intact, &filter, budget),
+                        "{database}、{entry:?}、ステップ上限 {budget}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn 範囲の最後にある破損エントリはエラーを_1_回だけ返す() {
+    let events = events_in_every_range();
+    for IndexRange {
+        database,
+        prefix,
+        filter,
+    } in index_ranges()
+    {
+        for since in [None, Some(31)] {
+            let filter = Filter {
+                since,
+                ..filter.clone()
+            };
+            let is_probed = since.is_some() && filter.authors.as_ref().is_some_and(|a| a.len() > 1);
+            if is_probed {
+                continue;
+            }
+            let mut expected: Vec<&Event> =
+                events.iter().filter(|ev| filter.matches(*ev)).collect();
+            expected.sort_by_key(|ev| std::cmp::Reverse(ev.created_at));
+            let expected: Vec<Id> = expected.iter().map(|ev| ev.id).collect();
+
+            let oldest = !since.unwrap_or(0);
+            let too_short = [&prefix[..], &oldest.to_be_bytes(), &[0xff; 15]].concat();
+            let t = TestStore::new();
+            t.write_many(&events);
+            let t = t.edit(|dir| put_raw(dir, database, &too_short, &[]));
+            for budget in [1, 7, 13, 25, usize::MAX] {
+                let found = query_with_errors(&t.store, filter.clone(), budget);
+                assert_eq!(
+                    found,
+                    (expected.clone(), 1),
+                    "{database}、ステップ上限 {budget}"
+                );
+                let counted = count_with_errors(&t.store, filter.clone(), budget);
+                assert_eq!(
+                    counted,
+                    (expected.len() as u64, 1),
+                    "{database}、ステップ上限 {budget}"
+                );
+            }
         }
     }
 }
