@@ -7,7 +7,6 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use sabotenic_proto::Pubkey;
 use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::HandshakeError;
-use tungstenite::http::header::{HeaderValue, USER_AGENT};
 use tungstenite::protocol::WebSocketConfig;
 use tungstenite::{Message, WebSocket};
 
@@ -21,7 +20,6 @@ use crate::selection::{Profile, Selection};
 const MESSAGES_PER_AUTHOR: usize = 4;
 const EXTRA_MESSAGES: usize = 64;
 const READ_BUFFER_BYTES: usize = 16 * 1024;
-const PRODUCT: &str = concat!("sabotenic-profiles/", env!("CARGO_PKG_VERSION"));
 
 type SourceStream = StreamOwned<ClientConnection, DeadlineStream<TcpStream>>;
 
@@ -97,9 +95,7 @@ impl SourceClient {
         let stream = connect(&addresses, deadline).map_err(SourceError::Connect)?;
         let connection = ClientConnection::new(self.tls.clone(), source.server_name().clone())?;
         let stream = StreamOwned::new(connection, DeadlineStream::new(stream, deadline));
-        let mut request = source.uri().into_client_request()?;
-        let headers = request.headers_mut();
-        headers.insert(USER_AGENT, HeaderValue::from_static(PRODUCT));
+        let request = source.uri().into_client_request()?;
         let limits = websocket_limits(self.max_message_bytes);
         let (socket, _response) = shake_hands(request, stream, limits)?;
         Ok(socket)

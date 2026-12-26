@@ -46,7 +46,7 @@ sabotenic-geoip = { workspace = true, features = ["compose"] }
 proptest.workspace = true
 tempfile.workspace = true
 # 結合テストでクライアントとして使用する。
-tungstenite = "0.30"
+tungstenite.workspace = true
 
 # リレーを通した検索のレイテンシとインデックス構築速度のベンチマーク。
 [[bench]]
